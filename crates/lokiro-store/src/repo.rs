@@ -1,7 +1,7 @@
 //! SQLite WAL repository (`Store`) implementing full CRUD, transactional task claiming,
 //! optimistic context locking, wave progression, HITL approvals, and append-only audit replay.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -14,11 +14,14 @@ use uuid::Uuid;
 
 use lokiro_core::{
     AgentInfo, AgentProvider, AgentStatus, AgentTransport, ApprovalKind, ApprovalPolicy,
-    ApprovalRequest, ApprovalStatus, AuditEvent, CompiledPlan, ContextPatchProposal,
-    DiscoveryPolicy, DiscussionChannel, DiscussionMessage, EdgeKind, FileLease, IsolationMode,
-    LokiroError, LokiroResult, MasterContextDoc, MasterContextRevision, PatchStatus, RunStatus,
-    RunStep, SenderType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, Workspace,
+    ApprovalRequest, ApprovalStatus, AuditEvent, CompiledPlan, ConnectorProfile,
+    ContextPatchProposal, DiscoveryPolicy, DiscussionChannel, DiscussionMessage, EdgeKind,
+    FileLease, IsolationMode, LlmUsageRecord, LokiroError, LokiroResult,
+    MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, PatchStatus, ReasoningEffort,
+    RunStatus, RunStep, SenderType, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun,
+    Workspace,
     compiler::{normalize_scope_pattern, scopes_overlap},
+    default_context_window, estimate_usage_cost,
     policy::can_post_message,
 };
 
@@ -27,7 +30,29 @@ use crate::db::{
     rollback_tx,
 };
 
-const AUDIT_BROADCAST_CAPACITY: usize = 1024;
+const AUDIT_BROADCAST_CAPACITY: usize = 256;
+
+type RunInitTxResult = (
+    WorkflowRun,
+    Vec<RunStep>,
+    Vec<DiscussionChannel>,
+    Vec<AuditEvent>,
+);
+
+/// Patch payload for updating an existing [`ConnectorProfile`].
+#[derive(Debug, Clone, Default)]
+pub struct ConnectorProfilePatch {
+    pub name: Option<String>,
+    pub provider: Option<AgentProvider>,
+    pub transport: Option<AgentTransport>,
+    pub model: Option<Option<String>>,
+    pub effort: Option<Option<ReasoningEffort>>,
+    pub roles: Option<Vec<String>>,
+    pub mcp_server_name: Option<String>,
+    pub custom_mcp_url: Option<Option<String>>,
+    pub extra_config: Option<Value>,
+    pub enabled: Option<bool>,
+}
 
 /// Patch payload for updating an existing [`TaskNode`] with optional optimistic locking.
 #[derive(Debug, Clone, Default)]
@@ -66,6 +91,272 @@ pub struct HandoffResult {
     pub task_status: TaskStatus,
     pub unlocked_downstream_task_ids: Vec<String>,
     pub approval_id: Option<String>,
+}
+
+/// Input payload for creating a bounded child task node under an existing parent task.
+#[derive(Debug, Clone)]
+pub struct CreateSubtaskInput {
+    pub workspace_id: String,
+    pub parent_task_id: String,
+    pub title: String,
+    pub description: String,
+    pub created_by_type: TaskAuthorType,
+    pub created_by_id: String,
+    pub priority: Option<i32>,
+    pub isolation_mode: Option<IsolationMode>,
+    pub approval_policy: Option<ApprovalPolicy>,
+    pub write_scope: Vec<String>,
+    pub read_scope: Vec<String>,
+    pub preferred_provider: Option<AgentProvider>,
+    pub edge_kind: Option<EdgeKind>,
+    pub metadata: Option<Value>,
+}
+
+/// Result returned by [`Store::create_subtask`].
+#[derive(Debug, Clone)]
+pub struct CreateSubtaskResult {
+    pub task: TaskNode,
+    pub edge: TaskEdge,
+    pub remaining_child_slots: usize,
+}
+
+/// Persisted dispatch mode for an orchestrated [`WorkflowRun`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunDispatchMode {
+    None,
+    Mock,
+    Live,
+}
+
+impl RunDispatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Mock => "mock",
+            Self::Live => "live",
+        }
+    }
+}
+
+impl FromStr for RunDispatchMode {
+    type Err = LokiroError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "mock" => Ok(Self::Mock),
+            "live" => Ok(Self::Live),
+            other => Err(LokiroError::Storage(format!(
+                "invalid run dispatch mode '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Durable orchestrator execution metadata for a [`WorkflowRun`].
+#[derive(Debug, Clone)]
+pub struct RunRuntimeState {
+    pub run_id: String,
+    pub workspace_id: String,
+    pub dispatch_mode: RunDispatchMode,
+    pub decomposing: bool,
+    pub override_provider: Option<AgentProvider>,
+    pub override_model: Option<String>,
+    pub override_effort: Option<ReasoningEffort>,
+    pub recovery_attempts: u32,
+    pub last_error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Kind of durable orchestrator job tracked in `runtime_jobs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeJobKind {
+    Decompose,
+    Step,
+    SharedGroup,
+}
+
+impl RuntimeJobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Decompose => "decompose",
+            Self::Step => "step",
+            Self::SharedGroup => "shared_group",
+        }
+    }
+}
+
+impl FromStr for RuntimeJobKind {
+    type Err = LokiroError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "decompose" => Ok(Self::Decompose),
+            "step" => Ok(Self::Step),
+            "shared_group" => Ok(Self::SharedGroup),
+            other => Err(LokiroError::Storage(format!(
+                "invalid runtime job kind '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Lifecycle status of a [`RuntimeJob`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeJobStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl RuntimeJobStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl FromStr for RuntimeJobStatus {
+    type Err = LokiroError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(LokiroError::Storage(format!(
+                "invalid runtime job status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Durable record of an in-flight or historical decompose/step/group execution job.
+#[derive(Debug, Clone)]
+pub struct RuntimeJob {
+    pub id: String,
+    pub workspace_id: String,
+    pub run_id: Option<String>,
+    pub task_id: String,
+    pub job_kind: RuntimeJobKind,
+    pub status: RuntimeJobStatus,
+    pub provider: Option<AgentProvider>,
+    pub transport: Option<AgentTransport>,
+    pub agent_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<ReasoningEffort>,
+    pub attempt_count: u32,
+    pub last_error: Option<String>,
+    pub payload_json: Value,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Persisted worktree awaiting HITL approval before merge or cleanup.
+#[derive(Debug, Clone)]
+pub struct PendingWorktreeMergeRecord {
+    pub run_id: String,
+    pub task_id: String,
+    pub repo_root: String,
+    pub worktree_path: String,
+    pub branch: String,
+    pub target_branch: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Persisted shared conversation session keyed by `(scope_key, parent_task_id)`.
+#[derive(Debug, Clone)]
+pub struct SharedSessionRecord {
+    pub scope_key: String,
+    pub parent_task_id: String,
+    pub conversation_id: String,
+    pub provider: AgentProvider,
+    pub transport: AgentTransport,
+    pub model: Option<String>,
+    pub turns_json: Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Resolution lifecycle status of a [`WorktreeMergeConflictRecord`].
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeConflictStatus {
+    Resolving,
+    Resolved,
+    Escalated,
+    Failed,
+}
+
+impl WorktreeConflictStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolving => "resolving",
+            Self::Resolved => "resolved",
+            Self::Escalated => "escalated",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl FromStr for WorktreeConflictStatus {
+    type Err = LokiroError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "resolving" => Ok(Self::Resolving),
+            "resolved" => Ok(Self::Resolved),
+            "escalated" => Ok(Self::Escalated),
+            "failed" => Ok(Self::Failed),
+            other => Err(LokiroError::Storage(format!(
+                "invalid worktree conflict status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Durable record of a Git worktree merge conflict and its two-party resolution state.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorktreeMergeConflictRecord {
+    pub id: String,
+    pub workspace_id: String,
+    pub run_id: String,
+    pub incoming_task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty_agent_id: Option<String>,
+    pub branch: String,
+    pub target_branch: String,
+    pub worktree_path: String,
+    #[serde(default)]
+    pub conflicted_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_channel_id: Option<String>,
+    pub status: WorktreeConflictStatus,
+    pub rounds_attempted: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_merge_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<DateTime<Utc>>,
 }
 
 /// SQLite WAL-backed persistence store and real-time audit broadcaster.
@@ -108,6 +399,16 @@ impl Store {
     /// Subscribes to live committed [`AuditEvent`] notifications.
     pub fn subscribe_audit(&self) -> broadcast::Receiver<AuditEvent> {
         self.audit_tx.subscribe()
+    }
+
+    /// Runs a passive WAL checkpoint and shrinks SQLite's page-cache memory allocation.
+    pub async fn compact_memory(&self) {
+        let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("PRAGMA shrink_memory")
+            .execute(&self.pool)
+            .await;
     }
 
     fn broadcast_events(&self, events: Vec<AuditEvent>) {
@@ -791,6 +1092,17 @@ impl Store {
     pub async fn create_task(&self, task: TaskNode) -> LokiroResult<TaskNode> {
         let mut conn = begin_immediate(&self.pool).await?;
         let res: LokiroResult<AuditEvent> = async {
+            if let Some(ref pid) = task.parent_task_id {
+                let _ = validate_parent_for_child_tx(
+                    &mut conn,
+                    &task.workspace_id,
+                    pid,
+                    task.created_by_type,
+                    &task.id,
+                )
+                .await?;
+            }
+
             let discovery_json = serde_json::to_string(&task.discovery_policy)
                 .map_err(|e| LokiroError::Internal(e.to_string()))?;
             let write_json = serde_json::to_string(&task.write_scope)
@@ -808,9 +1120,10 @@ impl Store {
                     id, workspace_id, title, description, status, priority,
                     isolation_mode, approval_policy, discovery_policy_json,
                     write_scope_json, read_scope_json, context_doc_ids_json,
-                    assigned_agent_id, preferred_provider, kanban_column,
-                    position_x, position_y, version, metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    assigned_agent_id, preferred_provider,
+                    created_by_type, created_by_id, parent_task_id,
+                    kanban_column, position_x, position_y, version, metadata_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(&task.id)
@@ -827,6 +1140,9 @@ impl Store {
             .bind(doc_ids_json)
             .bind(&task.assigned_agent_id)
             .bind(task.preferred_provider.map(|p| p.as_str()))
+            .bind(task.created_by_type.as_str())
+            .bind(&task.created_by_id)
+            .bind(&task.parent_task_id)
             .bind(&task.kanban_column)
             .bind(task.position_x)
             .bind(task.position_y)
@@ -845,8 +1161,13 @@ impl Store {
                 Some(&task.id),
                 None,
                 "task.created",
-                "system",
-                json!({ "title": task.title, "status": task.status }),
+                &task.created_by_id,
+                json!({
+                    "title": task.title,
+                    "status": task.status,
+                    "created_by_type": task.created_by_type,
+                    "parent_task_id": task.parent_task_id,
+                }),
             )
             .await
         }
@@ -863,6 +1184,304 @@ impl Store {
                 Err(e)
             }
         }
+    }
+
+    /// Creates a bounded child task node under `input.parent_task_id`, auto-wiring the parent -> child edge.
+    ///
+    /// Enforces:
+    /// - Agent-created subtasks may ONLY sit one layer beneath a human-created node.
+    /// - Every parent node can have at most [`MAX_CHILDREN_PER_PARENT`] (3) non-cancelled children.
+    pub async fn create_subtask(&self, input: CreateSubtaskInput) -> LokiroResult<CreateSubtaskResult> {
+        if input.title.trim().is_empty() {
+            return Err(LokiroError::Validation("subtask title must not be empty".into()));
+        }
+        let mut conn = begin_immediate(&self.pool).await?;
+        let now = Utc::now();
+
+        let res: LokiroResult<(CreateSubtaskResult, AuditEvent)> = async {
+            let child_id = Uuid::new_v4().to_string();
+            let (parent, existing_count) = validate_parent_for_child_tx(
+                &mut conn,
+                &input.workspace_id,
+                &input.parent_task_id,
+                input.created_by_type,
+                &child_id,
+            )
+            .await?;
+
+            let author_id = if input.created_by_id.trim().is_empty() {
+                if input.created_by_type == TaskAuthorType::Human {
+                    "human_director".to_string()
+                } else {
+                    "agent_worker".to_string()
+                }
+            } else {
+                input.created_by_id.trim().to_string()
+            };
+
+            let write_scope = if input.write_scope.is_empty() {
+                parent.write_scope.clone()
+            } else {
+                input.write_scope
+            };
+            let read_scope = if input.read_scope.is_empty() {
+                parent.read_scope.clone()
+            } else {
+                input.read_scope
+            };
+
+            let mut merged_meta = match input.metadata {
+                Some(Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+            for key in [
+                "model",
+                "effort",
+                "connector_profile_id",
+                "runtime_hint",
+                "shared_conversation",
+            ] {
+                if !merged_meta.contains_key(key)
+                    && let Some(val) = parent.metadata.get(key)
+                {
+                    merged_meta.insert(key.to_string(), val.clone());
+                }
+            }
+            if let Some(conv_val) = parent
+                .metadata
+                .get("shared_conversation_id")
+                .or_else(|| parent.metadata.get("decomposition_conversation_id"))
+            {
+                if !merged_meta.contains_key("parent_conversation_id") {
+                    merged_meta.insert("parent_conversation_id".to_string(), conv_val.clone());
+                }
+                if !merged_meta.contains_key("shared_conversation_id") {
+                    merged_meta.insert("shared_conversation_id".to_string(), conv_val.clone());
+                }
+            }
+            if !merged_meta.contains_key("decomposition_summary")
+                && let Some(summary_val) = parent.metadata.get("decomposition_summary")
+            {
+                merged_meta.insert("decomposition_summary".to_string(), summary_val.clone());
+            }
+            if !merged_meta.contains_key("inherited_parent_title") {
+                merged_meta.insert(
+                    "inherited_parent_title".to_string(),
+                    Value::String(parent.title.clone()),
+                );
+            }
+            if !merged_meta.contains_key("inherited_parent_description")
+                && !parent.description.trim().is_empty()
+            {
+                merged_meta.insert(
+                    "inherited_parent_description".to_string(),
+                    Value::String(parent.description.clone()),
+                );
+            }
+            if input.created_by_type == TaskAuthorType::Agent
+                && !merged_meta.contains_key("shared_context_group")
+            {
+                merged_meta.insert(
+                    "shared_context_group".to_string(),
+                    Value::String(parent.id.clone()),
+                );
+            }
+
+            let resolved_isolation = match input.isolation_mode {
+                Some(IsolationMode::ReadOnly) => IsolationMode::ReadOnly,
+                Some(IsolationMode::GitWorktree) => IsolationMode::GitWorktree,
+                Some(IsolationMode::SharedLock) => {
+                    if input.created_by_type == TaskAuthorType::Agent {
+                        IsolationMode::GitWorktree
+                    } else {
+                        IsolationMode::SharedLock
+                    }
+                }
+                None => {
+                    if parent.isolation_mode == IsolationMode::ReadOnly {
+                        IsolationMode::ReadOnly
+                    } else {
+                        IsolationMode::GitWorktree
+                    }
+                }
+            };
+
+            let pos_x = parent.position_x + ((existing_count as f64) - 1.0) * 260.0;
+            let pos_y = parent.position_y + 180.0;
+            let task = TaskNode {
+                id: child_id.clone(),
+                workspace_id: input.workspace_id.clone(),
+                title: input.title.trim().to_string(),
+                description: input.description,
+                status: TaskStatus::Ready,
+                priority: input.priority.unwrap_or(parent.priority),
+                isolation_mode: resolved_isolation,
+                approval_policy: input.approval_policy.unwrap_or(ApprovalPolicy::OnComplete),
+                discovery_policy: parent.discovery_policy.clone(),
+                write_scope,
+                read_scope,
+                context_doc_ids: parent.context_doc_ids.clone(),
+                assigned_agent_id: None,
+                preferred_provider: input.preferred_provider.or(parent.preferred_provider),
+                created_by_type: input.created_by_type,
+                created_by_id: author_id.clone(),
+                parent_task_id: Some(parent.id.clone()),
+                kanban_column: "ready".to_string(),
+                position_x: pos_x,
+                position_y: pos_y,
+                version: 1,
+                metadata: Value::Object(merged_meta),
+                created_at: now,
+                updated_at: now,
+            };
+
+            let discovery_json = serde_json::to_string(&task.discovery_policy)
+                .map_err(|e| LokiroError::Internal(e.to_string()))?;
+            let write_json = serde_json::to_string(&task.write_scope)
+                .map_err(|e| LokiroError::Internal(e.to_string()))?;
+            let read_json = serde_json::to_string(&task.read_scope)
+                .map_err(|e| LokiroError::Internal(e.to_string()))?;
+            let doc_ids_json = serde_json::to_string(&task.context_doc_ids)
+                .map_err(|e| LokiroError::Internal(e.to_string()))?;
+            let meta_json = serde_json::to_string(&task.metadata)
+                .map_err(|e| LokiroError::Internal(e.to_string()))?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO tasks (
+                    id, workspace_id, title, description, status, priority,
+                    isolation_mode, approval_policy, discovery_policy_json,
+                    write_scope_json, read_scope_json, context_doc_ids_json,
+                    assigned_agent_id, preferred_provider,
+                    created_by_type, created_by_id, parent_task_id,
+                    kanban_column, position_x, position_y, version, metadata_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&task.id)
+            .bind(&task.workspace_id)
+            .bind(&task.title)
+            .bind(&task.description)
+            .bind(task.status.as_str())
+            .bind(task.priority)
+            .bind(task.isolation_mode.as_str())
+            .bind(task.approval_policy.as_str())
+            .bind(discovery_json)
+            .bind(write_json)
+            .bind(read_json)
+            .bind(doc_ids_json)
+            .bind(&task.assigned_agent_id)
+            .bind(task.preferred_provider.map(|p| p.as_str()))
+            .bind(task.created_by_type.as_str())
+            .bind(&task.created_by_id)
+            .bind(&task.parent_task_id)
+            .bind(&task.kanban_column)
+            .bind(task.position_x)
+            .bind(task.position_y)
+            .bind(task.version)
+            .bind(meta_json)
+            .bind(fmt_dt(task.created_at))
+            .bind(fmt_dt(task.updated_at))
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let edge = TaskEdge {
+                id: Uuid::new_v4().to_string(),
+                workspace_id: input.workspace_id.clone(),
+                from_task_id: parent.id.clone(),
+                to_task_id: task.id.clone(),
+                kind: input.edge_kind.unwrap_or(EdgeKind::HardDependency),
+                condition: None,
+                created_at: now,
+            };
+
+            sqlx::query(
+                r#"
+                INSERT INTO task_edges (id, workspace_id, from_task_id, to_task_id, kind, condition, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&edge.id)
+            .bind(&edge.workspace_id)
+            .bind(&edge.from_task_id)
+            .bind(&edge.to_task_id)
+            .bind(edge.kind.as_str())
+            .bind(&edge.condition)
+            .bind(fmt_dt(edge.created_at))
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let actor = if task.created_by_type == TaskAuthorType::Agent {
+                format!("agent:{author_id}")
+            } else {
+                author_id.clone()
+            };
+            let ev = insert_audit_tx(
+                &mut conn,
+                &task.workspace_id,
+                None,
+                Some(&task.id),
+                (task.created_by_type == TaskAuthorType::Agent).then_some(author_id.as_str()),
+                "task.subtask_created",
+                &actor,
+                json!({
+                    "parent_task_id": parent.id,
+                    "title": task.title,
+                    "created_by_type": task.created_by_type,
+                    "created_by_id": task.created_by_id,
+                }),
+            )
+            .await?;
+
+            Ok((
+                CreateSubtaskResult {
+                    task,
+                    edge,
+                    remaining_child_slots: MAX_CHILDREN_PER_PARENT.saturating_sub(existing_count + 1),
+                },
+                ev,
+            ))
+        }
+        .await;
+
+        match res {
+            Ok((created, ev)) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(vec![ev]);
+                Ok(created)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn count_task_children(&self, workspace_id: &str, parent_task_id: &str) -> LokiroResult<usize> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(DISTINCT id)
+            FROM tasks
+            WHERE workspace_id = ?
+              AND status <> 'cancelled'
+              AND (
+                parent_task_id = ?
+                OR id IN (
+                    SELECT to_task_id FROM task_edges WHERE workspace_id = ? AND from_task_id = ?
+                )
+              )
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(parent_task_id)
+        .bind(workspace_id)
+        .bind(parent_task_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(count.max(0) as usize)
     }
 
     pub async fn get_task(&self, task_id: &str) -> LokiroResult<TaskNode> {
@@ -907,7 +1526,7 @@ impl Store {
         patch: TaskUpdatePatch,
     ) -> LokiroResult<TaskNode> {
         let mut conn = begin_immediate(&self.pool).await?;
-        let res: LokiroResult<(TaskNode, AuditEvent)> = async {
+        let res: LokiroResult<(TaskNode, Vec<AuditEvent>, Vec<String>)> = async {
             let row = sqlx::query("SELECT * FROM tasks WHERE id = ?")
                 .bind(task_id)
                 .fetch_optional(&mut *conn)
@@ -924,6 +1543,10 @@ impl Store {
                     task.version
                 )));
             }
+
+            let old_status = task.status;
+            let status_patched = patch.status.is_some();
+            let assigned_patched = patch.assigned_agent_id.is_some();
 
             if let Some(v) = patch.title {
                 task.title = v;
@@ -963,6 +1586,8 @@ impl Store {
             }
             if let Some(v) = patch.kanban_column {
                 task.kanban_column = v;
+            } else if status_patched {
+                task.kanban_column = task.status.as_str().to_string();
             }
             if let Some(v) = patch.position_x {
                 task.position_x = v;
@@ -974,9 +1599,24 @@ impl Store {
                 task.metadata = v;
             }
 
+            let status_changed = task.status != old_status;
+            if status_changed
+                && !assigned_patched
+                && matches!(
+                    task.status,
+                    TaskStatus::Backlog
+                        | TaskStatus::Ready
+                        | TaskStatus::Blocked
+                        | TaskStatus::Cancelled
+                )
+            {
+                task.assigned_agent_id = None;
+            }
+
             let old_version = task.version;
             task.version += 1;
-            task.updated_at = Utc::now();
+            let now = Utc::now();
+            task.updated_at = now;
 
             let discovery_json = serde_json::to_string(&task.discovery_policy)
                 .map_err(|e| LokiroError::Internal(e.to_string()))?;
@@ -1030,26 +1670,211 @@ impl Store {
                 )));
             }
 
+            let mut events = Vec::new();
+            let mut affected_active_runs = Vec::new();
+
+            if status_changed {
+                let now_str = fmt_dt(now);
+
+                // Release active file leases, free busy agents, and cancel in-flight runtime jobs when leaving active execution.
+                if !matches!(task.status, TaskStatus::Claimed | TaskStatus::Running) {
+                    sqlx::query(
+                        "UPDATE file_leases SET released_at = ? WHERE task_id = ? AND released_at IS NULL",
+                    )
+                    .bind(&now_str)
+                    .bind(&task.id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+                    sqlx::query(
+                        "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE current_task_id = ?",
+                    )
+                    .bind(&now_str)
+                    .bind(&task.id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+                    sqlx::query(
+                        r#"
+                        UPDATE runtime_jobs
+                        SET status = 'cancelled',
+                            last_error = COALESCE(last_error, ?),
+                            updated_at = ?,
+                            finished_at = COALESCE(finished_at, ?)
+                        WHERE task_id = ? AND status IN ('pending', 'running')
+                        "#,
+                    )
+                    .bind(format!(
+                        "superseded by manual task status change to '{}'",
+                        task.status.as_str()
+                    ))
+                    .bind(&now_str)
+                    .bind(&now_str)
+                    .bind(&task.id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                }
+
+                // Expire stale pending task_completion approvals whenever a task is not InReview,
+                // and expire execution/command approvals if the task is manually moved to Done/Cancelled.
+                if task.status != TaskStatus::InReview {
+                    let note = format!(
+                        "superseded by manual task status change to '{}'",
+                        task.status.as_str()
+                    );
+                    if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                        sqlx::query(
+                            r#"
+                            UPDATE approvals
+                            SET status = 'expired',
+                                decided_by = 'system',
+                                decision_note = ?,
+                                decided_at = ?
+                            WHERE task_id = ?
+                              AND kind IN ('task_completion', 'task_execution', 'command_execution', 'file_conflict_override')
+                              AND status = 'pending'
+                            "#,
+                        )
+                        .bind(&note)
+                        .bind(&now_str)
+                        .bind(&task.id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                    } else {
+                        sqlx::query(
+                            r#"
+                            UPDATE approvals
+                            SET status = 'expired',
+                                decided_by = 'system',
+                                decision_note = ?,
+                                decided_at = ?
+                            WHERE task_id = ? AND kind = 'task_completion' AND status = 'pending'
+                            "#,
+                        )
+                        .bind(&note)
+                        .bind(&now_str)
+                        .bind(&task.id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                    }
+                }
+
+                // Synchronize run_steps in any active (running / waiting_approval / paused) runs.
+                let active_run_rows = sqlx::query(
+                    r#"
+                    SELECT rs.run_id, wr.status AS run_status
+                    FROM run_steps rs
+                    INNER JOIN workflow_runs wr ON wr.id = rs.run_id
+                    WHERE rs.task_id = ?
+                      AND wr.status IN ('running', 'waiting_approval', 'paused')
+                    "#,
+                )
+                .bind(&task.id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+
+                for rrow in &active_run_rows {
+                    let rid: String = rrow.get("run_id");
+                    let rstatus: String = rrow.get("run_status");
+                    match task.status {
+                        TaskStatus::Backlog | TaskStatus::Ready | TaskStatus::Blocked => {
+                            sqlx::query(
+                                r#"
+                                UPDATE run_steps
+                                SET status = ?, agent_id = NULL, started_at = NULL, finished_at = NULL, error_message = NULL
+                                WHERE run_id = ? AND task_id = ?
+                                "#,
+                            )
+                            .bind(task.status.as_str())
+                            .bind(&rid)
+                            .bind(&task.id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        }
+                        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled => {
+                            sqlx::query(
+                                r#"
+                                UPDATE run_steps
+                                SET status = ?, finished_at = COALESCE(finished_at, ?)
+                                WHERE run_id = ? AND task_id = ?
+                                "#,
+                            )
+                            .bind(task.status.as_str())
+                            .bind(&now_str)
+                            .bind(&rid)
+                            .bind(&task.id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        }
+                        TaskStatus::Claimed | TaskStatus::Running | TaskStatus::InReview => {
+                            sqlx::query(
+                                "UPDATE run_steps SET status = ? WHERE run_id = ? AND task_id = ?",
+                            )
+                            .bind(task.status.as_str())
+                            .bind(&rid)
+                            .bind(&task.id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        }
+                    }
+
+                    if rstatus != "paused" {
+                        affected_active_runs.push(rid);
+                    }
+                }
+
+                if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled)
+                    && active_run_rows.is_empty()
+                {
+                    let _ = unlock_ready_downstream_tx(
+                        &mut conn,
+                        &task.workspace_id,
+                        &task.id,
+                        now,
+                        &mut events,
+                    )
+                    .await?;
+                }
+            }
+
             let ev = insert_audit_tx(
                 &mut conn,
                 &task.workspace_id,
-                None,
+                affected_active_runs.first().map(String::as_str),
                 Some(&task.id),
                 task.assigned_agent_id.as_deref(),
                 "task.updated",
                 "system",
-                json!({ "status": task.status, "version": task.version }),
+                json!({
+                    "title": task.title,
+                    "status": task.status,
+                    "previous_status": old_status,
+                    "version": task.version,
+                }),
             )
             .await?;
+            events.push(ev);
 
-            Ok((task, ev))
+            Ok((task, events, affected_active_runs))
         }
         .await;
 
         match res {
-            Ok((task, ev)) => {
+            Ok((task, events, affected_runs)) => {
                 commit_tx(conn).await?;
-                self.broadcast_events(vec![ev]);
+                self.broadcast_events(events);
+                for rid in affected_runs {
+                    let _ = self.advance_run_waves(&rid).await;
+                }
                 Ok(task)
             }
             Err(e) => {
@@ -1060,35 +1885,256 @@ impl Store {
     }
 
     pub async fn delete_task(&self, task_id: &str) -> LokiroResult<()> {
-        let res = sqlx::query("DELETE FROM tasks WHERE id = ?")
+        let mut conn = begin_immediate(&self.pool).await?;
+        let now = Utc::now();
+        let now_str = fmt_dt(now);
+        let res: LokiroResult<(Vec<AuditEvent>, Vec<String>)> = async {
+            let task_row = sqlx::query("SELECT * FROM tasks WHERE id = ?")
+                .bind(task_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?
+                .ok_or_else(|| LokiroError::NotFound(format!("task '{task_id}'")))?;
+            let task = row_to_task(&task_row)?;
+
+            // Capture active runs and parent edges before ON DELETE CASCADE removes them.
+            let active_run_rows = sqlx::query(
+                r#"
+                SELECT rs.run_id, wr.status AS run_status
+                FROM run_steps rs
+                INNER JOIN workflow_runs wr ON wr.id = rs.run_id
+                WHERE rs.task_id = ?
+                  AND wr.status IN ('running', 'waiting_approval', 'paused')
+                "#,
+            )
             .bind(task_id)
-            .execute(&self.pool)
+            .fetch_all(&mut *conn)
             .await
             .map_err(map_sqlx_err)?;
-        if res.rows_affected() == 0 {
-            return Err(LokiroError::NotFound(format!("task '{task_id}'")));
+            let mut affected_active_runs = Vec::new();
+            for rrow in &active_run_rows {
+                let rid: String = rrow.get("run_id");
+                let rstatus: String = rrow.get("run_status");
+                if rstatus != "paused" {
+                    affected_active_runs.push(rid);
+                }
+            }
+
+            let parent_rows = sqlx::query(
+                "SELECT DISTINCT from_task_id FROM task_edges WHERE workspace_id = ? AND to_task_id = ?",
+            )
+            .bind(&task.workspace_id)
+            .bind(task_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+            let parent_ids: Vec<String> = parent_rows.iter().map(|r| r.get("from_task_id")).collect();
+
+            // Free busy agents and expire pending approvals BEFORE ON DELETE SET NULL orphans them.
+            sqlx::query(
+                "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE current_task_id = ?",
+            )
+            .bind(&now_str)
+            .bind(task_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                r#"
+                UPDATE approvals
+                SET status = 'expired',
+                    decided_by = 'human_director',
+                    decision_note = 'task deleted',
+                    decided_at = ?
+                WHERE task_id = ? AND status = 'pending'
+                "#,
+            )
+            .bind(&now_str)
+            .bind(task_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                "UPDATE tasks SET parent_task_id = NULL, version = version + 1, updated_at = ? WHERE workspace_id = ? AND parent_task_id = ?",
+            )
+            .bind(&now_str)
+            .bind(&task.workspace_id)
+            .bind(task_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let del = sqlx::query("DELETE FROM tasks WHERE id = ?")
+                .bind(task_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            if del.rows_affected() == 0 {
+                return Err(LokiroError::NotFound(format!("task '{task_id}'")));
+            }
+
+            let mut events = Vec::new();
+            events.push(
+                insert_audit_tx(
+                    &mut conn,
+                    &task.workspace_id,
+                    affected_active_runs.first().map(String::as_str),
+                    Some(task_id),
+                    None,
+                    "task.deleted",
+                    "human_director",
+                    json!({
+                        "task_id": task_id,
+                        "title": task.title,
+                        "parent_task_id": task.parent_task_id,
+                    }),
+                )
+                .await?,
+            );
+
+            // If outside any active run, unlock parents whose remaining hard prerequisites are now satisfied.
+            if active_run_rows.is_empty() {
+                for parent_id in &parent_ids {
+                    let unmet: i64 = sqlx::query_scalar(
+                        r#"
+                        SELECT COUNT(*)
+                        FROM task_edges e
+                        INNER JOIN tasks t ON t.id = e.to_task_id
+                        WHERE e.workspace_id = ?
+                          AND e.from_task_id = ?
+                          AND e.kind IN ('hard_dependency', 'artifact_handoff')
+                          AND t.status NOT IN ('done', 'cancelled')
+                        "#,
+                    )
+                    .bind(&task.workspace_id)
+                    .bind(parent_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+                    if unmet == 0 {
+                        let parent_before = sqlx::query(
+                            "SELECT title, status, version FROM tasks WHERE id = ? AND status IN ('backlog', 'blocked')",
+                        )
+                        .bind(parent_id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+
+                        if let Some(prow) = parent_before {
+                            let parent_title: String = prow.get("title");
+                            let prev_status: String = prow.get("status");
+                            let prev_version: i64 = prow.get("version");
+                            let upd = sqlx::query(
+                                "UPDATE tasks SET status = 'ready', kanban_column = 'ready', version = version + 1, updated_at = ? WHERE id = ? AND status IN ('backlog', 'blocked')",
+                            )
+                            .bind(&now_str)
+                            .bind(parent_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                            if upd.rows_affected() > 0 {
+                                events.push(
+                                    insert_audit_tx(
+                                        &mut conn,
+                                        &task.workspace_id,
+                                        None,
+                                        Some(parent_id),
+                                        None,
+                                        "task.updated",
+                                        "system",
+                                        json!({
+                                            "title": parent_title,
+                                            "status": TaskStatus::Ready,
+                                            "previous_status": prev_status,
+                                            "version": prev_version + 1,
+                                            "reason": "prerequisite_deleted",
+                                            "deleted_task_id": task_id,
+                                        }),
+                                    )
+                                    .await?,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok((events, affected_active_runs))
         }
-        Ok(())
+        .await;
+
+        match res {
+            Ok((events, affected_runs)) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(events);
+                for rid in affected_runs {
+                    let _ = self.advance_run_waves(&rid).await;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn create_edge(&self, edge: TaskEdge) -> LokiroResult<TaskEdge> {
-        sqlx::query(
-            r#"
-            INSERT INTO task_edges (id, workspace_id, from_task_id, to_task_id, kind, condition, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&edge.id)
-        .bind(&edge.workspace_id)
-        .bind(&edge.from_task_id)
-        .bind(&edge.to_task_id)
-        .bind(edge.kind.as_str())
-        .bind(&edge.condition)
-        .bind(fmt_dt(edge.created_at))
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(edge)
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<TaskEdge> = async {
+            let to_task = row_to_task(
+                &sqlx::query("SELECT * FROM tasks WHERE id = ? AND workspace_id = ?")
+                    .bind(&edge.to_task_id)
+                    .bind(&edge.workspace_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?
+                    .ok_or_else(|| LokiroError::NotFound(format!("task '{}'", edge.to_task_id)))?,
+            )?;
+
+            let _ = validate_parent_for_child_tx(
+                &mut conn,
+                &edge.workspace_id,
+                &edge.from_task_id,
+                to_task.created_by_type,
+                &edge.to_task_id,
+            )
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO task_edges (id, workspace_id, from_task_id, to_task_id, kind, condition, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&edge.id)
+            .bind(&edge.workspace_id)
+            .bind(&edge.from_task_id)
+            .bind(&edge.to_task_id)
+            .bind(edge.kind.as_str())
+            .bind(&edge.condition)
+            .bind(fmt_dt(edge.created_at))
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok(edge)
+        }
+        .await;
+
+        match res {
+            Ok(created) => {
+                commit_tx(conn).await?;
+                Ok(created)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn list_edges(&self, workspace_id: &str) -> LokiroResult<Vec<TaskEdge>> {
@@ -1103,15 +2149,82 @@ impl Store {
     }
 
     pub async fn delete_edge(&self, edge_id: &str) -> LokiroResult<()> {
-        let res = sqlx::query("DELETE FROM task_edges WHERE id = ?")
-            .bind(edge_id)
-            .execute(&self.pool)
+        let mut conn = begin_immediate(&self.pool).await?;
+        let now = Utc::now();
+        let res: LokiroResult<AuditEvent> = async {
+            let edge_row = sqlx::query("SELECT * FROM task_edges WHERE id = ?")
+                .bind(edge_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?
+                .ok_or_else(|| LokiroError::NotFound(format!("edge '{edge_id}'")))?;
+            let edge = row_to_edge(&edge_row)?;
+
+            let del = sqlx::query("DELETE FROM task_edges WHERE id = ?")
+                .bind(edge_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            if del.rows_affected() == 0 {
+                return Err(LokiroError::NotFound(format!("edge '{edge_id}'")));
+            }
+
+            let remaining_same_pair: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM task_edges WHERE workspace_id = ? AND from_task_id = ? AND to_task_id = ?",
+            )
+            .bind(&edge.workspace_id)
+            .bind(&edge.from_task_id)
+            .bind(&edge.to_task_id)
+            .fetch_one(&mut *conn)
             .await
             .map_err(map_sqlx_err)?;
-        if res.rows_affected() == 0 {
-            return Err(LokiroError::NotFound(format!("edge '{edge_id}'")));
+
+            let mut cleared_parent = false;
+            if remaining_same_pair == 0 {
+                let upd = sqlx::query(
+                    "UPDATE tasks SET parent_task_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ? AND parent_task_id = ?",
+                )
+                .bind(fmt_dt(now))
+                .bind(&edge.to_task_id)
+                .bind(&edge.workspace_id)
+                .bind(&edge.from_task_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+                cleared_parent = upd.rows_affected() > 0;
+            }
+
+            insert_audit_tx(
+                &mut conn,
+                &edge.workspace_id,
+                None,
+                Some(&edge.to_task_id),
+                None,
+                "task.edge_deleted",
+                "human_director",
+                json!({
+                    "edge_id": edge.id,
+                    "from_task_id": edge.from_task_id,
+                    "to_task_id": edge.to_task_id,
+                    "kind": edge.kind,
+                    "cleared_parent_task_id": cleared_parent,
+                }),
+            )
+            .await
         }
-        Ok(())
+        .await;
+
+        match res {
+            Ok(ev) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(vec![ev]);
+                Ok(())
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1139,12 +2252,7 @@ impl Store {
             .map_err(|e| LokiroError::Internal(e.to_string()))?;
 
         let mut conn = begin_immediate(&self.pool).await?;
-        let res: LokiroResult<(
-            WorkflowRun,
-            Vec<RunStep>,
-            Vec<DiscussionChannel>,
-            Vec<AuditEvent>,
-        )> = async {
+        let res: LokiroResult<RunInitTxResult> = async {
             let run = WorkflowRun {
                 id: run_id.clone(),
                 workspace_id: workspace_id.to_string(),
@@ -1206,15 +2314,57 @@ impl Store {
                         TaskStatus::Blocked
                     };
 
-                    if step_status == TaskStatus::Ready {
+                    if matches!(step_status, TaskStatus::Ready | TaskStatus::Blocked) {
+                        let now_str = fmt_dt(now);
+                        if matches!(
+                            current_status,
+                            TaskStatus::Claimed | TaskStatus::Running | TaskStatus::InReview
+                        ) {
+                            sqlx::query(
+                                "UPDATE file_leases SET released_at = ? WHERE task_id = ? AND released_at IS NULL",
+                            )
+                            .bind(&now_str)
+                            .bind(&lane.task_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+
+                            sqlx::query(
+                                "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE current_task_id = ?",
+                            )
+                            .bind(&now_str)
+                            .bind(&lane.task_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+
+                            sqlx::query(
+                                r#"
+                                UPDATE approvals
+                                SET status = 'expired',
+                                    decided_by = 'system',
+                                    decision_note = 'superseded by new workflow run',
+                                    decided_at = ?
+                                WHERE task_id = ? AND kind = 'task_completion' AND status = 'pending'
+                                "#,
+                            )
+                            .bind(&now_str)
+                            .bind(&lane.task_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        }
+
                         sqlx::query(
                             r#"
                             UPDATE tasks
-                            SET status = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ?
+                            SET status = ?, kanban_column = ?, assigned_agent_id = NULL, version = version + 1, updated_at = ?
                             WHERE id = ? AND workspace_id = ?
                             "#,
                         )
-                        .bind(fmt_dt(now))
+                        .bind(step_status.as_str())
+                        .bind(step_status.as_str())
+                        .bind(&now_str)
                         .bind(&lane.task_id)
                         .bind(workspace_id)
                         .execute(&mut *conn)
@@ -1351,6 +2501,409 @@ impl Store {
         }
     }
 
+    /// Replaces a running workflow's compiled plan, run steps, and discussion channels after
+    /// Stage 1 Top-Down decomposition expands leaf tasks under human nodes.
+    pub async fn replan_run_after_decomposition(
+        &self,
+        run_id: &str,
+        new_plan: CompiledPlan,
+    ) -> LokiroResult<(WorkflowRun, Vec<RunStep>, Vec<DiscussionChannel>)> {
+        let empty = HashSet::new();
+        self.replan_run_preserving_progress(run_id, new_plan, &empty)
+            .await
+    }
+
+    /// Incrementally updates a running workflow's compiled plan, run steps, and discussion
+    /// channels while preserving already-claimed/running/in-review/done/failed steps and keeping
+    /// `decomposing_task_ids` (plus their ancestors) blocked until their decomposition finishes.
+    pub async fn replan_run_preserving_progress(
+        &self,
+        run_id: &str,
+        new_plan: CompiledPlan,
+        decomposing_task_ids: &HashSet<String>,
+    ) -> LokiroResult<(WorkflowRun, Vec<RunStep>, Vec<DiscussionChannel>)> {
+        if new_plan.has_errors {
+            return Err(LokiroError::Validation(
+                "cannot replan workflow run from a compiled plan containing errors".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        let compiled_plan_json = serde_json::to_string(&new_plan)
+            .map_err(|e| LokiroError::Internal(e.to_string()))?;
+
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<RunInitTxResult> = async {
+            let existing = row_to_run(
+                &sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+                    .bind(run_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?
+                    .ok_or_else(|| LokiroError::NotFound(format!("workflow run '{run_id}'")))?,
+            )?;
+            if !matches!(existing.status, RunStatus::Running | RunStatus::WaitingApproval) {
+                return Err(LokiroError::Conflict(format!(
+                    "workflow run '{run_id}' is {:?} and cannot be replanned",
+                    existing.status
+                )));
+            }
+
+            let existing_step_rows = sqlx::query("SELECT * FROM run_steps WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            let mut existing_steps: HashMap<String, RunStep> = HashMap::new();
+            for row in &existing_step_rows {
+                let s = row_to_run_step(row)?;
+                existing_steps.insert(s.task_id.clone(), s);
+            }
+
+            // Compute decomposing tasks, all their ancestors (so parents cannot run prematurely),
+            // and any partial agent-authored direct children of an actively-decomposing task
+            // (so sibling leaves unlock together once that parent finishes decomposing).
+            let mut blocked_by_decomposing: HashSet<String> = decomposing_task_ids.clone();
+            if !blocked_by_decomposing.is_empty() {
+                let mut parents_by_child: HashMap<String, Vec<String>> = HashMap::new();
+                let mut agent_children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
+                let task_parent_rows = sqlx::query(
+                    "SELECT id, parent_task_id, created_by_type FROM tasks WHERE workspace_id = ? AND parent_task_id IS NOT NULL",
+                )
+                .bind(&existing.workspace_id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+                for row in &task_parent_rows {
+                    let cid: String = row.get("id");
+                    let author_type: String = row.get("created_by_type");
+                    if let Some(pid) = row.get::<Option<String>, _>("parent_task_id") {
+                        parents_by_child.entry(cid.clone()).or_default().push(pid.clone());
+                        if author_type == "agent" {
+                            agent_children_by_parent.entry(pid).or_default().push(cid);
+                        }
+                    }
+                }
+                let edge_rows = sqlx::query(
+                    "SELECT from_task_id, to_task_id FROM task_edges WHERE workspace_id = ?",
+                )
+                .bind(&existing.workspace_id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+                for row in &edge_rows {
+                    let from_id: String = row.get("from_task_id");
+                    let to_id: String = row.get("to_task_id");
+                    parents_by_child.entry(to_id).or_default().push(from_id);
+                }
+
+                let mut queue: Vec<String> = blocked_by_decomposing.iter().cloned().collect();
+                while let Some(cid) = queue.pop() {
+                    if let Some(pids) = parents_by_child.get(&cid) {
+                        for pid in pids {
+                            if blocked_by_decomposing.insert(pid.clone()) {
+                                queue.push(pid.clone());
+                            }
+                        }
+                    }
+                }
+
+                for dec_id in decomposing_task_ids {
+                    if let Some(children) = agent_children_by_parent.get(dec_id) {
+                        for cid in children {
+                            blocked_by_decomposing.insert(cid.clone());
+                        }
+                    }
+                }
+            }
+
+            let entry_set: HashSet<&str> = new_plan.entry_task_ids.iter().map(String::as_str).collect();
+            let next_status = if !decomposing_task_ids.is_empty() || !new_plan.waves.is_empty() {
+                RunStatus::Running
+            } else {
+                RunStatus::Completed
+            };
+
+            sqlx::query("DELETE FROM run_steps WHERE run_id = ?")
+                .bind(run_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+
+            let mut steps = Vec::new();
+            let mut all_prev_waves_done = true;
+            for wave in &new_plan.waves {
+                let mut wave_all_done = true;
+                for lane in &wave.lanes {
+                    let task_row =
+                        sqlx::query("SELECT status FROM tasks WHERE id = ? AND workspace_id = ?")
+                            .bind(&lane.task_id)
+                            .bind(&existing.workspace_id)
+                            .fetch_optional(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?
+                            .ok_or_else(|| LokiroError::NotFound(format!("task '{}'", lane.task_id)))?;
+                    let current_status =
+                        TaskStatus::from_str(task_row.get::<String, _>("status").as_str())?;
+
+                    let preserved = existing_steps.get(&lane.task_id).filter(|prev| {
+                        matches!(
+                            prev.status,
+                            TaskStatus::Claimed
+                                | TaskStatus::Running
+                                | TaskStatus::InReview
+                                | TaskStatus::Done
+                                | TaskStatus::Failed
+                                | TaskStatus::Cancelled
+                        )
+                    });
+
+                    let step = if let Some(prev) = preserved {
+                        RunStep {
+                            id: prev.id.clone(),
+                            run_id: run_id.to_string(),
+                            task_id: lane.task_id.clone(),
+                            wave_index: wave.wave_index,
+                            lane_index: lane.lane_index,
+                            agent_id: prev.agent_id.clone(),
+                            status: prev.status,
+                            worktree_path: prev.worktree_path.clone(),
+                            diff_summary: prev.diff_summary.clone(),
+                            handoff_summary: prev.handoff_summary.clone(),
+                            error_message: prev.error_message.clone(),
+                            started_at: prev.started_at,
+                            finished_at: prev.finished_at,
+                        }
+                    } else {
+                        let is_already_done = current_status == TaskStatus::Done
+                            && !entry_set.contains(lane.task_id.as_str());
+                        let step_status = if blocked_by_decomposing.contains(&lane.task_id) {
+                            TaskStatus::Blocked
+                        } else if is_already_done {
+                            TaskStatus::Done
+                        } else if all_prev_waves_done {
+                            TaskStatus::Ready
+                        } else {
+                            TaskStatus::Blocked
+                        };
+
+                        if step_status == TaskStatus::Ready {
+                            sqlx::query(
+                                "UPDATE tasks SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ?",
+                            )
+                            .bind(fmt_dt(now))
+                            .bind(&lane.task_id)
+                            .bind(&existing.workspace_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        } else if step_status == TaskStatus::Blocked {
+                            sqlx::query(
+                                "UPDATE tasks SET status = 'blocked', kanban_column = 'blocked', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ?",
+                            )
+                            .bind(fmt_dt(now))
+                            .bind(&lane.task_id)
+                            .bind(&existing.workspace_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        }
+
+                        RunStep {
+                            id: Uuid::new_v4().to_string(),
+                            run_id: run_id.to_string(),
+                            task_id: lane.task_id.clone(),
+                            wave_index: wave.wave_index,
+                            lane_index: lane.lane_index,
+                            agent_id: None,
+                            status: step_status,
+                            worktree_path: None,
+                            diff_summary: None,
+                            handoff_summary: None,
+                            error_message: None,
+                            started_at: None,
+                            finished_at: if is_already_done { Some(now) } else { None },
+                        }
+                    };
+
+                    sqlx::query(
+                        r#"
+                        INSERT INTO run_steps
+                            (id, run_id, task_id, wave_index, lane_index, agent_id, status,
+                             worktree_path, diff_summary, handoff_summary, error_message, started_at, finished_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        "#,
+                    )
+                    .bind(&step.id)
+                    .bind(&step.run_id)
+                    .bind(&step.task_id)
+                    .bind(step.wave_index as i64)
+                    .bind(step.lane_index as i64)
+                    .bind(&step.agent_id)
+                    .bind(step.status.as_str())
+                    .bind(&step.worktree_path)
+                    .bind(&step.diff_summary)
+                    .bind(&step.handoff_summary)
+                    .bind(&step.error_message)
+                    .bind(step.started_at.map(fmt_dt))
+                    .bind(step.finished_at.map(fmt_dt))
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+                    if !matches!(step.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                        wave_all_done = false;
+                    }
+                    steps.push(step);
+                }
+                all_prev_waves_done = all_prev_waves_done && wave_all_done;
+            }
+
+            let next_current_wave = steps
+                .iter()
+                .filter(|s| !matches!(s.status, TaskStatus::Done | TaskStatus::Cancelled))
+                .map(|s| s.wave_index)
+                .min()
+                .unwrap_or_else(|| new_plan.waves.len().saturating_sub(1));
+
+            let finished_at_opt = (next_status == RunStatus::Completed).then_some(fmt_dt(now));
+            sqlx::query(
+                "UPDATE workflow_runs SET plan_hash = ?, compiled_plan_json = ?, status = ?, current_wave = ?, finished_at = COALESCE(?, finished_at) WHERE id = ?",
+            )
+            .bind(&new_plan.plan_hash)
+            .bind(compiled_plan_json)
+            .bind(next_status.as_str())
+            .bind(next_current_wave as i64)
+            .bind(&finished_at_opt)
+            .bind(run_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let mut channels = Vec::new();
+            for spec in &new_plan.channels {
+                let channel = DiscussionChannel {
+                    id: Uuid::new_v4().to_string(),
+                    workspace_id: existing.workspace_id.clone(),
+                    run_id: Some(run_id.to_string()),
+                    name: spec.name.clone(),
+                    topic: spec.topic.clone(),
+                    participant_task_ids: spec.participant_task_ids.clone(),
+                    message_budget: spec.message_budget,
+                    created_at: now,
+                };
+                let participants_json = serde_json::to_string(&channel.participant_task_ids)
+                    .map_err(|e| LokiroError::Internal(e.to_string()))?;
+                sqlx::query(
+                    r#"
+                    INSERT INTO discussion_channels
+                        (id, workspace_id, run_id, name, topic, participant_task_ids_json, message_budget, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (workspace_id, run_id, name) DO UPDATE SET
+                        topic = excluded.topic,
+                        participant_task_ids_json = excluded.participant_task_ids_json,
+                        message_budget = excluded.message_budget
+                    "#,
+                )
+                .bind(&channel.id)
+                .bind(&channel.workspace_id)
+                .bind(&channel.run_id)
+                .bind(&channel.name)
+                .bind(&channel.topic)
+                .bind(participants_json)
+                .bind(i64::from(channel.message_budget))
+                .bind(fmt_dt(channel.created_at))
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+                channels.push(channel);
+            }
+
+            let mut events = Vec::new();
+            events.push(
+                insert_audit_tx(
+                    &mut conn,
+                    &existing.workspace_id,
+                    Some(run_id),
+                    None,
+                    None,
+                    "run.recompiled_after_decompose",
+                    "system",
+                    json!({
+                        "plan_hash": new_plan.plan_hash,
+                        "wave_count": new_plan.waves.len(),
+                        "task_count": new_plan.included_task_ids.len(),
+                        "leaf_count": new_plan.leaf_task_ids.len(),
+                        "decomposing_remaining": decomposing_task_ids.len(),
+                    }),
+                )
+                .await?,
+            );
+
+            let has_ready_in_wave = steps
+                .iter()
+                .any(|s| s.wave_index == next_current_wave && s.status == TaskStatus::Ready);
+            if next_status == RunStatus::Completed {
+                events.push(
+                    insert_audit_tx(
+                        &mut conn,
+                        &existing.workspace_id,
+                        Some(run_id),
+                        None,
+                        None,
+                        "run.completed",
+                        "system",
+                        json!({ "total_waves": new_plan.waves.len() }),
+                    )
+                    .await?,
+                );
+            } else if !new_plan.waves.is_empty() && has_ready_in_wave {
+                events.push(
+                    insert_audit_tx(
+                        &mut conn,
+                        &existing.workspace_id,
+                        Some(run_id),
+                        None,
+                        None,
+                        "run.wave_started",
+                        "system",
+                        json!({ "wave_index": next_current_wave }),
+                    )
+                    .await?,
+                );
+            }
+
+            let updated_run = row_to_run(
+                &sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+                    .bind(run_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?,
+            )?;
+
+            Ok((updated_run, steps, channels, events))
+        }
+        .await;
+
+        match res {
+            Ok((run, _steps, channels, events)) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(events);
+                let updated_run = if decomposing_task_ids.is_empty() {
+                    self.advance_run_waves(&run.id).await?
+                } else {
+                    run
+                };
+                let updated_steps = self.list_run_steps(&updated_run.id).await?;
+                Ok((updated_run, updated_steps, channels))
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
     pub async fn get_run(&self, run_id: &str) -> LokiroResult<WorkflowRun> {
         let row = sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
             .bind(run_id)
@@ -1383,6 +2936,50 @@ impl Store {
         rows.iter().map(row_to_run_step).collect()
     }
 
+    /// Returns the most recent `(handoff_summary, diff_summary)` across completed or handed-off
+    /// workflow steps in `workspace_id` for each requested task id.
+    pub async fn latest_task_handoffs(
+        &self,
+        workspace_id: &str,
+        task_ids: &[String],
+    ) -> LokiroResult<HashMap<String, (Option<String>, Option<String>)>> {
+        let mut out = HashMap::new();
+        if task_ids.is_empty() {
+            return Ok(out);
+        }
+        let target_set: HashSet<&str> = task_ids.iter().map(String::as_str).collect();
+        let rows = sqlx::query(
+            r#"
+            SELECT rs.task_id, rs.handoff_summary, rs.diff_summary
+            FROM run_steps rs
+            JOIN workflow_runs wr ON wr.id = rs.run_id
+            WHERE wr.workspace_id = ?
+              AND (rs.handoff_summary IS NOT NULL OR rs.diff_summary IS NOT NULL)
+            ORDER BY COALESCE(rs.finished_at, rs.started_at, wr.created_at) DESC, rs.id DESC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        for row in rows {
+            let tid: String = row.try_get("task_id").map_err(map_sqlx_err)?;
+            if !target_set.contains(tid.as_str()) {
+                continue;
+            }
+            if out.contains_key(&tid) {
+                continue;
+            }
+            let handoff_summary: Option<String> =
+                row.try_get("handoff_summary").map_err(map_sqlx_err)?;
+            let diff_summary: Option<String> =
+                row.try_get("diff_summary").map_err(map_sqlx_err)?;
+            out.insert(tid, (handoff_summary, diff_summary));
+        }
+        Ok(out)
+    }
+
     pub async fn update_run_step_worktree(
         &self,
         run_id: &str,
@@ -1406,8 +3003,9 @@ impl Store {
         actor: &str,
     ) -> LokiroResult<WorkflowRun> {
         let now = Utc::now();
+        let now_str = fmt_dt(now);
         let mut conn = begin_immediate(&self.pool).await?;
-        let res: LokiroResult<(WorkflowRun, AuditEvent)> = async {
+        let res: LokiroResult<(WorkflowRun, Vec<AuditEvent>)> = async {
             let run = row_to_run(
                 &sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
                     .bind(run_id)
@@ -1416,6 +3014,17 @@ impl Store {
                     .map_err(map_sqlx_err)?
                     .ok_or_else(|| LokiroError::NotFound(format!("workflow run '{run_id}'")))?,
             )?;
+
+            if matches!(
+                run.status,
+                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+            ) && new_status != run.status
+            {
+                return Err(LokiroError::Conflict(format!(
+                    "workflow run '{run_id}' is already {:?} and cannot transition to {:?}",
+                    run.status, new_status
+                )));
+            }
 
             let finished_at = matches!(
                 new_status,
@@ -1431,9 +3040,24 @@ impl Store {
                 .await
                 .map_err(map_sqlx_err)?;
 
+            let mut events = Vec::new();
+
+            if matches!(new_status, RunStatus::Cancelled | RunStatus::Failed) {
+                cleanup_terminated_run_tx(
+                    &mut conn,
+                    &run,
+                    new_status,
+                    actor,
+                    &now_str,
+                    &mut events,
+                )
+                .await?;
+            }
+
             let event_type = match new_status {
                 RunStatus::Paused => "run.paused",
                 RunStatus::Running => "run.resumed",
+                RunStatus::WaitingApproval => "run.waiting_approval",
                 RunStatus::Cancelled => "run.cancelled",
                 RunStatus::Completed => "run.completed",
                 RunStatus::Failed => "run.failed",
@@ -1451,6 +3075,7 @@ impl Store {
                 json!({ "status": new_status }),
             )
             .await?;
+            events.push(ev);
 
             let updated = row_to_run(
                 &sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
@@ -1460,14 +3085,17 @@ impl Store {
                     .map_err(map_sqlx_err)?,
             )?;
 
-            Ok((updated, ev))
+            Ok((updated, events))
         }
         .await;
 
         match res {
-            Ok((updated, ev)) => {
+            Ok((updated, events)) => {
                 commit_tx(conn).await?;
-                self.broadcast_events(vec![ev]);
+                self.broadcast_events(events);
+                if new_status == RunStatus::Running {
+                    return self.advance_run_waves(run_id).await;
+                }
                 Ok(updated)
             }
             Err(e) => {
@@ -1478,7 +3106,8 @@ impl Store {
     }
 
     /// Evaluates whether the active wave of `run_id` has completed and advances to the next wave
-    /// (or completes the run if all waves are done).
+    /// (or completes the run if all waves are done). Also keeps `RunStatus::WaitingApproval`
+    /// synchronized when the active wave is solely waiting on human review gates.
     pub async fn advance_run_waves(&self, run_id: &str) -> LokiroResult<WorkflowRun> {
         let mut conn = begin_immediate(&self.pool).await?;
         let res: LokiroResult<(WorkflowRun, Vec<AuditEvent>)> = async {
@@ -1493,7 +3122,7 @@ impl Store {
                         .ok_or_else(|| LokiroError::NotFound(format!("workflow run '{run_id}'")))?,
                 )?;
 
-                if run.status != RunStatus::Running {
+                if !matches!(run.status, RunStatus::Running | RunStatus::WaitingApproval) {
                     return Ok((run, events));
                 }
 
@@ -1516,14 +3145,24 @@ impl Store {
 
                 if wave_steps.iter().any(|s| s.status == TaskStatus::Failed) {
                     let now = Utc::now();
+                    let now_str = fmt_dt(now);
                     sqlx::query(
                         "UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?",
                     )
-                    .bind(fmt_dt(now))
+                    .bind(&now_str)
                     .bind(run_id)
                     .execute(&mut *conn)
                     .await
                     .map_err(map_sqlx_err)?;
+                    cleanup_terminated_run_tx(
+                        &mut conn,
+                        &run,
+                        RunStatus::Failed,
+                        "system",
+                        &now_str,
+                        &mut events,
+                    )
+                    .await?;
                     events.push(
                         insert_audit_tx(
                             &mut conn,
@@ -1547,8 +3186,93 @@ impl Store {
                     return Ok((updated, events));
                 }
 
-                if !wave_steps.is_empty() && !wave_steps.iter().all(|s| s.status == TaskStatus::Done)
-                {
+                let wave_all_done = wave_steps
+                    .iter()
+                    .all(|s| matches!(s.status, TaskStatus::Done | TaskStatus::Cancelled));
+
+                if !wave_steps.is_empty() && !wave_all_done {
+                    let has_in_review = wave_steps.iter().any(|s| s.status == TaskStatus::InReview);
+                    let has_runnable = wave_steps.iter().any(|s| {
+                        matches!(
+                            s.status,
+                            TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running
+                        )
+                    });
+                    let only_done_or_review = wave_steps.iter().all(|s| {
+                        matches!(
+                            s.status,
+                            TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::InReview
+                        )
+                    });
+
+                    if has_in_review && only_done_or_review {
+                        if run.status != RunStatus::WaitingApproval {
+                            sqlx::query(
+                                "UPDATE workflow_runs SET status = 'waiting_approval' WHERE id = ?",
+                            )
+                            .bind(run_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                            events.push(
+                                insert_audit_tx(
+                                    &mut conn,
+                                    &run.workspace_id,
+                                    Some(run_id),
+                                    None,
+                                    None,
+                                    "run.waiting_approval",
+                                    "system",
+                                    json!({
+                                        "wave_index": run.current_wave,
+                                        "status": RunStatus::WaitingApproval,
+                                    }),
+                                )
+                                .await?,
+                            );
+                            let updated = row_to_run(
+                                &sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+                                    .bind(run_id)
+                                    .fetch_one(&mut *conn)
+                                    .await
+                                    .map_err(map_sqlx_err)?,
+                            )?;
+                            return Ok((updated, events));
+                        }
+                    } else if run.status == RunStatus::WaitingApproval
+                        && (!has_in_review || has_runnable)
+                    {
+                        sqlx::query("UPDATE workflow_runs SET status = 'running' WHERE id = ?")
+                            .bind(run_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        events.push(
+                            insert_audit_tx(
+                                &mut conn,
+                                &run.workspace_id,
+                                Some(run_id),
+                                None,
+                                None,
+                                "run.resumed",
+                                "system",
+                                json!({
+                                    "wave_index": run.current_wave,
+                                    "status": RunStatus::Running,
+                                }),
+                            )
+                            .await?,
+                        );
+                        let updated = row_to_run(
+                            &sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+                                .bind(run_id)
+                                .fetch_one(&mut *conn)
+                                .await
+                                .map_err(map_sqlx_err)?,
+                        )?;
+                        return Ok((updated, events));
+                    }
+
                     return Ok((run, events));
                 }
 
@@ -1587,30 +3311,58 @@ impl Store {
                 }
 
                 let now = Utc::now();
-                sqlx::query("UPDATE workflow_runs SET current_wave = ? WHERE id = ?")
-                    .bind(next_wave as i64)
-                    .bind(run_id)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(map_sqlx_err)?;
+                let now_str = fmt_dt(now);
+                sqlx::query(
+                    "UPDATE workflow_runs SET status = 'running', current_wave = ? WHERE id = ?",
+                )
+                .bind(next_wave as i64)
+                .bind(run_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
 
                 for step in steps.iter().filter(|s| s.wave_index == next_wave) {
-                    if step.status == TaskStatus::Done {
+                    if matches!(step.status, TaskStatus::Done | TaskStatus::Cancelled) {
                         continue;
                     }
-                    sqlx::query("UPDATE run_steps SET status = 'ready' WHERE id = ? AND status IN ('blocked', 'backlog')")
+                    let task_status_opt: Option<String> = sqlx::query_scalar(
+                        "SELECT status FROM tasks WHERE id = ?",
+                    )
+                    .bind(&step.task_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    if let Some(ref ts) = task_status_opt
+                        && matches!(ts.as_str(), "done" | "cancelled")
+                    {
+                        sqlx::query(
+                            "UPDATE run_steps SET status = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?",
+                        )
+                        .bind(ts)
+                        .bind(&now_str)
                         .bind(&step.id)
                         .execute(&mut *conn)
                         .await
                         .map_err(map_sqlx_err)?;
-                    sqlx::query(
-                        "UPDATE tasks SET status = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ?",
+                        continue;
+                    }
+                    let step_upd = sqlx::query(
+                        "UPDATE run_steps SET status = 'ready' WHERE id = ? AND status IN ('blocked', 'backlog')",
                     )
-                    .bind(fmt_dt(now))
-                    .bind(&step.task_id)
+                    .bind(&step.id)
                     .execute(&mut *conn)
                     .await
                     .map_err(map_sqlx_err)?;
+                    if step_upd.rows_affected() > 0 || step.status == TaskStatus::Ready {
+                        sqlx::query(
+                            "UPDATE tasks SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND status IN ('blocked', 'backlog', 'ready')",
+                        )
+                        .bind(&now_str)
+                        .bind(&step.task_id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                    }
                 }
 
                 events.push(
@@ -1719,9 +3471,17 @@ impl Store {
                 )));
             }
 
-            // 2. Verify Run + RunStep readiness if run_id is provided
-            let mut ignored_upstream_tasks: HashSet<String> = HashSet::new();
-            if let Some(rid) = run_id {
+            // 2. Resolve effective run_id (explicit or active run containing this task) & verify RunStep readiness
+            let effective_run_id = resolve_active_run_for_task_tx(
+                &mut conn,
+                workspace_id,
+                task_id,
+                run_id,
+                true,
+            )
+            .await?;
+
+            if let Some(ref rid) = effective_run_id {
                 let run_row = sqlx::query(
                     "SELECT * FROM workflow_runs WHERE id = ? AND workspace_id = ?",
                 )
@@ -1737,11 +3497,6 @@ impl Store {
                         "workflow run '{rid}' is {:?}, not running",
                         run.status
                     )));
-                }
-                for diag in &run.compiled_plan.diagnostics {
-                    if diag.code == "UNMET_UPSTREAM_IGNORED" && diag.task_ids.len() >= 2 {
-                        ignored_upstream_tasks.insert(diag.task_ids[1].clone());
-                    }
                 }
 
                 let step_row = sqlx::query(
@@ -1783,31 +3538,29 @@ impl Store {
                 )));
             }
 
-            // 4. Verify zero unmet hard_dependency / artifact_handoff upstream tasks
-            if !ignored_upstream_tasks.contains(task_id) {
-                let unmet_rows = sqlx::query(
-                    r#"
-                    SELECT t.id, t.status
-                    FROM task_edges e
-                    INNER JOIN tasks t ON t.id = e.from_task_id
-                    WHERE e.workspace_id = ?
-                      AND e.to_task_id = ?
-                      AND e.kind IN ('hard_dependency', 'artifact_handoff')
-                      AND t.status <> 'done'
-                    "#,
-                )
-                .bind(workspace_id)
-                .bind(task_id)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(map_sqlx_err)?;
+            // 4. Verify zero unmet child prerequisites (unified Bottom-Up execution: children -> parent)
+            let unmet_rows = sqlx::query(
+                r#"
+                SELECT t.id, t.status
+                FROM task_edges e
+                INNER JOIN tasks t ON t.id = e.to_task_id
+                WHERE e.workspace_id = ?
+                  AND e.from_task_id = ?
+                  AND e.kind IN ('hard_dependency', 'artifact_handoff')
+                  AND t.status NOT IN ('done', 'cancelled')
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(task_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
 
-                if let Some(unmet) = unmet_rows.first() {
-                    let uid: String = unmet.get("id");
-                    return Err(LokiroError::Conflict(format!(
-                        "task '{task_id}' has unmet upstream dependency '{uid}'"
-                    )));
-                }
+            if let Some(unmet) = unmet_rows.first() {
+                let uid: String = unmet.get("id");
+                return Err(LokiroError::Conflict(format!(
+                    "task '{task_id}' has unmet child prerequisite task '{uid}'"
+                )));
             }
 
             // 5. Verify no overlapping active file_leases and acquire lease(s) for SharedLock
@@ -1840,7 +3593,7 @@ impl Store {
 
                 for row in &active_rows {
                     let lease = row_to_lease(row)?;
-                    if scopes_overlap(&claim_patterns, &[lease.glob_pattern.clone()]) {
+                    if scopes_overlap(&claim_patterns, std::slice::from_ref(&lease.glob_pattern)) {
                         return Err(LokiroError::LeaseDenied(format!(
                             "write_scope {:?} overlaps active lease '{}' held by agent '{}' on task '{}'",
                             claim_patterns, lease.glob_pattern, lease.agent_id, lease.task_id
@@ -1852,7 +3605,7 @@ impl Store {
                     let lease = FileLease {
                         id: Uuid::new_v4().to_string(),
                         workspace_id: workspace_id.to_string(),
-                        run_id: run_id.map(ToOwned::to_owned),
+                        run_id: effective_run_id.clone(),
                         task_id: task_id.to_string(),
                         agent_id: agent_id.to_string(),
                         glob_pattern: pattern,
@@ -1886,7 +3639,7 @@ impl Store {
             let upd_task = sqlx::query(
                 r#"
                 UPDATE tasks
-                SET status = 'claimed', assigned_agent_id = ?, version = version + 1, updated_at = ?
+                SET status = 'claimed', kanban_column = 'claimed', assigned_agent_id = ?, version = version + 1, updated_at = ?
                 WHERE id = ? AND workspace_id = ? AND status = 'ready' AND assigned_agent_id IS NULL
                 "#,
             )
@@ -1904,7 +3657,7 @@ impl Store {
                 )));
             }
 
-            let updated_step = if let Some(rid) = run_id {
+            let updated_step = if let Some(ref rid) = effective_run_id {
                 let upd_step = sqlx::query(
                     r#"
                     UPDATE run_steps
@@ -1960,7 +3713,7 @@ impl Store {
             let ev = insert_audit_tx(
                 &mut conn,
                 workspace_id,
-                run_id,
+                effective_run_id.as_deref(),
                 Some(task_id),
                 Some(agent_id),
                 "task.claimed",
@@ -2035,34 +3788,67 @@ impl Store {
         message: &str,
     ) -> LokiroResult<AuditEvent> {
         let now = Utc::now();
+        let now_str = fmt_dt(now);
         let mut conn = begin_immediate(&self.pool).await?;
         let res: LokiroResult<AuditEvent> = async {
-            sqlx::query(
-                "UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND workspace_id = ? AND status = 'claimed'",
+            let effective_run_id = resolve_active_run_for_task_tx(
+                &mut conn,
+                workspace_id,
+                task_id,
+                run_id,
+                false,
             )
-            .bind(fmt_dt(now))
+            .await?;
+
+            let upd = sqlx::query(
+                "UPDATE tasks SET status = 'running', kanban_column = 'running', version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ? AND status = 'claimed'",
+            )
+            .bind(&now_str)
             .bind(task_id)
             .bind(workspace_id)
             .execute(&mut *conn)
             .await
             .map_err(map_sqlx_err)?;
 
+            let transitioned_to_running = upd.rows_affected() > 0;
+
+            if let Some(ref rid) = effective_run_id {
+                sqlx::query(
+                    "UPDATE run_steps SET status = 'running', started_at = COALESCE(started_at, ?) WHERE run_id = ? AND task_id = ? AND status = 'claimed'",
+                )
+                .bind(&now_str)
+                .bind(rid)
+                .bind(task_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+
             sqlx::query("UPDATE agents SET last_heartbeat_at = ? WHERE id = ?")
-                .bind(fmt_dt(now))
+                .bind(&now_str)
                 .bind(agent_id)
                 .execute(&mut *conn)
                 .await
                 .map_err(map_sqlx_err)?;
 
+            let mut payload = json!({
+                "percent": percent,
+                "message": message,
+            });
+            if transitioned_to_running {
+                payload["status"] = json!(TaskStatus::Running);
+                payload["transitioned_to_running"] = json!(true);
+            }
+
             insert_audit_tx(
                 &mut conn,
                 workspace_id,
-                run_id,
+                effective_run_id.as_deref(),
                 Some(task_id),
                 Some(agent_id),
                 "task.progress",
                 &format!("agent:{agent_id}"),
-                json!({ "percent": percent, "message": message }),
+                payload,
             )
             .await
         }
@@ -2093,9 +3879,10 @@ impl Store {
         requires_approval: bool,
     ) -> LokiroResult<HandoffResult> {
         let now = Utc::now();
+        let now_str = fmt_dt(now);
         let mut conn = begin_immediate(&self.pool).await?;
 
-        let res: LokiroResult<(HandoffResult, Vec<AuditEvent>)> = async {
+        let res: LokiroResult<(HandoffResult, Vec<AuditEvent>, Option<String>)> = async {
             let task = row_to_task(
                 &sqlx::query("SELECT * FROM tasks WHERE id = ? AND workspace_id = ?")
                     .bind(task_id)
@@ -2106,28 +3893,104 @@ impl Store {
                     .ok_or_else(|| LokiroError::NotFound(format!("task '{task_id}'")))?,
             )?;
 
+            let effective_run_id = resolve_active_run_for_task_tx(
+                &mut conn,
+                workspace_id,
+                task_id,
+                run_id,
+                false,
+            )
+            .await?;
+
+            let run_opt = if let Some(ref rid) = effective_run_id {
+                let row = sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+                    .bind(rid)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                row.as_ref().map(row_to_run).transpose()?
+            } else {
+                None
+            };
+
+            if let Some(ref r) = run_opt
+                && matches!(
+                    r.status,
+                    RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+                )
+            {
+                return Err(LokiroError::Conflict(format!(
+                    "workflow run '{}' is already {:?} and cannot accept task handoff",
+                    r.id, r.status
+                )));
+            }
+
+            if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                return Err(LokiroError::Conflict(format!(
+                    "task '{task_id}' is already {:?} and cannot accept another handoff",
+                    task.status
+                )));
+            }
+
+            if matches!(task.status, TaskStatus::Claimed | TaskStatus::Running)
+                && let Some(ref owner) = task.assigned_agent_id
+                && owner != agent_id
+            {
+                return Err(LokiroError::Conflict(format!(
+                    "task '{task_id}' is currently assigned to agent '{owner}', not '{agent_id}'"
+                )));
+            }
+
+            let in_human_confirm_gate = run_opt.as_ref().is_some_and(|r| {
+                r.compiled_plan
+                    .human_confirm_task_ids
+                    .iter()
+                    .any(|id| id == task_id)
+            });
+            let is_leaf_case = run_opt
+                .as_ref()
+                .is_some_and(|r| r.compiled_plan.leaf_task_ids.iter().any(|id| id == task_id));
+
             let needs_approval = requires_approval
                 || matches!(
                     task.approval_policy,
                     ApprovalPolicy::OnComplete | ApprovalPolicy::Always
-                );
+                )
+                || in_human_confirm_gate;
             let next_status = if needs_approval {
                 TaskStatus::InReview
             } else {
                 TaskStatus::Done
             };
 
+            if task.status == TaskStatus::InReview && needs_approval {
+                let existing_pending: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM approvals WHERE workspace_id = ? AND task_id = ? AND kind = 'task_completion' AND status = 'pending'",
+                )
+                .bind(workspace_id)
+                .bind(task_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+                if existing_pending > 0 {
+                    return Err(LokiroError::Conflict(format!(
+                        "task '{task_id}' is already in_review with a pending approval"
+                    )));
+                }
+            }
+
             sqlx::query(
-                "UPDATE tasks SET status = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                "UPDATE tasks SET status = ?, kanban_column = ?, version = version + 1, updated_at = ? WHERE id = ?",
             )
             .bind(next_status.as_str())
-            .bind(fmt_dt(now))
+            .bind(next_status.as_str())
+            .bind(&now_str)
             .bind(task_id)
             .execute(&mut *conn)
             .await
             .map_err(map_sqlx_err)?;
 
-            if let Some(rid) = run_id {
+            if let Some(ref rid) = effective_run_id {
                 sqlx::query(
                     r#"
                     UPDATE run_steps
@@ -2138,7 +4001,7 @@ impl Store {
                 .bind(next_status.as_str())
                 .bind(handoff_summary)
                 .bind(diff_summary)
-                .bind(if needs_approval { None } else { Some(fmt_dt(now)) })
+                .bind(if needs_approval { None } else { Some(now_str.clone()) })
                 .bind(rid)
                 .bind(task_id)
                 .execute(&mut *conn)
@@ -2147,19 +4010,19 @@ impl Store {
             }
 
             sqlx::query(
-                "UPDATE file_leases SET released_at = ? WHERE task_id = ? AND agent_id = ? AND released_at IS NULL",
+                "UPDATE file_leases SET released_at = ? WHERE task_id = ? AND released_at IS NULL",
             )
-            .bind(fmt_dt(now))
+            .bind(&now_str)
             .bind(task_id)
-            .bind(agent_id)
             .execute(&mut *conn)
             .await
             .map_err(map_sqlx_err)?;
 
             sqlx::query(
-                "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE id = ?",
+                "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE current_task_id = ? OR (id = ? AND current_task_id IS NULL)",
             )
-            .bind(fmt_dt(now))
+            .bind(&now_str)
+            .bind(task_id)
             .bind(agent_id)
             .execute(&mut *conn)
             .await
@@ -2170,13 +4033,14 @@ impl Store {
                 insert_audit_tx(
                     &mut conn,
                     workspace_id,
-                    run_id,
+                    effective_run_id.as_deref(),
                     Some(task_id),
                     Some(agent_id),
                     "task.handoff",
                     &format!("agent:{agent_id}"),
                     json!({
                         "status": next_status,
+                        "task_status": next_status,
                         "handoff_summary": handoff_summary,
                         "diff_summary": diff_summary,
                     }),
@@ -2188,18 +4052,25 @@ impl Store {
             let mut unlocked = Vec::new();
 
             if needs_approval {
+                let approval_title = if in_human_confirm_gate {
+                    format!("Human Confirmation Required: '{}'", task.title)
+                } else {
+                    format!("Review completion of '{}'", task.title)
+                };
                 let approval = ApprovalRequest {
                     id: Uuid::new_v4().to_string(),
                     workspace_id: workspace_id.to_string(),
-                    run_id: run_id.map(ToOwned::to_owned),
+                    run_id: effective_run_id.clone(),
                     task_id: Some(task_id.to_string()),
                     agent_id: Some(agent_id.to_string()),
                     kind: ApprovalKind::TaskCompletion,
-                    title: format!("Review completion of '{}'", task.title),
+                    title: approval_title,
                     description: handoff_summary.to_string(),
                     payload: json!({
                         "handoff_summary": handoff_summary,
                         "diff_summary": diff_summary,
+                        "is_leaf": is_leaf_case,
+                        "human_confirm_gate": in_human_confirm_gate,
                     }),
                     status: ApprovalStatus::Pending,
                     decided_by: None,
@@ -2212,29 +4083,45 @@ impl Store {
                     insert_audit_tx(
                         &mut conn,
                         workspace_id,
-                        run_id,
+                        effective_run_id.as_deref(),
                         Some(task_id),
                         Some(agent_id),
                         "approval.requested",
                         &format!("agent:{agent_id}"),
-                        json!({ "approval_id": approval.id, "kind": approval.kind }),
+                        json!({
+                            "approval_id": approval.id,
+                            "kind": approval.kind,
+                            "title": approval.title,
+                        }),
                     )
                     .await?,
                 );
                 approval_id = Some(approval.id);
-            } else if run_id.is_none() {
-                unlocked = unlock_ready_downstream_tx(&mut conn, workspace_id, task_id, now).await?;
+            } else if effective_run_id.is_none() {
+                unlocked = unlock_ready_downstream_tx(
+                    &mut conn,
+                    workspace_id,
+                    task_id,
+                    now,
+                    &mut events,
+                )
+                .await?;
             } else {
                 events.push(
                     insert_audit_tx(
                         &mut conn,
                         workspace_id,
-                        run_id,
+                        effective_run_id.as_deref(),
                         Some(task_id),
                         Some(agent_id),
                         "run.step_completed",
                         &format!("agent:{agent_id}"),
-                        json!({ "diff_summary": diff_summary }),
+                        json!({
+                            "status": TaskStatus::Done,
+                            "task_status": TaskStatus::Done,
+                            "diff_summary": diff_summary,
+                            "handoff_summary": handoff_summary,
+                        }),
                     )
                     .await?,
                 );
@@ -2247,20 +4134,21 @@ impl Store {
                     approval_id,
                 },
                 events,
+                effective_run_id,
             ))
         }
         .await;
 
         match res {
-            Ok((mut handoff, events)) => {
+            Ok((mut handoff, events, effective_run_id)) => {
                 commit_tx(conn).await?;
                 self.broadcast_events(events);
-                if let Some(rid) = run_id
-                    && !matches!(handoff.task_status, TaskStatus::InReview)
-                {
+                if let Some(ref rid) = effective_run_id {
                     let prev_wave = self.get_run(rid).await?.current_wave;
                     let updated_run = self.advance_run_waves(rid).await?;
-                    if updated_run.current_wave > prev_wave {
+                    if !matches!(handoff.task_status, TaskStatus::InReview)
+                        && updated_run.current_wave > prev_wave
+                    {
                         let steps = self.list_run_steps(rid).await?;
                         handoff.unlocked_downstream_task_ids = steps
                             .into_iter()
@@ -2291,13 +4179,46 @@ impl Store {
         reason: &str,
     ) -> LokiroResult<(TaskStatus, Vec<String>)> {
         let now = Utc::now();
+        let now_str = fmt_dt(now);
         let mut conn = begin_immediate(&self.pool).await?;
 
-        let res: LokiroResult<(TaskStatus, Vec<String>, AuditEvent)> = async {
-            let next_status = if fail {
-                TaskStatus::Failed
+        struct ReleaseOrFailOutcome {
+            status: TaskStatus,
+            released_ids: Vec<String>,
+            event: Option<AuditEvent>,
+            effective_run_id: Option<String>,
+            transitioned: bool,
+        }
+
+        let res: LokiroResult<ReleaseOrFailOutcome> = async {
+            let task = row_to_task(
+                &sqlx::query("SELECT * FROM tasks WHERE id = ? AND workspace_id = ?")
+                    .bind(task_id)
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?
+                    .ok_or_else(|| LokiroError::NotFound(format!("task '{task_id}'")))?,
+            )?;
+
+            let effective_run_id = resolve_active_run_for_task_tx(
+                &mut conn,
+                workspace_id,
+                task_id,
+                run_id,
+                false,
+            )
+            .await?;
+
+            let run_opt = if let Some(ref rid) = effective_run_id {
+                let row = sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+                    .bind(rid)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                row.as_ref().map(row_to_run).transpose()?
             } else {
-                TaskStatus::Ready
+                None
             };
 
             let lease_rows = sqlx::query(
@@ -2313,7 +4234,7 @@ impl Store {
             sqlx::query(
                 "UPDATE file_leases SET released_at = ? WHERE task_id = ? AND agent_id = ? AND released_at IS NULL",
             )
-            .bind(fmt_dt(now))
+            .bind(&now_str)
             .bind(task_id)
             .bind(agent_id)
             .execute(&mut *conn)
@@ -2321,27 +4242,69 @@ impl Store {
             .map_err(map_sqlx_err)?;
 
             sqlx::query(
+                "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE id = ? AND (current_task_id = ? OR current_task_id IS NULL)",
+            )
+            .bind(&now_str)
+            .bind(agent_id)
+            .bind(task_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            // Guard: never overwrite an already-finished/in-review/cancelled task, another agent's
+            // active claim, or a terminated (cancelled/completed/failed) run.
+            if matches!(
+                task.status,
+                TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::InReview
+            ) || task
+                .assigned_agent_id
+                .as_deref()
+                .is_some_and(|owner| owner != agent_id)
+                || run_opt.as_ref().is_some_and(|r| {
+                    matches!(
+                        r.status,
+                        RunStatus::Cancelled | RunStatus::Completed | RunStatus::Failed
+                    )
+                })
+            {
+                return Ok(ReleaseOrFailOutcome {
+                    status: task.status,
+                    released_ids,
+                    event: None,
+                    effective_run_id,
+                    transitioned: false,
+                });
+            }
+
+            let next_status = if fail {
+                TaskStatus::Failed
+            } else {
+                TaskStatus::Ready
+            };
+
+            sqlx::query(
                 r#"
                 UPDATE tasks
-                SET status = ?, assigned_agent_id = NULL, version = version + 1, updated_at = ?
+                SET status = ?, kanban_column = ?, assigned_agent_id = NULL, version = version + 1, updated_at = ?
                 WHERE id = ? AND workspace_id = ?
                 "#,
             )
             .bind(next_status.as_str())
-            .bind(fmt_dt(now))
+            .bind(next_status.as_str())
+            .bind(&now_str)
             .bind(task_id)
             .bind(workspace_id)
             .execute(&mut *conn)
             .await
             .map_err(map_sqlx_err)?;
 
-            if let Some(rid) = run_id {
+            if let Some(ref rid) = effective_run_id {
                 if fail {
                     sqlx::query(
                         "UPDATE run_steps SET status = 'failed', error_message = ?, finished_at = ? WHERE run_id = ? AND task_id = ?",
                     )
                     .bind(reason)
-                    .bind(fmt_dt(now))
+                    .bind(&now_str)
                     .bind(rid)
                     .bind(task_id)
                     .execute(&mut *conn)
@@ -2349,7 +4312,7 @@ impl Store {
                     .map_err(map_sqlx_err)?;
                 } else {
                     sqlx::query(
-                        "UPDATE run_steps SET status = 'ready', agent_id = NULL, started_at = NULL WHERE run_id = ? AND task_id = ?",
+                        "UPDATE run_steps SET status = 'ready', agent_id = NULL, started_at = NULL, finished_at = NULL, error_message = NULL WHERE run_id = ? AND task_id = ?",
                     )
                     .bind(rid)
                     .bind(task_id)
@@ -2359,39 +4322,48 @@ impl Store {
                 }
             }
 
-            sqlx::query(
-                "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE id = ?",
-            )
-            .bind(fmt_dt(now))
-            .bind(agent_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(map_sqlx_err)?;
-
             let ev = insert_audit_tx(
                 &mut conn,
                 workspace_id,
-                run_id,
+                effective_run_id.as_deref(),
                 Some(task_id),
                 Some(agent_id),
                 if fail { "task.failed" } else { "task.released" },
                 &format!("agent:{agent_id}"),
-                json!({ "reason": reason, "released_lease_ids": released_ids }),
+                json!({
+                    "reason": reason,
+                    "status": next_status,
+                    "released_lease_ids": released_ids,
+                }),
             )
             .await?;
 
-            Ok((next_status, released_ids, ev))
+            Ok(ReleaseOrFailOutcome {
+                status: next_status,
+                released_ids,
+                event: Some(ev),
+                effective_run_id,
+                transitioned: true,
+            })
         }
         .await;
 
         match res {
-            Ok((status, released, ev)) => {
+            Ok(ReleaseOrFailOutcome {
+                status,
+                released_ids,
+                event,
+                effective_run_id,
+                transitioned,
+            }) => {
                 commit_tx(conn).await?;
-                self.broadcast_events(vec![ev]);
-                if fail && let Some(rid) = run_id {
+                if let Some(ev) = event {
+                    self.broadcast_events(vec![ev]);
+                }
+                if transitioned && let Some(ref rid) = effective_run_id {
                     let _ = self.advance_run_waves(rid).await?;
                 }
-                Ok((status, released))
+                Ok((status, released_ids))
             }
             Err(e) => {
                 rollback_tx(conn).await;
@@ -2554,6 +4526,307 @@ impl Store {
             Ok(out) => {
                 commit_tx(conn).await?;
                 Ok(out)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Connector Profiles (Per-MCP Model & Reasoning Effort)
+    // -------------------------------------------------------------------------
+
+    pub async fn create_connector_profile(
+        &self,
+        mut profile: ConnectorProfile,
+    ) -> LokiroResult<ConnectorProfile> {
+        if profile.name.trim().is_empty() {
+            return Err(LokiroError::Validation(
+                "connector profile name must not be empty".to_string(),
+            ));
+        }
+        if profile.mcp_server_name.trim().is_empty() {
+            profile.mcp_server_name = "lokiro".to_string();
+        }
+        let now = Utc::now();
+        if profile.id.trim().is_empty() {
+            profile.id = Uuid::new_v4().to_string();
+        }
+        profile.created_at = now;
+        profile.updated_at = now;
+
+        let roles_json = serde_json::to_string(&profile.roles).map_err(|e| {
+            LokiroError::Internal(format!("failed to serialize connector roles: {e}"))
+        })?;
+        let extra_json = serde_json::to_string(&profile.extra_config).map_err(|e| {
+            LokiroError::Internal(format!("failed to serialize extra_config: {e}"))
+        })?;
+
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<AuditEvent> = async {
+            sqlx::query(
+                r#"
+                INSERT INTO connector_profiles (
+                    id, workspace_id, name, provider, transport, model, effort,
+                    roles_json, mcp_server_name, custom_mcp_url, extra_config_json,
+                    enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&profile.id)
+            .bind(&profile.workspace_id)
+            .bind(&profile.name)
+            .bind(profile.provider.as_str())
+            .bind(profile.transport.as_str())
+            .bind(profile.model.as_deref())
+            .bind(profile.effort.map(|e| e.as_str()))
+            .bind(&roles_json)
+            .bind(&profile.mcp_server_name)
+            .bind(profile.custom_mcp_url.as_deref())
+            .bind(&extra_json)
+            .bind(if profile.enabled { 1i64 } else { 0i64 })
+            .bind(fmt_dt(profile.created_at))
+            .bind(fmt_dt(profile.updated_at))
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            insert_audit_tx(
+                &mut conn,
+                &profile.workspace_id,
+                None,
+                None,
+                None,
+                "connector_profile.created",
+                "human_director",
+                json!({
+                    "profile_id": profile.id,
+                    "name": profile.name,
+                    "provider": profile.provider,
+                    "transport": profile.transport,
+                    "model": profile.model,
+                    "effort": profile.effort,
+                }),
+            )
+            .await
+        }
+        .await;
+
+        match res {
+            Ok(ev) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(vec![ev]);
+                Ok(profile)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn get_connector_profile(&self, profile_id: &str) -> LokiroResult<ConnectorProfile> {
+        let row = sqlx::query("SELECT * FROM connector_profiles WHERE id = ?")
+            .bind(profile_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| LokiroError::NotFound(format!("connector profile '{profile_id}'")))?;
+        row_to_connector_profile(&row)
+    }
+
+    pub async fn list_connector_profiles(
+        &self,
+        workspace_id: &str,
+    ) -> LokiroResult<Vec<ConnectorProfile>> {
+        let rows = sqlx::query(
+            "SELECT * FROM connector_profiles WHERE workspace_id = ? ORDER BY created_at ASC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_connector_profile).collect()
+    }
+
+    pub async fn update_connector_profile(
+        &self,
+        profile_id: &str,
+        patch: ConnectorProfilePatch,
+    ) -> LokiroResult<ConnectorProfile> {
+        let now = Utc::now();
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<(ConnectorProfile, AuditEvent)> = async {
+            let mut profile = row_to_connector_profile(
+                &sqlx::query("SELECT * FROM connector_profiles WHERE id = ?")
+                    .bind(profile_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?
+                    .ok_or_else(|| {
+                        LokiroError::NotFound(format!("connector profile '{profile_id}'"))
+                    })?,
+            )?;
+
+            if let Some(name) = patch.name {
+                if name.trim().is_empty() {
+                    return Err(LokiroError::Validation(
+                        "connector profile name must not be empty".to_string(),
+                    ));
+                }
+                profile.name = name;
+            }
+            if let Some(provider) = patch.provider {
+                profile.provider = provider;
+            }
+            if let Some(transport) = patch.transport {
+                profile.transport = transport;
+            }
+            if let Some(model) = patch.model {
+                profile.model = model.and_then(|m| {
+                    let t = m.trim().to_string();
+                    if t.is_empty() { None } else { Some(t) }
+                });
+            }
+            if let Some(effort) = patch.effort {
+                profile.effort = effort;
+            }
+            if let Some(roles) = patch.roles {
+                profile.roles = roles;
+            }
+            if let Some(alias) = patch.mcp_server_name {
+                profile.mcp_server_name = if alias.trim().is_empty() {
+                    "lokiro".to_string()
+                } else {
+                    alias
+                };
+            }
+            if let Some(url) = patch.custom_mcp_url {
+                profile.custom_mcp_url = url.and_then(|u| {
+                    let t = u.trim().to_string();
+                    if t.is_empty() { None } else { Some(t) }
+                });
+            }
+            if let Some(extra) = patch.extra_config {
+                profile.extra_config = extra;
+            }
+            if let Some(enabled) = patch.enabled {
+                profile.enabled = enabled;
+            }
+            profile.updated_at = now;
+
+            let roles_json = serde_json::to_string(&profile.roles).map_err(|e| {
+                LokiroError::Internal(format!("failed to serialize connector roles: {e}"))
+            })?;
+            let extra_json = serde_json::to_string(&profile.extra_config).map_err(|e| {
+                LokiroError::Internal(format!("failed to serialize extra_config: {e}"))
+            })?;
+
+            sqlx::query(
+                r#"
+                UPDATE connector_profiles
+                SET name = ?, provider = ?, transport = ?, model = ?, effort = ?,
+                    roles_json = ?, mcp_server_name = ?, custom_mcp_url = ?,
+                    extra_config_json = ?, enabled = ?, updated_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(&profile.name)
+            .bind(profile.provider.as_str())
+            .bind(profile.transport.as_str())
+            .bind(profile.model.as_deref())
+            .bind(profile.effort.map(|e| e.as_str()))
+            .bind(&roles_json)
+            .bind(&profile.mcp_server_name)
+            .bind(profile.custom_mcp_url.as_deref())
+            .bind(&extra_json)
+            .bind(if profile.enabled { 1i64 } else { 0i64 })
+            .bind(fmt_dt(profile.updated_at))
+            .bind(&profile.id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let ev = insert_audit_tx(
+                &mut conn,
+                &profile.workspace_id,
+                None,
+                None,
+                None,
+                "connector_profile.updated",
+                "human_director",
+                json!({
+                    "profile_id": profile.id,
+                    "name": profile.name,
+                    "provider": profile.provider,
+                    "transport": profile.transport,
+                    "model": profile.model,
+                    "effort": profile.effort,
+                }),
+            )
+            .await?;
+
+            Ok((profile, ev))
+        }
+        .await;
+
+        match res {
+            Ok((updated, ev)) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(vec![ev]);
+                Ok(updated)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn delete_connector_profile(&self, profile_id: &str) -> LokiroResult<()> {
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<AuditEvent> = async {
+            let profile = row_to_connector_profile(
+                &sqlx::query("SELECT * FROM connector_profiles WHERE id = ?")
+                    .bind(profile_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?
+                    .ok_or_else(|| {
+                        LokiroError::NotFound(format!("connector profile '{profile_id}'"))
+                    })?,
+            )?;
+
+            sqlx::query("DELETE FROM connector_profiles WHERE id = ?")
+                .bind(profile_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+
+            insert_audit_tx(
+                &mut conn,
+                &profile.workspace_id,
+                None,
+                None,
+                None,
+                "connector_profile.deleted",
+                "human_director",
+                json!({
+                    "profile_id": profile.id,
+                    "name": profile.name,
+                }),
+            )
+            .await
+        }
+        .await;
+
+        match res {
+            Ok(ev) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(vec![ev]);
+                Ok(())
             }
             Err(e) => {
                 rollback_tx(conn).await;
@@ -2878,6 +5151,61 @@ impl Store {
         row_to_channel(&row)
     }
 
+    /// Resolves a discussion channel inside `workspace_id` by exact UUID (`id`) OR by visible channel
+    /// name (e.g. `task:<uuid>`, `wave:0`, `handoff:<a>-><b>`), preferring `run_id` if provided and
+    /// otherwise preferring active (`running`) workflow runs.
+    pub async fn resolve_channel(
+        &self,
+        workspace_id: &str,
+        channel_id_or_name: &str,
+        run_id: Option<&str>,
+    ) -> LokiroResult<DiscussionChannel> {
+        if let Some(row) =
+            sqlx::query("SELECT * FROM discussion_channels WHERE id = ? AND workspace_id = ?")
+                .bind(channel_id_or_name)
+                .bind(workspace_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+        {
+            return row_to_channel(&row);
+        }
+
+        if let Some(rid) = run_id
+            && let Some(row) = sqlx::query(
+                "SELECT * FROM discussion_channels WHERE workspace_id = ? AND run_id = ? AND name = ? LIMIT 1",
+            )
+            .bind(workspace_id)
+            .bind(rid)
+            .bind(channel_id_or_name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        {
+            return row_to_channel(&row);
+        }
+
+        if let Some(row) = sqlx::query(
+            "SELECT c.* FROM discussion_channels c \
+             LEFT JOIN workflow_runs r ON r.id = c.run_id \
+             WHERE c.workspace_id = ? AND c.name = ? \
+             ORDER BY (r.status = 'running') DESC, c.created_at DESC \
+             LIMIT 1",
+        )
+        .bind(workspace_id)
+        .bind(channel_id_or_name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        {
+            return row_to_channel(&row);
+        }
+
+        Err(LokiroError::NotFound(format!(
+            "discussion channel '{channel_id_or_name}' in workspace '{workspace_id}'"
+        )))
+    }
+
     pub async fn list_channels(
         &self,
         workspace_id: &str,
@@ -2902,6 +5230,70 @@ impl Store {
             .map_err(map_sqlx_err)?
         };
         rows.iter().map(row_to_channel).collect()
+    }
+
+    /// Ensures a bounded conflict collaboration channel exists for `(workspace_id, run_id, name)`
+    /// and updates its participants if new tasks join on retry.
+    pub async fn ensure_conflict_channel(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        name: &str,
+        topic: &str,
+        participant_task_ids: Vec<String>,
+        message_budget: u32,
+    ) -> LokiroResult<DiscussionChannel> {
+        let mut deduped = Vec::new();
+        for tid in participant_task_ids {
+            if !tid.trim().is_empty() && !deduped.contains(&tid) {
+                deduped.push(tid);
+            }
+        }
+
+        if let Some(row) = sqlx::query(
+            "SELECT * FROM discussion_channels WHERE workspace_id = ? AND run_id = ? AND name = ? LIMIT 1",
+        )
+        .bind(workspace_id)
+        .bind(run_id)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        {
+            let mut ch = row_to_channel(&row)?;
+            let mut merged = ch.participant_task_ids.clone();
+            let mut changed = false;
+            for tid in deduped {
+                if !merged.contains(&tid) {
+                    merged.push(tid);
+                    changed = true;
+                }
+            }
+            if changed {
+                let participants_json = serde_json::to_string(&merged)
+                    .map_err(|e| LokiroError::Internal(e.to_string()))?;
+                sqlx::query("UPDATE discussion_channels SET participant_task_ids_json = ? WHERE id = ?")
+                    .bind(participants_json)
+                    .bind(&ch.id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                ch.participant_task_ids = merged;
+            }
+            return Ok(ch);
+        }
+
+        let channel = DiscussionChannel {
+            id: Uuid::new_v4().to_string(),
+            workspace_id: workspace_id.to_string(),
+            run_id: Some(run_id.to_string()),
+            name: name.to_string(),
+            topic: topic.to_string(),
+            participant_task_ids: deduped,
+            message_budget,
+            created_at: Utc::now(),
+        };
+        self.create_channel(channel).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3193,6 +5585,18 @@ impl Store {
         decided_by: &str,
         decision_note: Option<&str>,
     ) -> LokiroResult<ApprovalRequest> {
+        self.resolve_approval_with_options(approval_id, approve, decided_by, decision_note, true)
+            .await
+    }
+
+    pub async fn resolve_approval_with_options(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        decided_by: &str,
+        decision_note: Option<&str>,
+        advance_waves: bool,
+    ) -> LokiroResult<ApprovalRequest> {
         let approval = self.get_approval(approval_id).await?;
         if approval.status != ApprovalStatus::Pending {
             return Err(LokiroError::Conflict(format!(
@@ -3209,6 +5613,7 @@ impl Store {
         }
 
         let now = Utc::now();
+        let now_str = fmt_dt(now);
         let next_status = if approve {
             ApprovalStatus::Approved
         } else {
@@ -3227,7 +5632,7 @@ impl Store {
             .bind(next_status.as_str())
             .bind(decided_by)
             .bind(decision_note)
-            .bind(fmt_dt(now))
+            .bind(&now_str)
             .bind(approval_id)
             .execute(&mut *conn)
             .await
@@ -3240,6 +5645,7 @@ impl Store {
             }
 
             let mut events = Vec::new();
+            let mut task_next_opt: Option<TaskStatus> = None;
             if approval.kind == ApprovalKind::TaskCompletion
                 && let Some(ref tid) = approval.task_id
             {
@@ -3248,30 +5654,377 @@ impl Store {
                 } else {
                     TaskStatus::Blocked
                 };
-                sqlx::query(
-                    "UPDATE tasks SET status = ?, version = version + 1, updated_at = ? WHERE id = ?",
-                )
-                .bind(task_next.as_str())
-                .bind(fmt_dt(now))
-                .bind(tid)
-                .execute(&mut *conn)
-                .await
-                .map_err(map_sqlx_err)?;
+                task_next_opt = Some(task_next);
 
-                if let Some(ref rid) = approval.run_id {
+                if approve {
                     sqlx::query(
-                        "UPDATE run_steps SET status = ?, finished_at = ? WHERE run_id = ? AND task_id = ?",
+                        "UPDATE tasks SET status = ?, kanban_column = ?, version = version + 1, updated_at = ? WHERE id = ?",
                     )
                     .bind(task_next.as_str())
-                    .bind(approve.then(|| fmt_dt(now)))
-                    .bind(rid)
+                    .bind(task_next.as_str())
+                    .bind(&now_str)
                     .bind(tid)
                     .execute(&mut *conn)
                     .await
                     .map_err(map_sqlx_err)?;
+                } else {
+                    sqlx::query(
+                        "UPDATE tasks SET status = ?, kanban_column = ?, assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(task_next.as_str())
+                    .bind(task_next.as_str())
+                    .bind(&now_str)
+                    .bind(tid)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                }
+
+                if let Some(ref rid) = approval.run_id {
+                    if approve {
+                        sqlx::query(
+                            "UPDATE run_steps SET status = ?, finished_at = ? WHERE run_id = ? AND task_id = ?",
+                        )
+                        .bind(task_next.as_str())
+                        .bind(&now_str)
+                        .bind(rid)
+                        .bind(tid)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                    } else {
+                        sqlx::query(
+                            "UPDATE run_steps SET status = ?, agent_id = NULL, finished_at = NULL WHERE run_id = ? AND task_id = ?",
+                        )
+                        .bind(task_next.as_str())
+                        .bind(rid)
+                        .bind(tid)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                    }
                 } else if approve {
-                    let _ = unlock_ready_downstream_tx(&mut conn, &approval.workspace_id, tid, now)
-                        .await?;
+                    let _ = unlock_ready_downstream_tx(
+                        &mut conn,
+                        &approval.workspace_id,
+                        tid,
+                        now,
+                        &mut events,
+                    )
+                    .await?;
+                }
+            }
+
+            let mut resolved_payload = json!({
+                "approval_id": approval_id,
+                "kind": approval.kind,
+                "status": next_status,
+                "decision_note": decision_note,
+            });
+            if let Some(tn) = task_next_opt {
+                resolved_payload["task_status"] = json!(tn);
+            }
+
+            events.push(
+                insert_audit_tx(
+                    &mut conn,
+                    &approval.workspace_id,
+                    approval.run_id.as_deref(),
+                    approval.task_id.as_deref(),
+                    approval.agent_id.as_deref(),
+                    "approval.resolved",
+                    decided_by,
+                    resolved_payload,
+                )
+                .await?,
+            );
+
+            let updated = row_to_approval(
+                &sqlx::query("SELECT * FROM approvals WHERE id = ?")
+                    .bind(approval_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?,
+            )?;
+
+            Ok((updated, events))
+        }
+        .await;
+
+        match res {
+            Ok((updated, events)) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(events);
+                if advance_waves
+                    && updated.kind == ApprovalKind::TaskCompletion
+                    && let Some(ref rid) = updated.run_id
+                {
+                    let _ = self.advance_run_waves(rid).await?;
+                }
+                Ok(updated)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Persists an AI-generated conclusion summary inside `approvals.payload_json["ai_summary"]`
+    /// and emits an `approval.summarized` audit event.
+    pub async fn update_approval_ai_summary(
+        &self,
+        approval_id: &str,
+        ai_summary: Value,
+    ) -> LokiroResult<ApprovalRequest> {
+        let now = Utc::now();
+        let mut conn = begin_immediate(&self.pool).await?;
+
+        let res: LokiroResult<(ApprovalRequest, Vec<AuditEvent>)> = async {
+            let existing = row_to_approval(
+                &sqlx::query("SELECT * FROM approvals WHERE id = ?")
+                    .bind(approval_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?
+                    .ok_or_else(|| LokiroError::NotFound(format!("approval '{approval_id}'")))?,
+            )?;
+
+            let mut payload_map = match existing.payload {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            payload_map.insert("ai_summary".to_string(), ai_summary.clone());
+            let payload_str = serde_json::to_string(&Value::Object(payload_map))
+                .map_err(|e| LokiroError::Internal(e.to_string()))?;
+
+            sqlx::query("UPDATE approvals SET payload_json = ? WHERE id = ?")
+                .bind(&payload_str)
+                .bind(approval_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+
+            let ev = insert_audit_tx(
+                &mut conn,
+                &existing.workspace_id,
+                existing.run_id.as_deref(),
+                existing.task_id.as_deref(),
+                existing.agent_id.as_deref(),
+                "approval.summarized",
+                "orchestrator",
+                json!({
+                    "approval_id": approval_id,
+                    "ai_summary": ai_summary,
+                    "summarized_at": fmt_dt(now),
+                }),
+            )
+            .await?;
+
+            let updated = row_to_approval(
+                &sqlx::query("SELECT * FROM approvals WHERE id = ?")
+                    .bind(approval_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?,
+            )?;
+
+            Ok((updated, vec![ev]))
+        }
+        .await;
+
+        match res {
+            Ok((updated, events)) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(events);
+                Ok(updated)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Resolves a pending approval with human supplemental instructions and resets a
+    /// `TaskCompletion` task/step back to `ready` so the orchestrator can continue work.
+    pub async fn continue_approval_with_supplement(
+        &self,
+        approval_id: &str,
+        decided_by: &str,
+        supplement: &str,
+    ) -> LokiroResult<ApprovalRequest> {
+        let trimmed = supplement.trim();
+        if trimmed.is_empty() {
+            return Err(LokiroError::Validation(
+                "supplement text is required to continue task".to_string(),
+            ));
+        }
+
+        let approval = self.get_approval(approval_id).await?;
+        if approval.status != ApprovalStatus::Pending {
+            return Err(LokiroError::Conflict(format!(
+                "approval '{approval_id}' is already {:?}",
+                approval.status
+            )));
+        }
+
+        if approval.kind == ApprovalKind::ContextPatch
+            && let Some(proposal_id) = approval.payload.get("proposal_id").and_then(Value::as_str)
+        {
+            self.resolve_context_patch(proposal_id, false, decided_by, Some(trimmed))
+                .await?;
+        }
+
+        let now = Utc::now();
+        let now_str = fmt_dt(now);
+        let mut conn = begin_immediate(&self.pool).await?;
+
+        let res: LokiroResult<(ApprovalRequest, Vec<AuditEvent>)> = async {
+            let mut payload_map = match approval.payload.clone() {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            payload_map.insert(
+                "resolution_action".to_string(),
+                Value::String("continue_with_supplement".to_string()),
+            );
+            payload_map.insert(
+                "supplement".to_string(),
+                Value::String(trimmed.to_string()),
+            );
+            let payload_str = serde_json::to_string(&Value::Object(payload_map))
+                .map_err(|e| LokiroError::Internal(e.to_string()))?;
+
+            let upd = sqlx::query(
+                r#"
+                UPDATE approvals
+                SET status = 'rejected', decided_by = ?, decision_note = ?, decided_at = ?, payload_json = ?
+                WHERE id = ? AND status = 'pending'
+                "#,
+            )
+            .bind(decided_by)
+            .bind(trimmed)
+            .bind(&now_str)
+            .bind(&payload_str)
+            .bind(approval_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            if upd.rows_affected() != 1 {
+                return Err(LokiroError::Conflict(format!(
+                    "approval '{approval_id}' was resolved concurrently"
+                )));
+            }
+
+            let mut events = Vec::new();
+            if let Some(ref tid) = approval.task_id {
+                let task_row = sqlx::query("SELECT metadata_json FROM tasks WHERE id = ?")
+                    .bind(tid)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                if let Some(row) = task_row {
+                    let raw_meta: String = row.get("metadata_json");
+                    let mut meta_map = match serde_json::from_str::<Value>(&raw_meta) {
+                        Ok(Value::Object(map)) => map,
+                        _ => serde_json::Map::new(),
+                    };
+                    let mut history = meta_map
+                        .get("human_supplements")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    history.push(json!({
+                        "note": trimmed,
+                        "approval_id": approval_id,
+                        "decided_by": decided_by,
+                        "created_at": now_str,
+                    }));
+                    meta_map.insert("human_supplements".to_string(), Value::Array(history));
+                    meta_map.insert(
+                        "latest_human_supplement".to_string(),
+                        Value::String(trimmed.to_string()),
+                    );
+                    let meta_str = serde_json::to_string(&Value::Object(meta_map))
+                        .map_err(|e| LokiroError::Internal(e.to_string()))?;
+
+                    if approval.kind == ApprovalKind::TaskCompletion {
+                        sqlx::query(
+                            "UPDATE tasks SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, metadata_json = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                        )
+                        .bind(&meta_str)
+                        .bind(&now_str)
+                        .bind(tid)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+
+                        if let Some(ref rid) = approval.run_id {
+                            sqlx::query(
+                                "UPDATE run_steps SET status = 'ready', agent_id = NULL, started_at = NULL, finished_at = NULL, error_message = NULL WHERE run_id = ? AND task_id = ?",
+                            )
+                            .bind(rid)
+                            .bind(tid)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+
+                            let run_upd = sqlx::query(
+                                "UPDATE workflow_runs SET status = 'running', finished_at = NULL WHERE id = ? AND status = 'waiting_approval'",
+                            )
+                            .bind(rid)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+
+                            if run_upd.rows_affected() > 0 {
+                                events.push(
+                                    insert_audit_tx(
+                                        &mut conn,
+                                        &approval.workspace_id,
+                                        Some(rid),
+                                        Some(tid),
+                                        None,
+                                        "run.resumed",
+                                        decided_by,
+                                        json!({
+                                            "status": RunStatus::Running,
+                                            "reason": "continue_with_supplement",
+                                        }),
+                                    )
+                                    .await?,
+                                );
+                            }
+
+                            sqlx::query(
+                                r#"
+                                UPDATE approvals
+                                SET status = 'expired', decided_by = ?, decision_note = 'Superseded by human supplement revision', decided_at = ?
+                                WHERE run_id = ? AND task_id = ? AND kind = 'task_completion' AND status = 'pending' AND id != ?
+                                "#,
+                            )
+                            .bind(decided_by)
+                            .bind(&now_str)
+                            .bind(rid)
+                            .bind(tid)
+                            .bind(approval_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        }
+                    } else {
+                        sqlx::query(
+                            "UPDATE tasks SET metadata_json = ?, version = version + 1, updated_at = ? WHERE id = ?",
+                        )
+                        .bind(&meta_str)
+                        .bind(&now_str)
+                        .bind(tid)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                    }
                 }
             }
 
@@ -3286,8 +6039,30 @@ impl Store {
                     decided_by,
                     json!({
                         "approval_id": approval_id,
-                        "status": next_status,
-                        "decision_note": decision_note,
+                        "kind": approval.kind,
+                        "status": ApprovalStatus::Rejected,
+                        "task_status": if approval.kind == ApprovalKind::TaskCompletion { Some(TaskStatus::Ready) } else { None },
+                        "action": "continue_with_supplement",
+                        "decision_note": trimmed,
+                    }),
+                )
+                .await?,
+            );
+
+            events.push(
+                insert_audit_tx(
+                    &mut conn,
+                    &approval.workspace_id,
+                    approval.run_id.as_deref(),
+                    approval.task_id.as_deref(),
+                    approval.agent_id.as_deref(),
+                    "approval.continued",
+                    decided_by,
+                    json!({
+                        "approval_id": approval_id,
+                        "run_id": approval.run_id,
+                        "task_id": approval.task_id,
+                        "supplement": trimmed,
                     }),
                 )
                 .await?,
@@ -3309,12 +6084,28 @@ impl Store {
             Ok((updated, events)) => {
                 commit_tx(conn).await?;
                 self.broadcast_events(events);
-                if approve
-                    && updated.kind == ApprovalKind::TaskCompletion
-                    && let Some(ref rid) = updated.run_id
+
+                // Record the supplement as a HumanDirective in the matching discussion channel if one exists.
+                if let Some(ref rid) = updated.run_id
+                    && let Ok(channels) = self.list_channels(&updated.workspace_id, Some(rid)).await
                 {
-                    let _ = self.advance_run_waves(rid).await?;
+                    let target_channel = if let Some(ref tid) = updated.task_id {
+                        let short: String = tid.chars().take(8).collect();
+                        channels
+                            .iter()
+                            .find(|c| c.name.contains(tid.as_str()) || c.name.contains(&short))
+                            .or_else(|| channels.first())
+                    } else {
+                        channels.first()
+                    };
+                    if let Some(ch) = target_channel {
+                        let content = format!("[Supplement & Continue] {trimmed}");
+                        let _ = self
+                            .post_human_interjection(&ch.id, decided_by, &content, None)
+                            .await;
+                    }
                 }
+
                 Ok(updated)
             }
             Err(e) => {
@@ -3419,6 +6210,1250 @@ impl Store {
 
         rows.iter().map(row_to_audit_event).collect()
     }
+
+    /// Returns the most recent `limit` audit events (after optional `after_seq`) in chronological
+    /// ascending `seq` order so UI hydration gets the latest tail instead of the oldest window.
+    pub async fn list_latest_timeline(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        after_seq: Option<i64>,
+        event_type: Option<&str>,
+        limit: Option<usize>,
+    ) -> LokiroResult<Vec<AuditEvent>> {
+        let after = after_seq.unwrap_or(0);
+        let lim = limit.unwrap_or(200) as i64;
+
+        let rows = match (run_id, event_type) {
+            (Some(rid), Some(et)) => {
+                sqlx::query(
+                    "SELECT * FROM audit_events WHERE workspace_id = ? AND run_id = ? AND event_type = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
+                )
+                .bind(workspace_id)
+                .bind(rid)
+                .bind(et)
+                .bind(after)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (Some(rid), None) => {
+                sqlx::query(
+                    "SELECT * FROM audit_events WHERE workspace_id = ? AND run_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
+                )
+                .bind(workspace_id)
+                .bind(rid)
+                .bind(after)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (None, Some(et)) => {
+                sqlx::query(
+                    "SELECT * FROM audit_events WHERE workspace_id = ? AND event_type = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
+                )
+                .bind(workspace_id)
+                .bind(et)
+                .bind(after)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (None, None) => {
+                sqlx::query(
+                    "SELECT * FROM audit_events WHERE workspace_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
+                )
+                .bind(workspace_id)
+                .bind(after)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+        };
+
+        let mut events: Vec<AuditEvent> = rows
+            .iter()
+            .map(row_to_audit_event)
+            .collect::<LokiroResult<Vec<_>>>()?;
+        events.reverse();
+        Ok(events)
+    }
+
+    /// Returns audit events across all workspaces after `after_seq` in ascending `seq` order.
+    pub async fn list_timeline_all(
+        &self,
+        run_id: Option<&str>,
+        after_seq: Option<i64>,
+        limit: Option<usize>,
+    ) -> LokiroResult<Vec<AuditEvent>> {
+        let after = after_seq.unwrap_or(0);
+        let lim = limit.unwrap_or(500) as i64;
+
+        let rows = if let Some(rid) = run_id {
+            sqlx::query(
+                "SELECT * FROM audit_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+            )
+            .bind(rid)
+            .bind(after)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        } else {
+            sqlx::query("SELECT * FROM audit_events WHERE seq > ? ORDER BY seq ASC LIMIT ?")
+                .bind(after)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+        };
+
+        rows.iter().map(row_to_audit_event).collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // LLM Token & KV-Cache Telemetry
+    // -------------------------------------------------------------------------
+
+    /// Persists an [`LlmUsageRecord`], enriching pricing/context defaults and broadcasting
+    /// a `"telemetry.usage_recorded"` audit event.
+    pub async fn record_llm_usage(&self, mut record: LlmUsageRecord) -> LokiroResult<LlmUsageRecord> {
+        if record.id.trim().is_empty() {
+            record.id = Uuid::new_v4().to_string();
+        }
+        if record.phase.trim().is_empty() {
+            record.phase = "executing".to_string();
+        }
+        if record.model.trim().is_empty() {
+            record.model = "unknown".to_string();
+        }
+        if record.context_window.is_none() {
+            record.context_window = Some(default_context_window(&record.model));
+        }
+        if record.context_used_tokens.is_none() {
+            record.context_used_tokens = Some(record.total_tokens());
+        }
+        if record.cost_usd.is_none() || record.cache_savings_usd.is_none() {
+            let (est_cost, est_sav) = estimate_usage_cost(
+                &record.model,
+                record.input_tokens,
+                record.cache_read_tokens,
+                record.cache_write_tokens,
+                record.output_tokens,
+            );
+            if record.cost_usd.is_none() {
+                record.cost_usd = est_cost;
+            }
+            if record.cache_savings_usd.is_none() {
+                record.cache_savings_usd = est_sav;
+            }
+        }
+
+        let metadata_json = serde_json::to_string(&record.metadata)
+            .map_err(|e| LokiroError::Internal(e.to_string()))?;
+
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<AuditEvent> = async {
+            sqlx::query(
+                r#"
+                INSERT INTO llm_usage_records (
+                    id, workspace_id, run_id, task_id, step_id, agent_id,
+                    provider, transport, model, phase,
+                    input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
+                    context_window, context_used_tokens, ttft_ms, streaming_ms, duration_ms,
+                    tool_calls_count, tool_exec_ms, cost_usd, cache_savings_usd, estimated,
+                    metadata_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&record.id)
+            .bind(&record.workspace_id)
+            .bind(&record.run_id)
+            .bind(&record.task_id)
+            .bind(&record.step_id)
+            .bind(&record.agent_id)
+            .bind(record.provider.as_str())
+            .bind(record.transport.as_str())
+            .bind(&record.model)
+            .bind(&record.phase)
+            .bind(record.input_tokens as i64)
+            .bind(record.cache_read_tokens as i64)
+            .bind(record.cache_write_tokens as i64)
+            .bind(record.output_tokens as i64)
+            .bind(record.thinking_tokens as i64)
+            .bind(record.context_window.map(|v| v as i64))
+            .bind(record.context_used_tokens.map(|v| v as i64))
+            .bind(record.ttft_ms.map(|v| v as i64))
+            .bind(record.streaming_ms.map(|v| v as i64))
+            .bind(record.duration_ms as i64)
+            .bind(record.tool_calls_count as i64)
+            .bind(record.tool_exec_ms as i64)
+            .bind(record.cost_usd)
+            .bind(record.cache_savings_usd)
+            .bind(if record.estimated { 1i64 } else { 0i64 })
+            .bind(metadata_json)
+            .bind(fmt_dt(record.created_at))
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let actor = record
+                .agent_id
+                .as_deref()
+                .map(|a| format!("agent:{a}"))
+                .unwrap_or_else(|| "system".to_string());
+
+            insert_audit_tx(
+                &mut conn,
+                &record.workspace_id,
+                record.run_id.as_deref(),
+                record.task_id.as_deref(),
+                record.agent_id.as_deref(),
+                "telemetry.usage_recorded",
+                &actor,
+                json!({
+                    "record_id": record.id,
+                    "model": record.model,
+                    "provider": record.provider,
+                    "phase": record.phase,
+                    "total_tokens": record.total_tokens(),
+                    "cache_read_tokens": record.cache_read_tokens,
+                    "cache_hit_pct": record.cache_hit_pct(),
+                    "cost_usd": record.cost_usd,
+                    "duration_ms": record.duration_ms,
+                }),
+            )
+            .await
+        }
+        .await;
+
+        match res {
+            Ok(ev) => {
+                commit_tx(conn).await?;
+                self.broadcast_events(vec![ev]);
+                Ok(record)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Idempotently upserts a batch of [`LlmUsageRecord`]s by `id` inside a single transaction
+    /// without flooding the audit log with per-turn events (used by transcript sync).
+    pub async fn upsert_llm_usage_batch(
+        &self,
+        mut records: Vec<LlmUsageRecord>,
+    ) -> LokiroResult<usize> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+
+        for record in &mut records {
+            if record.id.trim().is_empty() {
+                record.id = Uuid::new_v4().to_string();
+            }
+            if record.phase.trim().is_empty() {
+                record.phase = "executing".to_string();
+            }
+            if record.model.trim().is_empty() {
+                record.model = "unknown".to_string();
+            }
+            if record.context_window.is_none() {
+                record.context_window = Some(default_context_window(&record.model));
+            }
+            if record.context_used_tokens.is_none() {
+                record.context_used_tokens = Some(record.total_tokens());
+            }
+            if record.cost_usd.is_none() || record.cache_savings_usd.is_none() {
+                let (est_cost, est_sav) = estimate_usage_cost(
+                    &record.model,
+                    record.input_tokens,
+                    record.cache_read_tokens,
+                    record.cache_write_tokens,
+                    record.output_tokens,
+                );
+                if record.cost_usd.is_none() {
+                    record.cost_usd = est_cost;
+                }
+                if record.cache_savings_usd.is_none() {
+                    record.cache_savings_usd = est_sav;
+                }
+            }
+        }
+
+        let count = records.len();
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<()> = async {
+            let valid_run_rows: Vec<(String,)> =
+                sqlx::query_as("SELECT id FROM workflow_runs")
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            let valid_runs: std::collections::HashSet<String> =
+                valid_run_rows.into_iter().map(|r| r.0).collect();
+
+            let valid_task_rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM tasks")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            let valid_tasks: std::collections::HashSet<String> =
+                valid_task_rows.into_iter().map(|r| r.0).collect();
+
+            for record in &records {
+                let effective_run_id = record
+                    .run_id
+                    .as_deref()
+                    .filter(|id| valid_runs.contains(*id));
+                let effective_task_id = record
+                    .task_id
+                    .as_deref()
+                    .filter(|id| valid_tasks.contains(*id));
+                let metadata_json = serde_json::to_string(&record.metadata)
+                    .map_err(|e| LokiroError::Internal(e.to_string()))?;
+                sqlx::query(
+                    r#"
+                    INSERT INTO llm_usage_records (
+                        id, workspace_id, run_id, task_id, step_id, agent_id,
+                        provider, transport, model, phase,
+                        input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
+                        context_window, context_used_tokens, ttft_ms, streaming_ms, duration_ms,
+                        tool_calls_count, tool_exec_ms, cost_usd, cache_savings_usd, estimated,
+                        metadata_json, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        run_id = COALESCE(excluded.run_id, llm_usage_records.run_id),
+                        task_id = COALESCE(excluded.task_id, llm_usage_records.task_id),
+                        model = excluded.model,
+                        input_tokens = excluded.input_tokens,
+                        cache_read_tokens = excluded.cache_read_tokens,
+                        cache_write_tokens = excluded.cache_write_tokens,
+                        output_tokens = excluded.output_tokens,
+                        thinking_tokens = excluded.thinking_tokens,
+                        context_window = excluded.context_window,
+                        context_used_tokens = excluded.context_used_tokens,
+                        duration_ms = excluded.duration_ms,
+                        streaming_ms = excluded.streaming_ms,
+                        tool_calls_count = excluded.tool_calls_count,
+                        tool_exec_ms = excluded.tool_exec_ms,
+                        cost_usd = excluded.cost_usd,
+                        cache_savings_usd = excluded.cache_savings_usd,
+                        estimated = excluded.estimated,
+                        metadata_json = excluded.metadata_json
+                    "#,
+                )
+                .bind(&record.id)
+                .bind(&record.workspace_id)
+                .bind(effective_run_id)
+                .bind(effective_task_id)
+                .bind(&record.step_id)
+                .bind(&record.agent_id)
+                .bind(record.provider.as_str())
+                .bind(record.transport.as_str())
+                .bind(&record.model)
+                .bind(&record.phase)
+                .bind(record.input_tokens as i64)
+                .bind(record.cache_read_tokens as i64)
+                .bind(record.cache_write_tokens as i64)
+                .bind(record.output_tokens as i64)
+                .bind(record.thinking_tokens as i64)
+                .bind(record.context_window.map(|v| v as i64))
+                .bind(record.context_used_tokens.map(|v| v as i64))
+                .bind(record.ttft_ms.map(|v| v as i64))
+                .bind(record.streaming_ms.map(|v| v as i64))
+                .bind(record.duration_ms as i64)
+                .bind(record.tool_calls_count as i64)
+                .bind(record.tool_exec_ms as i64)
+                .bind(record.cost_usd)
+                .bind(record.cache_savings_usd)
+                .bind(if record.estimated { 1i64 } else { 0i64 })
+                .bind(metadata_json)
+                .bind(fmt_dt(record.created_at))
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                commit_tx(conn).await?;
+                Ok(count)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Lists recorded LLM usage rows for a workspace, optionally filtered by `run_id` or `task_id`.
+    pub async fn list_llm_usage(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        task_id: Option<&str>,
+        limit: Option<i64>,
+    ) -> LokiroResult<Vec<LlmUsageRecord>> {
+        let lim = limit.unwrap_or(2000).clamp(1, 10_000);
+        let rows = match (run_id, task_id) {
+            (Some(rid), Some(tid)) => {
+                sqlx::query(
+                    "SELECT * FROM llm_usage_records WHERE workspace_id = ? AND run_id = ? AND task_id = ? ORDER BY created_at DESC LIMIT ?",
+                )
+                .bind(workspace_id)
+                .bind(rid)
+                .bind(tid)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (Some(rid), None) => {
+                sqlx::query(
+                    "SELECT * FROM llm_usage_records WHERE workspace_id = ? AND run_id = ? ORDER BY created_at DESC LIMIT ?",
+                )
+                .bind(workspace_id)
+                .bind(rid)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (None, Some(tid)) => {
+                sqlx::query(
+                    "SELECT * FROM llm_usage_records WHERE workspace_id = ? AND task_id = ? ORDER BY created_at DESC LIMIT ?",
+                )
+                .bind(workspace_id)
+                .bind(tid)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+            (None, None) => {
+                sqlx::query(
+                    "SELECT * FROM llm_usage_records WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?",
+                )
+                .bind(workspace_id)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?
+            }
+        };
+
+        rows.iter().map(row_to_llm_usage_record).collect()
+    }
+
+    // =========================================================================
+    // Durable Orchestrator Runtime State, Jobs, Pending Merges & Sessions
+    // =========================================================================
+
+    /// Inserts or updates durable dispatch/override/decomposing state for a workflow run.
+    pub async fn upsert_run_runtime_state(
+        &self,
+        state: RunRuntimeState,
+    ) -> LokiroResult<RunRuntimeState> {
+        let now_str = fmt_dt(state.updated_at);
+        sqlx::query(
+            r#"
+            INSERT INTO run_runtime_state (
+                run_id, workspace_id, dispatch_mode, decomposing,
+                override_provider, override_model, override_effort,
+                recovery_attempts, last_error, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                workspace_id = excluded.workspace_id,
+                dispatch_mode = excluded.dispatch_mode,
+                decomposing = excluded.decomposing,
+                override_provider = excluded.override_provider,
+                override_model = excluded.override_model,
+                override_effort = excluded.override_effort,
+                recovery_attempts = excluded.recovery_attempts,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&state.run_id)
+        .bind(&state.workspace_id)
+        .bind(state.dispatch_mode.as_str())
+        .bind(if state.decomposing { 1i64 } else { 0i64 })
+        .bind(state.override_provider.map(|p| p.as_str().to_string()))
+        .bind(&state.override_model)
+        .bind(state.override_effort.map(|e| e.as_str().to_string()))
+        .bind(state.recovery_attempts as i64)
+        .bind(&state.last_error)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(state)
+    }
+
+    /// Fetches durable orchestrator state for `run_id`, if present.
+    pub async fn get_run_runtime_state(
+        &self,
+        run_id: &str,
+    ) -> LokiroResult<Option<RunRuntimeState>> {
+        let row = sqlx::query("SELECT * FROM run_runtime_state WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_run_runtime_state).transpose()
+    }
+
+    /// Updates the durable `decomposing` flag for `run_id`.
+    pub async fn set_run_decomposing(&self, run_id: &str, decomposing: bool) -> LokiroResult<()> {
+        sqlx::query("UPDATE run_runtime_state SET decomposing = ?, updated_at = ? WHERE run_id = ?")
+            .bind(if decomposing { 1i64 } else { 0i64 })
+            .bind(fmt_dt(Utc::now()))
+            .bind(run_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Increments `recovery_attempts` and stores optional `last_error` on `run_runtime_state`.
+    pub async fn increment_run_recovery_attempts(
+        &self,
+        run_id: &str,
+        last_error: Option<&str>,
+    ) -> LokiroResult<()> {
+        sqlx::query(
+            r#"
+            UPDATE run_runtime_state
+            SET recovery_attempts = recovery_attempts + 1,
+                last_error = COALESCE(?, last_error),
+                updated_at = ?
+            WHERE run_id = ?
+            "#,
+        )
+        .bind(last_error)
+        .bind(fmt_dt(Utc::now()))
+        .bind(run_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Lists all active (`running` or `waiting_approval`) workflow runs across all workspaces.
+    pub async fn list_active_runs_all_workspaces(&self) -> LokiroResult<Vec<WorkflowRun>> {
+        let rows = sqlx::query(
+            "SELECT * FROM workflow_runs WHERE status IN ('running', 'waiting_approval') ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_run).collect()
+    }
+
+    /// Inserts a new durable [`RuntimeJob`] record.
+    pub async fn create_runtime_job(&self, mut job: RuntimeJob) -> LokiroResult<RuntimeJob> {
+        if job.id.trim().is_empty() {
+            job.id = Uuid::new_v4().to_string();
+        }
+        let payload_str = serde_json::to_string(&job.payload_json)
+            .map_err(|e| LokiroError::Internal(e.to_string()))?;
+        sqlx::query(
+            r#"
+            INSERT INTO runtime_jobs (
+                id, workspace_id, run_id, task_id, job_kind, status,
+                provider, transport, agent_id, conversation_id, model, effort,
+                attempt_count, last_error, payload_json, started_at, updated_at, finished_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&job.id)
+        .bind(&job.workspace_id)
+        .bind(&job.run_id)
+        .bind(&job.task_id)
+        .bind(job.job_kind.as_str())
+        .bind(job.status.as_str())
+        .bind(job.provider.map(|p| p.as_str().to_string()))
+        .bind(job.transport.map(|t| t.as_str().to_string()))
+        .bind(&job.agent_id)
+        .bind(&job.conversation_id)
+        .bind(&job.model)
+        .bind(job.effort.map(|e| e.as_str().to_string()))
+        .bind(job.attempt_count as i64)
+        .bind(&job.last_error)
+        .bind(payload_str)
+        .bind(fmt_dt(job.started_at))
+        .bind(fmt_dt(job.updated_at))
+        .bind(job.finished_at.map(fmt_dt))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(job)
+    }
+
+    /// Persists the live `conversation_id` (and resolved `model` if present) on a [`RuntimeJob`].
+    pub async fn update_runtime_job_conversation(
+        &self,
+        job_id: &str,
+        conversation_id: &str,
+        model: Option<&str>,
+    ) -> LokiroResult<()> {
+        sqlx::query(
+            r#"
+            UPDATE runtime_jobs
+            SET conversation_id = ?,
+                model = COALESCE(?, model),
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(conversation_id)
+        .bind(model)
+        .bind(fmt_dt(Utc::now()))
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Marks a [`RuntimeJob`] terminal (`completed`, `failed`, or `cancelled`) with optional error.
+    pub async fn finish_runtime_job(
+        &self,
+        job_id: &str,
+        status: RuntimeJobStatus,
+        last_error: Option<&str>,
+    ) -> LokiroResult<()> {
+        let now_str = fmt_dt(Utc::now());
+        sqlx::query(
+            r#"
+            UPDATE runtime_jobs
+            SET status = ?,
+                last_error = COALESCE(?, last_error),
+                updated_at = ?,
+                finished_at = COALESCE(finished_at, ?)
+            WHERE id = ?
+            "#,
+        )
+        .bind(status.as_str())
+        .bind(last_error)
+        .bind(&now_str)
+        .bind(&now_str)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Cancels all `pending`/`running` jobs associated with `run_id`.
+    pub async fn cancel_runtime_jobs_for_run(
+        &self,
+        run_id: &str,
+        reason: &str,
+    ) -> LokiroResult<usize> {
+        let now_str = fmt_dt(Utc::now());
+        let res = sqlx::query(
+            r#"
+            UPDATE runtime_jobs
+            SET status = 'cancelled',
+                last_error = COALESCE(last_error, ?),
+                updated_at = ?,
+                finished_at = COALESCE(finished_at, ?)
+            WHERE run_id = ? AND status IN ('pending', 'running')
+            "#,
+        )
+        .bind(reason)
+        .bind(&now_str)
+        .bind(&now_str)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() as usize)
+    }
+
+    /// Lists all `pending` or `running` [`RuntimeJob`] records (optionally scoped to `run_id`).
+    pub async fn list_active_runtime_jobs(
+        &self,
+        run_id: Option<&str>,
+    ) -> LokiroResult<Vec<RuntimeJob>> {
+        let rows = if let Some(rid) = run_id {
+            sqlx::query(
+                "SELECT * FROM runtime_jobs WHERE run_id = ? AND status IN ('pending', 'running') ORDER BY started_at ASC",
+            )
+            .bind(rid)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        } else {
+            sqlx::query(
+                "SELECT * FROM runtime_jobs WHERE status IN ('pending', 'running') ORDER BY started_at ASC",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        };
+        rows.iter().map(row_to_runtime_job).collect()
+    }
+
+    /// Returns `true` if `task_id` currently has an active (`pending` | `running`) job of `kind`.
+    pub async fn has_active_runtime_job_for_task(
+        &self,
+        task_id: &str,
+        kind: RuntimeJobKind,
+    ) -> LokiroResult<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM runtime_jobs WHERE task_id = ? AND job_kind = ? AND status IN ('pending', 'running')",
+        )
+        .bind(task_id)
+        .bind(kind.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(count > 0)
+    }
+
+    /// Counts historical + active jobs of `kind` for `task_id` (optionally scoped to `run_id`).
+    pub async fn count_runtime_jobs_for_task(
+        &self,
+        run_id: Option<&str>,
+        task_id: &str,
+        kind: RuntimeJobKind,
+    ) -> LokiroResult<u32> {
+        let count: i64 = if let Some(rid) = run_id {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM runtime_jobs WHERE run_id = ? AND task_id = ? AND job_kind = ?",
+            )
+            .bind(rid)
+            .bind(task_id)
+            .bind(kind.as_str())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        } else {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM runtime_jobs WHERE task_id = ? AND job_kind = ?",
+            )
+            .bind(task_id)
+            .bind(kind.as_str())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        };
+        Ok(count.max(0) as u32)
+    }
+
+    /// Returns the set of `task_id`s currently executing an active `decompose` job in `run_id`.
+    pub async fn get_active_decomposing_task_ids(
+        &self,
+        run_id: &str,
+    ) -> LokiroResult<HashSet<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT task_id FROM runtime_jobs WHERE run_id = ? AND job_kind = 'decompose' AND status IN ('pending', 'running')",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
+    /// Persists a deferred worktree merge record for `(run_id, task_id)`.
+    pub async fn upsert_pending_worktree_merge(
+        &self,
+        rec: PendingWorktreeMergeRecord,
+    ) -> LokiroResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO pending_worktree_merges (
+                run_id, task_id, repo_root, worktree_path, branch, target_branch, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, task_id) DO UPDATE SET
+                repo_root = excluded.repo_root,
+                worktree_path = excluded.worktree_path,
+                branch = excluded.branch,
+                target_branch = excluded.target_branch,
+                created_at = excluded.created_at
+            "#,
+        )
+        .bind(&rec.run_id)
+        .bind(&rec.task_id)
+        .bind(&rec.repo_root)
+        .bind(&rec.worktree_path)
+        .bind(&rec.branch)
+        .bind(&rec.target_branch)
+        .bind(fmt_dt(rec.created_at))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Atomically removes and returns the pending worktree merge for `(run_id, task_id)`.
+    pub async fn take_pending_worktree_merge(
+        &self,
+        run_id: &str,
+        task_id: &str,
+    ) -> LokiroResult<Option<PendingWorktreeMergeRecord>> {
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<Option<PendingWorktreeMergeRecord>> = async {
+            let row = sqlx::query(
+                "SELECT * FROM pending_worktree_merges WHERE run_id = ? AND task_id = ?",
+            )
+            .bind(run_id)
+            .bind(task_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+            let parsed = row.as_ref().map(row_to_pending_worktree_merge).transpose()?;
+            if parsed.is_some() {
+                sqlx::query("DELETE FROM pending_worktree_merges WHERE run_id = ? AND task_id = ?")
+                    .bind(run_id)
+                    .bind(task_id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            }
+            Ok(parsed)
+        }
+        .await;
+        match res {
+            Ok(rec) => {
+                commit_tx(conn).await?;
+                Ok(rec)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Atomically removes and returns all pending worktree merges for `run_id`.
+    pub async fn take_all_pending_worktree_merges_for_run(
+        &self,
+        run_id: &str,
+    ) -> LokiroResult<Vec<PendingWorktreeMergeRecord>> {
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<Vec<PendingWorktreeMergeRecord>> = async {
+            let rows = sqlx::query("SELECT * FROM pending_worktree_merges WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            let parsed: Vec<PendingWorktreeMergeRecord> = rows
+                .iter()
+                .map(row_to_pending_worktree_merge)
+                .collect::<LokiroResult<_>>()?;
+            if !parsed.is_empty() {
+                sqlx::query("DELETE FROM pending_worktree_merges WHERE run_id = ?")
+                    .bind(run_id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            }
+            Ok(parsed)
+        }
+        .await;
+        match res {
+            Ok(items) => {
+                commit_tx(conn).await?;
+                Ok(items)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Inserts or updates a shared conversation session keyed by `(scope_key, parent_task_id)`.
+    pub async fn upsert_shared_session(&self, rec: SharedSessionRecord) -> LokiroResult<()> {
+        let turns_str = serde_json::to_string(&rec.turns_json)
+            .map_err(|e| LokiroError::Internal(e.to_string()))?;
+        sqlx::query(
+            r#"
+            INSERT INTO shared_sessions (
+                scope_key, parent_task_id, conversation_id, provider, transport, model, turns_json, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scope_key, parent_task_id) DO UPDATE SET
+                conversation_id = excluded.conversation_id,
+                provider = excluded.provider,
+                transport = excluded.transport,
+                model = excluded.model,
+                turns_json = excluded.turns_json,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&rec.scope_key)
+        .bind(&rec.parent_task_id)
+        .bind(&rec.conversation_id)
+        .bind(rec.provider.as_str())
+        .bind(rec.transport.as_str())
+        .bind(&rec.model)
+        .bind(turns_str)
+        .bind(fmt_dt(rec.updated_at))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Fetches a persisted shared session by `(scope_key, parent_task_id)`.
+    pub async fn get_shared_session(
+        &self,
+        scope_key: &str,
+        parent_task_id: &str,
+    ) -> LokiroResult<Option<SharedSessionRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM shared_sessions WHERE scope_key = ? AND parent_task_id = ?",
+        )
+        .bind(scope_key)
+        .bind(parent_task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_shared_session).transpose()
+    }
+
+    /// Returns `true` if a shared session exists for `(scope_key, parent_task_id)`.
+    pub async fn has_shared_session(
+        &self,
+        scope_key: &str,
+        parent_task_id: &str,
+    ) -> LokiroResult<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM shared_sessions WHERE scope_key = ? AND parent_task_id = ?",
+        )
+        .bind(scope_key)
+        .bind(parent_task_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(count > 0)
+    }
+
+    /// Deletes all shared sessions associated with `scope_key`.
+    pub async fn delete_shared_sessions_for_scope(&self, scope_key: &str) -> LokiroResult<()> {
+        sqlx::query("DELETE FROM shared_sessions WHERE scope_key = ?")
+            .bind(scope_key)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Inserts or updates a durable [`WorktreeMergeConflictRecord`].
+    pub async fn upsert_worktree_merge_conflict(
+        &self,
+        mut rec: WorktreeMergeConflictRecord,
+    ) -> LokiroResult<WorktreeMergeConflictRecord> {
+        if rec.id.trim().is_empty() {
+            rec.id = Uuid::new_v4().to_string();
+        }
+        let files_json = serde_json::to_string(&rec.conflicted_files)
+            .map_err(|e| LokiroError::Internal(e.to_string()))?;
+        sqlx::query(
+            r#"
+            INSERT INTO worktree_merge_conflicts (
+                id, workspace_id, run_id, incoming_task_id, incoming_agent_id,
+                counterparty_task_id, counterparty_agent_id, branch, target_branch,
+                worktree_path, conflicted_files_json, conflict_channel_id, status,
+                rounds_attempted, resolved_merge_sha, resolution_summary, last_error,
+                created_at, updated_at, resolved_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                incoming_agent_id = excluded.incoming_agent_id,
+                counterparty_task_id = excluded.counterparty_task_id,
+                counterparty_agent_id = excluded.counterparty_agent_id,
+                conflicted_files_json = excluded.conflicted_files_json,
+                conflict_channel_id = excluded.conflict_channel_id,
+                status = excluded.status,
+                rounds_attempted = excluded.rounds_attempted,
+                resolved_merge_sha = excluded.resolved_merge_sha,
+                resolution_summary = excluded.resolution_summary,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at,
+                resolved_at = excluded.resolved_at
+            "#,
+        )
+        .bind(&rec.id)
+        .bind(&rec.workspace_id)
+        .bind(&rec.run_id)
+        .bind(&rec.incoming_task_id)
+        .bind(&rec.incoming_agent_id)
+        .bind(&rec.counterparty_task_id)
+        .bind(&rec.counterparty_agent_id)
+        .bind(&rec.branch)
+        .bind(&rec.target_branch)
+        .bind(&rec.worktree_path)
+        .bind(files_json)
+        .bind(&rec.conflict_channel_id)
+        .bind(rec.status.as_str())
+        .bind(i64::from(rec.rounds_attempted))
+        .bind(&rec.resolved_merge_sha)
+        .bind(&rec.resolution_summary)
+        .bind(&rec.last_error)
+        .bind(fmt_dt(rec.created_at))
+        .bind(fmt_dt(rec.updated_at))
+        .bind(rec.resolved_at.map(fmt_dt))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rec)
+    }
+
+    /// Fetches a single [`WorktreeMergeConflictRecord`] by `conflict_id`.
+    pub async fn get_worktree_merge_conflict(
+        &self,
+        conflict_id: &str,
+    ) -> LokiroResult<WorktreeMergeConflictRecord> {
+        let row = sqlx::query("SELECT * FROM worktree_merge_conflicts WHERE id = ?")
+            .bind(conflict_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| {
+                LokiroError::NotFound(format!("worktree merge conflict '{conflict_id}'"))
+            })?;
+        row_to_worktree_merge_conflict(&row)
+    }
+
+    /// Lists [`WorktreeMergeConflictRecord`] entries for `workspace_id`, optionally filtered by `run_id`.
+    pub async fn list_worktree_merge_conflicts(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+    ) -> LokiroResult<Vec<WorktreeMergeConflictRecord>> {
+        let rows = if let Some(rid) = run_id {
+            sqlx::query(
+                "SELECT * FROM worktree_merge_conflicts WHERE workspace_id = ? AND run_id = ? ORDER BY created_at DESC",
+            )
+            .bind(workspace_id)
+            .bind(rid)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        } else {
+            sqlx::query(
+                "SELECT * FROM worktree_merge_conflicts WHERE workspace_id = ? ORDER BY created_at DESC",
+            )
+            .bind(workspace_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        };
+        rows.iter().map(row_to_worktree_merge_conflict).collect()
+    }
+
+    /// Updates status, round count, merge SHA, summary, or error for an existing conflict record.
+    pub async fn update_worktree_merge_conflict_status(
+        &self,
+        conflict_id: &str,
+        status: WorktreeConflictStatus,
+        rounds_attempted: Option<u32>,
+        resolved_merge_sha: Option<&str>,
+        resolution_summary: Option<&str>,
+        last_error: Option<&str>,
+    ) -> LokiroResult<WorktreeMergeConflictRecord> {
+        let mut rec = self.get_worktree_merge_conflict(conflict_id).await?;
+        let now = Utc::now();
+        rec.status = status;
+        if let Some(r) = rounds_attempted {
+            rec.rounds_attempted = r;
+        }
+        if let Some(sha) = resolved_merge_sha {
+            rec.resolved_merge_sha = Some(sha.to_string());
+        }
+        if let Some(summary) = resolution_summary {
+            rec.resolution_summary = Some(summary.to_string());
+        }
+        if let Some(err) = last_error {
+            rec.last_error = Some(err.to_string());
+        } else if status == WorktreeConflictStatus::Resolved {
+            rec.last_error = None;
+        }
+        rec.updated_at = now;
+        if status == WorktreeConflictStatus::Resolved {
+            rec.resolved_at = Some(now);
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE worktree_merge_conflicts
+            SET status = ?,
+                rounds_attempted = ?,
+                resolved_merge_sha = ?,
+                resolution_summary = ?,
+                last_error = ?,
+                updated_at = ?,
+                resolved_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(rec.status.as_str())
+        .bind(i64::from(rec.rounds_attempted))
+        .bind(&rec.resolved_merge_sha)
+        .bind(&rec.resolution_summary)
+        .bind(&rec.last_error)
+        .bind(fmt_dt(rec.updated_at))
+        .bind(rec.resolved_at.map(fmt_dt))
+        .bind(&rec.id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(rec)
+    }
+
+    /// Releases active leases, idles assigned agents, and resets an interrupted `claimed`/`running`
+    /// step & task back to `ready` inside a single `BEGIN IMMEDIATE` transaction.
+    pub async fn reset_interrupted_step_to_ready(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        task_id: &str,
+        reason: &str,
+    ) -> LokiroResult<bool> {
+        let now_str = fmt_dt(Utc::now());
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<(bool, Option<AuditEvent>)> = async {
+            sqlx::query(
+                "UPDATE file_leases SET released_at = ? WHERE task_id = ? AND released_at IS NULL",
+            )
+            .bind(&now_str)
+            .bind(task_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE current_task_id = ?",
+            )
+            .bind(&now_str)
+            .bind(task_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let step_upd = sqlx::query(
+                r#"
+                UPDATE run_steps
+                SET status = 'ready',
+                    agent_id = NULL,
+                    started_at = NULL,
+                    finished_at = NULL,
+                    error_message = ?
+                WHERE run_id = ? AND task_id = ? AND status IN ('claimed', 'running')
+                "#,
+            )
+            .bind(reason)
+            .bind(run_id)
+            .bind(task_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let task_upd = sqlx::query(
+                r#"
+                UPDATE tasks
+                SET status = 'ready',
+                    kanban_column = 'ready',
+                    assigned_agent_id = NULL,
+                    version = version + 1,
+                    updated_at = ?
+                WHERE id = ? AND workspace_id = ? AND status IN ('claimed', 'running')
+                "#,
+            )
+            .bind(&now_str)
+            .bind(task_id)
+            .bind(workspace_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let changed = step_upd.rows_affected() > 0 || task_upd.rows_affected() > 0;
+            let event = if changed {
+                Some(
+                    insert_audit_tx(
+                        &mut conn,
+                        workspace_id,
+                        Some(run_id),
+                        Some(task_id),
+                        None,
+                        "run.step_recovered",
+                        "system:recovery",
+                        json!({
+                            "status": TaskStatus::Ready,
+                            "reason": reason,
+                        }),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+
+            Ok((changed, event))
+        }
+        .await;
+
+        match res {
+            Ok((changed, event)) => {
+                commit_tx(conn).await?;
+                if let Some(ev) = event {
+                    self.broadcast_events(vec![ev]);
+                }
+                Ok(changed)
+            }
+            Err(e) => {
+                rollback_tx(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Expires orphaned `command_execution` approvals for `run_id` when the owning subprocess died.
+    pub async fn expire_orphaned_command_approvals(
+        &self,
+        run_id: &str,
+        reason: &str,
+    ) -> LokiroResult<usize> {
+        let now_str = fmt_dt(Utc::now());
+        let res = sqlx::query(
+            r#"
+            UPDATE approvals
+            SET status = 'expired',
+                decided_by = 'system:recovery',
+                decision_note = ?,
+                decided_at = ?
+            WHERE run_id = ? AND kind = 'command_execution' AND status = 'pending'
+            "#,
+        )
+        .bind(reason)
+        .bind(&now_str)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() as usize)
+    }
 }
 
 // =============================================================================
@@ -3499,14 +7534,78 @@ async fn insert_approval_tx(
     Ok(())
 }
 
+async fn validate_parent_for_child_tx(
+    conn: &mut SqliteConnection,
+    workspace_id: &str,
+    parent_task_id: &str,
+    child_author_type: TaskAuthorType,
+    exclude_child_id: &str,
+) -> LokiroResult<(TaskNode, usize)> {
+    let parent_row = sqlx::query("SELECT * FROM tasks WHERE id = ? AND workspace_id = ?")
+        .bind(parent_task_id)
+        .bind(workspace_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| LokiroError::NotFound(format!("parent task '{parent_task_id}'")))?;
+    let parent = row_to_task(&parent_row)?;
+
+    if parent.status == TaskStatus::Cancelled {
+        return Err(LokiroError::Validation(format!(
+            "cannot attach child node under cancelled task '{parent_task_id}'"
+        )));
+    }
+
+    if child_author_type == TaskAuthorType::Agent && parent.created_by_type != TaskAuthorType::Human
+    {
+        return Err(LokiroError::PolicyViolation(format!(
+            "agents can only create child nodes one layer beneath human-created tasks; '{parent_task_id}' was created by an agent"
+        )));
+    }
+
+    let existing_count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(DISTINCT id)
+        FROM tasks
+        WHERE workspace_id = ?
+          AND status <> 'cancelled'
+          AND id <> ?
+          AND (
+            parent_task_id = ?
+            OR id IN (
+                SELECT to_task_id FROM task_edges WHERE workspace_id = ? AND from_task_id = ?
+            )
+          )
+        "#,
+    )
+    .bind(workspace_id)
+    .bind(exclude_child_id)
+    .bind(parent_task_id)
+    .bind(workspace_id)
+    .bind(parent_task_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    if existing_count >= MAX_CHILDREN_PER_PARENT as i64 {
+        return Err(LokiroError::PolicyViolation(format!(
+            "parent task '{parent_task_id}' already has {existing_count} child nodes (max {MAX_CHILDREN_PER_PARENT} per layer)"
+        )));
+    }
+
+    Ok((parent, existing_count.max(0) as usize))
+}
+
 async fn unlock_ready_downstream_tx(
     conn: &mut SqliteConnection,
     workspace_id: &str,
     completed_task_id: &str,
     now: DateTime<Utc>,
+    events: &mut Vec<AuditEvent>,
 ) -> LokiroResult<Vec<String>> {
+    let mut unlocked = BTreeSet::new();
     let candidate_rows = sqlx::query(
-        "SELECT DISTINCT to_task_id FROM task_edges WHERE workspace_id = ? AND from_task_id = ?",
+        "SELECT DISTINCT from_task_id FROM task_edges WHERE workspace_id = ? AND to_task_id = ?",
     )
     .bind(workspace_id)
     .bind(completed_task_id)
@@ -3514,42 +7613,294 @@ async fn unlock_ready_downstream_tx(
     .await
     .map_err(map_sqlx_err)?;
 
-    let mut unlocked = BTreeSet::new();
+    let now_str = fmt_dt(now);
     for row in candidate_rows {
-        let down_id: String = row.get("to_task_id");
+        let parent_id: String = row.get("from_task_id");
         let unmet: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*)
             FROM task_edges e
-            INNER JOIN tasks t ON t.id = e.from_task_id
+            INNER JOIN tasks t ON t.id = e.to_task_id
             WHERE e.workspace_id = ?
-              AND e.to_task_id = ?
+              AND e.from_task_id = ?
               AND e.kind IN ('hard_dependency', 'artifact_handoff')
-              AND t.status <> 'done'
+              AND t.status NOT IN ('done', 'cancelled')
             "#,
         )
         .bind(workspace_id)
-        .bind(&down_id)
+        .bind(&parent_id)
         .fetch_one(&mut *conn)
         .await
         .map_err(map_sqlx_err)?;
 
         if unmet == 0 {
-            let upd = sqlx::query(
-                "UPDATE tasks SET status = 'ready', version = version + 1, updated_at = ? WHERE id = ? AND status IN ('backlog', 'blocked')",
+            let parent_before = sqlx::query(
+                "SELECT title, status, version FROM tasks WHERE id = ? AND status IN ('backlog', 'blocked')",
             )
-            .bind(fmt_dt(now))
-            .bind(&down_id)
-            .execute(&mut *conn)
+            .bind(&parent_id)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(map_sqlx_err)?;
-            if upd.rows_affected() > 0 {
-                unlocked.insert(down_id);
+
+            if let Some(prow) = parent_before {
+                let parent_title: String = prow.get("title");
+                let prev_status: String = prow.get("status");
+                let prev_version: i64 = prow.get("version");
+                let upd = sqlx::query(
+                    "UPDATE tasks SET status = 'ready', kanban_column = 'ready', version = version + 1, updated_at = ? WHERE id = ? AND status IN ('backlog', 'blocked')",
+                )
+                .bind(&now_str)
+                .bind(&parent_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+                if upd.rows_affected() > 0 {
+                    events.push(
+                        insert_audit_tx(
+                            &mut *conn,
+                            workspace_id,
+                            None,
+                            Some(&parent_id),
+                            None,
+                            "task.updated",
+                            "system",
+                            json!({
+                                "title": parent_title,
+                                "status": TaskStatus::Ready,
+                                "previous_status": prev_status,
+                                "version": prev_version + 1,
+                                "reason": "prerequisites_satisfied",
+                                "completed_task_id": completed_task_id,
+                            }),
+                        )
+                        .await?,
+                    );
+                    unlocked.insert(parent_id);
+                }
             }
         }
     }
 
     Ok(unlocked.into_iter().collect())
+}
+
+async fn cleanup_terminated_run_tx(
+    conn: &mut SqliteConnection,
+    run: &WorkflowRun,
+    terminal_status: RunStatus,
+    actor: &str,
+    now_str: &str,
+    events: &mut Vec<AuditEvent>,
+) -> LokiroResult<()> {
+    let run_id = run.id.as_str();
+    let reason = if terminal_status == RunStatus::Failed {
+        "workflow run failed"
+    } else {
+        "workflow run cancelled"
+    };
+
+    // 1. Release all active leases owned by this run.
+    sqlx::query(
+        "UPDATE file_leases SET released_at = ? WHERE run_id = ? AND released_at IS NULL",
+    )
+    .bind(now_str)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    // 2. Expire all pending approvals attached to this run.
+    sqlx::query(
+        r#"
+        UPDATE approvals
+        SET status = 'expired',
+            decided_by = ?,
+            decision_note = ?,
+            decided_at = ?
+        WHERE run_id = ? AND status = 'pending'
+        "#,
+    )
+    .bind(actor)
+    .bind(reason)
+    .bind(now_str)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    // 3. Cancel non-terminal run_steps and release active tasks/leases/agents so sibling tasks
+    // do not stay stuck in claimed/running/in_review after cancellation or failure.
+    let step_rows = sqlx::query(
+        "SELECT * FROM run_steps WHERE run_id = ? AND status NOT IN ('done', 'failed', 'cancelled')",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    sqlx::query(
+        "UPDATE run_steps SET status = 'cancelled', finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND status NOT IN ('done', 'failed', 'cancelled')",
+    )
+    .bind(now_str)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    let task_reset_sql = if terminal_status == RunStatus::Cancelled {
+        r#"
+        UPDATE tasks
+        SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ?
+        WHERE id = ? AND workspace_id = ? AND status IN ('claimed', 'running', 'in_review', 'blocked')
+        "#
+    } else {
+        r#"
+        UPDATE tasks
+        SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ?
+        WHERE id = ? AND workspace_id = ? AND status IN ('claimed', 'running', 'in_review')
+        "#
+    };
+
+    for srow in &step_rows {
+        let step = row_to_run_step(srow)?;
+
+        sqlx::query(
+            "UPDATE file_leases SET released_at = ? WHERE task_id = ? AND released_at IS NULL",
+        )
+        .bind(now_str)
+        .bind(&step.task_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        // Expire any task-scoped pending approvals (e.g., task_completion/task_execution/command)
+        // attached to this non-terminal run step whose run_id was left NULL.
+        sqlx::query(
+            r#"
+            UPDATE approvals
+            SET status = 'expired',
+                decided_by = ?,
+                decision_note = ?,
+                decided_at = ?
+            WHERE task_id = ? AND run_id IS NULL AND kind <> 'context_patch' AND status = 'pending'
+            "#,
+        )
+        .bind(actor)
+        .bind(reason)
+        .bind(now_str)
+        .bind(&step.task_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE current_task_id = ?",
+        )
+        .bind(now_str)
+        .bind(&step.task_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let upd = sqlx::query(task_reset_sql)
+            .bind(now_str)
+            .bind(&step.task_id)
+            .bind(&run.workspace_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        if upd.rows_affected() > 0 {
+            events.push(
+                insert_audit_tx(
+                    &mut *conn,
+                    &run.workspace_id,
+                    Some(run_id),
+                    Some(&step.task_id),
+                    step.agent_id.as_deref(),
+                    "task.released",
+                    actor,
+                    json!({
+                        "reason": reason,
+                        "status": TaskStatus::Ready,
+                    }),
+                )
+                .await?,
+            );
+        }
+    }
+
+    // 4. Mark any pending/running durable runtime jobs cancelled and clear decomposing flag.
+    sqlx::query(
+        r#"
+        UPDATE runtime_jobs
+        SET status = 'cancelled',
+            last_error = COALESCE(last_error, ?),
+            updated_at = ?,
+            finished_at = COALESCE(finished_at, ?)
+        WHERE run_id = ? AND status IN ('pending', 'running')
+        "#,
+    )
+    .bind(reason)
+    .bind(now_str)
+    .bind(now_str)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    sqlx::query(
+        "UPDATE run_runtime_state SET decomposing = 0, updated_at = ? WHERE run_id = ?",
+    )
+    .bind(now_str)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    Ok(())
+}
+
+async fn resolve_active_run_for_task_tx(
+    conn: &mut SqliteConnection,
+    workspace_id: &str,
+    task_id: &str,
+    provided_run_id: Option<&str>,
+    running_only: bool,
+) -> LokiroResult<Option<String>> {
+    if let Some(rid) = provided_run_id {
+        return Ok(Some(rid.to_string()));
+    }
+    let query = if running_only {
+        r#"
+        SELECT rs.run_id
+        FROM run_steps rs
+        INNER JOIN workflow_runs wr ON wr.id = rs.run_id
+        WHERE wr.workspace_id = ?
+          AND rs.task_id = ?
+          AND wr.status = 'running'
+        ORDER BY wr.created_at DESC
+        LIMIT 1
+        "#
+    } else {
+        r#"
+        SELECT rs.run_id
+        FROM run_steps rs
+        INNER JOIN workflow_runs wr ON wr.id = rs.run_id
+        WHERE wr.workspace_id = ?
+          AND rs.task_id = ?
+          AND wr.status IN ('running', 'waiting_approval', 'paused')
+        ORDER BY wr.created_at DESC
+        LIMIT 1
+        "#
+    };
+    let found: Option<String> = sqlx::query_scalar(query)
+        .bind(workspace_id)
+        .bind(task_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+    Ok(found)
 }
 
 fn parse_json_field<T: serde::de::DeserializeOwned>(raw: &str, field: &str) -> LokiroResult<T> {
@@ -3661,6 +8012,11 @@ fn row_to_task(row: &SqliteRow) -> LokiroResult<TaskNode> {
         )?,
         assigned_agent_id: row.get("assigned_agent_id"),
         preferred_provider,
+        created_by_type: TaskAuthorType::from_str(
+            row.get::<String, _>("created_by_type").as_str(),
+        )?,
+        created_by_id: row.get("created_by_id"),
+        parent_task_id: row.get("parent_task_id"),
         kanban_column: row.get("kanban_column"),
         position_x: row.get("position_x"),
         position_y: row.get("position_y"),
@@ -3834,5 +8190,201 @@ fn row_to_audit_event(row: &SqliteRow) -> LokiroResult<AuditEvent> {
         actor: row.get("actor"),
         payload: parse_json_field(&row.get::<String, _>("payload_json"), "payload_json")?,
         created_at: parse_dt(&row.get::<String, _>("created_at"))?,
+    })
+}
+
+fn row_to_connector_profile(row: &SqliteRow) -> LokiroResult<ConnectorProfile> {
+    let effort = row
+        .get::<Option<String>, _>("effort")
+        .as_deref()
+        .map(ReasoningEffort::from_str)
+        .transpose()?;
+
+    Ok(ConnectorProfile {
+        id: row.get("id"),
+        workspace_id: row.get("workspace_id"),
+        name: row.get("name"),
+        provider: AgentProvider::from_str(row.get::<String, _>("provider").as_str())?,
+        transport: AgentTransport::from_str(row.get::<String, _>("transport").as_str())?,
+        model: row.get("model"),
+        effort,
+        roles: parse_json_field(&row.get::<String, _>("roles_json"), "roles_json")?,
+        mcp_server_name: row.get("mcp_server_name"),
+        custom_mcp_url: row.get("custom_mcp_url"),
+        extra_config: parse_json_field(
+            &row.get::<String, _>("extra_config_json"),
+            "extra_config_json",
+        )?,
+        enabled: row.get::<i64, _>("enabled") != 0,
+        created_at: parse_dt(&row.get::<String, _>("created_at"))?,
+        updated_at: parse_dt(&row.get::<String, _>("updated_at"))?,
+    })
+}
+
+fn row_to_llm_usage_record(row: &SqliteRow) -> LokiroResult<LlmUsageRecord> {
+    Ok(LlmUsageRecord {
+        id: row.get("id"),
+        workspace_id: row.get("workspace_id"),
+        run_id: row.get("run_id"),
+        task_id: row.get("task_id"),
+        step_id: row.get("step_id"),
+        agent_id: row.get("agent_id"),
+        provider: AgentProvider::from_str(row.get::<String, _>("provider").as_str())?,
+        transport: AgentTransport::from_str(row.get::<String, _>("transport").as_str())?,
+        model: row.get("model"),
+        phase: row.get("phase"),
+        input_tokens: row.get::<i64, _>("input_tokens").max(0) as u64,
+        cache_read_tokens: row.get::<i64, _>("cache_read_tokens").max(0) as u64,
+        cache_write_tokens: row.get::<i64, _>("cache_write_tokens").max(0) as u64,
+        output_tokens: row.get::<i64, _>("output_tokens").max(0) as u64,
+        thinking_tokens: row.get::<i64, _>("thinking_tokens").max(0) as u64,
+        context_window: row
+            .get::<Option<i64>, _>("context_window")
+            .map(|v| v.max(0) as u64),
+        context_used_tokens: row
+            .get::<Option<i64>, _>("context_used_tokens")
+            .map(|v| v.max(0) as u64),
+        ttft_ms: row
+            .get::<Option<i64>, _>("ttft_ms")
+            .map(|v| v.max(0) as u64),
+        streaming_ms: row
+            .get::<Option<i64>, _>("streaming_ms")
+            .map(|v| v.max(0) as u64),
+        duration_ms: row.get::<i64, _>("duration_ms").max(0) as u64,
+        tool_calls_count: row.get::<i64, _>("tool_calls_count").max(0) as u64,
+        tool_exec_ms: row.get::<i64, _>("tool_exec_ms").max(0) as u64,
+        cost_usd: row.get("cost_usd"),
+        cache_savings_usd: row.get("cache_savings_usd"),
+        estimated: row.get::<i64, _>("estimated") != 0,
+        metadata: parse_json_field(&row.get::<String, _>("metadata_json"), "metadata_json")?,
+        created_at: parse_dt(&row.get::<String, _>("created_at"))?,
+    })
+}
+
+fn row_to_run_runtime_state(row: &SqliteRow) -> LokiroResult<RunRuntimeState> {
+    let override_provider = row
+        .get::<Option<String>, _>("override_provider")
+        .as_deref()
+        .map(AgentProvider::from_str)
+        .transpose()?;
+    let override_effort = row
+        .get::<Option<String>, _>("override_effort")
+        .as_deref()
+        .map(ReasoningEffort::from_str)
+        .transpose()?;
+
+    Ok(RunRuntimeState {
+        run_id: row.get("run_id"),
+        workspace_id: row.get("workspace_id"),
+        dispatch_mode: RunDispatchMode::from_str(
+            row.get::<String, _>("dispatch_mode").as_str(),
+        )?,
+        decomposing: row.get::<i64, _>("decomposing") != 0,
+        override_provider,
+        override_model: row.get("override_model"),
+        override_effort,
+        recovery_attempts: row.get::<i64, _>("recovery_attempts").max(0) as u32,
+        last_error: row.get("last_error"),
+        updated_at: parse_dt(&row.get::<String, _>("updated_at"))?,
+    })
+}
+
+fn row_to_runtime_job(row: &SqliteRow) -> LokiroResult<RuntimeJob> {
+    let provider = row
+        .get::<Option<String>, _>("provider")
+        .as_deref()
+        .map(AgentProvider::from_str)
+        .transpose()?;
+    let transport = row
+        .get::<Option<String>, _>("transport")
+        .as_deref()
+        .map(AgentTransport::from_str)
+        .transpose()?;
+    let effort = row
+        .get::<Option<String>, _>("effort")
+        .as_deref()
+        .map(ReasoningEffort::from_str)
+        .transpose()?;
+
+    Ok(RuntimeJob {
+        id: row.get("id"),
+        workspace_id: row.get("workspace_id"),
+        run_id: row.get("run_id"),
+        task_id: row.get("task_id"),
+        job_kind: RuntimeJobKind::from_str(row.get::<String, _>("job_kind").as_str())?,
+        status: RuntimeJobStatus::from_str(row.get::<String, _>("status").as_str())?,
+        provider,
+        transport,
+        agent_id: row.get("agent_id"),
+        conversation_id: row.get("conversation_id"),
+        model: row.get("model"),
+        effort,
+        attempt_count: row.get::<i64, _>("attempt_count").max(1) as u32,
+        last_error: row.get("last_error"),
+        payload_json: parse_json_field(&row.get::<String, _>("payload_json"), "payload_json")?,
+        started_at: parse_dt(&row.get::<String, _>("started_at"))?,
+        updated_at: parse_dt(&row.get::<String, _>("updated_at"))?,
+        finished_at: row
+            .get::<Option<String>, _>("finished_at")
+            .as_deref()
+            .map(parse_dt)
+            .transpose()?,
+    })
+}
+
+fn row_to_pending_worktree_merge(row: &SqliteRow) -> LokiroResult<PendingWorktreeMergeRecord> {
+    Ok(PendingWorktreeMergeRecord {
+        run_id: row.get("run_id"),
+        task_id: row.get("task_id"),
+        repo_root: row.get("repo_root"),
+        worktree_path: row.get("worktree_path"),
+        branch: row.get("branch"),
+        target_branch: row.get("target_branch"),
+        created_at: parse_dt(&row.get::<String, _>("created_at"))?,
+    })
+}
+
+fn row_to_shared_session(row: &SqliteRow) -> LokiroResult<SharedSessionRecord> {
+    Ok(SharedSessionRecord {
+        scope_key: row.get("scope_key"),
+        parent_task_id: row.get("parent_task_id"),
+        conversation_id: row.get("conversation_id"),
+        provider: AgentProvider::from_str(row.get::<String, _>("provider").as_str())?,
+        transport: AgentTransport::from_str(row.get::<String, _>("transport").as_str())?,
+        model: row.get("model"),
+        turns_json: parse_json_field(&row.get::<String, _>("turns_json"), "turns_json")?,
+        updated_at: parse_dt(&row.get::<String, _>("updated_at"))?,
+    })
+}
+
+fn row_to_worktree_merge_conflict(row: &SqliteRow) -> LokiroResult<WorktreeMergeConflictRecord> {
+    Ok(WorktreeMergeConflictRecord {
+        id: row.get("id"),
+        workspace_id: row.get("workspace_id"),
+        run_id: row.get("run_id"),
+        incoming_task_id: row.get("incoming_task_id"),
+        incoming_agent_id: row.get("incoming_agent_id"),
+        counterparty_task_id: row.get("counterparty_task_id"),
+        counterparty_agent_id: row.get("counterparty_agent_id"),
+        branch: row.get("branch"),
+        target_branch: row.get("target_branch"),
+        worktree_path: row.get("worktree_path"),
+        conflicted_files: parse_json_field(
+            &row.get::<String, _>("conflicted_files_json"),
+            "conflicted_files_json",
+        )?,
+        conflict_channel_id: row.get("conflict_channel_id"),
+        status: WorktreeConflictStatus::from_str(row.get::<String, _>("status").as_str())?,
+        rounds_attempted: row.get::<i64, _>("rounds_attempted").max(0) as u32,
+        resolved_merge_sha: row.get("resolved_merge_sha"),
+        resolution_summary: row.get("resolution_summary"),
+        last_error: row.get("last_error"),
+        created_at: parse_dt(&row.get::<String, _>("created_at"))?,
+        updated_at: parse_dt(&row.get::<String, _>("updated_at"))?,
+        resolved_at: row
+            .get::<Option<String>, _>("resolved_at")
+            .as_deref()
+            .map(parse_dt)
+            .transpose()?,
     })
 }
