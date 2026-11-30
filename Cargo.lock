@@ -1447,18 +1447,14 @@ dependencies = [
 name = "lokiro-runtime"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "futures",
  "globset",
  "lokiro-core",
- "lokiro-store",
  "reqwest",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
- "tracing",
  "uuid",
 ]
 
@@ -2251,6 +2247,7 @@ dependencies = [
  "schemars_derive",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
