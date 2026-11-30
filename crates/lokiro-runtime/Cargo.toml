@@ -5,16 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 chrono.workspace = true
 futures.workspace = true
 globset.workspace = true
 lokiro-core.workspace = true
-lokiro-store.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 uuid.workspace = true
