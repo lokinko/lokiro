@@ -603,3 +603,169 @@ fn context_packet_with_hierarchy_updates_fields_tokens_and_hash() {
         enriched_b.total_estimated_tokens
     );
 }
+
+#[test]
+fn preview_worktree_branches_and_readable_diagnostics_preserve_determinism() {
+    let root_id = "11111111-aaaa-4bbb-8ccc-000000000001";
+    let wt_a_id = "22222222-aaaa-4bbb-8ccc-000000000002";
+    let wt_b_id = "33333333-aaaa-4bbb-8ccc-000000000003";
+    let sl_empty_id = "44444444-aaaa-4bbb-8ccc-000000000004";
+    let sl_overlap_id = "55555555-aaaa-4bbb-8ccc-000000000005";
+    let done_id = "66666666-aaaa-4bbb-8ccc-000000000006";
+    let cancelled_id = "77777777-aaaa-4bbb-8ccc-000000000007";
+
+    let mut root = make_task(root_id, TaskStatus::Ready, IsolationMode::ReadOnly, &[]);
+    root.title = "Release Rollup".to_string();
+    root.priority = 100;
+
+    let mut wt_a = make_task(wt_a_id, TaskStatus::Backlog, IsolationMode::GitWorktree, &["crates/core/**"]);
+    wt_a.title = "Worktree Alpha".to_string();
+    wt_a.priority = 90;
+
+    let mut wt_b = make_task(wt_b_id, TaskStatus::Backlog, IsolationMode::GitWorktree, &["crates/core/src/compiler.rs"]);
+    wt_b.title = "Worktree Beta".to_string();
+    wt_b.priority = 80;
+
+    let mut sl_empty = make_task(sl_empty_id, TaskStatus::Backlog, IsolationMode::SharedLock, &[]);
+    sl_empty.title = "Shared Lock Wildcard".to_string();
+    sl_empty.priority = 70;
+
+    let mut sl_overlap = make_task(sl_overlap_id, TaskStatus::Backlog, IsolationMode::SharedLock, &["web/**"]);
+    sl_overlap.title = "Shared Lock Web".to_string();
+    sl_overlap.priority = 60;
+
+    let mut done_leaf = make_task(done_id, TaskStatus::Done, IsolationMode::ReadOnly, &[]);
+    done_leaf.title = "Already Finished".to_string();
+    done_leaf.priority = 50;
+
+    let mut cancelled_leaf = make_task(cancelled_id, TaskStatus::Cancelled, IsolationMode::ReadOnly, &[]);
+    cancelled_leaf.title = "Cancelled Draft".to_string();
+
+    let tasks = vec![root, wt_a, wt_b, sl_empty, sl_overlap, done_leaf, cancelled_leaf];
+    let edges = vec![
+        make_edge(root_id, wt_a_id, EdgeKind::HardDependency),
+        make_edge(root_id, wt_b_id, EdgeKind::HardDependency),
+        make_edge(root_id, sl_empty_id, EdgeKind::HardDependency),
+        make_edge(root_id, sl_overlap_id, EdgeKind::HardDependency),
+        make_edge(root_id, done_id, EdgeKind::HardDependency),
+        make_edge(root_id, cancelled_id, EdgeKind::HardDependency),
+    ];
+
+    let opts = CompileOptions {
+        entry_task_ids: vec![root_id.to_string()],
+        max_parallel_per_wave: None,
+        include_pinned_context: true,
+    };
+
+    let plan = compile_workflow(&tasks, &edges, &[root_id.to_string()], &opts).unwrap();
+
+    // Verify deterministic preview worktree_branch on GitWorktree lanes only
+    for wave in &plan.waves {
+        for lane in &wave.lanes {
+            if lane.isolation_mode == IsolationMode::GitWorktree {
+                let expected = format!("lokiro/w{}/{}", wave.wave_index, &lane.task_id[..8]);
+                assert_eq!(lane.worktree_branch.as_deref(), Some(expected.as_str()));
+            } else {
+                assert_eq!(lane.worktree_branch, None);
+            }
+        }
+    }
+
+    // Verify readable "Title (short_id)" labels in diagnostics & barrier_reason without raw UUIDs
+    let cancelled_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CANCELLED_DOWNSTREAM_SKIPPED")
+        .expect("CANCELLED_DOWNSTREAM_SKIPPED diagnostic");
+    assert_eq!(cancelled_diag.task_ids, vec![cancelled_id]);
+    assert!(cancelled_diag.message.contains("Cancelled Draft (77777777)"));
+    assert!(cancelled_diag.message.contains("Release Rollup (11111111)"));
+    assert!(!cancelled_diag.message.contains(cancelled_id));
+
+    let done_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "DONE_TASK_SATISFIED")
+        .expect("DONE_TASK_SATISFIED diagnostic");
+    assert_eq!(done_diag.task_ids, vec![done_id]);
+    assert!(done_diag.message.contains("Already Finished (66666666)"));
+    assert!(!done_diag.message.contains(done_id));
+
+    let empty_scope_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "EMPTY_WRITE_SCOPE_WILDCARD")
+        .expect("EMPTY_WRITE_SCOPE_WILDCARD diagnostic");
+    assert_eq!(empty_scope_diag.task_ids, vec![sl_empty_id]);
+    assert!(empty_scope_diag.message.contains("Shared Lock Wildcard (44444444)"));
+    assert!(!empty_scope_diag.message.contains(sl_empty_id));
+
+    let wt_overlap_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "WORKTREE_MERGE_OVERLAP")
+        .expect("WORKTREE_MERGE_OVERLAP diagnostic");
+    assert_eq!(wt_overlap_diag.task_ids, vec![wt_a_id, wt_b_id]);
+    assert!(wt_overlap_diag.message.contains("Worktree Alpha (22222222)"));
+    assert!(wt_overlap_diag.message.contains("Worktree Beta (33333333)"));
+    assert!(!wt_overlap_diag.message.contains(wt_a_id));
+
+    let barrier_wave = plan
+        .waves
+        .iter()
+        .find(|w| w.is_serial_barrier)
+        .expect("serial barrier wave");
+    let barrier_reason = barrier_wave.barrier_reason.as_deref().unwrap();
+    assert!(
+        barrier_reason.contains("Shared Lock Wildcard (44444444)")
+            || barrier_reason.contains("Shared Lock Web (55555555)"),
+        "unexpected barrier_reason: {barrier_reason}"
+    );
+    assert!(!barrier_reason.contains(sl_empty_id));
+    assert!(!barrier_reason.contains(sl_overlap_id));
+
+    let barrier_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "SERIAL_BARRIER_INSERTED")
+        .expect("SERIAL_BARRIER_INSERTED diagnostic");
+    assert_eq!(barrier_diag.message, barrier_reason);
+
+    // Hierarchy error diagnostics also format readable titles and keep full task_ids
+    let hierarchy_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "HIERARCHY_MAX_CHILDREN_EXCEEDED")
+        .expect("HIERARCHY_MAX_CHILDREN_EXCEEDED diagnostic");
+    assert!(hierarchy_diag.message.contains("Release Rollup (11111111)"));
+    assert!(!hierarchy_diag.message.contains(root_id));
+    assert_eq!(hierarchy_diag.task_ids[0], root_id);
+
+    // Determinism: reversed inputs produce the exact same plan_hash
+    let mut rev_tasks = tasks;
+    rev_tasks.reverse();
+    let mut rev_edges = edges;
+    rev_edges.reverse();
+    let plan2 = compile_workflow(&rev_tasks, &rev_edges, &[root_id.to_string()], &opts).unwrap();
+    assert_eq!(plan.plan_hash, plan2.plan_hash);
+
+    // Verify max_parallel_per_wave barrier_reason uses readable title
+    let mp_opts = CompileOptions {
+        entry_task_ids: vec![root_id.to_string()],
+        max_parallel_per_wave: Some(1),
+        include_pinned_context: true,
+    };
+    let mp_plan = compile_workflow(&rev_tasks, &rev_edges, &[root_id.to_string()], &mp_opts).unwrap();
+    let deferred_wave = mp_plan
+        .waves
+        .iter()
+        .find(|w| {
+            w.barrier_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("max_parallel_per_wave limit (1)"))
+        })
+        .expect("max_parallel_per_wave deferred wave");
+    let deferred_reason = deferred_wave.barrier_reason.as_deref().unwrap();
+    assert!(deferred_reason.contains("Worktree Beta (33333333)"));
+    assert!(!deferred_reason.contains(wt_b_id));
+}

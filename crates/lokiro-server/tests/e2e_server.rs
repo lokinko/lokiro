@@ -7830,3 +7830,202 @@ async fn e2e_live_joint_two_agent_conflict_resolution_via_antigravity_stub() {
 
     ls_handle.abort();
 }
+
+#[tokio::test]
+async fn e2e_compile_preview_worktree_branches_readable_diagnostics_and_dirty_repo_samples() {
+    let tmp = TempDirGuard::new("lokiro-e2e-compile-preview");
+    let repo_dir = tmp.path.join("preview-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let db_path = tmp.path.join("lokiro.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+
+    let ws_name = "compile-preview-space";
+    let ws_root_str = repo_dir.to_string_lossy().to_string();
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": ws_name,
+            "root_path": ws_root_str,
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201, "{}", ws_res.text());
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    let parent = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Execution Preview Epic",
+            "status": "ready",
+            "isolation_mode": "read_only"
+        })),
+    )
+    .await
+    .json();
+    let parent_id = parent["id"].as_str().unwrap().to_string();
+
+    let wt_child = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent_id}/subtasks"),
+        Some(json!({
+            "title": "Backend Compiler Metadata",
+            "isolation_mode": "git_worktree",
+            "write_scope": ["crates/lokiro-core/**"]
+        })),
+    )
+    .await
+    .json();
+    let wt_child_id = wt_child["task"]["id"].as_str().unwrap().to_string();
+
+    let sl_child = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent_id}/subtasks"),
+        Some(json!({
+            "title": "Shared Lock Config",
+            "isolation_mode": "shared_lock",
+            "write_scope": []
+        })),
+    )
+    .await
+    .json();
+    let sl_child_id = sl_child["task"]["id"].as_str().unwrap().to_string();
+
+    let done_child = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent_id}/subtasks"),
+        Some(json!({
+            "title": "Done Baseline",
+            "isolation_mode": "read_only"
+        })),
+    )
+    .await
+    .json();
+    let done_child_id = done_child["task"]["id"].as_str().unwrap().to_string();
+
+    let mark_done = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/v1/tasks/{done_child_id}"),
+        Some(json!({ "status": "done" })),
+    )
+    .await;
+    assert_eq!(mark_done.status, 200, "{}", mark_done.text());
+
+    // Create 7 dirty/untracked paths to verify max 5 sample paths + "+2 more"
+    std::fs::write(repo_dir.join("README.md"), "# Modified\n").unwrap();
+    for idx in 1..=6 {
+        std::fs::write(repo_dir.join(format!("dirty_{idx:02}.txt")), format!("dirty {idx}\n"))
+            .unwrap();
+    }
+
+    let compile_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/compile"),
+        Some(json!({
+            "entry_task_ids": [parent_id],
+            "include_pinned_context": true
+        })),
+    )
+    .await;
+    assert_eq!(compile_res.status, 200, "{}", compile_res.text());
+    let plan = compile_res.json();
+
+    // 1. Verify preview worktree_branch populated on git_worktree lanes and null on others
+    let waves = plan["waves"].as_array().unwrap();
+    let mut found_wt = false;
+    let mut found_sl = false;
+    for wave in waves {
+        let w_idx = wave["wave_index"].as_u64().unwrap();
+        for lane in wave["lanes"].as_array().unwrap() {
+            let tid = lane["task_id"].as_str().unwrap();
+            if tid == wt_child_id {
+                found_wt = true;
+                let expected = format!("lokiro/w{w_idx}/{}", &wt_child_id[..8]);
+                assert_eq!(lane["worktree_branch"].as_str(), Some(expected.as_str()));
+            } else if tid == sl_child_id {
+                found_sl = true;
+                assert!(lane["worktree_branch"].is_null());
+            }
+        }
+    }
+    assert!(found_wt && found_sl);
+
+    // 2. Verify readable task titles in diagnostics and barrier_reason
+    let diags = plan["diagnostics"].as_array().unwrap();
+    let done_diag = diags
+        .iter()
+        .find(|d| d["code"] == "DONE_TASK_SATISFIED")
+        .expect("DONE_TASK_SATISFIED diagnostic");
+    let done_msg = done_diag["message"].as_str().unwrap();
+    assert!(
+        done_msg.contains(&format!("Done Baseline ({})", &done_child_id[..8])),
+        "got: {done_msg}"
+    );
+    assert!(!done_msg.contains(&done_child_id), "raw UUID leaked: {done_msg}");
+
+    let empty_diag = diags
+        .iter()
+        .find(|d| d["code"] == "EMPTY_WRITE_SCOPE_WILDCARD")
+        .expect("EMPTY_WRITE_SCOPE_WILDCARD diagnostic");
+    let empty_msg = empty_diag["message"].as_str().unwrap();
+    assert!(
+        empty_msg.contains(&format!("Shared Lock Config ({})", &sl_child_id[..8])),
+        "got: {empty_msg}"
+    );
+    assert!(!empty_msg.contains(&sl_child_id), "raw UUID leaked: {empty_msg}");
+
+    // 3. Verify DIRTY_WORKSPACE_REPO includes workspace name, path, up to 5 samples, and "+2 more"
+    let dirty_diag = diags
+        .iter()
+        .find(|d| d["code"] == "DIRTY_WORKSPACE_REPO")
+        .expect("DIRTY_WORKSPACE_REPO diagnostic");
+    let dirty_msg = dirty_diag["message"].as_str().unwrap();
+    assert!(dirty_msg.contains(ws_name), "missing workspace name: {dirty_msg}");
+    assert!(dirty_msg.contains(&ws_root_str), "missing workspace path: {dirty_msg}");
+    assert!(dirty_msg.contains("7 uncommitted/untracked path(s)"), "got: {dirty_msg}");
+    assert!(dirty_msg.contains("README.md"), "missing README.md sample: {dirty_msg}");
+    assert!(dirty_msg.contains("dirty_01.txt"), "missing dirty_01.txt sample: {dirty_msg}");
+    assert!(dirty_msg.contains("dirty_04.txt"), "missing dirty_04.txt sample: {dirty_msg}");
+    assert!(dirty_msg.contains("+2 more"), "missing +2 more suffix: {dirty_msg}");
+    assert!(!dirty_msg.contains("dirty_05.txt"), "should cap samples at 5: {dirty_msg}");
+    assert!(!dirty_msg.contains("dirty_06.txt"), "should cap samples at 5: {dirty_msg}");
+
+    // 4. Remove 5 untracked files (leaving 2 dirty paths) and verify no "+N more" suffix
+    for idx in 2..=6 {
+        std::fs::remove_file(repo_dir.join(format!("dirty_{idx:02}.txt"))).unwrap();
+    }
+    let compile_res2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/compile"),
+        Some(json!({
+            "entry_task_ids": [parent_id],
+            "include_pinned_context": true
+        })),
+    )
+    .await;
+    assert_eq!(compile_res2.status, 200, "{}", compile_res2.text());
+    let plan2 = compile_res2.json();
+    let dirty_diag2 = plan2["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "DIRTY_WORKSPACE_REPO")
+        .expect("DIRTY_WORKSPACE_REPO diagnostic");
+    let dirty_msg2 = dirty_diag2["message"].as_str().unwrap();
+    assert!(dirty_msg2.contains("2 uncommitted/untracked path(s)"), "got: {dirty_msg2}");
+    assert!(dirty_msg2.contains("README.md") && dirty_msg2.contains("dirty_01.txt"), "got: {dirty_msg2}");
+    assert!(!dirty_msg2.contains("more"), "unexpected overflow suffix: {dirty_msg2}");
+}
