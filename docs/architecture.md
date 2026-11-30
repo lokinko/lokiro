@@ -17,7 +17,7 @@ Unlike chat-only orchestrators or fragile prompt wrappers, Lokiro treats multi-a
 ```mermaid
 flowchart TB
     subgraph Clients["Clients & External Agent Runtimes"]
-        UI["Web Console\n(React 19 + @xyflow/react + Tailwind)"]
+        UI["Web Console\n(React 19 + TaskTreeView + Tailwind)"]
         AGY_IDE["Antigravity IDE / CLI\n(.agents/mcp_config.json / agy -p)"]
         CODEX_CLI["Codex CLI\n(codex mcp add / app-server / exec)"]
         API_AGENTS["API Agents\n(Codex Responses API <16 / Gemini API)"]
@@ -32,7 +32,7 @@ flowchart TB
     end
 
     subgraph Libraries["Core Workspace Crates"]
-        MCP["lokiro-mcp\n(rmcp v3 Server, 17 Tools, 3 Resources)"]
+        MCP["lokiro-mcp\n(rmcp v3 Server, 18 Tools, 3 Resources)"]
         RUNTIME["lokiro-runtime\n(Adapters, Lease Enforcer, Git Worktrees)"]
         CORE["lokiro-core\n(Domain DTOs, DAG Compiler, Context Slicer)"]
         STORE["lokiro-store\n(sqlx 0.8 SQLite WAL + Audit Log)"]
@@ -82,15 +82,19 @@ sequenceDiagram
     participant Runtime as lokiro-runtime Adapter
     participant Agent as Agent (Codex / Antigravity)
 
-    Human->>Server: POST /api/v1/workspaces/{id}/compile (entry_task_id, strategy)
+    Human->>Server: POST /api/v1/workspaces/{id}/compile (entry_task_ids)
     Server->>Store: Load tasks, edges, context docs
     Server->>Compiler: compile_workflow_with_docs(tasks, edges, docs, options)
-    Compiler-->>Server: CompiledPlan (waves, lanes, visibility, diagnostics, plan_hash)
+    Compiler-->>Server: CompiledPlan (bottom-up waves, leaf gates, visibility, plan_hash)
     Server-->>Human: Return preview plan & diagnostics
 
-    Human->>Server: POST /api/v1/workspaces/{id}/runs (entry_task_id, auto_start=true)
+    Human->>Server: POST /api/v1/workspaces/{id}/runs (entry_task_ids, dispatch mode)
     Server->>Store: Persist workflow_runs + run_steps + compiled channels + audit_event
-    Server->>Runtime: Dispatch Wave 0 Ready steps
+    opt Stage 1: Top-Down Understanding & Leaf Decomposition
+        Server->>Runtime: BFS unexpanded Human leaves -> create <=3 Agent leaf cases/layer
+        Server->>Store: replan_run_after_decomposition(new bottom-up waves)
+    end
+    Server->>Runtime: Dispatch Wave 0 Ready leaf cases (bottom-up -> human confirm -> parent)
 
     Agent->>Server: MCP task_claim_next / Adapter turn/start
     Server->>Store: claim_task_atomic(task_id, agent_id)
@@ -125,7 +129,7 @@ sequenceDiagram
 | **HTTP & WebSocket Server** | **Axum 0.8** (`ws`, `macros`) + **tower-http** | Tower-native middleware ecosystem, seamless mounting of `rmcp`'s `StreamableHttpService` alongside `/api/v1/*` REST routes and `/ws/events` WebSocket fan-out. |
 | **Persistence** | **SQLite** via **`sqlx 0.8`** (`sqlite`, `runtime-tokio`, `migrate`) | Zero-config single-file local database (`.lokiro/lokiro.db`). WAL mode enables concurrent reads during writes; `BEGIN IMMEDIATE` transactions guarantee atomic task claims and conflict-free file lease checks without an external Postgres daemon. |
 | **Scope Matching & Hashing** | **`globset`** + **`sha2`** | Fast compiled glob automata for `write_scope` conflict analysis and lease overlap checks; SHA-256 for deterministic `plan_hash` and content-addressable context revisions. |
-| **Web Console** | **React 19** + **TypeScript** + **Vite** + **Tailwind CSS** + **`@xyflow/react`** + **`lucide-react`** | Responsive dual Kanban + interactive DAG node graph with custom Wave badges, parallel/serial lane overlays, inline diff viewers, and timeline scrubbing. |
+| **Web Console** | **React 19** + **TypeScript** + **Vite** + **Tailwind CSS** + **`lucide-react`** | Responsive dual Kanban + hierarchical `TaskTreeView` DAG workbench with custom Wave badges, parallel/serial lane overlays, inline diff viewers, and timeline scrubbing. |
 
 ---
 
@@ -151,7 +155,7 @@ flowchart LR
 | **`lokiro-core`** | Pure domain DTOs & enums (`model.rs`), DAG-to-Wave Workflow Compiler (`compiler.rs`), Bounded Discovery compiler, Context Packet builder (`context.rs`), `LokiroError`. | `serde`, `serde_json`, `globset`, `sha2`, `chrono`, `uuid`, `thiserror`, `schemars` | Database pools, filesystem I/O, network clients, Tokio tasks, Axum/rmcp types. |
 | **`lokiro-store`** | SQLite schema migrations, `Store` repository, `claim_task_atomic`, optimistic `base_version` locking, TTL lease sweeper queries, append-only `audit_events`, broadcast event bus. | `lokiro-core`, `sqlx`, `tokio`, `serde_json`, `chrono`, `uuid`, `tracing` | HTTP handlers, MCP tool routing, external CLI spawning. |
 | **`lokiro-runtime`** | `RuntimeAdapter` trait (`ExecutionContext`/`StepExecutionContext`, `ExecutionOutcome`), `LeaseManager`, `WorktreeManager` (`.lokiro/worktrees/`), compliant adapters (`CodexAppServerAdapter`, `CodexExecAdapter`, `AntigravityConnector`, `AntigravityCliAdapter`, `CodexApiAdapter`, `GeminiApiAdapter`, `MockAgentAdapter`). | `lokiro-core`, `tokio`, `reqwest`, `globset`, `serde_json`, `chrono`, `uuid`, `futures` | Axum routes, WebSocket state, SQL DDL strings. |
-| **`lokiro-mcp`** | Official `rmcp` server (`LokiroMcpServer`), 17 `#[tool]` handlers, 3 MCP Resource handlers (`lokiro://...`), Streamable HTTP service factory & stdio server/HTTP proxy (`proxy.rs`). | `lokiro-core`, `lokiro-store`, `lokiro-runtime`, `rmcp`, `schemars`, `serde`, `serde_json`, `tokio`, `anyhow` | Direct CLI spawning, React asset serving, REST `/api/v1` routes. |
+| **`lokiro-mcp`** | Official `rmcp` server (`LokiroMcpServer`), 18 `#[tool]` handlers, 3 MCP Resource handlers (`lokiro://...`), Streamable HTTP service factory & stdio server/HTTP proxy (`proxy.rs`). | `lokiro-core`, `lokiro-store`, `lokiro-runtime`, `rmcp`, `schemars`, `serde`, `serde_json`, `tokio`, `anyhow` | Direct CLI spawning, React asset serving, REST `/api/v1` routes. |
 | **`lokiro-server`** | Binary entrypoint (`lokiro`), `clap` CLI (`serve`, `mcp-stdio`, `init-connectors`), Axum router (`/api/v1/*`, `/ws/events`, `/mcp`, static `web/dist`), workflow orchestrator & background sweepers. | All 4 internal crates + `axum`, `tower-http`, `clap`, `anyhow`, `tracing-subscriber` | Business logic that belongs in `lokiro-core` or raw SQL that belongs in `lokiro-store`. |
 
 ---

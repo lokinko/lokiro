@@ -110,6 +110,9 @@ CREATE TABLE tasks (
     context_doc_ids_json  TEXT NOT NULL DEFAULT '[]',
     assigned_agent_id     TEXT REFERENCES agents(id) ON DELETE SET NULL,
     preferred_provider    TEXT CHECK (preferred_provider IN ('antigravity', 'codex', 'gemini', 'claude', 'custom', 'mock')),
+    created_by_type       TEXT NOT NULL DEFAULT 'human' CHECK (created_by_type IN ('human', 'agent')),
+    created_by_id         TEXT NOT NULL DEFAULT 'human_director',
+    parent_task_id        TEXT REFERENCES tasks(id) ON DELETE SET NULL,
     kanban_column         TEXT NOT NULL DEFAULT 'backlog',
     position_x            REAL NOT NULL DEFAULT 0.0,
     position_y            REAL NOT NULL DEFAULT 0.0,
@@ -262,6 +265,24 @@ CREATE TABLE audit_events (
     created_at      TEXT NOT NULL
 );
 
+-- 15. connector_profiles (Per-MCP Model & Reasoning Effort Profiles, migration 0002)
+CREATE TABLE connector_profiles (
+    id                TEXT PRIMARY KEY,
+    workspace_id      TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name              TEXT NOT NULL,
+    provider          TEXT NOT NULL,
+    transport         TEXT NOT NULL,
+    model             TEXT,
+    effort            TEXT, -- 'minimal'|'low'|'medium'|'high'|'xhigh'|'max'
+    roles_json        TEXT NOT NULL DEFAULT '[]',
+    mcp_server_name   TEXT NOT NULL DEFAULT 'lokiro',
+    custom_mcp_url    TEXT,
+    extra_config_json TEXT NOT NULL DEFAULT '{}',
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
 CREATE INDEX idx_tasks_ws_status ON tasks(workspace_id, status);
 CREATE INDEX idx_edges_ws_from_to ON task_edges(workspace_id, from_task_id, to_task_id);
 CREATE INDEX idx_steps_run_wave ON run_steps(run_id, wave_index, status);
@@ -270,6 +291,7 @@ CREATE INDEX idx_messages_channel ON discussion_messages(channel_id, created_at)
 CREATE INDEX idx_approvals_ws_status ON approvals(workspace_id, status);
 CREATE INDEX idx_audit_ws_seq ON audit_events(workspace_id, seq);
 CREATE INDEX idx_audit_run_seq ON audit_events(run_id, seq);
+CREATE INDEX idx_connector_profiles_ws ON connector_profiles(workspace_id, name);
 ```
 
 ---
@@ -284,8 +306,8 @@ Concurrent agents polling `task_claim` or `task_claim_next` must never double-cl
 2. **Verify Task & RunStep Readiness**:
    - If `run_id` is provided: confirm `workflow_runs.status = 'running'` and `run_steps.status = 'ready'` and `run_steps.agent_id IS NULL`.
    - Confirm `tasks.status IN ('ready', 'backlog')` and `tasks.assigned_agent_id IS NULL`.
-3. **Verify Upstream Dependencies**:
-   - Confirm zero unmet `hard_dependency` or `artifact_handoff` predecessors (`from_task.status != 'done'`) unless waived by the `CompiledPlan`'s `ignore_upstream` strategy recorded on the run.
+3. **Verify Bottom-Up Child Dependencies**:
+   - Confirm zero unfinished child subtasks (`from_task_id = task_id`, `to_task.status != 'done'`) inside the compiled slice before claiming an upper parent node.
 4. **Verify No Active File Lease Conflict (for `shared_lock`)**:
    - If `task.isolation_mode = 'shared_lock'`, check active `file_leases` (`released_at IS NULL AND expires_at > now`) owned by other tasks; if any active `exclusive = 1` lease overlaps `task.write_scope_json`, reject with `LokiroError::LeaseDenied` so the agent waits or claims another ready task.
 5. **Atomic Mutation**:

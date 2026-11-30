@@ -1,6 +1,6 @@
 # Spec 05: Kanban + DAG Web Console
 
-**Directory Owner**: `web/` (`React 19` + `TypeScript` + `Vite` + `Tailwind CSS` + `@xyflow/react` + `lucide-react`)
+**Directory Owner**: `web/` (`React 19` + `TypeScript` + `Vite` + `Tailwind CSS` + `lucide-react`)
 
 ---
 
@@ -11,14 +11,15 @@ The Lokiro Web Console is a single-page application served statically by `lokiro
 ### 1.1 Module Structure (`web/src/`)
 
 - `api/client.ts` & `api/ws.ts`: Typed REST client for `/api/v1/*` and WebSocket subscriber for `/ws/events` with automatic `after_seq` reconnection.
+- `i18n/index.tsx`: Full Chinese/English (`"zh"` / `"en"`) bilingual UI provider persisted in `localStorage` (`"lokiro-locale"`, default `"zh"`), syncing `document.documentElement.lang` & `document.title` and switching live via the `Header.tsx` toggle across all views, modals, status badges, and store toast notifications.
 - `state/useLokiroStore.ts`, `state/auditReducer.ts`, `state/demoData.ts`: Reactive workspace state store hydrated from initial REST fetches (with offline demo fallback) and incrementally patched by incoming `AuditEvent` frames (`seq`-ordered deduplication).
 - `components/Layout/Header.tsx`: Top navigation bar, workspace selector, view switcher, connection status, and replay toggle.
 - `components/BoardAndDag/`:
   - `BoardAndDagWorkbench.tsx` & `KanbanBoard.tsx`: Columnar board (`Backlog`, `Ready`, `Claimed`, `Running`, `Blocked`, `InReview`, `Done`, `Failed`) with optimistic `version` checks.
-  - `DagCanvas.tsx`: `@xyflow/react` interactive graph with edge style differentiation (`HardDependency` solid, `SoftContext` dashed, `ArtifactHandoff` teal) and **"Compile & Run from Here"**.
+  - `TaskTreeView.tsx`: Hierarchical branching task tree & outline view with edge style differentiation (`HardDependency` solid, `SoftContext` dashed, `ArtifactHandoff` teal), inline branch/AI-decompose controls, and **"Compile & Run from Here"**.
   - `TaskInspectorDrawer.tsx`: Task detail drawer for editing scopes, isolation/approval/discovery policies, and triggering compilation.
 - `components/Waves/`:
-  - `CompiledPlanModal.tsx`: Dry-run compiler preview showing `UnmetUpstreamStrategy` selector, exact cycle path highlighting, conflict alerts, and `plan_hash`.
+  - `CompiledPlanModal.tsx`: Unified pipeline preview (no optional strategy toggles), auto-decompose notice for unexpanded Human leaves, cycle path highlighting, conflict alerts, and `plan_hash`.
   - `WavesView.tsx`: Horizontal Wave swimmer lanes showing parallel lanes vs serial barriers (`is_serial_barrier`).
 - `components/Context/MasterContextView.tsx`: Document explorer, pinned badges, revision history, and side-by-side `ContextPatchProposal` diff editor.
 - `components/Discussion/DiscussionView.tsx`: Bounded channels list, message budget meter (`used / message_budget`), and `[HUMAN DIRECTOR]` priority composer.
@@ -36,7 +37,7 @@ The Lokiro Web Console is a single-page application served statically by `lokiro
 |         [Connectors] [Replay Mode: OFF]                       WS: Connected (#142)|
 +-----------------------------------------------------------------------------------+
 |                                                  |                                |
-|  Interactive @xyflow/react DAG Canvas            |  Task & Wave Inspector         |
+|  Hierarchical TaskTreeView (Tree / Outline)      |  Task & Wave Inspector         |
 |                                                  |                                |
 |   [T1: Core DTOs] ─HardDependency─▶ [T2: Store]  |  Selected: T2 (SharedLock)     |
 |         │                              │         |  write_scope: crates/store/**  |
@@ -51,19 +52,14 @@ The Lokiro Web Console is a single-page application served statically by `lokiro
 
 - Kanban and DAG share the exact same normalized `tasks` and `task_edges` state.
 - Dragging a card across Kanban columns sends `PATCH /api/v1/tasks/{task_id}` with `expected_version`, updating `status` and `kanban_column`.
-- Connecting two node handles in `@xyflow/react` creates a `TaskEdge` via `POST /api/v1/workspaces/{id}/edges` with an edge-kind picker (`HardDependency`, `SoftContext`, `ArtifactHandoff`), and dragging nodes persists `position_x`/`position_y`.
+- Linking two tasks in `TaskTreeView` creates a `TaskEdge` via `POST /api/v1/workspaces/{id}/edges` with an edge-kind picker (`HardDependency`, `SoftContext`, `ArtifactHandoff`), and adding child branches creates nested subtasks directly in the hierarchy.
 
-### 2.2 "Compile & Run from Here" Workflow
+### 2.2 "Compile & Run from Here" Workflow (Top-Down Plan -> Bottom-Up Implement -> Human Acceptance)
 
-1. User selects any node (or multi-selects entry nodes) and clicks **Compile & Run from Here**.
-2. UI invokes `POST /api/v1/workspaces/{id}/compile` with `{ entry_task_ids, unmet_upstream_strategy: "block_and_warn" }`.
-3. **Compile Preview Modal** renders:
-   - **Diagnostics Banner**:
-     - `Error` (`DAG_CYCLE_DETECTED`): Highlights the exact cycle nodes & edges in red on the `@xyflow/react` canvas; **Launch Run** button stays disabled.
-     - `Error` (`UNMET_UPSTREAM_DEPENDENCY`): Shows missing upstream nodes and offers one-click switches to `IncludeUpstream` or `IgnoreUpstream`, immediately re-running `/compile`.
-     - `Warning` / `Info` (`SERIAL_BARRIER_INSERTED`, `WORKTREE_MERGE_OVERLAP`, `EMPTY_WRITE_SCOPE_WILDCARD`): Displayed with impacted task links.
-   - **Plan Fingerprint**: Displays `plan_hash` (`sha256:...`).
-4. Clicking **Launch Run** calls `POST /api/v1/workspaces/{id}/runs` and transitions the view to live Wave execution.
+1. Humans plan root/parent nodes (`Human` badge), optionally expanding up to **3** child cases one layer deep via **AI Decompose (Top-Down)** or **Add Child Case** (or agents via `task_create_subtask`).
+2. User selects any root node and clicks **Compile & Run from Here**.
+3. **Compile Preview Modal** always uses the unified Two-Stage strategy (`Top-Down auto-decomposition -> Bottom-Up leaf implementation -> Human confirmation -> parent roll-up`), scheduling bottom leaf cases in **Wave 0**, flagging `Human Confirm` gates on every leaf lane, and showing an automatic decomposition notice if any `Human` leaf still has 0 children.
+4. In **WavesView**, every `in_review` leaf case shows an inline **Human Acceptance Gate** (`确认完成` / `打回`) blocking parent waves until explicitly confirmed.
 
 ---
 
@@ -105,15 +101,14 @@ Centralized HITL inbox aggregating all `ApprovalStatus::Pending` requests from `
 
 ---
 
-## 7. Connectors Setup Wizard
+## 7. Connectors & Per-MCP Model/Effort Configurator
 
-- Calls `GET /api/v1/workspaces/{id}/connectors/status` to display readiness checks:
-  - Local `lokiro-server` MCP HTTP URL (`http://127.0.0.1:7420/mcp`)
-  - `.agents/mcp_config.json` status (Antigravity)
-  - `codex` CLI detection & `codex mcp add` registration snippet
-  - `agy` CLI detection
-  - Environment status (`OPENAI_API_KEY` set/unset, `GEMINI_API_KEY` set/unset — **never** displays secret values)
-- One-click **Initialize Workspace Connectors** button invokes `POST /api/v1/workspaces/{id}/connectors/init` to generate/update `.agents/mcp_config.json` and copyable `codex mcp add` commands.
+- Calls `GET /api/v1/workspaces/{id}/connectors/status` to display readiness checks and `provider_presets` (models & supported `ReasoningEffort` tiers for Antigravity, Codex, Gemini, Claude, Custom):
+  - Interactive **MCP Connector Profile** builder: select `provider`, `transport`, `model` (preset or custom ID), `effort` (`minimal | low | medium | high | xhigh | max`), MCP alias, and role tags, then save/edit/delete reusable `ConnectorProfile`s (`POST/PATCH/DELETE`).
+  - Live generated snippets updated in real time: `.agents/mcp_config.json` (Antigravity), `codex mcp add` + `codex -m <model> -c 'model_reasoning_effort="<effort>"'` launch command, and copyable `agent_register` bootstrap prompt.
+  - Task Inspector Drawer also exposes Connector Profile quick-select plus per-task `model` and `effort` overrides.
+  - Local `lokiro-server` MCP HTTP URL (`http://127.0.0.1:7420/mcp`), `codex`/`agy`/`git` detection, and environment key presence (`OPENAI_API_KEY`, `GEMINI_API_KEY` — **never** displays secret values).
+- One-click **Write `.agents/mcp_config.json`** button invokes `POST /api/v1/workspaces/{id}/connectors/init`.
 
 ---
 

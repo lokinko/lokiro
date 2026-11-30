@@ -73,50 +73,51 @@ Entrypoints: `compile_workflow(tasks, edges, pinned_doc_ids, options)` and `comp
 
 ```rust
 pub struct CompileOptions {
-    pub entry_task_ids: Vec<String>, // 1+ arbitrary starting nodes
-    pub unmet_upstream_strategy: UnmetUpstreamStrategy,
+    pub entry_task_ids: Vec<String>, // 1+ arbitrary starting top/root nodes
     pub max_parallel_per_wave: Option<usize>,
     pub include_pinned_context: bool,
 }
 
-pub enum UnmetUpstreamStrategy {
-    BlockAndWarn,    // Emit Error diagnostic if unmet HardDependency/ArtifactHandoff exists outside slice
-    IncludeUpstream, // Expand subgraph backward to pull unmet HardDependency/ArtifactHandoff ancestors into the run
-    IgnoreUpstream,  // Proceed from entry nodes ignoring unmet external dependencies (emits Warning)
+pub enum TaskAuthorType {
+    Human, // Human-created root or parent nodes
+    Agent, // Agent-created child cases (max 1 layer under Human nodes, max 3 children per layer)
 }
 ```
+
+**Unified Two-Stage Execution Policy**:
+1. **Stage 1 (Top-Down Understanding & Decomposition)**: When a run starts, `lokiro-server` walks downward from `entry_task_ids` across `Human`-created tasks, automatically decomposes unexpanded human leaf nodes into `<= 3` `Agent` leaf cases (strictly max 1 layer under human nodes), and atomically replans the run before Wave 0 starts.
+2. **Stage 2 (Bottom-Up Leaf Implementation, Human Acceptance & Upward Roll-up)**: `compile_workflow_with_docs` ALWAYS schedules Bottom-Up (`edge.to_task_id -> edge.from_task_id`), places bottom leaf cases in **Wave 0** (`leaf_task_ids`), enforces explicit human confirmation (`ApprovalKind::TaskCompletion`) on every leaf (`human_confirm_task_ids`), and advances completed child handoffs (`upstream_handoff_task_ids`) upward to parent waves.
 
 **Output (`CompiledPlan`)**:
 - `plan_hash: String` — SHA-256 hex digest of canonical plan JSON
 - `workspace_id: String`
 - `entry_task_ids: Vec<String>`
 - `included_task_ids: Vec<String>` (deterministically sorted)
+- `execution_order: ExecutionOrder` (always `bottom_up`)
+- `leaf_task_ids: Vec<String>`
+- `human_confirm_task_ids: Vec<String>`
 - `waves: Vec<ExecutionWave>`
 - `channels: Vec<CompiledChannelSpec>`
 - `visibility_matrix: Vec<VisibilityEntry>`
 - `context_plan: Vec<ContextPlanEntry>`
-- `diagnostics: Vec<CompilerDiagnostic>`
+- `diagnostics: Vec<CompilerDiagnostic>` (includes `HIERARCHY_MAX_CHILDREN_EXCEEDED`, `AGENT_SUBTASK_DEPTH_EXCEEDED`, `LEAF_HUMAN_CONFIRMATION_ENABLED`)
 - `has_errors: bool`
 - `compiled_at: DateTime<Utc>`
 
-### 2.2 Step 1: Arbitrary Entry-Node BFS Downstream Slicing
+### 2.2 Step 1: Arbitrary Entry-Node BFS Downward Slicing
 
 1. Validate that all `entry_task_ids` exist and are not `TaskStatus::Cancelled`.
-2. Perform deterministic **BFS** following outgoing `task_edges` (`from_task_id -> to_task_id`, sorted by `(kind, to_task_id)`) starting from `entry_task_ids` to collect the reachable downstream subgraph `S`.
-3. Skip edges whose target is `TaskStatus::Cancelled` (emit `DiagnosticSeverity::Info`). If a task inside `S` is already `TaskStatus::Done` and not in `entry_task_ids`, keep it satisfied so downstream waves can proceed without re-running completed work.
+2. Perform deterministic **BFS** following outgoing `task_edges` (`from_task_id -> to_task_id`, sorted by `(kind, to_task_id)`) starting from `entry_task_ids` to collect the reachable descendant subgraph `S`.
+3. Skip edges whose target is `TaskStatus::Cancelled` (emit `DiagnosticSeverity::Info`).
 
-### 2.3 Step 2: Unmet Upstream Resolution
+### 2.3 Step 2: Bottom-Up Dependency Reversal & Mandatory Leaf Confirmation
 
-Inspect all incoming edges `(u -> v)` where `v ∈ S` and `u ∉ S`:
-- `EdgeKind::HardDependency` and `EdgeKind::ArtifactHandoff` block execution when `u.status != TaskStatus::Done`. (`EdgeKind::SoftContext` never blocks; it emits a `DiagnosticSeverity::Info` note if `u` is not `Done`.)
-- Apply `UnmetUpstreamStrategy`:
-  - **`BlockAndWarn`**: Do not expand `S`. Emit `DiagnosticSeverity::Error` (`UNMET_UPSTREAM_DEPENDENCY`) listing `(u, v)` and set `has_errors = true`.
-  - **`IncludeUpstream`**: Run reverse BFS along `HardDependency | ArtifactHandoff` edges from all unmet `u` until reaching `Done` tasks or root nodes; add discovered unmet ancestors to `S` and emit `DiagnosticSeverity::Warning` (`UPSTREAM_AUTO_INCLUDED`).
-  - **`IgnoreUpstream`**: Keep `S` unchanged; waive external edges from unmet `u` for this run and emit `DiagnosticSeverity::Warning` (`UNMET_UPSTREAM_IGNORED`).
+1. Invert internal edges `(from -> to) ∈ S` into execution order `to -> from` so all bottom leaf nodes (`leaf_task_ids`, nodes with 0 non-cancelled children in `S`) sit at topological depth 0 (**Wave 0+**).
+2. Mark every leaf node in `leaf_task_ids` (plus any task with `ApprovalPolicy::OnComplete | Always`) in `human_confirm_task_ids`, emitting `LEAF_HUMAN_CONFIRMATION_ENABLED`. Parent tasks wait until all child leaves are `Done` (human-confirmed when applicable) and receive child handoffs via `ContextPlanEntry.upstream_handoff_task_ids`.
 
 ### 2.4 Step 3: Kahn Topological Sort & Exact Cycle Extraction
 
-Using internal edges `(u -> v)` where `u ∈ S ∧ v ∈ S`:
+Using Bottom-Up edges `(child -> parent)` where `child ∈ S ∧ parent ∈ S`:
 1. Compute in-degree `indeg[v]` for all `v ∈ S`.
 2. Initialize deterministic `BTreeSet` queue with nodes having `indeg == 0` (ordered by `(Reverse(priority), created_at, id)`).
 3. Pop nodes in Kahn order to compute **topological dependency layers** (`topo_depth[v] = max(topo_depth[u] + 1)` over predecessors `u`, or `0` if no internal predecessors).

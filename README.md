@@ -1,6 +1,6 @@
 # Lokiro
 
-**Lokiro** is a local-first, ToS-compliant multi-agent collaborative Working Space built with **Rust**, the official **`rmcp` MCP SDK**, **Axum**, **SQLite WAL (`sqlx`)**, and **React / Vite / Tailwind CSS / `@xyflow/react`**.
+**Lokiro** is a local-first, ToS-compliant multi-agent collaborative Working Space built with **Rust**, the official **`rmcp` MCP SDK**, **Axum**, **SQLite WAL (`sqlx`)**, and **React / Vite / Tailwind CSS**.
 
 It gives human directors and heterogeneous AI coding agents (Antigravity, OpenAI Codex CLI, Codex Responses API, Gemini API) a shared operational substrate: governed Master Context, a Kanban + DAG task graph that compiles and executes from any node, wave-based serial/parallel scheduling, bounded peer discovery & discussion, glob file leases & Git worktree isolation, human-in-the-loop approvals, and deterministic audit replay.
 
@@ -11,7 +11,7 @@ It gives human directors and heterogeneous AI coding agents (Antigravity, OpenAI
 - **Master Context Governance**
   - Versioned workspace knowledge base (`master_context_docs` + `master_context_revisions`) with pinned architectural invariants, role-targeted **Context Packet** slicing, optimistic concurrency (`base_version`), and controlled write-back via `context_propose_patch` + human approval.
 - **Kanban + DAG Compile-and-Run from Any Node**
-  - Manage tasks in synchronized Kanban columns and an interactive `@xyflow/react` DAG canvas.
+  - Manage tasks in synchronized Kanban columns and a hierarchical `TaskTreeView` DAG workbench.
   - Right-click or select **Compile & Run from Here** on any task node: Lokiro slices the downstream reachable subgraph, resolves unmet upstream prerequisites (`BlockAndWarn` | `IncludeUpstream` | `IgnoreUpstream`), runs Kahn cycle detection with exact cycle path reporting, and produces a deterministic `CompiledPlan` with a SHA-256 `plan_hash`.
 - **Serial & Parallel Wave Scheduling**
   - Analyzes `write_scope` globs (`globset` + prefix overlap) and `IsolationMode` (`ReadOnly`, `SharedLock`, `GitWorktree`).

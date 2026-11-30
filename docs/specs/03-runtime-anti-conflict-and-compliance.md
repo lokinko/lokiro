@@ -72,7 +72,7 @@ pub trait RuntimeAdapter: Send + Sync {
 
 `ExecutionContext` (aliased as `StepExecutionContext`) supplies:
 - `workspace_root: PathBuf`, `working_dir: PathBuf` (worktree path for `GitWorktree`, else workspace root)
-- `workspace_id: String`, `run_id: Option<String>`, `step_id: String`, `agent_id: String`, `task: TaskNode`, `prompt: String`, `model: Option<String>`
+- `workspace_id: String`, `run_id: Option<String>`, `step_id: String`, `agent_id: String`, `task: TaskNode`, `prompt: String`, `model: Option<String>`, `effort: Option<ReasoningEffort>` (propagated to `codex exec -c model_reasoning_effort=...`, `codex app-server` `turn/start.effort`, `CodexApiAdapter` `reasoning.effort`, and `GeminiApiAdapter` `thinkingConfig.thinkingBudget`)
 - `mcp_server_url: Option<String>` (so CLI agents can call Lokiro MCP tools during execution)
 - `approval_handler: Option<ApprovalCallback>` (bridged via `ApprovalBridge` to block on Lokiro HITL approvals)
 
@@ -123,13 +123,16 @@ codex exec --json --cd <working_dir> "<rendered_context_packet_and_task_prompt>"
 - Emits `AdapterEvent::Progress` and `AdapterEvent::Artifact` to `audit_events` and WebSocket subscribers.
 - Intended for `GitWorktree` or `ReadOnly` steps where interactive command approvals are not required or workspace sandbox flags match `TaskNode.isolation_mode`.
 
-### 3.3 `AntigravityConnector` & `AntigravityCliAdapter`
+### 3.3 `AntigravityConnector`, `AntigravityConversationAdapter` & `AntigravityCliAdapter`
 
 1. **`AntigravityConnector`** (`lokiro init-connectors`):
    - Writes `.agents/mcp_config.json` in the workspace root (merging safely if the file already exists) with an entry for `lokiro`:
      - Streamable HTTP entry (`"serverUrl": "http://127.0.0.1:7420/mcp"`) or stdio bridge (`command: "lokiro", args: ["mcp-stdio", "--hub", "http://127.0.0.1:7420"]`).
    - Allows interactive Antigravity IDE sessions to register via `agent_register`, discover ready tasks via `task_list_ready` / `task_claim_next`, acquire file leases, and collaborate with Codex or API agents on the same DAG.
-2. **`AntigravityCliAdapter`**:
+2. **`AntigravityConversationAdapter`** (`AgentTransport::AntigravityConversation`):
+   - Uses ONLY the official environment variables injected inside an active Antigravity session (`ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, optional `ANTIGRAVITY_PROJECT_ID`) to call the local Connect HTTP+JSON `product.v1.ConversationService` (`CreateConversation` + `GetConversation`).
+   - Automatically ensures `.agents/mcp_config.json` is written for the workspace so spawned Antigravity conversations can call Lokiro MCP tools directly, then tracks `RUN_STATE_RUNNING -> RUN_STATE_IDLE` to advance downstream waves.
+3. **`AntigravityCliAdapter`**:
    - Invokes the official Antigravity CLI when installed (`agy` on `PATH`):
      ```bash
      agy -p "<rendered_prompt>" --output-format stream-json

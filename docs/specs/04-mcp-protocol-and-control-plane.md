@@ -13,7 +13,7 @@ Lokiro embeds an official Rust **`rmcp 3.12`** server (`#[tool_router]` + `Serve
 
 ---
 
-## 2. MCP Tools Specification (`17 Tools`)
+## 2. MCP Tools Specification (`18 Tools`)
 
 All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schemars 1.x`) via `rmcp::handler::server::wrapper::Parameters<T>`. All responses return structured JSON (`CallToolResult::structured(...)`) or structured `McpError`.
 
@@ -21,7 +21,7 @@ All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schem
 
 | Tool | Request Parameters | Response Schema |
 | :--- | :--- | :--- |
-| **`agent_register`** | `{ workspace_id: String, name: String, provider: AgentProvider, transport: AgentTransport, capabilities: Vec<String>, metadata?: Value }` | `{ agent: AgentInfo, server_time: DateTime }` |
+| **`agent_register`** | `{ workspace_id: String, name: String, provider: AgentProvider, transport: AgentTransport, model?: String, effort?: ReasoningEffort, capabilities: Vec<String>, metadata?: Value }` | `{ agent: AgentInfo, server_time: DateTime }` |
 | **`agent_heartbeat`** | `{ agent_id: String, status?: AgentStatus, extend_lease_ids?: Vec<String> }` | `{ agent_id: String, acknowledged_at: DateTime, extended_leases: Vec<String> }` |
 | **`peer_discover`** | `{ workspace_id: String, agent_id: String, run_id?: String, task_id?: String }` | `{ discovery_mode: DiscoveryMode, visible_peers: Vec<PeerSummary>, channels: Vec<CompiledChannelSpec> }` |
 
@@ -35,7 +35,7 @@ All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schem
 | **`context_read_doc`** | `{ workspace_id: String, doc_id?: String, slug?: String, version?: i64 }` | `MasterContextDoc` (or historical `MasterContextRevision` content when `version` is specified) |
 | **`context_propose_patch`** | `{ workspace_id: String, doc_id: String, task_id?: String, agent_id: String, base_version: i64, proposed_content: String, diff_summary: String, rationale: String }` | `{ proposal: ContextPatchProposal, approval: ApprovalRequest }` |
 
-### 2.3 Task Execution & DAG Handoff (`6 Tools`)
+### 2.3 Task Execution & DAG Handoff (`7 Tools`)
 
 | Tool | Request Parameters | Response Schema |
 | :--- | :--- | :--- |
@@ -45,6 +45,7 @@ All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schem
 | **`task_report_progress`** | `{ workspace_id: String, task_id: String, agent_id: String, run_id?: String, percent?: u8, message: String }` | `{ recorded: true, audit_seq: i64 }` |
 | **`task_submit_handoff`** | `{ workspace_id: String, task_id: String, agent_id: String, run_id?: String, handoff_summary: String, diff_summary?: String, requires_approval?: bool }` | `{ task_status: TaskStatus, unlocked_downstream_task_ids: Vec<String>, approval_id?: String }` |
 | **`task_release_or_fail`** | `{ workspace_id: String, task_id: String, agent_id: String, run_id?: String, outcome: "release" \| "fail", reason: String }` | `{ task_status: TaskStatus, released_lease_ids: Vec<String> }` |
+| **`task_create_subtask`** | `{ workspace_id: String, parent_task_id: String, agent_id: String, title: String, description: String, write_scope?: Vec<String> }` | `{ task: TaskNode, edge: TaskEdge, remaining_child_slots: usize }` (max 3 children per layer; max 1 agent layer under human nodes) |
 
 ### 2.4 Bounded Discussion (`2 Tools`)
 
@@ -82,12 +83,12 @@ All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schem
 | **Health** | `GET /health` | Liveness + SQLite WAL connectivity check |
 | **Workspaces** | `GET /api/v1/workspaces`<br>`POST /api/v1/workspaces`<br>`GET /api/v1/workspaces/{id}` | List, register/open, or inspect workspaces |
 | **Master Context** | `GET /api/v1/workspaces/{id}/context`<br>`POST /api/v1/workspaces/{id}/context/docs`<br>`GET /api/v1/context/docs/{doc_id}`<br>`PUT /api/v1/context/docs/{doc_id}`<br>`GET /api/v1/context/docs/{doc_id}/revisions`<br>`GET /api/v1/workspaces/{id}/context/proposals`<br>`POST /api/v1/workspaces/{id}/context/proposals`<br>`POST /api/v1/context/proposals/{proposal_id}/resolve` | Manage Master Context docs, view revision history, inspect, submit & approve/reject patch proposals |
-| **Kanban & DAG** | `GET /api/v1/workspaces/{id}/tasks`<br>`POST /api/v1/workspaces/{id}/tasks`<br>`GET /api/v1/tasks/{task_id}`<br>`PATCH /api/v1/tasks/{task_id}`<br>`DELETE /api/v1/tasks/{task_id}`<br>`GET /api/v1/workspaces/{id}/edges`<br>`POST /api/v1/workspaces/{id}/edges`<br>`DELETE /api/v1/edges/{edge_id}` | CRUD for `TaskNode` and `TaskEdge` (`HardDependency`, `SoftContext`, `ArtifactHandoff`), including `position_x`/`position_y`, `kanban_column`, and `expected_version` optimistic checks |
-| **Compiler & Runs** | `POST /api/v1/workspaces/{id}/compile`<br>`POST /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/runs/{run_id}`<br>`POST /api/v1/runs/{run_id}/pause`<br>`POST /api/v1/runs/{run_id}/resume`<br>`POST /api/v1/runs/{run_id}/cancel`<br>`POST /api/v1/runs/{run_id}/dispatch-mock`<br>`GET /api/v1/runs/{run_id}/timeline`<br>`GET /api/v1/runs/{run_id}/channels` | Dry-run compile from arbitrary `entry_task_ids` + `UnmetUpstreamStrategy`, start/control `WorkflowRun` execution, mock worker dispatch, timeline & run channels |
+| **Kanban & DAG** | `GET /api/v1/workspaces/{id}/tasks`<br>`POST /api/v1/workspaces/{id}/tasks`<br>`GET /api/v1/tasks/{task_id}`<br>`PATCH /api/v1/tasks/{task_id}`<br>`DELETE /api/v1/tasks/{task_id}`<br>`POST /api/v1/tasks/{parent_task_id}/subtasks`<br>`POST /api/v1/tasks/{task_id}/decompose`<br>`GET /api/v1/workspaces/{id}/edges`<br>`POST /api/v1/workspaces/{id}/edges`<br>`DELETE /api/v1/edges/{edge_id}` | CRUD for `TaskNode` (`created_by_type`: `human`/`agent`), bounded subtask creation (`<= 3` per layer, max 1 agent layer), Top-Down AI `/decompose`, and `TaskEdge` |
+| **Compiler & Runs** | `POST /api/v1/workspaces/{id}/compile`<br>`POST /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/runs/{run_id}`<br>`POST /api/v1/runs/{run_id}/pause`<br>`POST /api/v1/runs/{run_id}/resume`<br>`POST /api/v1/runs/{run_id}/cancel`<br>`POST /api/v1/runs/{run_id}/dispatch-mock`<br>`POST /api/v1/runs/{run_id}/dispatch-live`<br>`GET /api/v1/runs/{run_id}/timeline`<br>`GET /api/v1/runs/{run_id}/channels` | Unified Bottom-Up dry-run compile from `entry_task_ids`, start `WorkflowRun` (runs Stage 1 Top-Down auto-decomposition on unexpanded Human leaves -> replans Bottom-Up -> runs Stage 2 leaves + human confirmation -> rolls upward), runtime wave dispatch, timeline & run channels |
 | **Agents & Leases** | `GET /api/v1/workspaces/{id}/agents`<br>`GET /api/v1/agents`<br>`GET /api/v1/workspaces/{id}/leases`<br>`GET /api/v1/leases`<br>`DELETE /api/v1/leases/{lease_id}` | Live agent registry, heartbeat status, active leases, admin force-release |
 | **Discussions** | `GET /api/v1/workspaces/{id}/channels`<br>`GET /api/v1/channels/{channel_id}/messages`<br>`POST /api/v1/channels/{channel_id}/messages` | Read bounded channels and post `[HUMAN DIRECTOR]` interjections |
 | **Approvals** | `GET /api/v1/workspaces/{id}/approvals`<br>`GET /api/v1/approvals`<br>`POST /api/v1/approvals/{approval_id}/resolve` | Unified HITL queue resolution (`approved` \| `rejected`) |
-| **Connectors** | `GET /api/v1/workspaces/{id}/connectors/status`<br>`POST /api/v1/workspaces/{id}/connectors/init`<br>`GET /api/v1/connectors/status`<br>`POST /api/v1/connectors/generate` | Check installed CLIs (`codex`, `agy`), `.agents/mcp_config.json`, API key env presence, and initialize connectors |
+| **Connectors** | `GET /api/v1/workspaces/{id}/connectors/status`<br>`POST /api/v1/workspaces/{id}/connectors/init`<br>`GET /api/v1/workspaces/{id}/connectors/profiles`<br>`POST /api/v1/workspaces/{id}/connectors/profiles`<br>`PATCH /api/v1/connectors/profiles/{profile_id}`<br>`DELETE /api/v1/connectors/profiles/{profile_id}`<br>`GET /api/v1/connectors/status`<br>`POST /api/v1/connectors/generate` | Check installed CLIs (`codex`, `agy`), provider model/effort presets, manage reusable `ConnectorProfile`s, and initialize `.agents/mcp_config.json`, Codex launch commands, and agent bootstrap prompts |
 | **Audit Replay** | `GET /api/v1/workspaces/{id}/audit` | Query ordered `AuditEvent` records (`?run_id=...&after_seq=...&limit=...&event_type=...`) |
 
 ### 4.2 WebSocket Event Envelope (`/ws/events`)
