@@ -2,14 +2,17 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use lokiro_core::{AgentProvider, AgentTransport, LokiroError, LokiroResult};
+use lokiro_core::{
+    AgentProvider, AgentTransport, LlmUsageStats, LokiroError, LokiroResult,
+    default_context_window, estimate_tokens,
+};
 
 use crate::adapter::{
     AdapterEvent, BoxFuture, ExecutionContext, ExecutionOutcome, RuntimeAdapter, RuntimeHealth,
@@ -154,6 +157,7 @@ impl RuntimeAdapter for MockAgentAdapter {
     ) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>> {
         Box::pin(async move {
             let step_id = ctx.step_id.clone();
+            let started_at = Instant::now();
 
             let _ = events
                 .send(AdapterEvent::Started {
@@ -287,6 +291,52 @@ impl RuntimeAdapter for MockAgentAdapter {
                 "changed_files": changed_files,
             }));
 
+            let duration_ms = (started_at.elapsed().as_millis() as u64).max(120);
+            let total_in = (estimate_tokens(&ctx.prompt) as u64).max(1_200);
+            // Deterministic KV-cache hit ratio between 60% and 85% based on task ID hash.
+            let seed: u64 = ctx
+                .task
+                .id
+                .bytes()
+                .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+            let hit_pct = 60 + (seed % 26); // 60..=85
+            let cache_read_tokens = total_in * hit_pct / 100;
+            let cache_write_tokens = (total_in - cache_read_tokens) / 3;
+            let input_tokens = total_in
+                .saturating_sub(cache_read_tokens)
+                .saturating_sub(cache_write_tokens);
+            let output_tokens = (estimate_tokens(&summary) as u64).max(240);
+            let thinking_tokens = output_tokens / 4;
+            let model_name = ctx
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| "mock-simulator".to_string());
+            let tool_calls_count = 4 + if changed_files.is_empty() { 0 } else { 1 };
+            let usage = LlmUsageStats {
+                model: Some(model_name.clone()),
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                output_tokens,
+                thinking_tokens,
+                context_window: Some(default_context_window(&model_name)),
+                context_used_tokens: Some(total_in.saturating_add(output_tokens)),
+                ttft_ms: Some(180 + (seed % 140)),
+                streaming_ms: Some((duration_ms / 2).max(80)),
+                duration_ms,
+                tool_calls_count,
+                tool_exec_ms: 45,
+                estimated: true,
+            };
+
+            let _ = events
+                .send(AdapterEvent::Usage {
+                    step_id: step_id.clone(),
+                    usage: usage.clone(),
+                })
+                .await;
+
             let _ = events
                 .send(AdapterEvent::Completed {
                     step_id: step_id.clone(),
@@ -300,6 +350,7 @@ impl RuntimeAdapter for MockAgentAdapter {
                 summary,
                 changed_files,
                 raw_output,
+                usage: Some(usage),
                 completed_at: Utc::now(),
             })
         })

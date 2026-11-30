@@ -11,12 +11,18 @@ pub mod worktree;
 pub use lokiro_core::{LokiroError, LokiroResult};
 
 pub use adapter::{
-    AdapterEvent, ApprovalBridge, ApprovalCallback, ApprovalDecision, BoxFuture, ExecutionContext,
-    ExecutionOutcome, PendingApprovalPrompt, RuntimeAdapter, RuntimeApprovalRequest,
-    RuntimeBinaryStatus, RuntimeHealth, StepExecutionContext, detect_local_runtimes,
-    find_binary_in_path,
+    AdapterEvent, ApprovalBridge, ApprovalCallback, ApprovalDecision, BoxFuture, ConversationTurn,
+    ExecutionContext, ExecutionOutcome, PendingApprovalPrompt, RuntimeAdapter,
+    RuntimeApprovalRequest, RuntimeBinaryStatus, RuntimeHealth, SessionContinuation,
+    StepExecutionContext, detect_local_runtimes, find_binary_in_path,
 };
-pub use antigravity::{AntigravityCliAdapter, AntigravityConnector};
+pub use antigravity::{
+    ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityCliAdapter,
+    AntigravityConnector, AntigravityConversationAdapter, AntigravityModelPreset,
+    AntigravityModelResolution, AntigravityModelTier, DEFAULT_ANTIGRAVITY_EFFORT,
+    DEFAULT_ANTIGRAVITY_MODEL, antigravity_default_effort_for_model, antigravity_model_presets,
+    antigravity_preset_model_ids, antigravity_tier_for_effort, find_antigravity_model_preset,
+};
 pub use api_clients::{
     CodexApiAdapter, DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL,
     DEFAULT_OPENAI_RESPONSES_URL, GeminiApiAdapter, MAX_CODEX_API_CONCURRENCY,
@@ -32,4 +38,20 @@ pub use leases::{
 pub use mock::{
     MockAgentAdapter, MockAgentConfig, MockFileWrite, MockRuntimeCallbacks, NoopMockCallbacks,
 };
-pub use worktree::{DEFAULT_MAX_PATCH_BYTES, DiffSummary, WorktreeInfo, WorktreeManager, short_id};
+pub use worktree::{
+    ConflictedFileInfo, DEFAULT_MAX_PATCH_BYTES, DiffSummary, MergeConflictDetails,
+    MergeWorktreeOutcome, WorktreeInfo, WorktreeManager, resolve_git_binary, short_id,
+};
+
+pub(crate) fn shared_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}

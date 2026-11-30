@@ -1,7 +1,8 @@
 //! Glob-based file lease conflict detection, scope containment, and TTL management.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration, Utc};
 use globset::{Glob, GlobSetBuilder};
@@ -123,11 +124,7 @@ impl LeaseEvaluator {
 
         // Cross-check with globset's default (non-literal-separator) matcher on concrete probes
         // so rootless globs like `*.rs` overlap `src/main.rs` accurately.
-        if globset_probe_overlap(&expanded_a, &expanded_b)? {
-            return Ok(true);
-        }
-
-        Ok(false)
+        globset_probe_overlap(&expanded_a, &expanded_b)
     }
 
     /// Returns `true` if any pattern in `scopes_a` overlaps any pattern in `scopes_b`.
@@ -260,17 +257,220 @@ pub struct LeaseAcquireRequest {
     pub ttl_seconds: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+struct TrackedLease {
+    lease: FileLease,
+    seq: u64,
+}
+
+const MAX_RELEASE_TOMBSTONES: usize = 4096;
+
+#[derive(Debug, Default)]
+struct LeaseRegistry {
+    leases: HashMap<String, TrackedLease>,
+    /// Monotonic mutation sequence at which each lease ID was explicitly released/swept.
+    /// Prevents stale `reconcile_workspace` snapshots captured prior to a release from
+    /// resurrecting the released lease into memory.
+    released_seqs: HashMap<String, u64>,
+}
+
+impl LeaseRegistry {
+    fn record_release(&mut self, lease_id: String, seq: u64) {
+        self.released_seqs.insert(lease_id, seq);
+        if self.released_seqs.len() > MAX_RELEASE_TOMBSTONES {
+            let mut seqs: Vec<u64> = self.released_seqs.values().copied().collect();
+            seqs.sort_unstable();
+            let cutoff = seqs[seqs.len() / 2];
+            self.released_seqs.retain(|_, s| *s > cutoff);
+        }
+    }
+}
+
 /// Thread-safe in-memory file lease registry for runtime coordination and sweeping.
 #[derive(Debug, Default)]
 pub struct LeaseManager {
-    leases: RwLock<HashMap<String, FileLease>>,
+    state: RwLock<LeaseRegistry>,
+    seq: AtomicU64,
 }
 
 impl LeaseManager {
     pub fn new() -> Self {
         Self {
-            leases: RwLock::new(HashMap::new()),
+            state: RwLock::new(LeaseRegistry::default()),
+            seq: AtomicU64::new(0),
         }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns the current monotonic mutation sequence for race-free reconciliation snapshots.
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// Mirrors an authoritative `FileLease` (preserving its SQLite ID and expiry) into memory.
+    pub fn track(&self, lease: FileLease) -> LokiroResult<()> {
+        let seq = self.next_seq();
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
+
+        guard.released_seqs.remove(&lease.id);
+
+        // Remove any stale entry with a different ID representing the same logical lease key.
+        let stale_ids: Vec<String> = guard
+            .leases
+            .iter()
+            .filter_map(|(id, entry)| {
+                if id != &lease.id
+                    && entry.lease.workspace_id == lease.workspace_id
+                    && entry.lease.task_id == lease.task_id
+                    && entry.lease.agent_id == lease.agent_id
+                    && entry.lease.glob_pattern == lease.glob_pattern
+                    && entry.lease.exclusive == lease.exclusive
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for stale_id in stale_ids {
+            guard.leases.remove(&stale_id);
+            guard.record_release(stale_id, seq);
+        }
+
+        guard
+            .leases
+            .insert(lease.id.clone(), TrackedLease { lease, seq });
+        Ok(())
+    }
+
+    /// Releases a lease by its ID regardless of actor (used by director/system/store cleanup).
+    pub fn release_by_id(&self, lease_id: &str) -> LokiroResult<Option<FileLease>> {
+        let seq = self.next_seq();
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
+        guard.record_release(lease_id.to_string(), seq);
+        Ok(guard.leases.remove(lease_id).map(|entry| entry.lease))
+    }
+
+    /// Releases all in-memory leases held for `task_id`.
+    pub fn release_for_task(&self, task_id: &str) -> LokiroResult<Vec<FileLease>> {
+        let seq = self.next_seq();
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
+        let ids: Vec<String> = guard
+            .leases
+            .iter()
+            .filter_map(|(id, entry)| {
+                if entry.lease.task_id == task_id {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            guard.record_release(id.clone(), seq);
+            if let Some(entry) = guard.leases.remove(&id) {
+                removed.push(entry.lease);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Releases all in-memory leases tagged with `run_id`.
+    pub fn release_for_run(&self, run_id: &str) -> LokiroResult<Vec<FileLease>> {
+        let seq = self.next_seq();
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
+        let ids: Vec<String> = guard
+            .leases
+            .iter()
+            .filter_map(|(id, entry)| {
+                if entry.lease.run_id.as_deref() == Some(run_id) {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            guard.record_release(id.clone(), seq);
+            if let Some(entry) = guard.leases.remove(&id) {
+                removed.push(entry.lease);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Reconciles in-memory leases for `workspace_id` against an authoritative SQLite snapshot
+    /// captured after `snapshot_seq`.
+    ///
+    /// - Leases in `workspace_id` with `entry.seq <= snapshot_seq` that are absent from
+    ///   `active_leases` are removed (they were released or expired in SQLite).
+    /// - Leases inserted concurrently (`entry.seq > snapshot_seq`) are preserved.
+    /// - Leases explicitly released concurrently (`released_seq > snapshot_seq`) are never
+    ///   resurrected from a stale snapshot.
+    /// - Active leases from SQLite are upserted without rolling back newer expiry timestamps.
+    pub fn reconcile_workspace(
+        &self,
+        workspace_id: &str,
+        active_leases: Vec<FileLease>,
+        snapshot_seq: u64,
+    ) -> LokiroResult<()> {
+        let active_ids: HashSet<String> = active_leases.iter().map(|l| l.id.clone()).collect();
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
+
+        guard.leases.retain(|id, entry| {
+            entry.lease.workspace_id != workspace_id
+                || active_ids.contains(id)
+                || entry.seq > snapshot_seq
+        });
+
+        for lease in active_leases {
+            if lease.workspace_id != workspace_id {
+                continue;
+            }
+            if guard
+                .released_seqs
+                .get(&lease.id)
+                .is_some_and(|&rel_seq| rel_seq > snapshot_seq)
+            {
+                continue;
+            }
+            match guard.leases.get_mut(&lease.id) {
+                Some(existing) => {
+                    if lease.expires_at >= existing.lease.expires_at {
+                        existing.lease = lease;
+                    }
+                }
+                None => {
+                    guard.released_seqs.remove(&lease.id);
+                    let seq = self.next_seq();
+                    guard
+                        .leases
+                        .insert(lease.id.clone(), TrackedLease { lease, seq });
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Acquires a new lease or idempotently renews an existing identical active lease.
@@ -284,12 +484,13 @@ impl LeaseManager {
         let new_expires_at = now + Duration::seconds(ttl as i64);
 
         let mut guard = self
-            .leases
+            .state
             .write()
             .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
 
         // Prune expired entries opportunistically? Keep sweep_expired explicit, just ignore expired here.
-        if let Some(existing) = guard.values_mut().find(|l| {
+        if let Some(existing) = guard.leases.values_mut().find(|entry| {
+            let l = &entry.lease;
             l.workspace_id == req.workspace_id
                 && l.task_id == req.task_id
                 && l.agent_id == req.agent_id
@@ -297,11 +498,12 @@ impl LeaseManager {
                 && l.exclusive == req.exclusive
                 && !LeaseEvaluator::is_expired(l, now)
         }) {
-            existing.expires_at = new_expires_at;
-            return Ok(existing.clone());
+            existing.lease.expires_at = new_expires_at;
+            existing.seq = self.next_seq();
+            return Ok(existing.lease.clone());
         }
 
-        let snapshot: Vec<FileLease> = guard.values().cloned().collect();
+        let snapshot: Vec<FileLease> = guard.leases.values().map(|e| e.lease.clone()).collect();
         let conflicts = LeaseEvaluator::find_conflicts(
             &req.workspace_id,
             &req.task_id,
@@ -335,7 +537,15 @@ impl LeaseManager {
             expires_at: new_expires_at,
         };
 
-        guard.insert(lease.id.clone(), lease.clone());
+        let seq = self.next_seq();
+        guard.released_seqs.remove(&lease.id);
+        guard.leases.insert(
+            lease.id.clone(),
+            TrackedLease {
+                lease: lease.clone(),
+                seq,
+            },
+        );
         Ok(lease)
     }
 
@@ -347,13 +557,15 @@ impl LeaseManager {
         agent_id: &str,
     ) -> LokiroResult<FileLease> {
         let mut guard = self
-            .leases
+            .state
             .write()
             .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
 
-        let existing = guard
+        let existing = &guard
+            .leases
             .get(lease_id)
-            .ok_or_else(|| LokiroError::NotFound(format!("lease {lease_id}")))?;
+            .ok_or_else(|| LokiroError::NotFound(format!("lease {lease_id}")))?
+            .lease;
 
         if existing.workspace_id != workspace_id {
             return Err(LokiroError::NotFound(format!("lease {lease_id}")));
@@ -367,9 +579,12 @@ impl LeaseManager {
         }
 
         let removed = guard
+            .leases
             .remove(lease_id)
             .ok_or_else(|| LokiroError::NotFound(format!("lease {lease_id}")))?;
-        Ok(removed)
+        let seq = self.next_seq();
+        guard.record_release(lease_id.to_string(), seq);
+        Ok(removed.lease)
     }
 
     /// Renews an active lease held by `agent_id`.
@@ -382,13 +597,15 @@ impl LeaseManager {
     ) -> LokiroResult<FileLease> {
         let ttl = clamp_ttl(ttl_seconds);
         let mut guard = self
-            .leases
+            .state
             .write()
             .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
 
-        let lease = guard
+        let entry = guard
+            .leases
             .get_mut(lease_id)
             .ok_or_else(|| LokiroError::NotFound(format!("lease {lease_id}")))?;
+        let lease = &mut entry.lease;
 
         if lease.agent_id != agent_id {
             return Err(LokiroError::PolicyViolation(format!(
@@ -405,20 +622,22 @@ impl LeaseManager {
         }
 
         lease.expires_at = now + Duration::seconds(ttl as i64);
+        entry.seq = self.next_seq();
         Ok(lease.clone())
     }
 
     /// Removes and returns all leases whose TTL has expired at or before `now`.
     pub fn sweep_expired(&self, now: DateTime<Utc>) -> LokiroResult<Vec<FileLease>> {
         let mut guard = self
-            .leases
+            .state
             .write()
             .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
 
         let expired_ids: Vec<String> = guard
+            .leases
             .iter()
-            .filter_map(|(id, lease)| {
-                if LeaseEvaluator::is_expired(lease, now) {
+            .filter_map(|(id, entry)| {
+                if LeaseEvaluator::is_expired(&entry.lease, now) {
                     Some(id.clone())
                 } else {
                     None
@@ -426,10 +645,16 @@ impl LeaseManager {
             })
             .collect();
 
+        let seq = if expired_ids.is_empty() {
+            0
+        } else {
+            self.next_seq()
+        };
         let mut expired = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
-            if let Some(lease) = guard.remove(&id) {
-                expired.push(lease);
+            guard.record_release(id.clone(), seq);
+            if let Some(entry) = guard.leases.remove(&id) {
+                expired.push(entry.lease);
             }
         }
         Ok(expired)
@@ -442,13 +667,16 @@ impl LeaseManager {
         now: DateTime<Utc>,
     ) -> LokiroResult<Vec<FileLease>> {
         let guard = self
-            .leases
+            .state
             .read()
             .map_err(|_| LokiroError::Internal("lease lock poisoned".to_string()))?;
         Ok(guard
+            .leases
             .values()
-            .filter(|l| l.workspace_id == workspace_id && !LeaseEvaluator::is_expired(l, now))
-            .cloned()
+            .filter(|e| {
+                e.lease.workspace_id == workspace_id && !LeaseEvaluator::is_expired(&e.lease, now)
+            })
+            .map(|e| e.lease.clone())
             .collect())
     }
 }
@@ -514,10 +742,13 @@ fn path_segments_overlap(segs_a: &[&str], segs_b: &[&str]) -> bool {
                     res |= dp[i + 1][j];
                 }
             }
-            if i < n && j < m && !a_is_globstar && !b_is_globstar {
-                if segment_glob_overlaps(segs_a[i], segs_b[j]) {
-                    res |= dp[i + 1][j + 1];
-                }
+            if i < n
+                && j < m
+                && !a_is_globstar
+                && !b_is_globstar
+                && segment_glob_overlaps(segs_a[i], segs_b[j])
+            {
+                res |= dp[i + 1][j + 1];
             }
             dp[i][j] = res;
         }
@@ -631,16 +862,14 @@ fn segment_glob_subset_simple(sub: &str, sup: &str) -> bool {
     if let (Some(sup_prefix), Some(sup_suffix)) = (
         sup.split('*').next().filter(|_| sup.matches('*').count() == 1),
         sup.split('*').nth(1).filter(|_| sup.matches('*').count() == 1),
-    ) {
-        if !sup_prefix.contains('?')
-            && !sup_prefix.contains('[')
-            && !sup_suffix.contains('?')
-            && !sup_suffix.contains('[')
-        {
-            return sub.starts_with(sup_prefix)
-                && sub.ends_with(sup_suffix)
-                && sub.len() >= sup_prefix.len() + sup_suffix.len();
-        }
+    ) && !sup_prefix.contains('?')
+        && !sup_prefix.contains('[')
+        && !sup_suffix.contains('?')
+        && !sup_suffix.contains('[')
+    {
+        return sub.starts_with(sup_prefix)
+            && sub.ends_with(sup_suffix)
+            && sub.len() >= sup_prefix.len() + sup_suffix.len();
     }
     false
 }

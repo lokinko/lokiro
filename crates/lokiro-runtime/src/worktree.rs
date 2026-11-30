@@ -1,11 +1,17 @@
 //! Isolated Git worktree provisioning, diff capture, merge, and cross-platform cleanup.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
 
 use lokiro_core::{LokiroError, LokiroResult};
 
 /// Default maximum patch size captured by [`WorktreeManager::capture_diff_summary`] (64 KiB).
 pub const DEFAULT_MAX_PATCH_BYTES: usize = 64 * 1024;
+
+/// Default maximum conflict excerpt size captured per conflicted file (8 KiB).
+const MAX_CONFLICT_EXCERPT_BYTES: usize = 8 * 1024;
 
 /// Metadata describing an active isolated Git worktree for a workflow task.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +29,37 @@ pub struct DiffSummary {
     pub stat: String,
     pub patch: String,
     pub truncated: bool,
+}
+
+/// Details for a single conflicted file encountered while merging a worktree branch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictedFileInfo {
+    pub path: String,
+    pub target_commits: Vec<String>,
+    pub conflict_excerpt: String,
+}
+
+/// Structured details captured when merging a worktree branch into `target_branch` hits conflicts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergeConflictDetails {
+    pub branch: String,
+    pub target_branch: String,
+    pub merge_base_sha: Option<String>,
+    pub target_head_sha: Option<String>,
+    pub branch_head_sha: Option<String>,
+    pub conflicted_files: Vec<ConflictedFileInfo>,
+    pub raw_output: String,
+}
+
+/// Result of attempting to merge a task worktree branch into `target_branch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeWorktreeOutcome {
+    Merged {
+        merge_sha: String,
+        merged_files: Vec<String>,
+        branch_head_sha: Option<String>,
+    },
+    Conflict(MergeConflictDetails),
 }
 
 /// Manages `.lokiro/worktrees/<run_short>/<task_short>` worktrees using `tokio::process::Command("git")`.
@@ -108,7 +145,15 @@ impl WorktreeManager {
 
         let status_out = run_git(
             &clean_wt,
-            &["-c", "core.fscache=false", "status", "--porcelain", "-uall"],
+            &[
+                "-c",
+                "core.fscache=false",
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain",
+                "-uall",
+            ],
         )
         .await?;
         let status_text = String::from_utf8_lossy(&status_out.stdout);
@@ -137,9 +182,24 @@ impl WorktreeManager {
         // Belt-and-suspenders on Windows where `git status` can occasionally skip rapid writes:
         // cross-check tracked diffs and untracked files directly.
         let tracked_args: &[&str] = if has_head {
-            &["-c", "core.fscache=false", "diff", "HEAD", "--name-only"]
+            &[
+                "-c",
+                "core.fscache=false",
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "HEAD",
+                "--name-only",
+            ]
         } else {
-            &["-c", "core.fscache=false", "diff", "--name-only"]
+            &[
+                "-c",
+                "core.fscache=false",
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-only",
+            ]
         };
         if let Ok(tracked_out) = run_git(&clean_wt, tracked_args).await {
             for line in String::from_utf8_lossy(&tracked_out.stdout).lines() {
@@ -154,6 +214,8 @@ impl WorktreeManager {
             &[
                 "-c",
                 "core.fscache=false",
+                "-c",
+                "core.quotepath=false",
                 "ls-files",
                 "--others",
                 "--exclude-standard",
@@ -174,13 +236,38 @@ impl WorktreeManager {
             }
         }
 
-        let stat_args: &[&str] = if has_head {
-            &["diff", "HEAD", "--stat"]
+        let has_tracked_changes = changed_files
+            .iter()
+            .any(|p| !untracked_files.contains(p));
+
+        let mut stat = if has_tracked_changes {
+            let stat_args: &[&str] = if has_head {
+                &[
+                    "-c",
+                    "core.fscache=false",
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "HEAD",
+                    "--stat",
+                ]
+            } else {
+                &[
+                    "-c",
+                    "core.fscache=false",
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--stat",
+                ]
+            };
+            let stat_out = run_git(&clean_wt, stat_args).await?;
+            String::from_utf8_lossy(&stat_out.stdout)
+                .trim_end()
+                .to_string()
         } else {
-            &["diff", "--stat"]
+            String::new()
         };
-        let stat_out = run_git(&clean_wt, stat_args).await?;
-        let mut stat = String::from_utf8_lossy(&stat_out.stdout).trim_end().to_string();
 
         if !untracked_files.is_empty() {
             if !stat.is_empty() {
@@ -192,13 +279,30 @@ impl WorktreeManager {
             stat = stat.trim_end().to_string();
         }
 
-        let diff_args: &[&str] = if has_head {
-            &["diff", "HEAD"]
+        let mut patch = if has_tracked_changes {
+            let diff_args: &[&str] = if has_head {
+                &[
+                    "-c",
+                    "core.fscache=false",
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "HEAD",
+                ]
+            } else {
+                &[
+                    "-c",
+                    "core.fscache=false",
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                ]
+            };
+            let diff_out = run_git(&clean_wt, diff_args).await?;
+            String::from_utf8_lossy(&diff_out.stdout).into_owned()
         } else {
-            &["diff"]
+            String::new()
         };
-        let diff_out = run_git(&clean_wt, diff_args).await?;
-        let mut patch = String::from_utf8_lossy(&diff_out.stdout).into_owned();
 
         for uf in &untracked_files {
             if patch.len() >= self.max_patch_bytes {
@@ -233,51 +337,200 @@ impl WorktreeManager {
         let clean_wt = strip_windows_verbatim_prefix(worktree_path);
         let status_out = run_git(
             &clean_wt,
-            &["-c", "core.fscache=false", "status", "--porcelain", "-uall"],
-        )
-        .await?;
-        let has_status_changes = !String::from_utf8_lossy(&status_out.stdout).trim().is_empty();
-        let has_tracked_diff = !git_succeeds(&clean_wt, &["diff", "--quiet", "HEAD"]).await;
-        let has_untracked = run_git(
-            &clean_wt,
             &[
                 "-c",
                 "core.fscache=false",
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain",
+                "-uall",
+            ],
+        )
+        .await?;
+        let has_status_changes = !String::from_utf8_lossy(&status_out.stdout).trim().is_empty();
+        if !has_status_changes {
+            let has_tracked_diff = !git_succeeds(&clean_wt, &["diff", "--quiet", "HEAD"]).await;
+            let has_untracked = !has_tracked_diff
+                && run_git(
+                    &clean_wt,
+                    &[
+                        "-c",
+                        "core.fscache=false",
+                        "-c",
+                        "core.quotepath=false",
+                        "ls-files",
+                        "--others",
+                        "--exclude-standard",
+                    ],
+                )
+                .await
+                .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                .unwrap_or(false);
+
+            if !has_tracked_diff && !has_untracked {
+                return Ok(None);
+            }
+        }
+
+        run_git(&clean_wt, &["add", "-A"]).await?;
+        run_git(&clean_wt, &["commit", "-m", message]).await?;
+        let sha = run_git_non_empty_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await?;
+        Ok(Some(sha))
+    }
+
+    /// Returns workspace-relative paths with uncommitted modifications or untracked files in
+    /// `repo_root` (excluding `.lokiro/`). Returns empty if not a Git repo or working tree is clean.
+    pub async fn list_dirty_paths(&self, repo_root: &Path) -> Vec<String> {
+        let clean_root = strip_windows_verbatim_prefix(repo_root);
+        if !clean_root.join(".git").exists() {
+            return Vec::new();
+        }
+        let mut dirty = Vec::new();
+        let mut push_path = |raw: &str| {
+            let path = unquote_git_path(raw);
+            if !path.is_empty()
+                && !path.starts_with(".lokiro/")
+                && path != ".lokiro"
+                && !dirty.contains(&path)
+            {
+                dirty.push(path);
+            }
+        };
+
+        if let Ok(out) = exec_git(
+            &clean_root,
+            &[
+                "-c",
+                "core.fscache=false",
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain",
+                "-uall",
+            ],
+        )
+        .await
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let raw_path = line[3..].trim();
+                let candidate = raw_path
+                    .split_once(" -> ")
+                    .map(|(_, new_path)| new_path)
+                    .unwrap_or(raw_path);
+                push_path(candidate);
+            }
+        }
+
+        // Cross-check tracked diffs and untracked files directly (guards against Windows rapid-write stat cache).
+        if let Ok(out) = exec_git(
+            &clean_root,
+            &[
+                "-c",
+                "core.fscache=false",
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "HEAD",
+                "--name-only",
+            ],
+        )
+        .await
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                push_path(line);
+            }
+        }
+
+        if let Ok(out) = exec_git(
+            &clean_root,
+            &[
+                "-c",
+                "core.fscache=false",
+                "-c",
+                "core.quotepath=false",
                 "ls-files",
                 "--others",
                 "--exclude-standard",
             ],
         )
         .await
-        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-        .unwrap_or(false);
-
-        if !has_status_changes && !has_tracked_diff && !has_untracked {
-            return Ok(None);
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                push_path(line);
+            }
         }
 
-        run_git(&clean_wt, &["add", "-A"]).await?;
-        run_git(&clean_wt, &["commit", "-m", message]).await?;
-        let rev = run_git(&clean_wt, &["rev-parse", "HEAD"]).await?;
-        Ok(Some(
-            String::from_utf8_lossy(&rev.stdout).trim().to_string(),
-        ))
+        dirty
     }
 
-    /// Merges `branch` into `target_branch` in `repo_root` and returns the resulting commit SHA.
-    pub async fn merge_worktree_to_base(
+    /// Returns `true` if `branch` has at least one commit ahead of `target_branch`.
+    pub async fn has_commits_ahead(
         &self,
         repo_root: &Path,
         branch: &str,
         target_branch: &str,
-    ) -> LokiroResult<String> {
+    ) -> bool {
         let clean_root = strip_windows_verbatim_prefix(repo_root);
-        let current_out = run_git(&clean_root, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
-        let current_branch = String::from_utf8_lossy(&current_out.stdout).trim().to_string();
+        let rev_range = format!("{target_branch}..{branch}");
+        match run_git_non_empty_stdout(&clean_root, &["rev-list", "--count", &rev_range]).await {
+            Ok(text) => text.parse::<u64>().unwrap_or(0) > 0,
+            Err(_) => false,
+        }
+    }
+
+    /// Merges `branch` into `target_branch` in `repo_root` and returns either the resulting commit
+    /// metadata or structured [`MergeConflictDetails`] while keeping `repo_root` clean on conflict.
+    pub async fn merge_worktree_to_base_detailed(
+        &self,
+        repo_root: &Path,
+        branch: &str,
+        target_branch: &str,
+    ) -> LokiroResult<MergeWorktreeOutcome> {
+        let clean_root = strip_windows_verbatim_prefix(repo_root);
+        let current_branch = if let Ok(head_raw) =
+            std::fs::read_to_string(clean_root.join(".git").join("HEAD"))
+            && let Some(ref_part) = head_raw.trim().strip_prefix("ref:")
+            && let Some(branch_name) = ref_part.trim().strip_prefix("refs/heads/")
+            && !branch_name.is_empty()
+        {
+            branch_name.to_string()
+        } else {
+            run_git_non_empty_stdout(&clean_root, &["rev-parse", "--abbrev-ref", "HEAD"]).await?
+        };
 
         if current_branch != target_branch {
             run_git(&clean_root, &["checkout", target_branch]).await?;
         }
+
+        let (target_head_sha, branch_head_sha) = match exec_git(
+            &clean_root,
+            &["rev-parse", "--verify", "HEAD", branch],
+        )
+        .await
+        {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut lines = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                (lines.next(), lines.next())
+            }
+            _ => (
+                run_git_optional_stdout(&clean_root, &["rev-parse", "--verify", "HEAD"]).await,
+                run_git_optional_stdout(&clean_root, &["rev-parse", "--verify", branch]).await,
+            ),
+        };
+        let merge_base_sha =
+            run_git_optional_stdout(&clean_root, &["merge-base", "HEAD", branch]).await;
 
         let merge_msg = format!("Merge lokiro worktree branch {branch}");
         let merge_res = exec_git(
@@ -287,26 +540,202 @@ impl WorktreeManager {
         .await?;
 
         if !merge_res.status.success() {
-            // Abort dirty merge state cleanly before returning conflict error.
+            let unmerged_paths = list_unmerged_paths(&clean_root).await;
+            let stderr = String::from_utf8_lossy(&merge_res.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&merge_res.stdout).trim().to_string();
+            let raw_output = [stdout.as_str(), stderr.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            if unmerged_paths.is_empty() {
+                let _ = exec_git(&clean_root, &["merge", "--abort"]).await;
+                return Err(LokiroError::Conflict(format!(
+                    "merge conflict merging '{branch}' into '{target_branch}': {raw_output}"
+                )));
+            }
+
+            let mut conflicted_files = Vec::with_capacity(unmerged_paths.len());
+            for path in unmerged_paths {
+                let conflict_excerpt = read_conflict_excerpt(&clean_root.join(&path)).await;
+                let target_commits = list_target_commits_for_path(
+                    &clean_root,
+                    merge_base_sha.as_deref(),
+                    target_head_sha.as_deref(),
+                    &path,
+                )
+                .await;
+                conflicted_files.push(ConflictedFileInfo {
+                    path,
+                    target_commits,
+                    conflict_excerpt,
+                });
+            }
+
+            // Always leave `repo_root` completely clean after extracting conflict metadata.
             let _ = exec_git(&clean_root, &["merge", "--abort"]).await;
-            let stderr = String::from_utf8_lossy(&merge_res.stderr);
-            let stdout = String::from_utf8_lossy(&merge_res.stdout);
-            return Err(LokiroError::Conflict(format!(
-                "merge conflict merging '{branch}' into '{target_branch}': {stdout} {stderr}"
-            )));
+
+            return Ok(MergeWorktreeOutcome::Conflict(MergeConflictDetails {
+                branch: branch.to_string(),
+                target_branch: target_branch.to_string(),
+                merge_base_sha,
+                target_head_sha,
+                branch_head_sha,
+                conflicted_files,
+                raw_output,
+            }));
         }
 
-        for _ in 0..2 {
-            let rev_out = run_git(&clean_root, &["rev-parse", "--verify", "HEAD"]).await?;
-            let sha = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
-            if !sha.is_empty() {
-                return Ok(sha);
+        let merge_sha = run_git_non_empty_stdout(&clean_root, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .map_err(|_| {
+                LokiroError::Runtime(format!(
+                    "git rev-parse --verify HEAD returned empty SHA after merging '{branch}' into '{target_branch}'"
+                ))
+            })?;
+
+        let merged_files =
+            list_merged_files(&clean_root, target_head_sha.as_deref(), &merge_sha).await;
+
+        Ok(MergeWorktreeOutcome::Merged {
+            merge_sha,
+            merged_files,
+            branch_head_sha,
+        })
+    }
+
+    /// Merges `branch` into `target_branch` in `repo_root` and returns the resulting commit SHA.
+    pub async fn merge_worktree_to_base(
+        &self,
+        repo_root: &Path,
+        branch: &str,
+        target_branch: &str,
+    ) -> LokiroResult<String> {
+        match self
+            .merge_worktree_to_base_detailed(repo_root, branch, target_branch)
+            .await?
+        {
+            MergeWorktreeOutcome::Merged { merge_sha, .. } => Ok(merge_sha),
+            MergeWorktreeOutcome::Conflict(details) => Err(LokiroError::Conflict(format!(
+                "merge conflict merging '{branch}' into '{target_branch}': {}",
+                details.raw_output
+            ))),
+        }
+    }
+
+    /// Starts an isolated merge of `target_branch` inside `worktree_path` without committing so
+    /// conflicting agents can resolve conflict markers inside the task's worktree.
+    /// Returns the unmerged file paths (empty if `target_branch` merged cleanly).
+    pub async fn prepare_conflict_resolution_worktree(
+        &self,
+        worktree_path: &Path,
+        target_branch: &str,
+    ) -> LokiroResult<Vec<String>> {
+        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+        let _ = exec_git(&clean_wt, &["merge", "--abort"]).await;
+        let out = exec_git(
+            &clean_wt,
+            &["merge", "--no-commit", "--no-ff", target_branch],
+        )
+        .await?;
+        let unmerged = list_unmerged_paths(&clean_wt).await;
+        if !out.status.success() && unmerged.is_empty() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Err(LokiroError::Runtime(format!(
+                "failed to prepare conflict resolution in {}: {} {}",
+                clean_wt.display(),
+                stdout.trim(),
+                stderr.trim()
+            )));
+        }
+        Ok(unmerged)
+    }
+
+    /// Best-effort abort of any in-progress merge inside `worktree_path`.
+    pub async fn abort_worktree_merge(&self, worktree_path: &Path) -> LokiroResult<()> {
+        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+        let _ = exec_git(&clean_wt, &["merge", "--abort"]).await;
+        Ok(())
+    }
+
+    /// Scans `paths` and any currently unmerged files inside `worktree_path` for remaining Git
+    /// conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).
+    pub async fn find_remaining_conflict_markers(
+        &self,
+        worktree_path: &Path,
+        paths: &[String],
+    ) -> LokiroResult<Vec<String>> {
+        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+        let mut check_paths = list_unmerged_paths(&clean_wt).await;
+        for p in paths {
+            if !check_paths.contains(p) {
+                check_paths.push(p.clone());
             }
         }
 
-        Err(LokiroError::Runtime(format!(
-            "git rev-parse --verify HEAD returned empty SHA after merging '{branch}' into '{target_branch}'"
-        )))
+        let mut remaining = Vec::new();
+        for rel in check_paths {
+            let full = clean_wt.join(&rel);
+            let Ok(text) = tokio::fs::read_to_string(&full).await else {
+                continue;
+            };
+            if text.lines().any(|line| {
+                line.starts_with("<<<<<<<")
+                    || line.starts_with("=======")
+                    || line.starts_with(">>>>>>>")
+            }) {
+                remaining.push(rel);
+            }
+        }
+        Ok(remaining)
+    }
+
+    /// Stages resolved files inside `worktree_path` and commits the merge resolution, returning `HEAD` SHA.
+    pub async fn commit_conflict_resolution(
+        &self,
+        worktree_path: &Path,
+        message: &str,
+    ) -> LokiroResult<String> {
+        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+        run_git(&clean_wt, &["add", "-A"]).await?;
+
+        let has_merge_head = git_succeeds(&clean_wt, &["rev-parse", "--verify", "MERGE_HEAD"]).await;
+        let has_staged_diff = !git_succeeds(&clean_wt, &["diff", "--cached", "--quiet"]).await;
+        if has_merge_head || has_staged_diff {
+            run_git(&clean_wt, &["commit", "-m", message]).await?;
+        }
+
+        run_git_non_empty_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await
+    }
+
+    /// Captures a bounded unified diff of `paths` in `worktree_path` against `target_branch`
+    /// for counterparty review & sign-off.
+    pub async fn capture_conflict_resolution_diff(
+        &self,
+        worktree_path: &Path,
+        target_branch: &str,
+        paths: &[String],
+    ) -> LokiroResult<String> {
+        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+        let mut owned_args = vec![
+            "-c".to_string(),
+            "core.fscache=false".to_string(),
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
+            "diff".to_string(),
+            target_branch.to_string(),
+        ];
+        if !paths.is_empty() {
+            owned_args.push("--".to_string());
+            owned_args.extend(paths.iter().cloned());
+        }
+        let refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let out = run_git(&clean_wt, &refs).await?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (bounded, _) = truncate_utf8_with_marker(&text, self.max_patch_bytes);
+        Ok(bounded)
     }
 
     /// Removes the worktree directory (safely on Windows and Unix) and optionally deletes `branch`.
@@ -417,13 +846,46 @@ fn path_for_git(path: &Path) -> LokiroResult<String> {
         .ok_or_else(|| LokiroError::Runtime(format!("non-UTF-8 path: {}", path.display())))
 }
 
+pub fn resolve_git_binary() -> &'static Path {
+    static GIT_BIN: OnceLock<PathBuf> = OnceLock::new();
+    GIT_BIN.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let candidate = dir.join("git.exe");
+                    if !candidate.is_file() {
+                        continue;
+                    }
+                    // Git for Windows' `cmd/git.exe` wrapper can intermittently flush empty stdout
+                    // on exit 0; prefer the underlying `mingw64/bin/git.exe` when available.
+                    if dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("cmd"))
+                        && let Some(git_root) = dir.parent()
+                    {
+                        let mingw_git = git_root.join("mingw64").join("bin").join("git.exe");
+                        if mingw_git.is_file() {
+                            return mingw_git;
+                        }
+                    }
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from("git")
+    })
+}
+
 async fn exec_git(cwd: &Path, args: &[&str]) -> LokiroResult<std::process::Output> {
     let cwd_owned = cwd.to_path_buf();
     let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let args_desc = args_owned.join(" ");
+    let git_bin = resolve_git_binary();
 
     tokio::task::spawn_blocking(move || {
-        std::process::Command::new("git")
+        std::process::Command::new(git_bin)
             .args(&args_owned)
             .current_dir(&cwd_owned)
             .output()
@@ -451,11 +913,145 @@ async fn run_git(cwd: &Path, args: &[&str]) -> LokiroResult<std::process::Output
     Ok(output)
 }
 
+async fn run_git_non_empty_stdout(cwd: &Path, args: &[&str]) -> LokiroResult<String> {
+    // Git for Windows wrapper (`cmd/git.exe`) can intermittently flush an empty stdout with exit 0;
+    // retry commands that are guaranteed to return non-empty output (e.g. `rev-parse`, `rev-list --count`).
+    for _ in 0..4 {
+        let output = run_git(cwd, args).await?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !text.is_empty() {
+            return Ok(text);
+        }
+    }
+    Err(LokiroError::Runtime(format!(
+        "git {} returned empty stdout after retries",
+        args.join(" ")
+    )))
+}
+
 async fn git_succeeds(cwd: &Path, args: &[&str]) -> bool {
     exec_git(cwd, args)
         .await
         .map(|out| out.status.success())
         .unwrap_or(false)
+}
+
+async fn run_git_optional_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
+    let out = exec_git(cwd, args).await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+async fn list_unmerged_paths(cwd: &Path) -> Vec<String> {
+    let Ok(out) = exec_git(
+        cwd,
+        &[
+            "-c",
+            "core.fscache=false",
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+        ],
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let p = unquote_git_path(line);
+        if !p.is_empty() && !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+async fn list_merged_files(
+    cwd: &Path,
+    target_head_sha: Option<&str>,
+    merge_sha: &str,
+) -> Vec<String> {
+    let args: Vec<String> = if let Some(base) = target_head_sha {
+        vec![
+            "-c".into(),
+            "core.quotepath=false".into(),
+            "diff".into(),
+            "--name-only".into(),
+            format!("{base}..{merge_sha}"),
+        ]
+    } else {
+        vec![
+            "-c".into(),
+            "core.quotepath=false".into(),
+            "diff-tree".into(),
+            "--no-commit-id".into(),
+            "--name-only".into(),
+            "-r".into(),
+            merge_sha.into(),
+        ]
+    };
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Ok(out) = exec_git(cwd, &refs).await else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(unquote_git_path)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+async fn list_target_commits_for_path(
+    cwd: &Path,
+    merge_base_sha: Option<&str>,
+    target_head_sha: Option<&str>,
+    path: &str,
+) -> Vec<String> {
+    let mut args = vec!["log".to_string(), "--format=%H".to_string()];
+    match (merge_base_sha, target_head_sha) {
+        (Some(base), Some(head)) if base != head => args.push(format!("{base}..{head}")),
+        _ => {
+            args.push("-n".to_string());
+            args.push("5".to_string());
+        }
+    }
+    args.push("--".to_string());
+    args.push(path.to_string());
+
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Ok(out) = exec_git(cwd, &refs).await else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+async fn read_conflict_excerpt(full_path: &Path) -> String {
+    let Ok(bytes) = tokio::fs::read(full_path).await else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let (bounded, _) = truncate_utf8_with_marker(&text, MAX_CONFLICT_EXCERPT_BYTES);
+    bounded
 }
 
 fn unquote_git_path(raw: &str) -> String {

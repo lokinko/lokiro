@@ -11,16 +11,20 @@ use uuid::Uuid;
 
 use lokiro_core::{
     AgentProvider, AgentTransport, ApprovalKind, ApprovalPolicy, DiscoveryPolicy, FileLease,
-    IsolationMode, LokiroError, LokiroResult, TaskNode, TaskStatus,
+    IsolationMode, LokiroError, LokiroResult, ReasoningEffort, TaskNode, TaskStatus,
 };
 use lokiro_runtime::{
-    AdapterEvent, AntigravityCliAdapter, AntigravityConnector, ApprovalBridge, ApprovalDecision,
-    BoxFuture, CodexApiAdapter, CodexAppServerAdapter, CodexExecAdapter, ExecutionContext,
+    ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_SUPPORTED_EFFORTS, AdapterEvent, AntigravityCliAdapter,
+    AntigravityConnector, AntigravityConversationAdapter, AntigravityModelTier, ApprovalBridge,
+    ApprovalDecision, BoxFuture, CodexApiAdapter, CodexAppServerAdapter, CodexExecAdapter,
+    ConversationTurn, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL, ExecutionContext,
     GeminiApiAdapter, JsonRpcFrame, LeaseAcquireRequest, LeaseEvaluator, LeaseManager,
     MAX_CODEX_API_CONCURRENCY, MockAgentAdapter, MockAgentConfig, MockFileWrite,
-    MockRuntimeCallbacks, RuntimeAdapter, WorktreeManager, detect_local_runtimes,
-    format_codex_approval_response, parse_codex_approval_request, parse_codex_notification,
-    parse_jsonrpc_frame,
+    MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation, WorktreeManager,
+    antigravity_default_effort_for_model, antigravity_preset_model_ids, antigravity_tier_for_effort,
+    detect_local_runtimes, find_antigravity_model_preset, format_codex_approval_response,
+    parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame,
+    resolve_git_binary,
 };
 
 struct TempDirGuard {
@@ -58,6 +62,9 @@ fn sample_task(id: &str, write_scope: Vec<&str>, isolation_mode: IsolationMode) 
         context_doc_ids: vec![],
         assigned_agent_id: None,
         preferred_provider: None,
+        created_by_type: lokiro_core::TaskAuthorType::Human,
+        created_by_id: "human_director".to_string(),
+        parent_task_id: None,
         kanban_column: "ready".to_string(),
         position_x: 0.0,
         position_y: 0.0,
@@ -79,7 +86,12 @@ fn sample_ctx(working_dir: PathBuf, task: TaskNode) -> ExecutionContext {
         working_dir,
         mcp_server_url: Some("http://127.0.0.1:8787/mcp".to_string()),
         prompt: "Build and verify module".to_string(),
+        system_prompt: None,
+        session_continuation: None,
+        cache_key: None,
+        conversation_history: Vec::new(),
         model: Some("gpt-4.1".to_string()),
+        effort: Some(lokiro_core::ReasoningEffort::High),
         approval_handler: None,
         metadata: json!({}),
     }
@@ -223,8 +235,91 @@ fn lease_manager_conflicts_and_ttl_expiration() {
     assert!(read_conflicts.is_empty());
 }
 
+#[test]
+fn lease_manager_track_release_and_race_free_reconcile() {
+    let mgr = LeaseManager::new();
+    let t0 = Utc::now();
+
+    let l1 = FileLease {
+        id: "sqlite-lease-1".into(),
+        workspace_id: "ws-sync".into(),
+        run_id: Some("run-1".into()),
+        task_id: "task-1".into(),
+        agent_id: "ag-1".into(),
+        glob_pattern: "src/a.rs".into(),
+        exclusive: true,
+        acquired_at: t0,
+        expires_at: t0 + ChronoDuration::seconds(120),
+    };
+    let l2 = FileLease {
+        id: "sqlite-lease-2".into(),
+        workspace_id: "ws-sync".into(),
+        run_id: Some("run-1".into()),
+        task_id: "task-2".into(),
+        agent_id: "ag-2".into(),
+        glob_pattern: "src/b.rs".into(),
+        exclusive: true,
+        acquired_at: t0,
+        expires_at: t0 + ChronoDuration::seconds(120),
+    };
+    mgr.track(l1.clone()).unwrap();
+    mgr.track(l2.clone()).unwrap();
+
+    // Capture snapshot_seq BEFORE a concurrent acquisition of l3.
+    let snap_seq = mgr.current_seq();
+
+    // Concurrent acquisition happens after snapshot_seq while l1 was deleted in SQLite.
+    let l3 = FileLease {
+        id: "sqlite-lease-3".into(),
+        workspace_id: "ws-sync".into(),
+        run_id: None,
+        task_id: "task-3".into(),
+        agent_id: "ag-3".into(),
+        glob_pattern: "src/c.rs".into(),
+        exclusive: true,
+        acquired_at: t0,
+        expires_at: t0 + ChronoDuration::seconds(120),
+    };
+    mgr.track(l3.clone()).unwrap();
+
+    // Reconcile with SQLite snapshot containing only l2 (l1 was released; l3 wasn't in snapshot yet).
+    mgr.reconcile_workspace("ws-sync", vec![l2.clone()], snap_seq)
+        .unwrap();
+
+    let active = mgr.active_leases("ws-sync", t0).unwrap();
+    let active_ids: Vec<&str> = active.iter().map(|l| l.id.as_str()).collect();
+    assert!(!active_ids.contains(&"sqlite-lease-1"), "stale l1 must be removed");
+    assert!(active_ids.contains(&"sqlite-lease-2"), "active l2 must be kept");
+    assert!(active_ids.contains(&"sqlite-lease-3"), "concurrent l3 must be preserved");
+
+    // Targeted release_for_run and release_for_task remove matching entries.
+    assert_eq!(mgr.release_for_run("run-1").unwrap().len(), 1);
+    assert_eq!(mgr.release_for_task("task-3").unwrap().len(), 1);
+    assert!(mgr.active_leases("ws-sync", t0).unwrap().is_empty());
+
+    // Stale reconcile_workspace snapshot captured BEFORE a concurrent release_by_id / release_for_task
+    // must NEVER resurrect the already-released lease back into memory!
+    mgr.track(l1.clone()).unwrap();
+    mgr.track(l2.clone()).unwrap();
+    let stale_snap_seq = mgr.current_seq();
+    assert!(mgr.release_by_id(&l1.id).unwrap().is_some());
+    assert_eq!(mgr.release_for_task(&l2.task_id).unwrap().len(), 1);
+
+    // Reconcile arrives late with the pre-release SQLite snapshot containing both l1 and l2.
+    mgr.reconcile_workspace("ws-sync", vec![l1.clone(), l2.clone()], stale_snap_seq)
+        .unwrap();
+    assert!(
+        mgr.active_leases("ws-sync", t0).unwrap().is_empty(),
+        "stale reconcile snapshot must not resurrect concurrently released leases"
+    );
+
+    // Re-tracking a lease explicitly after release works normally.
+    mgr.track(l1.clone()).unwrap();
+    assert_eq!(mgr.active_leases("ws-sync", t0).unwrap().len(), 1);
+}
+
 async fn run_git_cmd(cwd: &std::path::Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = Command::new(resolve_git_binary())
         .args(args)
         .current_dir(cwd)
         .output()
@@ -428,7 +523,15 @@ async fn codex_jsonrpc_approval_parsing_serialization_and_bridge() {
         "--cd".to_string(),
     ]));
     assert!(exec_args.contains(&"workspace-write".to_string()));
+    assert!(exec_args.contains(&"model_reasoning_effort=\"high\"".to_string()));
     assert!(exec_args.contains(&"mcp_servers.lokiro.url=\"http://127.0.0.1:8787/mcp\"".to_string()));
+
+    let turn_req = CodexAppServerAdapter::build_turn_start_request_with_effort(
+        "thread-1",
+        "Run tests",
+        Some(lokiro_core::ReasoningEffort::XHigh),
+    );
+    assert_eq!(turn_req["params"]["effort"], "xhigh");
 
     let exec_evt = CodexExecAdapter::parse_jsonl_line(
         "step-1",
@@ -479,6 +582,26 @@ async fn antigravity_mcp_config_generator_and_cli_parser() {
         AntigravityConnector::codex_mcp_add_command(8787),
         "codex mcp add lokiro --url http://127.0.0.1:8787/mcp"
     );
+    let launch_cmd = AntigravityConnector::codex_launch_command(
+        Some("codex/gpt-6.2-sol"),
+        Some(lokiro_core::ReasoningEffort::High),
+        None,
+    );
+    assert!(launch_cmd.contains("-m codex/gpt-6.2-sol"));
+    assert!(launch_cmd.contains("model_reasoning_effort=\"high\""));
+
+    let bootstrap_prompt = AntigravityConnector::render_agent_bootstrap_prompt(
+        "ws-1",
+        "codex-reviewer",
+        AgentProvider::Codex,
+        AgentTransport::McpStreamableHttp,
+        Some("codex/gpt-6.2-sol"),
+        Some(lokiro_core::ReasoningEffort::High),
+        &["reviewer".to_string()],
+        "http://127.0.0.1:8787/mcp",
+    );
+    assert!(bootstrap_prompt.contains("codex/gpt-6.2-sol"));
+    assert!(bootstrap_prompt.contains("Reasoning Effort: `high`"));
 
     let task = sample_task("t-agy", vec!["web/**"], IsolationMode::SharedLock);
     let instructions = AntigravityConnector::render_worker_instructions("ws-1", &task, 8787);
@@ -499,7 +622,7 @@ async fn antigravity_mcp_config_generator_and_cli_parser() {
 
 #[tokio::test]
 async fn codex_api_semaphore_strictly_below_16_and_sse_parser() {
-    assert!(MAX_CODEX_API_CONCURRENCY < 16);
+    const { assert!(MAX_CODEX_API_CONCURRENCY < 16) };
     assert!(CodexApiAdapter::with_concurrency(16).is_err());
     assert!(CodexApiAdapter::with_concurrency(0).is_err());
 
@@ -684,4 +807,1876 @@ async fn mock_agent_adapter_executes_callbacks_writes_file_and_emits_events() {
     // Also verify detect_local_runtimes probes git cleanly on this host
     let health = detect_local_runtimes().await;
     assert!(health.git.available);
+}
+
+#[tokio::test]
+async fn antigravity_conversation_adapter_create_and_poll_lifecycle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let poll_count_srv = Arc::clone(&poll_count);
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let poll_ref = Arc::clone(&poll_count_srv);
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let lower = req_text.to_ascii_lowercase();
+            assert!(lower.contains("connect-protocol-version: 1"), "{req_text}");
+            assert!(
+                lower.contains("x-antigravity-csrf-token: test-csrf-token"),
+                "{req_text}"
+            );
+
+            let resp_body = if req_text.contains("CreateConversation") {
+                assert!(req_text.contains("proj-123"));
+                assert!(req_text.contains("\"model\":\"pro\""));
+                json!({
+                    "conversation": {
+                        "id": "conv-abc",
+                        "state": {
+                            "runState": "RUN_STATE_RUNNING",
+                            "summary": ""
+                        }
+                    }
+                })
+            } else {
+                let c = poll_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                if c == 1 {
+                    json!({
+                        "conversation": {
+                            "id": "conv-abc",
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "summary": "Working..."
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "conversation": {
+                            "id": "conv-abc",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "summary": "Implemented Wave 0 task via Antigravity"
+                            }
+                        }
+                    })
+                }
+            };
+
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{addr}"),
+        "test-csrf-token",
+        Some("proj-123".to_string()),
+    )
+    .with_poll_interval(Duration::from_millis(15));
+
+    assert_eq!(adapter.provider(), AgentProvider::Antigravity);
+    assert_eq!(adapter.transport(), AgentTransport::AntigravityConversation);
+
+    let task = sample_task("t-conv", vec!["crates/**"], IsolationMode::GitWorktree);
+    let mut ctx = sample_ctx(PathBuf::from("."), task);
+    ctx.model = Some("gemini-4-neon-high".to_string());
+    // "gemini-4-neon-high" is preserved; test also maps "flash" aliases cleanly:
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_for_conversation_service(Some("gemini-2.5-flash")),
+        "flash"
+    );
+    ctx.model = Some("pro".to_string());
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let outcome = adapter.execute(ctx, tx).await.expect("execute conversation");
+    assert_eq!(outcome.summary, "Implemented Wave 0 task via Antigravity");
+    assert_eq!(poll_count.load(Ordering::SeqCst), 2);
+
+    let mut saw_completed = false;
+    while let Ok(evt) = rx.try_recv() {
+        if matches!(evt, AdapterEvent::Completed { .. }) {
+            saw_completed = true;
+        }
+    }
+    assert!(saw_completed);
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn git_worktree_utf8_chinese_paths_and_dirty_repo_detection() {
+    let temp = TempDirGuard::new("lokiro-wt-utf8");
+    let repo_root = temp.path.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new(resolve_git_binary())
+            .args(args)
+            .current_dir(&repo_root)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@lokiro.local"]);
+    run_git(&["config", "user.name", "Lokiro Tester"]);
+    std::fs::write(repo_root.join("README.md"), "# Init\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "initial commit"]);
+
+    let mgr = WorktreeManager::new();
+    assert!(mgr.list_dirty_paths(&repo_root).await.is_empty());
+
+    // Create a worktree and write a Chinese filename inside it
+    let wt = mgr
+        .create_worktree(&repo_root, "run-utf8", "task-zh", None)
+        .await
+        .expect("create worktree");
+    let zh_file = wt.worktree_path.join("中文说明.md");
+    std::fs::write(&zh_file, "# 中文支持\n测试 UTF-8 文件路径\n").unwrap();
+
+    let diff = mgr
+        .capture_diff_summary(&wt.worktree_path)
+        .await
+        .expect("capture diff summary");
+    assert!(
+        diff.changed_files.iter().any(|p| p == "中文说明.md"),
+        "expected unescaped UTF-8 filename in changed_files, got: {:?}",
+        diff.changed_files
+    );
+
+    let sha = mgr
+        .commit_worktree_changes(&wt.worktree_path, "feat: 加入对中文的支持")
+        .await
+        .expect("commit worktree")
+        .expect("commit sha");
+    assert!(!sha.is_empty());
+
+    // Modify the now-tracked Chinese file and verify stat + patch also keep unescaped UTF-8 paths.
+    std::fs::write(&zh_file, "# 中文支持\n测试 UTF-8 文件路径\n追踪文件修改\n").unwrap();
+    let tracked_diff = mgr
+        .capture_diff_summary(&wt.worktree_path)
+        .await
+        .expect("capture tracked utf8 diff summary");
+    assert!(
+        tracked_diff.changed_files.iter().any(|p| p == "中文说明.md"),
+        "expected unescaped UTF-8 filename in tracked changed_files, got: {:?}",
+        tracked_diff.changed_files
+    );
+    assert!(
+        tracked_diff.stat.contains("中文说明.md") && !tracked_diff.stat.contains("\\344"),
+        "expected unescaped UTF-8 filename in diff stat, got: {}",
+        tracked_diff.stat
+    );
+    assert!(
+        tracked_diff.patch.contains("中文说明.md") && !tracked_diff.patch.contains("\\344"),
+        "expected unescaped UTF-8 filename in diff patch, got: {}",
+        tracked_diff.patch
+    );
+    let sha2 = mgr
+        .commit_worktree_changes(&wt.worktree_path, "feat: 更新中文说明")
+        .await
+        .expect("commit tracked utf8 edit")
+        .expect("second commit sha");
+    assert!(!sha2.is_empty());
+    assert!(mgr.has_commits_ahead(&repo_root, &wt.branch, "main").await);
+
+    mgr.merge_worktree_to_base(&repo_root, &wt.branch, "main")
+        .await
+        .expect("merge worktree");
+    assert!(repo_root.join("中文说明.md").is_file());
+
+    mgr.cleanup_worktree(&repo_root, &wt.worktree_path, Some(&wt.branch))
+        .await
+        .expect("cleanup");
+
+    // Verify dirty path detection ignores .lokiro/ and reports real uncommitted edits
+    std::fs::create_dir_all(repo_root.join(".lokiro")).unwrap();
+    std::fs::write(repo_root.join(".lokiro/lokiro.db"), "ignored").unwrap();
+    std::fs::write(repo_root.join(".gitignore"), ".lokiro\n").unwrap();
+    run_git(&["add", ".gitignore"]);
+    run_git(&["commit", "-m", "chore: gitignore"]);
+    assert!(mgr.list_dirty_paths(&repo_root).await.is_empty());
+
+    std::fs::write(repo_root.join("README.md"), "# Modified locally\n").unwrap();
+    let dirty = mgr.list_dirty_paths(&repo_root).await;
+    assert_eq!(dirty, vec!["README.md".to_string()]);
+}
+
+#[tokio::test]
+async fn antigravity_conversation_model_mapping_and_fallback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(None, Some(ReasoningEffort::Minimal)),
+        "flash_lite"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(None, Some(ReasoningEffort::Medium)),
+        "flash"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(None, Some(ReasoningEffort::High)),
+        "gemini-pro-orchestrator-neon"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(None, None),
+        "gemini-pro-orchestrator-neon"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(
+            Some("Orchestrator Gemini 4 Neon High"),
+            None
+        ),
+        "gemini-pro-orchestrator-neon"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("gemini-3.8-flash-high"), None),
+        "gemini-3.8-flash-high"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("flash_lite"), Some(ReasoningEffort::Max)),
+        "flash_lite"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("gemini-2.5-flash"), None),
+        "flash"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("gemini-4-neon-high"), None),
+        "gemini-4-neon-high"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let create_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let create_models_srv = Arc::clone(&create_models);
+
+    let server_task = tokio::spawn(async move {
+        for req_idx in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body_raw = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: serde_json::Value = serde_json::from_str(body_raw).unwrap_or_default();
+
+            let (status_line, resp_body) = if req_text.contains("CreateConversation") {
+                let model = body_json["model"].as_str().unwrap_or("").to_string();
+                create_models_srv.lock().unwrap().push(model.clone());
+                if req_idx == 0 {
+                    assert_eq!(model, "custom-unsupported-model");
+                    (
+                        "HTTP/1.1 400 Bad Request",
+                        json!({ "error": "unsupported model tier" }),
+                    )
+                } else {
+                    assert_eq!(model, "flash");
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "conversation": {
+                                "id": "conv-fallback",
+                                "state": {
+                                    "runState": "RUN_STATE_RUNNING",
+                                    "updateTime": "2026-11-30T00:00:00Z",
+                                    "summary": ""
+                                }
+                            }
+                        }),
+                    )
+                }
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "conversation": {
+                            "id": "conv-fallback",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-11-30T00:00:05Z",
+                                "summary": "Completed after fallback to flash"
+                            }
+                        }
+                    }),
+                )
+            };
+
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{addr}"),
+        "csrf-fallback",
+        None,
+    )
+    .with_poll_interval(Duration::from_millis(15));
+
+    let task = sample_task("t-fallback", vec!["crates/**"], IsolationMode::SharedLock);
+    let mut ctx = sample_ctx(PathBuf::from("."), task);
+    ctx.model = Some("custom-unsupported-model".to_string());
+    ctx.effort = Some(ReasoningEffort::Medium);
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let outcome = adapter.execute(ctx, tx).await.expect("fallback execution succeeds");
+    assert_eq!(outcome.summary, "Completed after fallback to flash");
+    let raw = outcome.raw_output.expect("telemetry raw output");
+    assert_eq!(raw["conversation_id"], "conv-fallback");
+    assert_eq!(raw["requested_model"], "custom-unsupported-model");
+    assert_eq!(raw["effective_model"], "flash");
+    assert!(raw["resolved_model"].is_null(), "unexpected resolved_model: {raw}");
+
+    let mut saw_fallback_progress = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let AdapterEvent::Progress { message, .. } = evt
+            && message.contains("fallback from custom-unsupported-model")
+        {
+            saw_fallback_progress = true;
+        }
+    }
+    assert!(saw_fallback_progress, "expected fallback progress notification");
+    assert_eq!(
+        *create_models.lock().unwrap(),
+        vec!["custom-unsupported-model".to_string(), "flash".to_string()]
+    );
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_conversation_emits_state_and_waits_past_initial_summary() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let mut get_polls = 0u32;
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+
+            let resp_body = if req_text.contains("CreateConversation") {
+                json!({
+                    "conversation": {
+                        "id": "conv-state-test",
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "updateTime": "2026-11-30T00:00:00Z",
+                            "summary": "Initial prompt echo"
+                        }
+                    }
+                })
+            } else {
+                get_polls += 1;
+                match get_polls {
+                    1 => json!({
+                        "conversation": {
+                            "id": "conv-state-test",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-11-30T00:00:00Z",
+                                "summary": "Initial prompt echo"
+                            }
+                        }
+                    }),
+                    2 => json!({
+                        "conversation": {
+                            "id": "conv-state-test",
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "updateTime": "2026-11-30T00:00:02Z",
+                                "summary": "Working on step..."
+                            }
+                        }
+                    }),
+                    _ => json!({
+                        "conversation": {
+                            "id": "conv-state-test",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-11-30T00:00:05Z",
+                                "summary": "Completed after running"
+                            }
+                        }
+                    }),
+                }
+            };
+
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{addr}"),
+        "csrf-state",
+        None,
+    )
+    .with_poll_interval(Duration::from_millis(10));
+
+    let task = sample_task("t-conv-state", vec!["crates/**"], IsolationMode::SharedLock);
+    let mut ctx = sample_ctx(PathBuf::from("."), task);
+    ctx.model = Some("flash".to_string());
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let outcome = adapter.execute(ctx, tx).await.expect("execution succeeds");
+    assert_eq!(outcome.summary, "Completed after running");
+
+    let mut conv_states = Vec::new();
+    while let Ok(evt) = rx.try_recv() {
+        if let AdapterEvent::ConversationState {
+            conversation_id,
+            run_state,
+            summary,
+            ..
+        } = evt
+        {
+            assert_eq!(conversation_id, "conv-state-test");
+            conv_states.push((run_state, summary));
+        }
+    }
+
+    assert!(
+        conv_states.iter().any(|(s, _)| s == "starting"),
+        "expected starting state: {conv_states:?}"
+    );
+    assert!(
+        conv_states.iter().any(|(s, _)| s == "RUN_STATE_RUNNING"),
+        "expected RUN_STATE_RUNNING state (must not exit prematurely on initial summary): {conv_states:?}"
+    );
+    assert_eq!(
+        conv_states.last().map(|(s, _)| s.as_str()),
+        Some("RUN_STATE_IDLE"),
+        "expected final RUN_STATE_IDLE state: {conv_states:?}"
+    );
+    server_task.await.unwrap();
+}
+
+#[test]
+fn antigravity_model_preset_catalog_and_effort_mapping() {
+    assert_eq!(DEFAULT_ANTIGRAVITY_MODEL, "gemini-pro-orchestrator-neon");
+    assert_eq!(DEFAULT_ANTIGRAVITY_EFFORT, ReasoningEffort::High);
+    assert!(ANTIGRAVITY_SUPPORTED_EFFORTS.contains(&ReasoningEffort::Minimal));
+    assert_eq!(
+        ANTIGRAVITY_SUPPORTED_EFFORTS,
+        &[
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ]
+    );
+
+    let ids = antigravity_preset_model_ids();
+    assert_eq!(ids.first().copied(), Some("gemini-pro-orchestrator-neon"));
+    for expected in [
+        "gemini-pro-orchestrator-neon",
+        "gemini-4-neon-high",
+        "gemini-4-hydrogen-high",
+        "gemini-3.8-flash-high",
+        "claude-opus-5-5-high",
+        "claude-sonnet-5-5-high",
+        "pro",
+        "flash",
+        "flash_lite",
+    ] {
+        assert!(ids.contains(&expected), "missing preset {expected} in {ids:?}");
+    }
+    assert_eq!(ids.len(), ANTIGRAVITY_MODEL_PRESETS.len());
+
+    // Effort -> tier mapping (including Minimal)
+    assert_eq!(
+        antigravity_tier_for_effort(Some(ReasoningEffort::Minimal)),
+        AntigravityModelTier::FlashLite
+    );
+    assert_eq!(
+        antigravity_tier_for_effort(Some(ReasoningEffort::Low)),
+        AntigravityModelTier::Flash
+    );
+    assert_eq!(
+        antigravity_tier_for_effort(Some(ReasoningEffort::Medium)),
+        AntigravityModelTier::Flash
+    );
+    assert_eq!(
+        antigravity_tier_for_effort(Some(ReasoningEffort::High)),
+        AntigravityModelTier::Pro
+    );
+    assert_eq!(
+        antigravity_tier_for_effort(Some(ReasoningEffort::XHigh)),
+        AntigravityModelTier::Pro
+    );
+    assert_eq!(
+        antigravity_tier_for_effort(Some(ReasoningEffort::Max)),
+        AntigravityModelTier::Pro
+    );
+    assert_eq!(antigravity_tier_for_effort(None), AntigravityModelTier::Pro);
+
+    // Preset lookup + default efforts
+    assert_eq!(
+        antigravity_default_effort_for_model(Some("flash_lite")),
+        ReasoningEffort::Minimal
+    );
+    assert_eq!(
+        antigravity_default_effort_for_model(Some("gemini-2.5-flash")),
+        ReasoningEffort::Medium
+    );
+    assert_eq!(
+        antigravity_default_effort_for_model(Some("gemini-4-neon-high")),
+        ReasoningEffort::High
+    );
+    assert!(find_antigravity_model_preset("flash-lite").is_some());
+    assert!(find_antigravity_model_preset("antigravity/pro").is_some());
+
+    // Gemini 2.5 aliases and tier aliases map symmetrically
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("gemini-2.5-pro"), Some(ReasoningEffort::Low)),
+        "pro"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("models/gemini-2.5-pro"), None),
+        "pro"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("gemini-2.5-flash"), Some(ReasoningEffort::High)),
+        "flash"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("gemini-2.5-flash-lite"), Some(ReasoningEffort::Max)),
+        "flash_lite"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("flashlite"), None),
+        "flash_lite"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::map_model_with_effort(Some("  "), Some(ReasoningEffort::Minimal)),
+        "flash_lite"
+    );
+
+    // Concrete Antigravity models stay concrete on initial request while aligning fallback tier
+    let neon = AntigravityConversationAdapter::resolve_model_with_effort(
+        Some("gemini-4-neon-high"),
+        Some(ReasoningEffort::Minimal),
+    );
+    assert_eq!(neon.request_model, "gemini-4-neon-high");
+    assert_eq!(neon.fallback_tier, AntigravityModelTier::Pro);
+
+    let hydrogen = AntigravityConversationAdapter::resolve_model_with_effort(
+        Some("gemini-4-hydrogen-high"),
+        Some(ReasoningEffort::Low),
+    );
+    assert_eq!(hydrogen.request_model, "gemini-4-hydrogen-high");
+    assert_eq!(hydrogen.fallback_tier, AntigravityModelTier::Pro);
+
+    let claude = AntigravityConversationAdapter::resolve_model_with_effort(
+        Some("claude-sonnet-4"),
+        Some(ReasoningEffort::Minimal),
+    );
+    assert_eq!(claude.request_model, "claude-sonnet-4");
+    assert_eq!(claude.fallback_tier, AntigravityModelTier::Pro);
+
+    // Ensure substring "pro" inside "project" does not falsely classify as Pro tier
+    let opaque_project = AntigravityConversationAdapter::resolve_model_with_effort(
+        Some("my-project-model"),
+        Some(ReasoningEffort::Low),
+    );
+    assert_eq!(opaque_project.request_model, "my-project-model");
+    assert_eq!(opaque_project.fallback_tier, AntigravityModelTier::Flash);
+
+    // Response model extraction across Connect payload shapes
+    assert_eq!(
+        AntigravityConversationAdapter::extract_conversation_model(&json!({
+            "conversation": {
+                "id": "c1",
+                "model": "gemini-4-neon-high",
+                "state": { "runState": "RUN_STATE_RUNNING" }
+            }
+        }))
+        .as_deref(),
+        Some("gemini-4-neon-high")
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::extract_conversation_model(&json!({
+            "conversation": {
+                "id": "c2",
+                "state": {
+                    "resolvedModel": "claude-sonnet-4",
+                    "model": "pro"
+                }
+            }
+        }))
+        .as_deref(),
+        Some("claude-sonnet-4")
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::extract_conversation_model(&json!({
+            "conversation": {
+                "id": "c3",
+                "modelConfig": { "modelId": "gemini-4-hydrogen-high" }
+            }
+        }))
+        .as_deref(),
+        Some("gemini-4-hydrogen-high")
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::extract_conversation_model(&json!({
+            "conversation": {
+                "id": "c4",
+                "state": { "runState": "RUN_STATE_IDLE", "summary": "ok" }
+            }
+        })),
+        None
+    );
+}
+
+#[tokio::test]
+async fn antigravity_conversation_fallback_aligns_concrete_model_tier() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let create_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let create_models_srv = Arc::clone(&create_models);
+
+    let server_task = tokio::spawn(async move {
+        for req_idx in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body_raw = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: serde_json::Value = serde_json::from_str(body_raw).unwrap_or_default();
+
+            let (status_line, resp_body) = if req_text.contains("CreateConversation") {
+                let model = body_json["model"].as_str().unwrap_or("").to_string();
+                create_models_srv.lock().unwrap().push(model.clone());
+                if req_idx == 0 {
+                    assert_eq!(model, "gemini-4-neon-high");
+                    (
+                        "HTTP/1.1 400 Bad Request",
+                        json!({ "error": "concrete model id unsupported" }),
+                    )
+                } else {
+                    assert_eq!(model, "pro");
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "conversation": {
+                                "id": "conv-aligned-fallback",
+                                "model": "pro",
+                                "state": {
+                                    "runState": "RUN_STATE_RUNNING",
+                                    "updateTime": "2026-11-30T00:00:00Z",
+                                    "summary": ""
+                                }
+                            }
+                        }),
+                    )
+                }
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "conversation": {
+                            "id": "conv-aligned-fallback",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "resolvedModel": "gemini-4-hydrogen-high",
+                                "updateTime": "2026-11-30T00:00:05Z",
+                                "summary": "Completed via aligned pro fallback"
+                            }
+                        }
+                    }),
+                )
+            };
+
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{addr}"),
+        "csrf-aligned",
+        None,
+    )
+    .with_poll_interval(Duration::from_millis(10));
+
+    let task = sample_task("t-aligned-fb", vec!["crates/**"], IsolationMode::SharedLock);
+    let mut ctx = sample_ctx(PathBuf::from("."), task);
+    ctx.model = Some("gemini-4-neon-high".to_string());
+    // Even with Minimal effort, falling back from gemini-4-neon-high must align to "pro", not "flash_lite".
+    ctx.effort = Some(ReasoningEffort::Minimal);
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let outcome = adapter.execute(ctx, tx).await.expect("aligned fallback succeeds");
+    assert_eq!(outcome.summary, "Completed via aligned pro fallback");
+
+    let raw = outcome.raw_output.expect("raw output");
+    assert_eq!(raw["requested_model"], "gemini-4-neon-high");
+    assert_eq!(raw["fallback_tier"], "pro");
+    assert_eq!(raw["fallback_used"], true);
+    assert_eq!(raw["resolved_model"], "gemini-4-hydrogen-high");
+    assert_eq!(raw["effective_model"], "gemini-4-hydrogen-high");
+
+    assert_eq!(
+        *create_models.lock().unwrap(),
+        vec!["gemini-4-neon-high".to_string(), "pro".to_string()]
+    );
+
+    let mut progress_msgs = Vec::new();
+    let mut state_models = Vec::new();
+    while let Ok(evt) = rx.try_recv() {
+        match evt {
+            AdapterEvent::Progress { message, .. } => progress_msgs.push(message),
+            AdapterEvent::ConversationState {
+                model, run_state, ..
+            } => state_models.push((run_state, model)),
+            _ => {}
+        }
+    }
+    assert!(
+        progress_msgs
+            .iter()
+            .any(|m| m.contains("fallback from gemini-4-neon-high")),
+        "expected fallback progress message: {progress_msgs:?}"
+    );
+    assert!(
+        progress_msgs
+            .iter()
+            .any(|m| m.contains("gemini-4-hydrogen-high")),
+        "expected resolved model in progress messages: {progress_msgs:?}"
+    );
+    assert_eq!(
+        state_models.last(),
+        Some(&(
+            "RUN_STATE_IDLE".to_string(),
+            Some("gemini-4-hydrogen-high".to_string())
+        ))
+    );
+
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_conversation_extracts_resolved_model_across_create_and_get() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let mut polls = 0u32;
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body_raw = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: serde_json::Value = serde_json::from_str(body_raw).unwrap_or_default();
+
+            let resp_body = if req_text.contains("CreateConversation") {
+                assert_eq!(body_json["model"], "pro");
+                json!({
+                    "conversation": {
+                        "id": "conv-model-track",
+                        "model": "gemini-4-neon-high",
+                        "state": {
+                            "runState": "RUN_STATE_RUNNING",
+                            "updateTime": "2026-11-30T00:00:00Z",
+                            "summary": ""
+                        }
+                    }
+                })
+            } else {
+                polls += 1;
+                match polls {
+                    1 => json!({
+                        "conversation": {
+                            "id": "conv-model-track",
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "updateTime": "2026-11-30T00:00:01Z",
+                                "summary": "Executing step"
+                            }
+                        }
+                    }),
+                    2 => json!({
+                        "conversation": {
+                            "id": "conv-model-track",
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "resolvedModel": "claude-sonnet-4",
+                                "updateTime": "2026-11-30T00:00:02Z",
+                                "summary": "Executing step"
+                            }
+                        }
+                    }),
+                    _ => json!({
+                        "conversation": {
+                            "id": "conv-model-track",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-11-30T00:00:05Z",
+                                "summary": "Finished with claude-sonnet-4"
+                            }
+                        }
+                    }),
+                }
+            };
+
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{addr}"),
+        "csrf-track",
+        None,
+    )
+    .with_poll_interval(Duration::from_millis(10));
+
+    let task = sample_task("t-model-track", vec!["crates/**"], IsolationMode::SharedLock);
+    let mut ctx = sample_ctx(PathBuf::from("."), task);
+    ctx.model = Some("gemini-2.5-pro".to_string());
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let outcome = adapter.execute(ctx, tx).await.expect("execution succeeds");
+    assert_eq!(outcome.summary, "Finished with claude-sonnet-4");
+
+    let raw = outcome.raw_output.expect("telemetry raw_output");
+    assert_eq!(raw["configured_model"], "gemini-2.5-pro");
+    assert_eq!(raw["requested_model"], "pro");
+    assert_eq!(raw["resolved_model"], "claude-sonnet-4");
+    assert_eq!(raw["effective_model"], "claude-sonnet-4");
+    assert_eq!(raw["fallback_used"], false);
+
+    let mut conv_states = Vec::new();
+    let mut progress_msgs = Vec::new();
+    let mut completed_raw = None;
+    while let Ok(evt) = rx.try_recv() {
+        match evt {
+            AdapterEvent::ConversationState {
+                run_state, model, ..
+            } => conv_states.push((run_state, model)),
+            AdapterEvent::Progress { message, .. } => progress_msgs.push(message),
+            AdapterEvent::Completed { raw_output, .. } => completed_raw = raw_output,
+            _ => {}
+        }
+    }
+
+    // CreateConversation resolved to gemini-4-neon-high, then GetConversation updated to claude-sonnet-4,
+    // and poll 3 (which omitted model) preserved claude-sonnet-4 without reverting to "pro".
+    assert!(
+        conv_states
+            .iter()
+            .any(|(st, m)| st == "RUN_STATE_RUNNING" && m.as_deref() == Some("gemini-4-neon-high")),
+        "expected initial resolved model in ConversationState: {conv_states:?}"
+    );
+    assert!(
+        conv_states
+            .iter()
+            .any(|(st, m)| st == "RUN_STATE_RUNNING" && m.as_deref() == Some("claude-sonnet-4")),
+        "expected updated resolved model in ConversationState: {conv_states:?}"
+    );
+    assert_eq!(
+        conv_states.last(),
+        Some(&("RUN_STATE_IDLE".to_string(), Some("claude-sonnet-4".to_string())))
+    );
+    assert!(
+        progress_msgs
+            .iter()
+            .any(|m| m.contains("gemini-4-neon-high"))
+            && progress_msgs.iter().any(|m| m.contains("claude-sonnet-4")),
+        "expected resolved models in Progress events: {progress_msgs:?}"
+    );
+    assert_eq!(completed_raw, Some(raw));
+
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_conversation_late_resolved_model_on_idle_and_no_upgrade_fallback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Late model discovery arriving only on final RUN_STATE_IDLE GetConversation response
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body_raw = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: serde_json::Value = serde_json::from_str(body_raw).unwrap_or_default();
+
+            let resp_body = if req_text.contains("CreateConversation") {
+                assert_eq!(body_json["model"], "flash_lite");
+                json!({
+                    "conversation": {
+                        "id": "conv-late-idle",
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "updateTime": "2026-11-30T00:00:00Z",
+                            "summary": "Queued"
+                        }
+                    }
+                })
+            } else {
+                json!({
+                    "conversation": {
+                        "id": "conv-late-idle",
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "effectiveModel": "gemini-2.5-flash-lite",
+                            "updateTime": "2026-11-30T00:00:02Z",
+                            "summary": "Done on flash_lite"
+                        }
+                    }
+                })
+            };
+
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{addr}"),
+        "csrf-late",
+        None,
+    )
+    .with_poll_interval(Duration::from_millis(10));
+
+    let task = sample_task("t-late-idle", vec!["crates/**"], IsolationMode::SharedLock);
+    let mut ctx = sample_ctx(PathBuf::from("."), task);
+    ctx.model = None;
+    ctx.effort = Some(ReasoningEffort::Minimal);
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let outcome = adapter.execute(ctx, tx).await.expect("late idle execution succeeds");
+    let raw = outcome.raw_output.expect("raw output");
+    assert_eq!(raw["requested_model"], "flash_lite");
+    assert_eq!(raw["resolved_model"], "gemini-2.5-flash-lite");
+    assert_eq!(raw["effective_model"], "gemini-2.5-flash-lite");
+
+    let mut saw_late_progress = false;
+    let mut final_state_model = None;
+    while let Ok(evt) = rx.try_recv() {
+        match evt {
+            AdapterEvent::Progress { message, .. }
+                if message.contains("resolved model gemini-2.5-flash-lite") =>
+            {
+                saw_late_progress = true;
+            }
+            AdapterEvent::ConversationState {
+                run_state, model, ..
+            } if run_state == "RUN_STATE_IDLE" => {
+                final_state_model = model;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_late_progress, "expected Progress with late resolved model");
+    assert_eq!(final_state_model.as_deref(), Some("gemini-2.5-flash-lite"));
+    server_task.await.unwrap();
+
+    // 2. When requested model already equals its aligned tier (e.g. gemini-2.5-flash -> flash)
+    //    despite High effort, CreateConversation 400 must NOT silently upgrade fallback to "pro".
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+
+    let server_task2 = tokio::spawn(async move {
+        let (mut sock, _) = listener2.accept().await.unwrap();
+        attempts_srv.fetch_add(1, Ordering::SeqCst);
+        let mut buf = vec![0u8; 8192];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let body_str = serde_json::to_string(&json!({ "error": "flash disabled" })).unwrap();
+        let http_resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_str.len(),
+            body_str
+        );
+        sock.write_all(http_resp.as_bytes()).await.unwrap();
+    });
+
+    let adapter2 = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{addr2}"),
+        "csrf-no-upgrade",
+        None,
+    );
+    let task2 = sample_task("t-no-upgrade", vec!["crates/**"], IsolationMode::SharedLock);
+    let mut ctx2 = sample_ctx(PathBuf::from("."), task2);
+    ctx2.model = Some("gemini-2.5-flash".to_string());
+    ctx2.effort = Some(ReasoningEffort::High);
+
+    let (tx2, _rx2) = mpsc::channel(16);
+    let err = adapter2
+        .execute(ctx2, tx2)
+        .await
+        .expect_err("aligned flash tier must not upgrade to pro on 400");
+    assert!(err.to_string().contains("400"), "{err}");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    server_task2.await.unwrap();
+}
+
+#[test]
+fn codex_exec_and_app_server_build_resume_and_fork_commands() {
+    let task = sample_task("t-codex-cont", vec!["src/**"], IsolationMode::SharedLock);
+    let mut resume_ctx = sample_ctx(PathBuf::from("."), task.clone());
+    resume_ctx.session_continuation = Some(SessionContinuation::Resume {
+        session_id: "thread-prev-123".to_string(),
+    });
+    let resume_args = CodexExecAdapter::build_args(&resume_ctx);
+    assert_eq!(&resume_args[0..3], &["exec", "resume", "--json"]);
+    assert!(resume_args.contains(&"thread-prev-123".to_string()));
+    assert!(!resume_args.contains(&"--cd".to_string()));
+    assert!(!resume_args.contains(&"-s".to_string()));
+
+    let mut fork_ctx = sample_ctx(PathBuf::from("."), task);
+    fork_ctx.session_continuation = Some(SessionContinuation::Fork {
+        session_id: "thread-parent-9".to_string(),
+    });
+    let fork_args = CodexExecAdapter::build_args(&fork_ctx);
+    assert_eq!(&fork_args[0..3], &["exec", "fork", "--json"]);
+    assert!(fork_args.contains(&"thread-parent-9".to_string()));
+    assert!(!fork_args.contains(&"--cd".to_string()));
+    assert!(!fork_args.contains(&"-s".to_string()));
+
+    let started = CodexExecAdapter::parse_jsonl_line(
+        "step-1",
+        r#"{"type":"thread.started","thread_id":"thread-new-42"}"#,
+    );
+    match started {
+        Some(AdapterEvent::ConversationState {
+            conversation_id,
+            run_state,
+            ..
+        }) => {
+            assert_eq!(conversation_id, "thread-new-42");
+            assert_eq!(run_state, "RUN_STATE_RUNNING");
+        }
+        other => panic!("expected ConversationState on thread.started, got {other:?}"),
+    }
+
+    let (_, _, thread_resume_req) = CodexAppServerAdapter::build_handshake_requests(&resume_ctx);
+    assert_eq!(thread_resume_req["method"], "thread/resume");
+    assert_eq!(thread_resume_req["params"]["threadId"], "thread-prev-123");
+
+    let (_, _, thread_fork_req) = CodexAppServerAdapter::build_handshake_requests(&fork_ctx);
+    assert_eq!(thread_fork_req["method"], "thread/fork");
+    assert_eq!(thread_fork_req["params"]["threadId"], "thread-parent-9");
+}
+
+#[tokio::test]
+async fn codex_api_and_gemini_api_propagate_cache_keys_continuations_and_history() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = ENV_LOCK.lock().await;
+    unsafe {
+        std::env::set_var("OPENAI_API_KEY", "test-openai-key");
+        std::env::set_var("GEMINI_API_KEY", "test-gemini-key");
+    }
+
+    async fn read_http_json_body(sock: &mut tokio::net::TcpStream) -> serde_json::Value {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                header_end = None;
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                break;
+            }
+        }
+        let body_start = match header_end {
+            Some(pos) => pos,
+            None => return serde_json::Value::Null,
+        };
+        let headers = String::from_utf8_lossy(&raw[..body_start]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < body_start + content_len {
+            let n = sock.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        serde_json::from_slice(&raw[body_start..body_start + content_len]).unwrap_or_default()
+    }
+
+    // 1. CodexApiAdapter: sends instructions, prompt_cache_key, previous_response_id; retries fresh on 404
+    let openai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let openai_addr = openai_listener.local_addr().unwrap();
+    let openai_bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let openai_bodies_srv = Arc::clone(&openai_bodies);
+
+    let openai_server = tokio::spawn(async move {
+        for idx in 0..2 {
+            let (mut sock, _) = openai_listener.accept().await.unwrap();
+            let body_json = read_http_json_body(&mut sock).await;
+            openai_bodies_srv.lock().unwrap().push(body_json);
+
+            let http_resp = if idx == 0 {
+                let err_body = json!({"error": {"message": "previous_response_id expired"}}).to_string();
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                )
+            } else {
+                let sse_body = concat!(
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-fresh-99\"}}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK \"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-fresh-99\",\"model\":\"gpt-5-codex\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":80}}}}\n\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                )
+            };
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let codex_api = CodexApiAdapter::new()
+        .with_endpoint(format!("http://{openai_addr}/v1/responses"))
+        .with_default_model("gpt-5-codex");
+    let task_oai = sample_task("t-oai", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx_oai = sample_ctx(PathBuf::from("."), task_oai);
+    ctx_oai.system_prompt = Some("Stable master & parent prefix".to_string());
+    ctx_oai.cache_key = Some("lokiro:run-1:parent-1".to_string());
+    ctx_oai.session_continuation = Some(SessionContinuation::Resume {
+        session_id: "resp-stale-1".to_string(),
+    });
+    let (tx_oai, _rx_oai) = mpsc::channel(32);
+    let oai_out = codex_api.execute(ctx_oai, tx_oai).await.unwrap();
+    openai_server.await.unwrap();
+    assert_eq!(oai_out.summary, "OK ");
+    assert_eq!(
+        oai_out.raw_output.unwrap()["conversation_id"],
+        json!("resp-fresh-99")
+    );
+    let recorded_oai = openai_bodies.lock().unwrap();
+    assert_eq!(recorded_oai.len(), 2);
+    assert_eq!(recorded_oai[0]["instructions"], "Stable master & parent prefix");
+    assert_eq!(recorded_oai[0]["prompt_cache_key"], "lokiro:run-1:parent-1");
+    assert_eq!(recorded_oai[0]["previous_response_id"], "resp-stale-1");
+    assert_eq!(recorded_oai[1]["instructions"], "Stable master & parent prefix");
+    assert!(recorded_oai[1].get("previous_response_id").is_none());
+
+    // 2. GeminiApiAdapter: sends systemInstruction + multi-turn contents from conversation_history
+    let gem_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gem_addr = gem_listener.local_addr().unwrap();
+    let gem_body_cap = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let gem_body_srv = Arc::clone(&gem_body_cap);
+
+    let gem_server = tokio::spawn(async move {
+        let (mut sock, _) = gem_listener.accept().await.unwrap();
+        let body_json = read_http_json_body(&mut sock).await;
+        *gem_body_srv.lock().unwrap() = Some(body_json);
+
+        let resp_body = json!({
+            "candidates": [{"content": {"parts": [{"text": "Gemini done"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 50,
+                "cachedContentTokenCount": 30,
+                "candidatesTokenCount": 12
+            }
+        })
+        .to_string();
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        sock.write_all(http_resp.as_bytes()).await.unwrap();
+    });
+
+    let gemini_api = GeminiApiAdapter::new()
+        .with_base_url(format!("http://{gem_addr}/v1beta"))
+        .with_default_model("gemini-2.5-flash");
+    let task_gem = sample_task("t-gem", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx_gem = sample_ctx(PathBuf::from("."), task_gem);
+    ctx_gem.system_prompt = Some("Stable Gemini prefix".to_string());
+    ctx_gem.conversation_history = vec![
+        ConversationTurn {
+            role: "user".to_string(),
+            text: "Sibling 1 task".to_string(),
+        },
+        ConversationTurn {
+            role: "model".to_string(),
+            text: "Sibling 1 done".to_string(),
+        },
+    ];
+    ctx_gem.prompt = "Sibling 2 task".to_string();
+    let (tx_gem, _rx_gem) = mpsc::channel(16);
+    let gem_out = gemini_api.execute(ctx_gem, tx_gem).await.unwrap();
+    gem_server.await.unwrap();
+    assert_eq!(gem_out.summary, "Gemini done");
+    let recorded_gem = gem_body_cap.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        recorded_gem["systemInstruction"]["parts"][0]["text"],
+        "Stable Gemini prefix"
+    );
+    let contents = recorded_gem["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 3);
+    assert_eq!(contents[0]["role"], "user");
+    assert_eq!(contents[0]["parts"][0]["text"], "Sibling 1 task");
+    assert_eq!(contents[1]["role"], "model");
+    assert_eq!(contents[1]["parts"][0]["text"], "Sibling 1 done");
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(contents[2]["parts"][0]["text"], "Sibling 2 task");
+}
+
+#[tokio::test]
+async fn antigravity_attach_and_wait_handles_idle_and_running_conversations() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let running_polls = Arc::new(AtomicUsize::new(0));
+    let running_polls_srv = Arc::clone(&running_polls);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    header_end = None;
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    break;
+                }
+            }
+            let body_start = header_end.unwrap();
+            let headers = String::from_utf8_lossy(&raw[..body_start]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        val.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while raw.len() < body_start + content_len {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&raw[body_start..body_start + content_len])
+                    .unwrap_or_default();
+            let cid = body["conversationId"].as_str().unwrap_or("");
+            let resp_json = if cid == "conv-idle" {
+                json!({
+                    "conversation": {
+                        "id": "conv-idle",
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "summary": "Done while offline",
+                            "model": "gemini-3.5-pro"
+                        }
+                    }
+                })
+            } else {
+                let n = running_polls_srv.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    json!({
+                        "conversation": {
+                            "id": "conv-running",
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "model": "gemini-3.5-pro"
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "conversation": {
+                            "id": "conv-running",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "summary": "Finished after reattach",
+                                "model": "gemini-3.5-pro"
+                            }
+                        }
+                    })
+                }
+            };
+            let body_str = resp_json.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter =
+        AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "tok-1", None)
+            .with_poll_interval(Duration::from_millis(15));
+
+    // 1. Already RUN_STATE_IDLE conversation finishes cleanly without waiting.
+    let (tx1, mut rx1) = mpsc::channel(16);
+    let out1 = adapter
+        .attach_and_wait(
+            "step-1".to_string(),
+            "task-1".to_string(),
+            "conv-idle".to_string(),
+            None,
+            tx1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.summary, "Done while offline");
+    assert_eq!(
+        out1.raw_output.unwrap()["effective_model"],
+        json!("gemini-3.5-pro")
+    );
+    let mut evs1 = Vec::new();
+    while let Ok(ev) = rx1.try_recv() {
+        evs1.push(ev);
+    }
+    assert!(evs1
+        .iter()
+        .any(|e| matches!(e, AdapterEvent::ConversationState { run_state, .. } if run_state == "RUN_STATE_IDLE")));
+
+    // 2. Active RUN_STATE_RUNNING conversation polls until RUN_STATE_IDLE.
+    let (tx2, mut rx2) = mpsc::channel(32);
+    let out2 = adapter
+        .attach_and_wait(
+            "step-2".to_string(),
+            "task-2".to_string(),
+            "conv-running".to_string(),
+            None,
+            tx2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out2.summary, "Finished after reattach");
+    assert_eq!(running_polls.load(Ordering::SeqCst), 3);
+    let mut saw_running = false;
+    let mut saw_idle = false;
+    while let Ok(ev) = rx2.try_recv() {
+        if let AdapterEvent::ConversationState { run_state, .. } = ev {
+            if run_state == "RUN_STATE_RUNNING" {
+                saw_running = true;
+            } else if run_state == "RUN_STATE_IDLE" {
+                saw_idle = true;
+            }
+        }
+    }
+    assert!(saw_running && saw_idle);
+
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_default_uses_orchestrator_neon_and_falls_back_through_neon_high() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Non-preset orchestrator IDs must NOT be downgraded to "pro"
+    let custom_orch = AntigravityConversationAdapter::resolve_model_with_effort(
+        Some("gemini-pro-orchestrator-custom"),
+        None,
+    );
+    assert_eq!(custom_orch.request_model, "gemini-pro-orchestrator-custom");
+    assert_eq!(custom_orch.fallback_tier, AntigravityModelTier::Pro);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempted_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let attempted_srv = Arc::clone(&attempted_models);
+
+    let srv = tokio::spawn(async move {
+        // Expect 3 requests:
+        // 1. CreateConversation with default "gemini-pro-orchestrator-neon" -> 400
+        // 2. CreateConversation fallback to "gemini-4-neon-high" -> 200
+        // 3. GetConversation -> RUN_STATE_IDLE
+        for req_idx in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body_raw = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: serde_json::Value = serde_json::from_str(body_raw).unwrap_or_default();
+
+            let (status_line, resp_body) = if req_text.contains("CreateConversation") {
+                let model = body_json["model"].as_str().unwrap_or("").to_string();
+                attempted_srv.lock().unwrap().push(model.clone());
+                if req_idx == 0 {
+                    assert_eq!(model, "gemini-pro-orchestrator-neon");
+                    (
+                        "HTTP/1.1 400 Bad Request",
+                        json!({ "code": "invalid_argument", "message": "orchestrator unavailable" }),
+                    )
+                } else {
+                    assert_eq!(model, "gemini-4-neon-high");
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "conversation": {
+                                "id": "conv-neon-fb",
+                                "state": {
+                                    "runState": "RUN_STATE_RUNNING",
+                                    "updateTime": "2026-11-30T00:00:00Z",
+                                    "summary": ""
+                                }
+                            }
+                        }),
+                    )
+                }
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "conversation": {
+                            "id": "conv-neon-fb",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-11-30T00:00:05Z",
+                                "summary": "Completed on gemini-4-neon-high"
+                            }
+                        }
+                    }),
+                )
+            };
+
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{addr}"),
+        "csrf-neon-fb",
+        None,
+    )
+    .with_poll_interval(Duration::from_millis(15));
+
+    let task = sample_task("t-default-neon", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx = sample_ctx(PathBuf::from("."), task);
+    ctx.model = None;
+    ctx.effort = None;
+
+    let (tx, _rx) = mpsc::channel(32);
+    let outcome = adapter.execute(ctx, tx).await.expect("execute with neon fallback");
+    assert_eq!(outcome.summary, "Completed on gemini-4-neon-high");
+    let raw = outcome.raw_output.unwrap();
+    assert_eq!(raw["requested_model"], "gemini-pro-orchestrator-neon");
+    assert_eq!(raw["effective_model"], "gemini-4-neon-high");
+    assert_eq!(raw["fallback_used"], true);
+    assert_eq!(
+        *attempted_models.lock().unwrap(),
+        vec![
+            "gemini-pro-orchestrator-neon".to_string(),
+            "gemini-4-neon-high".to_string(),
+        ]
+    );
+
+    srv.await.unwrap();
+}
+
+#[test]
+fn antigravity_namespace_stripping_legacy_thinking_and_placeholder_aliases() {
+    // Non-preset concrete models must strip namespace prefixes and infer effort from suffix
+    let neon_low = AntigravityConversationAdapter::resolve_model_with_effort(
+        Some("antigravity/gemini-4-neon-low"),
+        None,
+    );
+    assert_eq!(neon_low.request_model, "gemini-4-neon-low");
+    assert_eq!(neon_low.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(neon_low.effective_effort, ReasoningEffort::Low);
+
+    let carbon_med = AntigravityConversationAdapter::resolve_model_with_effort(
+        Some("models/gemini-4-carbon-medium"),
+        None,
+    );
+    assert_eq!(carbon_med.request_model, "gemini-4-carbon-medium");
+    assert_eq!(carbon_med.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(carbon_med.effective_effort, ReasoningEffort::Medium);
+
+    // gemini-2.5-flash-thinking maps to flash tier instead of leaking to Antigravity's Gemini 3.5 Flash Lite
+    let flash_thinking = AntigravityConversationAdapter::resolve_model_with_effort(
+        Some("gemini-2.5-flash-thinking"),
+        None,
+    );
+    assert_eq!(flash_thinking.request_model, "flash");
+    assert_eq!(flash_thinking.fallback_tier, AntigravityModelTier::Flash);
+
+    // Placeholder & human aliases resolve directly to Orchestrator Neon / Neon High
+    for alias in [
+        "MODEL_PLACEHOLDER_M537",
+        "Orchestrator Gemini 4 Neon (High)",
+        "orchestrator_neon",
+    ] {
+        let res = AntigravityConversationAdapter::resolve_model_with_effort(Some(alias), None);
+        assert_eq!(res.request_model, "gemini-pro-orchestrator-neon", "alias={alias}");
+    }
+    let m532 = AntigravityConversationAdapter::resolve_model_with_effort(
+        Some("MODEL_PLACEHOLDER_M532"),
+        None,
+    );
+    assert_eq!(m532.request_model, "gemini-4-neon-high");
+}
+
+#[tokio::test]
+async fn antigravity_transcript_actual_model_detects_substitution_including_large_tail() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp_brain = std::env::temp_dir().join(format!(
+        "lokiro-agy-brain-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let conv_id = "conv-transcript-detect";
+    let logs_dir = tmp_brain
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let transcript_path = logs_dir.join("transcript.jsonl");
+
+    // Write > 80 KiB of padding entries followed by a real model turn in the tail.
+    let mut initial_content = String::new();
+    let pad_line = format!(
+        "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"{}\"}}\n",
+        "x".repeat(2048)
+    );
+    for _ in 0..45 {
+        initial_content.push_str(&pad_line);
+    }
+    initial_content.push_str(
+        "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":100,\"output_tokens\":20}\n",
+    );
+    std::fs::write(&transcript_path, &initial_content).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let transcript_for_srv = transcript_path.clone();
+
+    let srv = tokio::spawn(async move {
+        // 1. CreateConversation (omits model field, matching real Antigravity LS)
+        // 2. GetConversation poll 1 -> RUN_STATE_RUNNING (still omits model; transcript has gemini-4-neon-high)
+        // 3. GetConversation poll 2 -> RUN_STATE_IDLE (after transcript appends gemini-pro-orchestrator-neon)
+        for req_idx in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp_body = match req_idx {
+                0 => json!({
+                    "conversation": {
+                        "id": conv_id,
+                        "state": {
+                            "runState": "RUN_STATE_RUNNING",
+                            "updateTime": "2026-11-30T10:00:00Z",
+                            "summary": ""
+                        }
+                    }
+                }),
+                1 => {
+                    // After poll 1, append a new turn to verify fingerprint change picks up latest model.
+                    let mut updated = std::fs::read_to_string(&transcript_for_srv).unwrap();
+                    updated.push_str(
+                        "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro-orchestrator-neon\",\"input_tokens\":200,\"output_tokens\":40}\n",
+                    );
+                    std::fs::write(&transcript_for_srv, updated).unwrap();
+                    json!({
+                        "conversation": {
+                            "id": conv_id,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "updateTime": "2026-11-30T10:00:02Z",
+                                "summary": "Working..."
+                            }
+                        }
+                    })
+                }
+                _ => json!({
+                    "conversation": {
+                        "id": conv_id,
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "updateTime": "2026-11-30T10:00:05Z",
+                            "summary": "Done"
+                        }
+                    }
+                }),
+            };
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{addr}"),
+        "csrf-transcript",
+        None,
+    )
+    .with_poll_interval(Duration::from_millis(20))
+    .with_brain_dir(&tmp_brain);
+
+    let task = sample_task("t-transcript", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx = sample_ctx(PathBuf::from("."), task);
+    ctx.model = Some("pro".to_string());
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let outcome = adapter.execute(ctx, tx).await.unwrap();
+    let raw = outcome.raw_output.unwrap();
+    assert_eq!(raw["requested_model"], "pro");
+    assert_eq!(raw["resolved_model"], "gemini-pro-orchestrator-neon");
+    assert_eq!(raw["effective_model"], "gemini-pro-orchestrator-neon");
+
+    let mut saw_resolved_progress = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let AdapterEvent::Progress { message, .. } = ev
+            && message.contains("resolved model gemini-pro-orchestrator-neon")
+        {
+            saw_resolved_progress = true;
+        }
+    }
+    assert!(saw_resolved_progress, "expected progress event when transcript model changed");
+
+    srv.await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_brain);
+}
+
+#[tokio::test]
+async fn detailed_worktree_merge_detects_conflict_keeps_repo_clean_and_resolves_in_worktree() {
+    use lokiro_runtime::MergeWorktreeOutcome;
+
+    let temp = TempDirGuard::new("wt-conflict-primitives");
+    let repo_root = temp.path.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    let run_git = |cwd: &PathBuf, args: &[&str]| {
+        let out = std::process::Command::new(resolve_git_binary())
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo_root, &["init", "-b", "main"]);
+    run_git(&repo_root, &["config", "user.email", "test@lokiro.local"]);
+    run_git(&repo_root, &["config", "user.name", "Lokiro Tester"]);
+    std::fs::write(repo_root.join("shared.txt"), "base line\n").unwrap();
+    run_git(&repo_root, &["add", "-A"]);
+    run_git(&repo_root, &["commit", "-m", "init"]);
+
+    let mgr = WorktreeManager::new();
+    let wt_a = mgr
+        .create_worktree(&repo_root, "run-c", "task-a", Some("main"))
+        .await
+        .unwrap();
+    let wt_b = mgr
+        .create_worktree(&repo_root, "run-c", "task-b", Some("main"))
+        .await
+        .unwrap();
+
+    std::fs::write(wt_a.worktree_path.join("shared.txt"), "base line\nchange from A\n").unwrap();
+    let sha_a = mgr
+        .commit_worktree_changes(&wt_a.worktree_path, "feat: A change")
+        .await
+        .unwrap()
+        .unwrap();
+
+    std::fs::write(wt_b.worktree_path.join("shared.txt"), "base line\nchange from B\n").unwrap();
+    let _sha_b = mgr
+        .commit_worktree_changes(&wt_b.worktree_path, "feat: B change")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let outcome_a = mgr
+        .merge_worktree_to_base_detailed(&repo_root, &wt_a.branch, "main")
+        .await
+        .unwrap();
+    match outcome_a {
+        MergeWorktreeOutcome::Merged { merged_files, .. } => {
+            assert!(merged_files.contains(&"shared.txt".to_string()));
+        }
+        MergeWorktreeOutcome::Conflict(_) => panic!("expected clean merge for A"),
+    }
+
+    let outcome_b = mgr
+        .merge_worktree_to_base_detailed(&repo_root, &wt_b.branch, "main")
+        .await
+        .unwrap();
+    let details = match outcome_b {
+        MergeWorktreeOutcome::Conflict(d) => d,
+        MergeWorktreeOutcome::Merged { .. } => panic!("expected merge conflict for B"),
+    };
+    assert_eq!(details.conflicted_files.len(), 1);
+    assert_eq!(details.conflicted_files[0].path, "shared.txt");
+    assert!(details.conflicted_files[0].conflict_excerpt.contains("<<<<<<<"));
+    assert!(
+        details.conflicted_files[0]
+            .target_commits
+            .iter()
+            .any(|c| c == &sha_a),
+        "expected target_commits to include A's commit {sha_a}, got {:?}",
+        details.conflicted_files[0].target_commits
+    );
+    // Repo root must remain completely clean after conflict abort
+    assert!(mgr.list_dirty_paths(&repo_root).await.is_empty());
+
+    // Prepare isolated conflict resolution inside wt_b
+    let unmerged = mgr
+        .prepare_conflict_resolution_worktree(&wt_b.worktree_path, "main")
+        .await
+        .unwrap();
+    assert_eq!(unmerged, vec!["shared.txt".to_string()]);
+
+    let remaining_before = mgr
+        .find_remaining_conflict_markers(&wt_b.worktree_path, &unmerged)
+        .await
+        .unwrap();
+    assert_eq!(remaining_before, vec!["shared.txt".to_string()]);
+
+    std::fs::write(
+        wt_b.worktree_path.join("shared.txt"),
+        "base line\nchange from A\nchange from B\n",
+    )
+    .unwrap();
+    let remaining_after = mgr
+        .find_remaining_conflict_markers(&wt_b.worktree_path, &unmerged)
+        .await
+        .unwrap();
+    assert!(remaining_after.is_empty());
+
+    let diff_for_signoff = mgr
+        .capture_conflict_resolution_diff(&wt_b.worktree_path, "main", &unmerged)
+        .await
+        .unwrap();
+    assert!(diff_for_signoff.contains("+change from B"));
+
+    let res_sha = mgr
+        .commit_conflict_resolution(&wt_b.worktree_path, "merge: resolve conflict with A")
+        .await
+        .unwrap();
+    assert!(!res_sha.is_empty());
+
+    match mgr
+        .merge_worktree_to_base_detailed(&repo_root, &wt_b.branch, "main")
+        .await
+        .unwrap()
+    {
+        MergeWorktreeOutcome::Merged { merged_files, .. } => {
+            assert!(merged_files.contains(&"shared.txt".to_string()));
+        }
+        MergeWorktreeOutcome::Conflict(d) => panic!("expected clean merge after resolution: {d:?}"),
+    }
+
+    let final_content = std::fs::read_to_string(repo_root.join("shared.txt")).unwrap();
+    assert!(final_content.contains("change from A"));
+    assert!(final_content.contains("change from B"));
+    assert!(!final_content.contains("<<<<<<<"));
 }

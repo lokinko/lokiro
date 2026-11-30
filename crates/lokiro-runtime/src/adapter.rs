@@ -13,7 +13,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use lokiro_core::{
-    AgentProvider, AgentTransport, ApprovalKind, LokiroError, LokiroResult, TaskNode,
+    AgentProvider, AgentTransport, ApprovalKind, LlmUsageStats, LokiroError, LokiroResult,
+    ReasoningEffort, TaskNode,
 };
 
 /// Object-safe boxed future alias used by [`RuntimeAdapter`] and [`ApprovalCallback`].
@@ -109,6 +110,21 @@ impl ApprovalBridge {
     }
 }
 
+/// Strategy for continuing an existing conversation/thread across related tasks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SessionContinuation {
+    Resume { session_id: String },
+    Fork { session_id: String },
+}
+
+/// A single turn in an explicit multi-turn conversation history (e.g., Gemini REST `contents`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationTurn {
+    pub role: String,
+    pub text: String,
+}
+
 /// Execution context passed to any [`RuntimeAdapter`] implementation.
 #[derive(Clone)]
 pub struct ExecutionContext {
@@ -121,7 +137,12 @@ pub struct ExecutionContext {
     pub working_dir: PathBuf,
     pub mcp_server_url: Option<String>,
     pub prompt: String,
+    pub system_prompt: Option<String>,
+    pub session_continuation: Option<SessionContinuation>,
+    pub cache_key: Option<String>,
+    pub conversation_history: Vec<ConversationTurn>,
     pub model: Option<String>,
+    pub effort: Option<ReasoningEffort>,
     pub approval_handler: Option<ApprovalCallback>,
     pub metadata: Value,
 }
@@ -137,7 +158,12 @@ impl std::fmt::Debug for ExecutionContext {
             .field("workspace_root", &self.workspace_root)
             .field("working_dir", &self.working_dir)
             .field("mcp_server_url", &self.mcp_server_url)
+            .field("has_system_prompt", &self.system_prompt.is_some())
+            .field("session_continuation", &self.session_continuation)
+            .field("cache_key", &self.cache_key)
+            .field("history_turns", &self.conversation_history.len())
             .field("model", &self.model)
+            .field("effort", &self.effort)
             .field("has_approval_handler", &self.approval_handler.is_some())
             .finish()
     }
@@ -165,10 +191,22 @@ pub enum AdapterEvent {
         percent: Option<u8>,
         message: String,
     },
+    ConversationState {
+        step_id: String,
+        conversation_id: String,
+        provider: AgentProvider,
+        model: Option<String>,
+        run_state: String,
+        summary: Option<String>,
+    },
     ToolCall {
         step_id: String,
         tool_name: String,
         arguments: Value,
+    },
+    Usage {
+        step_id: String,
+        usage: LlmUsageStats,
     },
     ApprovalRequested {
         step_id: String,
@@ -205,6 +243,8 @@ pub struct ExecutionOutcome {
     pub changed_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<LlmUsageStats>,
     pub completed_at: DateTime<Utc>,
 }
 
@@ -224,6 +264,7 @@ pub struct RuntimeHealth {
     pub git: RuntimeBinaryStatus,
     pub codex: RuntimeBinaryStatus,
     pub agy: RuntimeBinaryStatus,
+    pub antigravity_conversation: RuntimeBinaryStatus,
     pub openai_api_key_present: bool,
     pub gemini_api_key_present: bool,
     pub checked_at: DateTime<Utc>,
@@ -248,24 +289,63 @@ pub trait RuntimeAdapter: Send + Sync {
     }
 }
 
-/// Probes `git`, `codex`, and `agy` on `PATH`, plus env presence of API keys,
-/// without reading or touching any OAuth credentials, cookies, or token files.
+const RUNTIME_HEALTH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type CachedBinaryProbes = (RuntimeBinaryStatus, RuntimeBinaryStatus, RuntimeBinaryStatus);
+
+fn binary_probe_cache()
+-> &'static tokio::sync::RwLock<Option<(std::time::Instant, CachedBinaryProbes)>> {
+    static CACHE: std::sync::OnceLock<
+        tokio::sync::RwLock<Option<(std::time::Instant, CachedBinaryProbes)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+/// Probes `git`, `codex`, and `agy` on `PATH` (cached 60s, non-blocking), plus live env
+/// presence of API keys, without reading or touching any OAuth credentials, cookies, or token files.
 pub async fn detect_local_runtimes() -> RuntimeHealth {
-    let (git, codex, agy) = tokio::join!(
-        probe_binary("git", &["--version"]),
-        probe_binary("codex", &["--version"]),
-        probe_binary("agy", &["--version"]),
-    );
+    let cached = {
+        let guard = binary_probe_cache().read().await;
+        guard.as_ref().and_then(|(ts, probes)| {
+            (ts.elapsed() < RUNTIME_HEALTH_CACHE_TTL).then(|| probes.clone())
+        })
+    };
+
+    let (git, codex, agy) = if let Some(probes) = cached {
+        probes
+    } else {
+        let fresh = tokio::join!(
+            probe_binary("git", &["--version"]),
+            probe_binary("codex", &["--version"]),
+            probe_binary("agy", &["--version"]),
+        );
+        *binary_probe_cache().write().await = Some((std::time::Instant::now(), fresh.clone()));
+        fresh
+    };
 
     let openai_api_key_present = std::env::var_os("OPENAI_API_KEY")
         .is_some_and(|v| !v.is_empty());
     let gemini_api_key_present = std::env::var_os("GEMINI_API_KEY")
         .is_some_and(|v| !v.is_empty());
 
+    let agy_ls_present = std::env::var("ANTIGRAVITY_LS_ADDRESS")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let agy_csrf_present = std::env::var("ANTIGRAVITY_CSRF_TOKEN")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let antigravity_conversation = RuntimeBinaryStatus {
+        available: agy_ls_present && agy_csrf_present,
+        path: None,
+        version: (agy_ls_present && agy_csrf_present)
+            .then(|| "Official ConversationService".to_string()),
+    };
+
     RuntimeHealth {
         git,
         codex,
         agy,
+        antigravity_conversation,
         openai_api_key_present,
         gemini_api_key_present,
         checked_at: Utc::now(),
@@ -289,7 +369,12 @@ pub fn find_binary_in_path(binary_name: &str) -> Option<PathBuf> {
 }
 
 async fn probe_binary(binary_name: &str, version_args: &[&str]) -> RuntimeBinaryStatus {
-    let Some(path) = find_binary_in_path(binary_name) else {
+    let name_owned = binary_name.to_string();
+    let Some(path) = tokio::task::spawn_blocking(move || find_binary_in_path(&name_owned))
+        .await
+        .ok()
+        .flatten()
+    else {
         return RuntimeBinaryStatus {
             available: false,
             path: None,
