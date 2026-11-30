@@ -14,10 +14,10 @@ use sha2::{Digest, Sha256};
 
 use crate::context::select_relevant_doc_ids;
 use crate::model::{
-    CompileOptions, CompiledChannelSpec, CompiledPlan, CompilerDiagnostic, ContextPlanEntry,
-    DiagnosticSeverity, DiscoveryMode, EdgeKind, ExecutionWave, IsolationMode, LokiroError,
-    LokiroResult, MasterContextDoc, TaskEdge, TaskNode, TaskStatus, UnmetUpstreamStrategy,
-    VisibilityEntry, WaveLane,
+    ApprovalPolicy, CompileOptions, CompiledChannelSpec, CompiledPlan, CompilerDiagnostic,
+    ContextPlanEntry, DiagnosticSeverity, DiscoveryMode, ExecutionOrder, ExecutionWave,
+    IsolationMode, LokiroError, LokiroResult, MAX_CHILDREN_PER_PARENT, MasterContextDoc,
+    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, VisibilityEntry, WaveLane,
 };
 
 /// Normalizes a workspace-relative scope path or glob pattern.
@@ -51,7 +51,7 @@ fn is_universal_wildcard(pattern: &str) -> bool {
 /// For exact paths (no glob metacharacters), returns the full normalized path.
 /// For glob patterns, returns the directory prefix preceding the first metacharacter.
 fn literal_prefix_for_overlap(pattern: &str) -> Option<&str> {
-    let first_meta = pattern.find(|c| matches!(c, '*' | '?' | '[' | '{'));
+    let first_meta = pattern.find(['*', '?', '[', '{']);
     let prefix = match first_meta {
         None => pattern,
         Some(idx) => {
@@ -263,6 +263,9 @@ struct CanonicalPlanHashInput<'a> {
     workspace_id: &'a str,
     entry_task_ids: &'a [String],
     included_task_ids: &'a [String],
+    execution_order: ExecutionOrder,
+    leaf_task_ids: &'a [String],
+    human_confirm_task_ids: &'a [String],
     waves: &'a [ExecutionWave],
     channels: &'a [CompiledChannelSpec],
     visibility_matrix: &'a [VisibilityEntry],
@@ -345,9 +348,8 @@ pub fn compile_workflow_with_docs(
     let workspace_id = workspace_id.unwrap_or_default();
     let sorted_entries: Vec<String> = entry_set.iter().cloned().collect();
 
-    // Build deterministic outgoing and incoming adjacency lists for workspace tasks.
+    // Build deterministic outgoing adjacency list for workspace decomposition edges (Parent -> Child).
     let mut outgoing: HashMap<&str, Vec<&TaskEdge>> = HashMap::new();
-    let mut incoming: HashMap<&str, Vec<&TaskEdge>> = HashMap::new();
     for edge in edges {
         if edge.workspace_id != workspace_id {
             continue;
@@ -359,24 +361,12 @@ pub fn compile_workflow_with_docs(
             .entry(edge.from_task_id.as_str())
             .or_default()
             .push(edge);
-        incoming
-            .entry(edge.to_task_id.as_str())
-            .or_default()
-            .push(edge);
     }
     for list in outgoing.values_mut() {
         list.sort_by(|a, b| {
             a.kind
                 .cmp(&b.kind)
                 .then_with(|| a.to_task_id.cmp(&b.to_task_id))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
-    for list in incoming.values_mut() {
-        list.sort_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then_with(|| a.from_task_id.cmp(&b.from_task_id))
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
@@ -427,138 +417,108 @@ pub fn compile_workflow_with_docs(
         }
     }
 
-    // Step 2: Unmet upstream resolution for edges (u -> v) with v in S and u not in S
-    let mut external_unmet_blocking: Vec<(&str, &str)> = Vec::new();
-    let slice_snapshot: Vec<String> = included_set.iter().cloned().collect();
-    for v in &slice_snapshot {
-        if let Some(in_edges) = incoming.get(v.as_str()) {
-            for edge in in_edges {
-                let u = edge.from_task_id.as_str();
-                if included_set.contains(u) {
-                    continue;
-                }
-                let u_task = task_map[u];
-                if u_task.status == TaskStatus::Done {
-                    continue;
-                }
-                if edge.kind == EdgeKind::SoftContext {
-                    diagnostics.push(CompilerDiagnostic {
-                        code: "SOFT_UPSTREAM_UNMET".to_string(),
-                        severity: DiagnosticSeverity::Info,
-                        message: format!(
-                            "soft_context dependency '{u}' -> '{v}' is not done (status: {:?})",
-                            u_task.status
-                        ),
-                        task_ids: vec![u.to_string(), v.clone()],
-                    });
-                } else {
-                    external_unmet_blocking.push((u, v.as_str()));
-                }
-            }
-        }
-    }
-
-    if !external_unmet_blocking.is_empty() {
-        match options.unmet_upstream_strategy {
-            UnmetUpstreamStrategy::BlockAndWarn => {
-                has_errors = true;
-                for (u, v) in &external_unmet_blocking {
-                    let status = task_map[*u].status;
-                    diagnostics.push(CompilerDiagnostic {
-                        code: "UNMET_UPSTREAM_DEPENDENCY".to_string(),
-                        severity: DiagnosticSeverity::Error,
-                        message: format!(
-                            "task '{v}' has unmet upstream dependency '{u}' (status: {status:?})"
-                        ),
-                        task_ids: vec![(*u).to_string(), (*v).to_string()],
-                    });
-                }
-            }
-            UnmetUpstreamStrategy::IncludeUpstream => {
-                let mut rev_queue: VecDeque<String> = VecDeque::new();
-                let mut auto_included: BTreeSet<String> = BTreeSet::new();
-                for (u, _) in &external_unmet_blocking {
-                    if !included_set.contains(*u) {
-                        let u_task = task_map[*u];
-                        if u_task.status == TaskStatus::Cancelled {
-                            has_errors = true;
-                            diagnostics.push(CompilerDiagnostic {
-                                code: "CANCELLED_UPSTREAM_DEPENDENCY".to_string(),
-                                severity: DiagnosticSeverity::Error,
-                                message: format!(
-                                    "cannot auto-include cancelled upstream dependency '{u}'"
-                                ),
-                                task_ids: vec![(*u).to_string()],
-                            });
-                            continue;
-                        }
-                        if included_set.insert((*u).to_string()) {
-                            auto_included.insert((*u).to_string());
-                            rev_queue.push_back((*u).to_string());
-                        }
-                    }
-                }
-                while let Some(curr) = rev_queue.pop_front() {
-                    if let Some(in_edges) = incoming.get(curr.as_str()) {
-                        for edge in in_edges {
-                            if edge.kind == EdgeKind::SoftContext {
-                                continue;
-                            }
-                            let pred = edge.from_task_id.as_str();
-                            let pred_task = task_map[pred];
-                            if pred_task.status == TaskStatus::Done {
-                                continue;
-                            }
-                            if pred_task.status == TaskStatus::Cancelled {
-                                has_errors = true;
-                                diagnostics.push(CompilerDiagnostic {
-                                    code: "CANCELLED_UPSTREAM_DEPENDENCY".to_string(),
-                                    severity: DiagnosticSeverity::Error,
-                                    message: format!(
-                                        "cannot auto-include cancelled upstream dependency '{pred}' for '{curr}'"
-                                    ),
-                                    task_ids: vec![pred.to_string(), curr.clone()],
-                                });
-                                continue;
-                            }
-                            if included_set.insert(pred.to_string()) {
-                                auto_included.insert(pred.to_string());
-                                rev_queue.push_back(pred.to_string());
-                            }
-                        }
-                    }
-                }
-                if !auto_included.is_empty() {
-                    diagnostics.push(CompilerDiagnostic {
-                        code: "UPSTREAM_AUTO_INCLUDED".to_string(),
-                        severity: DiagnosticSeverity::Warning,
-                        message: format!(
-                            "auto-included {} unmet upstream task(s) into run slice",
-                            auto_included.len()
-                        ),
-                        task_ids: auto_included.into_iter().collect(),
-                    });
-                }
-            }
-            UnmetUpstreamStrategy::IgnoreUpstream => {
-                for (u, v) in &external_unmet_blocking {
-                    let status = task_map[*u].status;
-                    diagnostics.push(CompilerDiagnostic {
-                        code: "UNMET_UPSTREAM_IGNORED".to_string(),
-                        severity: DiagnosticSeverity::Warning,
-                        message: format!(
-                            "ignoring unmet upstream dependency '{u}' (status: {status:?}) for '{v}'"
-                        ),
-                        task_ids: vec![(*u).to_string(), (*v).to_string()],
-                    });
-                }
-            }
-        }
-    }
-
     let included_task_ids: Vec<String> = included_set.iter().cloned().collect();
 
-    // Step 3: Kahn topological sort & exact cycle extraction on internal edges
+    // Step 2: Hierarchy & authorship guardrails + leaf identification (unified Bottom-Up strategy)
+    let mut children_by_parent: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for id in &included_task_ids {
+        children_by_parent.entry(id.clone()).or_default();
+        if let Some(ref pid) = task_map[id].parent_task_id
+            && included_set.contains(pid)
+        {
+            children_by_parent
+                .entry(pid.clone())
+                .or_default()
+                .insert(id.clone());
+        }
+    }
+    for edge in edges {
+        if edge.workspace_id != workspace_id {
+            continue;
+        }
+        if included_set.contains(&edge.from_task_id) && included_set.contains(&edge.to_task_id) {
+            children_by_parent
+                .entry(edge.from_task_id.clone())
+                .or_default()
+                .insert(edge.to_task_id.clone());
+        }
+    }
+
+    for (parent_id, children) in &children_by_parent {
+        if children.len() > MAX_CHILDREN_PER_PARENT {
+            has_errors = true;
+            let mut tids = vec![parent_id.clone()];
+            tids.extend(children.iter().cloned());
+            diagnostics.push(CompilerDiagnostic {
+                code: "HIERARCHY_MAX_CHILDREN_EXCEEDED".to_string(),
+                severity: DiagnosticSeverity::Error,
+                message: format!(
+                    "task '{parent_id}' has {} child nodes, exceeding max {MAX_CHILDREN_PER_PARENT} per layer",
+                    children.len()
+                ),
+                task_ids: tids,
+            });
+        }
+        let parent_task = task_map[parent_id];
+        if parent_task.created_by_type == TaskAuthorType::Agent {
+            for child_id in children {
+                let child_task = task_map[child_id];
+                if child_task.created_by_type == TaskAuthorType::Agent {
+                    has_errors = true;
+                    diagnostics.push(CompilerDiagnostic {
+                        code: "AGENT_SUBTASK_DEPTH_EXCEEDED".to_string(),
+                        severity: DiagnosticSeverity::Error,
+                        message: format!(
+                            "agent-created task '{parent_id}' cannot have agent-created child '{child_id}' (agents may only create 1 layer beneath human-created nodes)"
+                        ),
+                        task_ids: vec![parent_id.clone(), child_id.clone()],
+                    });
+                }
+            }
+        }
+    }
+
+    let mut leaf_task_ids: Vec<String> = Vec::new();
+    let mut leaf_set: BTreeSet<String> = BTreeSet::new();
+    for id in &included_task_ids {
+        let has_included_child = children_by_parent
+            .get(id)
+            .is_some_and(|set| !set.is_empty());
+        if !has_included_child {
+            leaf_task_ids.push(id.clone());
+            leaf_set.insert(id.clone());
+        }
+    }
+
+    // Every leaf node ALWAYS requires explicit human acceptance, in addition to explicit ApprovalPolicy.
+    let mut human_confirm_task_ids: Vec<String> = Vec::new();
+    let mut human_confirm_set: BTreeSet<String> = BTreeSet::new();
+    for id in &included_task_ids {
+        let t = task_map[id];
+        let is_leaf = leaf_set.contains(id);
+        let policy_requires = matches!(
+            t.approval_policy,
+            ApprovalPolicy::OnComplete | ApprovalPolicy::Always
+        );
+        if is_leaf || policy_requires {
+            human_confirm_task_ids.push(id.clone());
+            human_confirm_set.insert(id.clone());
+        }
+    }
+
+    if !leaf_task_ids.is_empty() {
+        diagnostics.push(CompilerDiagnostic {
+            code: "LEAF_HUMAN_CONFIRMATION_ENABLED".to_string(),
+            severity: DiagnosticSeverity::Info,
+            message: format!(
+                "{} bottom leaf case(s) scheduled first (Wave 0+) and require explicit human confirmation before parent waves unlock",
+                leaf_task_ids.len()
+            ),
+            task_ids: leaf_task_ids.clone(),
+        });
+    }
+
+    // Step 3: Kahn topological sort & exact cycle extraction (always Bottom-Up: child -> parent)
     let mut internal_adj: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut internal_preds: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut indeg: HashMap<String, usize> = HashMap::new();
@@ -575,17 +535,18 @@ pub fn compile_workflow_with_docs(
         if edge.workspace_id != workspace_id {
             continue;
         }
-        if included_set.contains(&edge.from_task_id)
-            && included_set.contains(&edge.to_task_id)
-            && internal_adj
-                .get_mut(&edge.from_task_id)
-                .is_some_and(|set| set.insert(edge.to_task_id.clone()))
-        {
-            internal_preds
-                .entry(edge.to_task_id.clone())
-                .or_default()
-                .insert(edge.from_task_id.clone());
-            *indeg.entry(edge.to_task_id.clone()).or_insert(0) += 1;
+        if included_set.contains(&edge.from_task_id) && included_set.contains(&edge.to_task_id) {
+            let (exec_from, exec_to) = (&edge.to_task_id, &edge.from_task_id);
+            if internal_adj
+                .get_mut(exec_from)
+                .is_some_and(|set| set.insert(exec_to.clone()))
+            {
+                internal_preds
+                    .entry(exec_to.clone())
+                    .or_default()
+                    .insert(exec_from.clone());
+                *indeg.entry(exec_to.clone()).or_insert(0) += 1;
+            }
         }
     }
 
@@ -773,6 +734,9 @@ pub fn compile_workflow_with_docs(
                         write_scope: t.write_scope.clone(),
                         assigned_agent_id: t.assigned_agent_id.clone(),
                         worktree_branch: None,
+                        is_leaf: leaf_set.contains(&t.id),
+                        requires_human_confirmation: human_confirm_set.contains(&t.id),
+                        created_by_type: t.created_by_type,
                     }
                 })
                 .collect();
@@ -996,12 +960,19 @@ pub fn compile_workflow_with_docs(
             let task = task_map[id];
             let doc_ids = select_relevant_doc_ids(docs, task);
             let mut upstream_handoff_task_ids: BTreeSet<String> = BTreeSet::new();
-            if let Some(in_edges) = incoming.get(id.as_str()) {
-                for e in in_edges {
-                    if included_set.contains(&e.from_task_id)
-                        || task_map[&e.from_task_id].status == TaskStatus::Done
+            if let Some(out_edges) = outgoing.get(id.as_str()) {
+                for e in out_edges {
+                    if included_set.contains(&e.to_task_id)
+                        || task_map[&e.to_task_id].status == TaskStatus::Done
                     {
-                        upstream_handoff_task_ids.insert(e.from_task_id.clone());
+                        upstream_handoff_task_ids.insert(e.to_task_id.clone());
+                    }
+                }
+            }
+            if let Some(children) = children_by_parent.get(id) {
+                for cid in children {
+                    if included_set.contains(cid) || task_map[cid].status == TaskStatus::Done {
+                        upstream_handoff_task_ids.insert(cid.clone());
                     }
                 }
             }
@@ -1019,6 +990,9 @@ pub fn compile_workflow_with_docs(
         workspace_id: &workspace_id,
         entry_task_ids: &sorted_entries,
         included_task_ids: &included_task_ids,
+        execution_order: ExecutionOrder::BottomUp,
+        leaf_task_ids: &leaf_task_ids,
+        human_confirm_task_ids: &human_confirm_task_ids,
         waves: &waves,
         channels: &channels,
         visibility_matrix: &visibility_matrix,
@@ -1037,6 +1011,9 @@ pub fn compile_workflow_with_docs(
         workspace_id,
         entry_task_ids: sorted_entries,
         included_task_ids,
+        execution_order: ExecutionOrder::BottomUp,
+        leaf_task_ids,
+        human_confirm_task_ids,
         waves,
         channels,
         visibility_matrix,

@@ -8,10 +8,35 @@ use sha2::{Digest, Sha256};
 
 use crate::model::{
     CompiledChannelSpec, EdgeKind, FileLease, IsolationMode, MasterContextDoc, TaskNode,
+    TaskStatus,
 };
 
 /// Default token budget enforced when assembling a bounded [`ContextPacket`].
 pub const DEFAULT_CONTEXT_TOKEN_BUDGET: usize = 8_192;
+
+/// Summary of an ancestor task node in the hierarchy leading down to the current task.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AncestorContextSlice {
+    pub task_id: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decomposition_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_conversation_id: Option<String>,
+}
+
+/// Summary of a sibling subtask sharing the same parent task.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SiblingTaskSlice {
+    pub task_id: String,
+    pub title: String,
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub write_scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_summary: Option<String>,
+}
 
 /// Summary of a completed upstream predecessor task attached to a [`ContextPacket`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -49,6 +74,14 @@ pub struct ContextPacket {
     pub active_leases: Vec<FileLease>,
     #[serde(default)]
     pub visible_channels: Vec<CompiledChannelSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_chain: Vec<AncestorContextSlice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sibling_tasks: Vec<SiblingTaskSlice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_context_group: Option<String>,
     pub total_estimated_tokens: usize,
     pub packet_sha256: String,
 }
@@ -84,7 +117,7 @@ pub fn score_doc_relevance(doc: &MasterContextDoc, task: &TaskNode) -> i32 {
             .chain(task.read_scope.iter())
             .any(|scope| {
                 let s = scope.trim().to_lowercase();
-                s.contains(&tag) || tag.contains(&s.trim_matches('*')) && !s.trim_matches('*').is_empty()
+                s.contains(&tag) || tag.contains(s.trim_matches('*')) && !s.trim_matches('*').is_empty()
             });
         let matches_meta = metadata_text.contains(&tag) || title_desc_lower.contains(&tag);
         if matches_scope || matches_meta {
@@ -183,12 +216,57 @@ pub fn build_context_packet(
         upstream_handoffs,
         active_leases,
         visible_channels,
+        ancestor_chain: Vec::new(),
+        sibling_tasks: Vec::new(),
+        shared_conversation_id: None,
+        shared_context_group: None,
         total_estimated_tokens: used_tokens,
         packet_sha256: String::new(),
     };
 
-    let bytes = serde_json::to_vec(&packet).unwrap_or_default();
-    let digest = Sha256::digest(&bytes);
-    packet.packet_sha256 = format!("sha256:{digest:x}");
+    packet.recompute_sha256();
     packet
+}
+
+impl ContextPacket {
+    /// Recomputes `packet_sha256` deterministically from the serialized packet payload.
+    pub fn recompute_sha256(&mut self) {
+        self.packet_sha256.clear();
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        let digest = Sha256::digest(&bytes);
+        self.packet_sha256 = format!("sha256:{digest:x}");
+    }
+
+    /// Attaches ancestor context, sibling task summaries, and shared conversation metadata,
+    /// updating `total_estimated_tokens` and recomputing `packet_sha256`.
+    pub fn with_hierarchy(
+        mut self,
+        ancestor_chain: Vec<AncestorContextSlice>,
+        mut sibling_tasks: Vec<SiblingTaskSlice>,
+        shared_conversation_id: Option<String>,
+        shared_context_group: Option<String>,
+    ) -> Self {
+        sibling_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+
+        for anc in &ancestor_chain {
+            self.total_estimated_tokens +=
+                estimate_tokens(&anc.title) + estimate_tokens(&anc.description);
+            if let Some(summary) = &anc.decomposition_summary {
+                self.total_estimated_tokens += estimate_tokens(summary);
+            }
+        }
+        for sib in &sibling_tasks {
+            self.total_estimated_tokens += estimate_tokens(&sib.title);
+            if let Some(summary) = &sib.handoff_summary {
+                self.total_estimated_tokens += estimate_tokens(summary);
+            }
+        }
+
+        self.ancestor_chain = ancestor_chain;
+        self.sibling_tasks = sibling_tasks;
+        self.shared_conversation_id = shared_conversation_id;
+        self.shared_context_group = shared_context_group;
+        self.recompute_sha256();
+        self
+    }
 }

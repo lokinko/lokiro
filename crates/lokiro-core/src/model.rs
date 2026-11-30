@@ -166,6 +166,31 @@ impl Default for DiscoveryPolicy {
     }
 }
 
+/// Maximum number of direct child nodes permitted under a single parent task per layer.
+pub const MAX_CHILDREN_PER_PARENT: usize = 3;
+
+/// Authorship classification for a task node (human-defined vs agent-created subtask).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAuthorType {
+    #[default]
+    Human,
+    Agent,
+}
+
+/// Execution direction used by the DAG-to-Wave Workflow Compiler (unified Bottom-Up pipeline).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionOrder {
+    TopDown,
+    #[default]
+    BottomUp,
+}
+
+fn default_human_author() -> String {
+    "human_director".to_string()
+}
+
 /// A task node represented simultaneously on the Kanban board and DAG canvas.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct TaskNode {
@@ -188,6 +213,12 @@ pub struct TaskNode {
     pub assigned_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_provider: Option<AgentProvider>,
+    #[serde(default)]
+    pub created_by_type: TaskAuthorType,
+    #[serde(default = "default_human_author")]
+    pub created_by_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
     pub kanban_column: String,
     pub position_x: f64,
     pub position_y: f64,
@@ -211,22 +242,10 @@ pub struct TaskEdge {
     pub created_at: DateTime<Utc>,
 }
 
-/// Strategy used by the DAG compiler when an entry subgraph has unfinished upstream dependencies.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum UnmetUpstreamStrategy {
-    #[default]
-    BlockAndWarn,
-    IncludeUpstream,
-    IgnoreUpstream,
-}
-
-/// Input options for compiling an arbitrary entry-node subgraph into an execution plan.
+/// Input options for compiling an arbitrary entry-node subgraph into a unified Bottom-Up execution plan.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CompileOptions {
     pub entry_task_ids: Vec<String>,
-    #[serde(default)]
-    pub unmet_upstream_strategy: UnmetUpstreamStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel_per_wave: Option<usize>,
     #[serde(default = "default_true")]
@@ -268,6 +287,12 @@ pub struct WaveLane {
     pub assigned_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub is_leaf: bool,
+    #[serde(default)]
+    pub requires_human_confirmation: bool,
+    #[serde(default)]
+    pub created_by_type: TaskAuthorType,
 }
 
 /// A topological wave of tasks scheduled either concurrently across lanes or behind a serial barrier.
@@ -320,6 +345,12 @@ pub struct CompiledPlan {
     pub workspace_id: String,
     pub entry_task_ids: Vec<String>,
     pub included_task_ids: Vec<String>,
+    #[serde(default)]
+    pub execution_order: ExecutionOrder,
+    #[serde(default)]
+    pub leaf_task_ids: Vec<String>,
+    #[serde(default)]
+    pub human_confirm_task_ids: Vec<String>,
     pub waves: Vec<ExecutionWave>,
     #[serde(default)]
     pub channels: Vec<CompiledChannelSpec>,
@@ -411,6 +442,7 @@ pub enum AgentTransport {
     CodexApi,
     GeminiApi,
     AntigravityCli,
+    AntigravityConversation,
     InProcess,
 }
 
@@ -422,6 +454,43 @@ pub enum AgentStatus {
     Busy,
     Offline,
     Error,
+}
+
+/// Reasoning effort level configured for an MCP connector or task execution.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    #[serde(rename = "xhigh")]
+    XHigh,
+    Max,
+}
+
+/// Reusable MCP connector profile binding provider, transport, model, and reasoning effort.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct ConnectorProfile {
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    pub provider: AgentProvider,
+    pub transport: AgentTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub mcp_server_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_mcp_url: Option<String>,
+    #[serde(default)]
+    pub extra_config: Value,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Metadata and heartbeat state for an agent connected to a workspace.
@@ -691,13 +760,6 @@ impl_snake_enum_conv!(
 );
 
 impl_snake_enum_conv!(
-    UnmetUpstreamStrategy,
-    BlockAndWarn => "block_and_warn",
-    IncludeUpstream => "include_upstream",
-    IgnoreUpstream => "ignore_upstream",
-);
-
-impl_snake_enum_conv!(
     DiagnosticSeverity,
     Info => "info",
     Warning => "warning",
@@ -734,6 +796,7 @@ impl_snake_enum_conv!(
     CodexApi => "codex_api",
     GeminiApi => "gemini_api",
     AntigravityCli => "antigravity_cli",
+    AntigravityConversation => "antigravity_conversation",
     InProcess => "in_process",
 );
 
@@ -743,6 +806,16 @@ impl_snake_enum_conv!(
     Busy => "busy",
     Offline => "offline",
     Error => "error",
+);
+
+impl_snake_enum_conv!(
+    ReasoningEffort,
+    Minimal => "minimal",
+    Low => "low",
+    Medium => "medium",
+    High => "high",
+    XHigh => "xhigh",
+    Max => "max",
 );
 
 impl_snake_enum_conv!(
@@ -768,4 +841,16 @@ impl_snake_enum_conv!(
     Approved => "approved",
     Rejected => "rejected",
     Expired => "expired",
+);
+
+impl_snake_enum_conv!(
+    TaskAuthorType,
+    Human => "human",
+    Agent => "agent",
+);
+
+impl_snake_enum_conv!(
+    ExecutionOrder,
+    TopDown => "top_down",
+    BottomUp => "bottom_up",
 );

@@ -2,11 +2,12 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 
 use lokiro_core::{
-    ApprovalPolicy, CompileOptions, DiscoveryMode, DiscoveryPolicy, DiscussionChannel, EdgeKind,
-    IsolationMode, LokiroError, MasterContextDoc, SenderType, TaskEdge, TaskNode, TaskStatus,
-    UnmetUpstreamStrategy, UpstreamHandoffSlice, allowed_peers, build_context_packet, can_discover,
-    can_direct_message, can_post_message, compile_workflow, compile_workflow_with_docs,
-    remaining_budget, scopes_overlap,
+    AncestorContextSlice, ApprovalPolicy, CompileOptions, DiscoveryMode, DiscoveryPolicy,
+    DiscussionChannel, EdgeKind, ExecutionOrder, IsolationMode, LokiroError, MasterContextDoc,
+    SenderType, SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus,
+    UpstreamHandoffSlice, allowed_peers, build_context_packet, can_direct_message, can_discover,
+    can_post_message, compile_workflow, compile_workflow_with_docs, remaining_budget,
+    scopes_overlap,
 };
 
 fn ts(sec: i64) -> chrono::DateTime<Utc> {
@@ -29,6 +30,9 @@ fn make_task(id: &str, status: TaskStatus, isolation: IsolationMode, scope: &[&s
         context_doc_ids: Vec::new(),
         assigned_agent_id: None,
         preferred_provider: None,
+        created_by_type: TaskAuthorType::Human,
+        created_by_id: "human_director".to_string(),
+        parent_task_id: None,
         kanban_column: "backlog".to_string(),
         position_x: 0.0,
         position_y: 0.0,
@@ -68,21 +72,25 @@ fn diamond_dag_compiles_deterministically() {
 
     let opts = CompileOptions {
         entry_task_ids: vec!["a".to_string()],
-        unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
         max_parallel_per_wave: None,
         include_pinned_context: true,
     };
 
     let plan1 = compile_workflow(&tasks, &edges, &["a".to_string()], &opts).unwrap();
     assert!(!plan1.has_errors);
+    assert_eq!(plan1.execution_order, ExecutionOrder::BottomUp);
     assert_eq!(plan1.included_task_ids, vec!["a", "b", "c", "d"]);
+    assert_eq!(plan1.leaf_task_ids, vec!["d"]);
+    assert_eq!(plan1.human_confirm_task_ids, vec!["d"]);
+    // Unified Bottom-Up waves: Wave 0 = d (leaf), Wave 1 = [b, c], Wave 2 = a (root)
     assert_eq!(plan1.waves.len(), 3);
     assert_eq!(plan1.waves[0].lanes.len(), 1);
-    assert_eq!(plan1.waves[0].lanes[0].task_id, "a");
+    assert_eq!(plan1.waves[0].lanes[0].task_id, "d");
+    assert!(plan1.waves[0].lanes[0].requires_human_confirmation);
     assert_eq!(plan1.waves[1].lanes.len(), 2);
     assert!(!plan1.waves[1].is_serial_barrier);
     assert_eq!(plan1.waves[2].lanes.len(), 1);
-    assert_eq!(plan1.waves[2].lanes[0].task_id, "d");
+    assert_eq!(plan1.waves[2].lanes[0].task_id, "a");
 
     // Reversed input order yields the exact same deterministic plan_hash
     let mut rev_tasks = tasks;
@@ -110,7 +118,6 @@ fn cycle_detection_returns_exact_cycle_path() {
     ];
     let opts = CompileOptions {
         entry_task_ids: vec!["a".to_string()],
-        unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
         max_parallel_per_wave: None,
         include_pinned_context: true,
     };
@@ -125,7 +132,7 @@ fn cycle_detection_returns_exact_cycle_path() {
 }
 
 #[test]
-fn mid_node_start_slicing_and_unmet_upstream_strategies() {
+fn subtree_slicing_skips_cancelled_and_confirms_all_leaves() {
     let tasks = vec![
         make_task("a", TaskStatus::Backlog, IsolationMode::SharedLock, &["a/**"]),
         make_task("b", TaskStatus::Backlog, IsolationMode::SharedLock, &["b/**"]),
@@ -140,58 +147,28 @@ fn mid_node_start_slicing_and_unmet_upstream_strategies() {
         make_edge("c", "e", EdgeKind::HardDependency),
     ];
 
-    // 1. BlockAndWarn: errors on unmet b -> c, skips cancelled e
-    let opts_block = CompileOptions {
+    let opts = CompileOptions {
         entry_task_ids: vec!["c".to_string()],
-        unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
         max_parallel_per_wave: None,
         include_pinned_context: true,
     };
-    let p_block = compile_workflow(&tasks, &edges, &["c".to_string()], &opts_block).unwrap();
-    assert!(p_block.has_errors);
-    assert_eq!(p_block.included_task_ids, vec!["c", "d"]);
+    let plan = compile_workflow(&tasks, &edges, &["c".to_string()], &opts).unwrap();
+    assert!(!plan.has_errors);
+    assert_eq!(plan.included_task_ids, vec!["c", "d"]);
+    assert_eq!(plan.leaf_task_ids, vec!["d"]);
+    assert_eq!(plan.human_confirm_task_ids, vec!["d"]);
+    assert_eq!(plan.waves.len(), 2);
+    assert_eq!(plan.waves[0].lanes[0].task_id, "d");
+    assert_eq!(plan.waves[1].lanes[0].task_id, "c");
     assert!(
-        p_block
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "UNMET_UPSTREAM_DEPENDENCY")
-    );
-    assert!(
-        p_block
-            .diagnostics
+        plan.diagnostics
             .iter()
             .any(|d| d.code == "CANCELLED_DOWNSTREAM_SKIPPED")
     );
-
-    // 2. IncludeUpstream: pulls unmet ancestors a and b into the slice
-    let opts_include = CompileOptions {
-        unmet_upstream_strategy: UnmetUpstreamStrategy::IncludeUpstream,
-        ..opts_block.clone()
-    };
-    let p_inc = compile_workflow(&tasks, &edges, &["c".to_string()], &opts_include).unwrap();
-    assert!(!p_inc.has_errors);
-    assert_eq!(p_inc.included_task_ids, vec!["a", "b", "c", "d"]);
-    assert_eq!(p_inc.waves.len(), 4);
     assert!(
-        p_inc
-            .diagnostics
+        plan.diagnostics
             .iter()
-            .any(|d| d.code == "UPSTREAM_AUTO_INCLUDED")
-    );
-
-    // 3. IgnoreUpstream: keeps only [c, d], emits warning, has_errors = false
-    let opts_ignore = CompileOptions {
-        unmet_upstream_strategy: UnmetUpstreamStrategy::IgnoreUpstream,
-        ..opts_block
-    };
-    let p_ign = compile_workflow(&tasks, &edges, &["c".to_string()], &opts_ignore).unwrap();
-    assert!(!p_ign.has_errors);
-    assert_eq!(p_ign.included_task_ids, vec!["c", "d"]);
-    assert!(
-        p_ign
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "UNMET_UPSTREAM_IGNORED")
+            .any(|d| d.code == "LEAF_HUMAN_CONFIRMATION_ENABLED")
     );
 }
 
@@ -242,7 +219,6 @@ fn write_scope_overlap_auto_serializes_shared_lock_and_parallelizes_worktrees() 
 
     let opts = CompileOptions {
         entry_task_ids: vec!["root".to_string()],
-        unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
         max_parallel_per_wave: None,
         include_pinned_context: true,
     };
@@ -250,20 +226,22 @@ fn write_scope_overlap_auto_serializes_shared_lock_and_parallelizes_worktrees() 
     let plan = compile_workflow(&[root.clone(), t1, t2, t3], &edges, &["root".to_string()], &opts)
         .unwrap();
     assert_eq!(plan.waves.len(), 3);
-    // Wave 1: t1 (crates/core/**) and t3 (web/**) run in parallel
-    assert!(!plan.waves[1].is_serial_barrier);
-    let w1_ids: Vec<&str> = plan.waves[1].lanes.iter().map(|l| l.task_id.as_str()).collect();
-    assert_eq!(w1_ids, vec!["t1", "t3"]);
-    // Wave 2: t2 behind serial barrier
-    assert!(plan.waves[2].is_serial_barrier);
-    assert_eq!(plan.waves[2].lanes[0].task_id, "t2");
+    // Wave 0: t1 (crates/core/**) and t3 (web/**) leaves run in parallel
+    assert!(!plan.waves[0].is_serial_barrier);
+    let w0_ids: Vec<&str> = plan.waves[0].lanes.iter().map(|l| l.task_id.as_str()).collect();
+    assert_eq!(w0_ids, vec!["t1", "t3"]);
+    // Wave 1: t2 leaf behind serial barrier
+    assert!(plan.waves[1].is_serial_barrier);
+    assert_eq!(plan.waves[1].lanes[0].task_id, "t2");
+    // Wave 2: root rolls up confirmed leaves
+    assert_eq!(plan.waves[2].lanes[0].task_id, "root");
     assert!(
         plan.diagnostics
             .iter()
             .any(|d| d.code == "SERIAL_BARRIER_INSERTED")
     );
 
-    // GitWorktree tasks with overlapping write_scope remain in the SAME wave with warning
+    // GitWorktree tasks with overlapping write_scope remain in the SAME Wave 0 with warning
     let w1 = make_task("w1", TaskStatus::Backlog, IsolationMode::GitWorktree, &["crates/core/**"]);
     let w2 = make_task(
         "w2",
@@ -277,8 +255,9 @@ fn write_scope_overlap_auto_serializes_shared_lock_and_parallelizes_worktrees() 
     ];
     let wt_plan = compile_workflow(&[root, w1, w2], &wt_edges, &["root".to_string()], &opts).unwrap();
     assert_eq!(wt_plan.waves.len(), 2);
-    assert_eq!(wt_plan.waves[1].lanes.len(), 2);
-    assert!(!wt_plan.waves[1].is_serial_barrier);
+    assert_eq!(wt_plan.waves[0].lanes.len(), 2);
+    assert!(!wt_plan.waves[0].is_serial_barrier);
+    assert_eq!(wt_plan.waves[1].lanes[0].task_id, "root");
     assert!(
         wt_plan
             .diagnostics
@@ -326,7 +305,6 @@ fn discovery_isolation_visibility_and_message_budgets() {
     ];
     let opts = CompileOptions {
         entry_task_ids: vec!["iso".to_string()],
-        unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
         max_parallel_per_wave: None,
         include_pinned_context: true,
     };
@@ -439,7 +417,6 @@ fn context_packet_slicing_respects_pinned_scoring_and_budget() {
 
     let plan = compile_workflow_with_docs(&[task.clone()], &[], &docs, &["t1".to_string()], &CompileOptions {
         entry_task_ids: vec!["t1".to_string()],
-        unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
         max_parallel_per_wave: None,
         include_pinned_context: true,
     })
@@ -469,4 +446,160 @@ fn context_packet_slicing_respects_pinned_scoring_and_budget() {
     assert_eq!(packet.scoped_docs.len(), 1);
     assert_eq!(packet.scoped_docs[0].id, "doc-explicit");
     assert!(packet.packet_sha256.starts_with("sha256:"));
+}
+
+#[test]
+fn bottom_up_compilation_runs_leaves_first_and_enforces_human_confirm_on_leaves() {
+    let root = make_task("root", TaskStatus::Ready, IsolationMode::SharedLock, &["root/**"]);
+    let mut mid = make_task("mid", TaskStatus::Backlog, IsolationMode::SharedLock, &["mid/**"]);
+    mid.parent_task_id = Some("root".to_string());
+    let mut leaf1 = make_task("leaf1", TaskStatus::Backlog, IsolationMode::GitWorktree, &["leaf1/**"]);
+    leaf1.parent_task_id = Some("mid".to_string());
+    leaf1.created_by_type = TaskAuthorType::Agent;
+    let mut leaf2 = make_task("leaf2", TaskStatus::Backlog, IsolationMode::GitWorktree, &["leaf2/**"]);
+    leaf2.parent_task_id = Some("mid".to_string());
+    leaf2.created_by_type = TaskAuthorType::Agent;
+    let mut leaf3 = make_task("leaf3", TaskStatus::Backlog, IsolationMode::GitWorktree, &["leaf3/**"]);
+    leaf3.parent_task_id = Some("root".to_string());
+
+    let edges = vec![
+        make_edge("root", "mid", EdgeKind::HardDependency),
+        make_edge("root", "leaf3", EdgeKind::HardDependency),
+        make_edge("mid", "leaf1", EdgeKind::HardDependency),
+        make_edge("mid", "leaf2", EdgeKind::HardDependency),
+    ];
+
+    let opts = CompileOptions {
+        entry_task_ids: vec!["root".to_string()],
+        max_parallel_per_wave: None,
+        include_pinned_context: true,
+    };
+
+    let plan = compile_workflow(
+        &[root, mid, leaf1, leaf2, leaf3],
+        &edges,
+        &["root".to_string()],
+        &opts,
+    )
+    .unwrap();
+
+    assert!(!plan.has_errors);
+    assert_eq!(plan.execution_order, ExecutionOrder::BottomUp);
+    assert_eq!(plan.leaf_task_ids, vec!["leaf1", "leaf2", "leaf3"]);
+    assert_eq!(plan.human_confirm_task_ids, vec!["leaf1", "leaf2", "leaf3"]);
+
+    // Wave 0 = bottom leaves (leaf1, leaf2, leaf3); Wave 1 = mid; Wave 2 = root
+    assert_eq!(plan.waves.len(), 3);
+    let w0: Vec<&str> = plan.waves[0].lanes.iter().map(|l| l.task_id.as_str()).collect();
+    assert_eq!(w0, vec!["leaf1", "leaf2", "leaf3"]);
+    assert!(plan.waves[0].lanes.iter().all(|l| l.is_leaf && l.requires_human_confirmation));
+    assert_eq!(
+        plan.waves[1].lanes.iter().map(|l| l.task_id.as_str()).collect::<Vec<_>>(),
+        vec!["mid"]
+    );
+    assert!(!plan.waves[1].lanes[0].is_leaf);
+    assert_eq!(
+        plan.waves[2].lanes.iter().map(|l| l.task_id.as_str()).collect::<Vec<_>>(),
+        vec!["root"]
+    );
+
+    // Context plan flows bottom-up: mid receives handoffs from leaf1, leaf2; root from mid, leaf3
+    let mid_ctx = plan.context_plan.iter().find(|c| c.task_id == "mid").unwrap();
+    assert_eq!(mid_ctx.upstream_handoff_task_ids, vec!["leaf1", "leaf2"]);
+    let root_ctx = plan.context_plan.iter().find(|c| c.task_id == "root").unwrap();
+    assert_eq!(root_ctx.upstream_handoff_task_ids, vec!["leaf3", "mid"]);
+}
+
+#[test]
+fn hierarchy_guardrails_flag_exceeding_max_children_and_agent_depth() {
+    let root = make_task("root", TaskStatus::Ready, IsolationMode::ReadOnly, &[]);
+    let mut a1 = make_task("a1", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
+    a1.created_by_type = TaskAuthorType::Agent;
+    let a2 = make_task("a2", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
+    let a3 = make_task("a3", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
+    let a4 = make_task("a4", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
+    let mut grand = make_task("grand", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
+    grand.created_by_type = TaskAuthorType::Agent;
+
+    let edges = vec![
+        make_edge("root", "a1", EdgeKind::HardDependency),
+        make_edge("root", "a2", EdgeKind::HardDependency),
+        make_edge("root", "a3", EdgeKind::HardDependency),
+        make_edge("root", "a4", EdgeKind::HardDependency),
+        make_edge("a1", "grand", EdgeKind::HardDependency),
+    ];
+
+    let opts = CompileOptions {
+        entry_task_ids: vec!["root".to_string()],
+        max_parallel_per_wave: None,
+        include_pinned_context: true,
+    };
+
+    let plan = compile_workflow(&[root, a1, a2, a3, a4, grand], &edges, &["root".to_string()], &opts)
+        .unwrap();
+    assert!(plan.has_errors);
+    assert!(
+        plan.diagnostics
+            .iter()
+            .any(|d| d.code == "HIERARCHY_MAX_CHILDREN_EXCEEDED")
+    );
+    assert!(
+        plan.diagnostics
+            .iter()
+            .any(|d| d.code == "AGENT_SUBTASK_DEPTH_EXCEEDED")
+    );
+}
+
+#[test]
+fn context_packet_with_hierarchy_updates_fields_tokens_and_hash() {
+    let task = make_task("leaf-1", TaskStatus::Ready, IsolationMode::GitWorktree, &["src/**"]);
+    let base = build_context_packet(&task, Some("run-1"), &[], vec![], vec![], vec![], None);
+    let base_sha = base.packet_sha256.clone();
+    let base_tokens = base.total_estimated_tokens;
+
+    let ancestors = vec![AncestorContextSlice {
+        task_id: "root".to_string(),
+        title: "Root Goal".to_string(),
+        description: "Build auth + billing cleanly".to_string(),
+        decomposition_summary: Some("Split into Auth and Billing leaves".to_string()),
+        shared_conversation_id: Some("conv-parent-1".to_string()),
+    }];
+    let siblings = vec![SiblingTaskSlice {
+        task_id: "leaf-2".to_string(),
+        title: "Billing Leaf".to_string(),
+        status: TaskStatus::Ready,
+        write_scope: vec!["src/billing/**".to_string()],
+        handoff_summary: Some("Schema drafted".to_string()),
+    }];
+
+    let enriched_a = base.clone().with_hierarchy(
+        ancestors.clone(),
+        siblings.clone(),
+        Some("conv-parent-1".to_string()),
+        Some("group:root".to_string()),
+    );
+    let enriched_b = base.with_hierarchy(
+        ancestors,
+        siblings,
+        Some("conv-parent-1".to_string()),
+        Some("group:root".to_string()),
+    );
+
+    assert_eq!(enriched_a.ancestor_chain.len(), 1);
+    assert_eq!(enriched_a.sibling_tasks.len(), 1);
+    assert_eq!(
+        enriched_a.shared_conversation_id.as_deref(),
+        Some("conv-parent-1")
+    );
+    assert_eq!(
+        enriched_a.shared_context_group.as_deref(),
+        Some("group:root")
+    );
+    assert!(enriched_a.total_estimated_tokens > base_tokens);
+    assert_ne!(enriched_a.packet_sha256, base_sha);
+    assert_eq!(enriched_a.packet_sha256, enriched_b.packet_sha256);
+    assert_eq!(
+        enriched_a.total_estimated_tokens,
+        enriched_b.total_estimated_tokens
+    );
 }
