@@ -1,6 +1,6 @@
 # Spec 01: Master Context Governance & DAG-to-Wave Compiler
 
-**Crate Owner**: `crates/lokiro-core` (`model.rs`, `context.rs`, `compiler.rs`)
+**Crate Owner**: `crates/lokiro-core` (`model.rs`, `context.rs`, `compiler.rs`, `policy.rs`)
 
 ---
 

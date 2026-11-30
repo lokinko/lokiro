@@ -1,6 +1,6 @@
 # Spec 04: MCP Protocol (`rmcp`) & Control Plane Contracts
 
-**Crate Owners**: `crates/lokiro-mcp` (`server.rs`, `tools.rs`, `resources.rs`) & `crates/lokiro-server` (`routes.rs`, `ws.rs`, `cli.rs`)
+**Crate Owners**: `crates/lokiro-mcp` (`server.rs`, `tools.rs`, `resources.rs`, `proxy.rs`) & `crates/lokiro-server` (`app.rs`, `routes.rs`, `ws.rs`, `orchestrator.rs`, `state.rs`, `cli.rs`)
 
 ---
 
@@ -9,13 +9,13 @@
 Lokiro embeds an official Rust **`rmcp 3.12`** server (`#[tool_router]` + `ServerHandler`) that exposes the exact same tool and resource surface over two transports:
 
 1. **Streamable HTTP (`/mcp`)**: Mounted directly onto the Axum router in `lokiro-server` via `rmcp`'s `StreamableHttpService` (session-aware HTTP + SSE notifications).
-2. **Stdio Bridge (`lokiro mcp-stdio`)**: Runs an `rmcp` `stdio` transport process that either connects directly to the workspace SQLite store (when invoked locally) or forwards JSON-RPC requests to a running `lokiro serve` instance (`--server-url http://127.0.0.1:8787`).
+2. **Stdio Bridge (`lokiro mcp-stdio`)**: Runs an `rmcp` `stdio` transport process that either connects directly to the workspace SQLite store (`--db .lokiro/lokiro.db` when `--hub` is omitted) or forwards JSON-RPC requests to a running `lokiro serve` instance (`--hub http://127.0.0.1:7420`, alias `--server-url`).
 
 ---
 
 ## 2. MCP Tools Specification (`17 Tools`)
 
-All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schemars 1.x`) via `rmcp::handler::server::wrapper::Parameters<T>`. All responses return structured JSON (`CallToolResult::success(Content::json(...))`) or structured `McpError`.
+All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schemars 1.x`) via `rmcp::handler::server::wrapper::Parameters<T>`. All responses return structured JSON (`CallToolResult::structured(...)`) or structured `McpError`.
 
 ### 2.1 Agent Lifecycle & Bounded Discovery (`3 Tools`)
 
@@ -81,13 +81,13 @@ All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schem
 | :--- | :--- | :--- |
 | **Health** | `GET /health` | Liveness + SQLite WAL connectivity check |
 | **Workspaces** | `GET /api/v1/workspaces`<br>`POST /api/v1/workspaces`<br>`GET /api/v1/workspaces/{id}` | List, register/open, or inspect workspaces |
-| **Master Context** | `GET /api/v1/workspaces/{id}/context`<br>`POST /api/v1/workspaces/{id}/context/docs`<br>`GET /api/v1/context/docs/{doc_id}`<br>`PUT /api/v1/context/docs/{doc_id}`<br>`GET /api/v1/context/docs/{doc_id}/revisions`<br>`GET /api/v1/workspaces/{id}/context/proposals`<br>`POST /api/v1/context/proposals/{proposal_id}/resolve` | Manage Master Context docs, view revision history, inspect & approve/reject agent patch proposals |
-| **Kanban & DAG** | `GET /api/v1/workspaces/{id}/tasks`<br>`POST /api/v1/workspaces/{id}/tasks`<br>`PATCH /api/v1/tasks/{task_id}`<br>`DELETE /api/v1/tasks/{task_id}`<br>`GET /api/v1/workspaces/{id}/edges`<br>`POST /api/v1/workspaces/{id}/edges`<br>`DELETE /api/v1/edges/{edge_id}` | CRUD for `TaskNode` and `TaskEdge` (`HardDependency`, `SoftContext`, `ArtifactHandoff`), including `position_x`/`position_y`, `kanban_column`, and `expected_version` optimistic checks |
-| **Compiler & Runs** | `POST /api/v1/workspaces/{id}/compile`<br>`POST /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/runs/{run_id}`<br>`POST /api/v1/runs/{run_id}/pause`<br>`POST /api/v1/runs/{run_id}/resume`<br>`POST /api/v1/runs/{run_id}/cancel` | Dry-run compile from arbitrary `entry_task_ids` + `UnmetUpstreamStrategy`, start/control `WorkflowRun` execution |
-| **Agents & Leases** | `GET /api/v1/workspaces/{id}/agents`<br>`GET /api/v1/workspaces/{id}/leases`<br>`DELETE /api/v1/leases/{lease_id}` | Live agent registry, heartbeat status, active leases, admin force-release |
+| **Master Context** | `GET /api/v1/workspaces/{id}/context`<br>`POST /api/v1/workspaces/{id}/context/docs`<br>`GET /api/v1/context/docs/{doc_id}`<br>`PUT /api/v1/context/docs/{doc_id}`<br>`GET /api/v1/context/docs/{doc_id}/revisions`<br>`GET /api/v1/workspaces/{id}/context/proposals`<br>`POST /api/v1/workspaces/{id}/context/proposals`<br>`POST /api/v1/context/proposals/{proposal_id}/resolve` | Manage Master Context docs, view revision history, inspect, submit & approve/reject patch proposals |
+| **Kanban & DAG** | `GET /api/v1/workspaces/{id}/tasks`<br>`POST /api/v1/workspaces/{id}/tasks`<br>`GET /api/v1/tasks/{task_id}`<br>`PATCH /api/v1/tasks/{task_id}`<br>`DELETE /api/v1/tasks/{task_id}`<br>`GET /api/v1/workspaces/{id}/edges`<br>`POST /api/v1/workspaces/{id}/edges`<br>`DELETE /api/v1/edges/{edge_id}` | CRUD for `TaskNode` and `TaskEdge` (`HardDependency`, `SoftContext`, `ArtifactHandoff`), including `position_x`/`position_y`, `kanban_column`, and `expected_version` optimistic checks |
+| **Compiler & Runs** | `POST /api/v1/workspaces/{id}/compile`<br>`POST /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/runs/{run_id}`<br>`POST /api/v1/runs/{run_id}/pause`<br>`POST /api/v1/runs/{run_id}/resume`<br>`POST /api/v1/runs/{run_id}/cancel`<br>`POST /api/v1/runs/{run_id}/dispatch-mock`<br>`GET /api/v1/runs/{run_id}/timeline`<br>`GET /api/v1/runs/{run_id}/channels` | Dry-run compile from arbitrary `entry_task_ids` + `UnmetUpstreamStrategy`, start/control `WorkflowRun` execution, mock worker dispatch, timeline & run channels |
+| **Agents & Leases** | `GET /api/v1/workspaces/{id}/agents`<br>`GET /api/v1/agents`<br>`GET /api/v1/workspaces/{id}/leases`<br>`GET /api/v1/leases`<br>`DELETE /api/v1/leases/{lease_id}` | Live agent registry, heartbeat status, active leases, admin force-release |
 | **Discussions** | `GET /api/v1/workspaces/{id}/channels`<br>`GET /api/v1/channels/{channel_id}/messages`<br>`POST /api/v1/channels/{channel_id}/messages` | Read bounded channels and post `[HUMAN DIRECTOR]` interjections |
-| **Approvals** | `GET /api/v1/workspaces/{id}/approvals`<br>`POST /api/v1/approvals/{approval_id}/resolve` | Unified HITL queue resolution (`Approved` \| `Rejected`) |
-| **Connectors** | `GET /api/v1/workspaces/{id}/connectors/status`<br>`POST /api/v1/workspaces/{id}/connectors/init` | Check installed CLIs (`codex`, `agy`), `.agents/mcp_config.json`, API key env presence, and initialize connectors |
+| **Approvals** | `GET /api/v1/workspaces/{id}/approvals`<br>`GET /api/v1/approvals`<br>`POST /api/v1/approvals/{approval_id}/resolve` | Unified HITL queue resolution (`approved` \| `rejected`) |
+| **Connectors** | `GET /api/v1/workspaces/{id}/connectors/status`<br>`POST /api/v1/workspaces/{id}/connectors/init`<br>`GET /api/v1/connectors/status`<br>`POST /api/v1/connectors/generate` | Check installed CLIs (`codex`, `agy`), `.agents/mcp_config.json`, API key env presence, and initialize connectors |
 | **Audit Replay** | `GET /api/v1/workspaces/{id}/audit` | Query ordered `AuditEvent` records (`?run_id=...&after_seq=...&limit=...&event_type=...`) |
 
 ### 4.2 WebSocket Event Envelope (`/ws/events`)

@@ -123,7 +123,7 @@ codex exec --json --cd <working_dir> "<rendered_context_packet_and_task_prompt>"
 
 1. **`AntigravityConnector`** (`lokiro init-connectors`):
    - Writes `.agents/mcp_config.json` in the workspace root (merging safely if the file already exists) with an entry for `lokiro`:
-     - Streamable HTTP entry (`url: "http://127.0.0.1:8787/mcp"`) or stdio bridge (`command: "lokiro", args: ["mcp-stdio", "--server-url", "http://127.0.0.1:8787"]`).
+     - Streamable HTTP entry (`"serverUrl": "http://127.0.0.1:7420/mcp"`) or stdio bridge (`command: "lokiro", args: ["mcp-stdio", "--hub", "http://127.0.0.1:7420"]`).
    - Allows interactive Antigravity IDE sessions to register via `agent_register`, discover ready tasks via `task_list_ready` / `task_claim_next`, acquire file leases, and collaborate with Codex or API agents on the same DAG.
 2. **`AntigravityCliAdapter`**:
    - Invokes the official Antigravity CLI when installed (`agy` on `PATH`):

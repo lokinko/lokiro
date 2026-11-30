@@ -15,10 +15,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use axum::Router;
 use lokiro_core::{
     AgentInfo, AgentProvider, AgentStatus, AgentTransport, ApprovalKind, ApprovalStatus,
     AuditEvent, RunStatus, TaskStatus,
 };
+use lokiro_mcp::{build_streamable_http_service_with_managers, run_stdio_proxy_io};
 use lokiro_runtime::{ApprovalDecision, RuntimeApprovalRequest};
 use lokiro_server::app::build_app;
 use lokiro_server::orchestrator::{spawn_approval_bridge_relay, spawn_orchestrator};
@@ -315,7 +317,13 @@ async fn spawn_test_server(db_path: &Path, web_dist: Option<PathBuf>) -> TestSer
 
     let (state, cmd_rx) = AppState::with_port(store, addr.port());
     let orch_handle = spawn_orchestrator(state.clone(), cmd_rx);
-    let app = build_app(state, None, web_dist);
+    let mcp_service = build_streamable_http_service_with_managers(
+        state.store.clone(),
+        state.worktree_mgr.clone(),
+        state.lease_mgr.clone(),
+    );
+    let mcp_router = Router::new().nest_service("/mcp", mcp_service);
+    let app = build_app(state, Some(mcp_router), web_dist);
 
     let srv_handle = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -995,4 +1003,304 @@ async fn e2e_runtime_approval_bridge_connectors_and_static_spa() {
         assert!(Instant::now() < deadline, "timed out: {d}");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+}
+
+struct McpHttpResponse {
+    status: u16,
+    session_id: Option<String>,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+async fn mcp_http_post(
+    addr: SocketAddr,
+    payload: &Value,
+    session_id: Option<&str>,
+) -> McpHttpResponse {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect to MCP HTTP server");
+    let body_bytes = serde_json::to_vec(payload).unwrap();
+    let mut req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n",
+        body_bytes.len()
+    );
+    if let Some(sid) = session_id {
+        req.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(&body_bytes).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header terminator");
+    let header_str = String::from_utf8_lossy(&raw[..header_end]);
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().expect("HTTP status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status code")
+        .parse()
+        .expect("numeric status code");
+
+    let mut sid = None;
+    let mut content_type = String::new();
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_string();
+            if lower == "mcp-session-id" {
+                sid = Some(val);
+            } else if lower == "content-type" {
+                content_type = val;
+            } else if lower == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body_raw = &raw[header_end + 4..];
+    let body = if is_chunked {
+        decode_chunked(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+
+    McpHttpResponse {
+        status,
+        session_id: sid,
+        content_type,
+        body,
+    }
+}
+
+fn parse_mcp_json_response(resp: &McpHttpResponse) -> Value {
+    let text = String::from_utf8_lossy(&resp.body);
+    if resp
+        .content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
+        for line in text.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if let Some(data) = trimmed.strip_prefix("data:") {
+                let candidate = data.trim();
+                if !candidate.is_empty() {
+                    return serde_json::from_str(candidate).unwrap_or_else(|e| {
+                        panic!("invalid SSE JSON payload: {e}\npayload: {candidate}")
+                    });
+                }
+            }
+        }
+        panic!("no SSE data payload in MCP response: {text}");
+    } else {
+        serde_json::from_slice(&resp.body).unwrap_or_else(|e| {
+            panic!("invalid JSON payload (status {}): {e}\nbody: {text}", resp.status)
+        })
+    }
+}
+
+#[tokio::test]
+async fn e2e_mcp_streamable_http_and_stdio_proxy_handshake() {
+    let temp = TempDirGuard::new("lokiro-mcp-e2e");
+    let ws_dir = temp.path.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let db_path = temp.path.join("lokiro.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+
+    // Create workspace and a ready task over REST so MCP tools/resources can inspect them
+    let ws = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "MCP E2E Workspace",
+            "root_path": ws_dir.to_string_lossy(),
+            "default_branch": "main"
+        })),
+    )
+    .await
+    .json();
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+
+    let task = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "MCP Ready Task",
+            "status": "ready",
+            "write_scope": ["src/**"]
+        })),
+    )
+    .await
+    .json();
+    let task_id = task["id"].as_str().unwrap().to_string();
+
+    // 1. Streamable HTTP: initialize
+    let init_resp = mcp_http_post(
+        addr,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "lokiro-e2e-test", "version": "0.1.0" }
+            }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(init_resp.status, 200, "{}", String::from_utf8_lossy(&init_resp.body));
+    let session_id = init_resp
+        .session_id
+        .clone()
+        .expect("Mcp-Session-Id header returned on initialize");
+    let init_json = parse_mcp_json_response(&init_resp);
+    assert_eq!(init_json["id"], 1);
+    assert_eq!(init_json["result"]["serverInfo"]["name"], "lokiro-mcp");
+
+    // 2. notifications/initialized
+    let notif_resp = mcp_http_post(
+        addr,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        Some(&session_id),
+    )
+    .await;
+    assert!(
+        notif_resp.status == 202 || notif_resp.status == 200,
+        "unexpected status {} for notifications/initialized",
+        notif_resp.status
+    );
+
+    // 3. tools/list -> all 17 tools
+    let tools_resp = mcp_http_post(
+        addr,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(tools_resp.status, 200);
+    let tools_json = parse_mcp_json_response(&tools_resp);
+    let tools = tools_json["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 17, "expected 17 MCP tools, got {}", tools.len());
+
+    // 4. resources/list -> includes workspace master-context and task packet
+    let res_resp = mcp_http_post(
+        addr,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/list",
+            "params": {}
+        }),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(res_resp.status, 200);
+    let res_json = parse_mcp_json_response(&res_resp);
+    let resources = res_json["result"]["resources"].as_array().unwrap();
+    let uris: Vec<&str> = resources
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&format!("lokiro://workspaces/{ws_id}/master-context").as_str()));
+    assert!(uris.contains(&format!("lokiro://tasks/{task_id}/packet").as_str()));
+
+    // 5. Real MCP tool calls: agent_register + task_list_ready
+    let reg_resp = mcp_http_post(
+        addr,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_register",
+                "arguments": {
+                    "workspace_id": ws_id,
+                    "name": "http-mcp-agent",
+                    "provider": "antigravity",
+                    "transport": "mcp_streamable_http",
+                    "capabilities": ["rust"]
+                }
+            }
+        }),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(reg_resp.status, 200);
+    let reg_json = parse_mcp_json_response(&reg_resp);
+    assert!(reg_json["error"].is_null(), "agent_register error: {reg_json}");
+    assert_eq!(
+        reg_json["result"]["structuredContent"]["agent"]["name"],
+        "http-mcp-agent"
+    );
+
+    let ready_resp = mcp_http_post(
+        addr,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "task_list_ready",
+                "arguments": {
+                    "workspace_id": ws_id
+                }
+            }
+        }),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(ready_resp.status, 200);
+    let ready_json = parse_mcp_json_response(&ready_resp);
+    let ready_tasks = ready_json["result"]["structuredContent"]["tasks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(ready_tasks.len(), 1);
+    assert_eq!(ready_tasks[0]["id"], task_id);
+
+    // 6. Verify lokiro_mcp::run_stdio_proxy_io against the real /mcp Axum endpoint
+    let proxy_input = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"stdio-proxy-test\",\"version\":\"0.1.0\"}}}}}}\n\
+         {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}\n\
+         {{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{{\"name\":\"task_list_ready\",\"arguments\":{{\"workspace_id\":\"{ws_id}\"}}}}}}\n"
+    );
+    let mut proxy_out = Vec::new();
+    run_stdio_proxy_io(&format!("http://{addr}"), proxy_input.as_bytes(), &mut proxy_out)
+        .await
+        .expect("run_stdio_proxy_io against live /mcp");
+    let out_text = String::from_utf8(proxy_out).unwrap();
+    let out_lines: Vec<Value> = out_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(out_lines.len(), 2, "expected init + tools/call responses: {out_text}");
+    assert_eq!(out_lines[0]["id"], 10);
+    assert_eq!(out_lines[1]["id"], 11);
+    assert_eq!(
+        out_lines[1]["result"]["structuredContent"]["tasks"][0]["id"],
+        task_id
+    );
 }

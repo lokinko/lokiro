@@ -46,35 +46,39 @@ It gives human directors and heterogeneous AI coding agents (Antigravity, OpenAI
 cd web && pnpm install && pnpm build && cd ..
 
 # Start the Lokiro HTTP + WebSocket + Streamable HTTP MCP server
-cargo run -p lokiro-server -- serve --workspace . --listen 127.0.0.1:8787
+cargo run -p lokiro-server -- serve --host 127.0.0.1 --port 7420 --db .lokiro/lokiro.db --web-dir web/dist
 ```
 
 Once running:
-- **Web Console**: `http://127.0.0.1:8787`
-- **Streamable HTTP MCP Endpoint**: `http://127.0.0.1:8787/mcp`
-- **REST API**: `http://127.0.0.1:8787/api/v1`
-- **WebSocket Event Stream**: `ws://127.0.0.1:8787/ws/events`
+- **Web Console**: `http://127.0.0.1:7420`
+- **Streamable HTTP MCP Endpoint**: `http://127.0.0.1:7420/mcp`
+- **REST API**: `http://127.0.0.1:7420/api/v1`
+- **WebSocket Event Stream**: `ws://127.0.0.1:7420/ws/events`
 
 ### 2. Initialize Official Connectors
 
-Generate `.agents/mcp_config.json` (for Antigravity) and register the Codex CLI MCP server configuration in a workspace:
+Generate `.agents/mcp_config.json` (for Antigravity) and print the `codex mcp add` registration command in a workspace:
 
 ```bash
-cargo run -p lokiro-server -- init-connectors --workspace . --server-url http://127.0.0.1:8787
+cargo run -p lokiro-server -- init-connectors --workspace . --port 7420
 ```
 
 ### 3. Run the Stdio MCP Bridge (for stdio-only MCP clients)
 
-For MCP hosts that launch a local subprocess over `stdin`/`stdout` instead of Streamable HTTP:
+For MCP hosts that launch a local subprocess over `stdin`/`stdout` instead of Streamable HTTP (either proxying to a running hub with `--hub` / `--server-url`, or opening the SQLite store directly via `--db`):
 
 ```bash
-cargo run -p lokiro-server -- mcp-stdio --server-url http://127.0.0.1:8787
+# Proxy mode against a running `lokiro serve` hub:
+cargo run -p lokiro-server -- mcp-stdio --hub http://127.0.0.1:7420
+
+# Direct local SQLite mode (when `--hub` is omitted):
+cargo run -p lokiro-server -- mcp-stdio --db .lokiro/lokiro.db
 ```
 
 Or register directly with Codex CLI:
 
 ```bash
-codex mcp add lokiro -- lokiro mcp-stdio --server-url http://127.0.0.1:8787
+codex mcp add lokiro -- lokiro mcp-stdio --hub http://127.0.0.1:7420
 ```
 
 ---

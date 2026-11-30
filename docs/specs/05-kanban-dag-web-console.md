@@ -6,22 +6,25 @@
 
 ## 1. Frontend Architecture & Layout
 
-The Lokiro Web Console is a single-page application served statically by `lokiro-server` (from `web/dist`) or run in hot-reload dev mode via Vite proxying `/api`, `/ws`, and `/mcp` to `127.0.0.1:8787`.
+The Lokiro Web Console is a single-page application served statically by `lokiro-server` (from `web/dist`, default `http://127.0.0.1:7420`) or run in hot-reload dev mode via Vite (`web/vite.config.ts`).
 
 ### 1.1 Module Structure (`web/src/`)
 
-- `api/client.ts`: Typed REST client for `/api/v1/*` and WebSocket subscriber for `/ws/events` with automatic `after_seq` reconnection.
-- `state/useWorkspaceStore.ts`: Reactive workspace state store hydrated from initial REST fetches and incrementally patched by incoming `AuditEvent` frames (`seq`-ordered deduplication).
+- `api/client.ts` & `api/ws.ts`: Typed REST client for `/api/v1/*` and WebSocket subscriber for `/ws/events` with automatic `after_seq` reconnection.
+- `state/useLokiroStore.ts`, `state/auditReducer.ts`, `state/demoData.ts`: Reactive workspace state store hydrated from initial REST fetches (with offline demo fallback) and incrementally patched by incoming `AuditEvent` frames (`seq`-ordered deduplication).
+- `components/Layout/Header.tsx`: Top navigation bar, workspace selector, view switcher, connection status, and replay toggle.
 - `components/BoardAndDag/`:
-  - `KanbanView.tsx`: Columnar board (`Backlog`, `Ready`, `Claimed`, `Running`, `Blocked`, `InReview`, `Done`, `Failed`) with optimistic `version` checks.
-  - `DagCanvas.tsx`: `@xyflow/react` interactive graph with custom `TaskNodeCard`, edge style differentiation (`HardDependency` solid, `SoftContext` dashed, `ArtifactHandoff` teal), and right-click / toolbar **"Compile & Run from Here"**.
-  - `CompileRunModal.tsx`: Dry-run compiler preview showing `UnmetUpstreamStrategy` selector, exact cycle path highlighting, conflict alerts, and `plan_hash`.
-  - `WaveTimeline.tsx`: Horizontal Wave swimmer lanes showing parallel lanes vs serial barriers (`is_serial_barrier`).
+  - `BoardAndDagWorkbench.tsx` & `KanbanBoard.tsx`: Columnar board (`Backlog`, `Ready`, `Claimed`, `Running`, `Blocked`, `InReview`, `Done`, `Failed`) with optimistic `version` checks.
+  - `DagCanvas.tsx`: `@xyflow/react` interactive graph with edge style differentiation (`HardDependency` solid, `SoftContext` dashed, `ArtifactHandoff` teal) and **"Compile & Run from Here"**.
+  - `TaskInspectorDrawer.tsx`: Task detail drawer for editing scopes, isolation/approval/discovery policies, and triggering compilation.
+- `components/Waves/`:
+  - `CompiledPlanModal.tsx`: Dry-run compiler preview showing `UnmetUpstreamStrategy` selector, exact cycle path highlighting, conflict alerts, and `plan_hash`.
+  - `WavesView.tsx`: Horizontal Wave swimmer lanes showing parallel lanes vs serial barriers (`is_serial_barrier`).
 - `components/Context/MasterContextView.tsx`: Document explorer, pinned badges, revision history, and side-by-side `ContextPatchProposal` diff editor.
-- `components/Discussion/DiscussionDrawer.tsx`: Bounded channels list, message budget meter (`used / message_budget`), and `[HUMAN DIRECTOR]` priority composer.
-- `components/Approvals/ApprovalsQueue.tsx`: Unified HITL queue for `ContextPatch`, `TaskExecution`, `TaskCompletion`, `CommandExecution`, `FileConflictOverride`, and `Custom`.
-- `components/Connectors/ConnectorsWizard.tsx`: Environment detector and one-click `.agents/mcp_config.json` + Codex CLI setup wizard.
-- `components/Replay/AuditReplayBar.tsx`: Deterministic timeline scrubber over `audit_events`.
+- `components/Discussion/DiscussionView.tsx`: Bounded channels list, message budget meter (`used / message_budget`), and `[HUMAN DIRECTOR]` priority composer.
+- `components/Approvals/ApprovalsView.tsx`: Unified HITL queue for `ContextPatch`, `TaskExecution`, `TaskCompletion`, `CommandExecution`, `FileConflictOverride`, and `Custom`.
+- `components/Connectors/ConnectorsView.tsx`: Environment detector and one-click `.agents/mcp_config.json` + Codex CLI setup wizard.
+- `components/Replay/TimelineReplayView.tsx`: Deterministic timeline scrubber over `audit_events`.
 
 ---
 
@@ -105,7 +108,7 @@ Centralized HITL inbox aggregating all `ApprovalStatus::Pending` requests from `
 ## 7. Connectors Setup Wizard
 
 - Calls `GET /api/v1/workspaces/{id}/connectors/status` to display readiness checks:
-  - Local `lokiro-server` MCP HTTP URL (`http://127.0.0.1:8787/mcp`)
+  - Local `lokiro-server` MCP HTTP URL (`http://127.0.0.1:7420/mcp`)
   - `.agents/mcp_config.json` status (Antigravity)
   - `codex` CLI detection & `codex mcp add` registration snippet
   - `agy` CLI detection

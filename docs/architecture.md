@@ -151,7 +151,7 @@ flowchart LR
 | **`lokiro-core`** | Pure domain DTOs & enums (`model.rs`), DAG-to-Wave Workflow Compiler (`compiler.rs`), Bounded Discovery compiler, Context Packet builder (`context.rs`), `LokiroError`. | `serde`, `serde_json`, `globset`, `sha2`, `chrono`, `uuid`, `thiserror`, `schemars` | Database pools, filesystem I/O, network clients, Tokio tasks, Axum/rmcp types. |
 | **`lokiro-store`** | SQLite schema migrations, `Store` repository, `claim_task_atomic`, optimistic `base_version` locking, TTL lease sweeper queries, append-only `audit_events`, broadcast event bus. | `lokiro-core`, `sqlx`, `tokio`, `serde_json`, `chrono`, `uuid`, `tracing` | HTTP handlers, MCP tool routing, external CLI spawning. |
 | **`lokiro-runtime`** | `AgentAdapter` trait, `FileLeaseManager`, `GitWorktreeManager` (`.lokiro/worktrees/`), compliant adapters (`CodexAppServerAdapter`, `CodexExecAdapter`, `AntigravityConnector`, `AntigravityCliAdapter`, `CodexApiAdapter`, `GeminiApiAdapter`, `MockAgentAdapter`). | `lokiro-core`, `lokiro-store`, `tokio`, `reqwest`, `globset`, `serde_json`, `tracing` | Axum routes, WebSocket state, SQL DDL strings. |
-| **`lokiro-mcp`** | Official `rmcp` server (`LokiroMcpServer`), 17 `#[tool]` handlers, 3 MCP Resource handlers (`lokiro://...`), Streamable HTTP service factory & stdio transport runner. | `lokiro-core`, `lokiro-store`, `rmcp`, `schemars`, `serde`, `serde_json`, `tokio` | Direct CLI spawning, React asset serving, REST `/api/v1` routes. |
+| **`lokiro-mcp`** | Official `rmcp` server (`LokiroMcpServer`), 17 `#[tool]` handlers, 3 MCP Resource handlers (`lokiro://...`), Streamable HTTP service factory & stdio server/HTTP proxy (`proxy.rs`). | `lokiro-core`, `lokiro-store`, `lokiro-runtime`, `rmcp`, `schemars`, `serde`, `serde_json`, `tokio`, `anyhow` | Direct CLI spawning, React asset serving, REST `/api/v1` routes. |
 | **`lokiro-server`** | Binary entrypoint (`lokiro`), `clap` CLI (`serve`, `mcp-stdio`, `init-connectors`), Axum router (`/api/v1/*`, `/ws/events`, `/mcp`, static `web/dist`), workflow orchestrator & background sweepers. | All 4 internal crates + `axum`, `tower-http`, `clap`, `anyhow`, `tracing-subscriber` | Business logic that belongs in `lokiro-core` or raw SQL that belongs in `lokiro-store`. |
 
 ---
@@ -165,9 +165,9 @@ Lokiro is architected to be **100% compliant with vendor Terms of Service**:
 
 | Platform / Provider | Integration Mode | Transport / Invocation | Auth Mechanism | Concurrency & Guardrails |
 | :--- | :--- | :--- | :--- | :--- |
-| **Antigravity (IDE / Agent)** | `AntigravityConnector` (MCP Client) | Generates `.agents/mcp_config.json` pointing to `http://127.0.0.1:8787/mcp` or `lokiro mcp-stdio` | Managed natively by Antigravity IDE | Bounded by compiled `DiscoveryPolicy` & `CompiledChannelSpec` |
+| **Antigravity (IDE / Agent)** | `AntigravityConnector` (MCP Client) | Generates `.agents/mcp_config.json` pointing to `http://127.0.0.1:7420/mcp` or `lokiro mcp-stdio` | Managed natively by Antigravity IDE | Bounded by compiled `DiscoveryPolicy` & `CompiledChannelSpec` |
 | **Antigravity CLI** | `AntigravityCliAdapter` (Optional headless) | `agy -p "<prompt>" --output-format stream-json` | User's authenticated `agy` local CLI session | Process-isolated per step; stdout JSON stream parsed to `audit_events` |
-| **OpenAI Codex CLI (Interactive MCP)** | Codex MCP Registration | `codex mcp add lokiro -- lokiro mcp-stdio --server-url ...` (or HTTP MCP config) | Managed natively by Codex CLI | Agent uses Lokiro MCP tools for claims, leases, and context |
+| **OpenAI Codex CLI (Interactive MCP)** | Codex MCP Registration | `codex mcp add lokiro -- lokiro mcp-stdio --hub http://127.0.0.1:7420` (or HTTP MCP config) | Managed natively by Codex CLI | Agent uses Lokiro MCP tools for claims, leases, and context |
 | **OpenAI Codex App-Server** | `CodexAppServerAdapter` (Supervised) | Bidirectional JSON-RPC over stdio: `initialize` → `thread/start` → `turn/start` | User's authenticated `codex` local CLI session | `item/commandExecution/requestApproval` forwarded to Lokiro HITL `approvals` |
 | **OpenAI Codex Exec** | `CodexExecAdapter` (One-shot) | `codex exec --json --cd <worktree_or_workspace>` | User's authenticated `codex` local CLI session | Runs inside assigned `.lokiro/worktrees/<run>/<task>` directory |
 | **OpenAI Codex / Responses API** | `CodexApiAdapter` (BYO Key) | HTTPS `POST /v1/responses` (SSE streaming) | `OPENAI_API_KEY` env var | Strictly bounded by `tokio::sync::Semaphore` with permits `< 16` (default `8`, hard cap `15`) |
@@ -178,7 +178,7 @@ Lokiro is architected to be **100% compliant with vendor Terms of Service**:
 
 ## 7. Non-Functional & Security Guarantees
 
-1. **Localhost Binding by Default**: `lokiro serve` binds `127.0.0.1:8787`. Non-loopback binding requires an explicit `--allow-remote` flag and bearer token authentication (`LOKIRO_AUTH_TOKEN`).
+1. **Localhost Binding by Default**: `lokiro serve` binds `127.0.0.1:7420` (`--host 127.0.0.1 --port 7420`) by default so unauthenticated traffic is restricted to the local loopback interface.
 2. **Workspace Path Confinement**: `FileLease` globs, `write_scope` patterns, and `context_read_doc` / Git worktree paths are canonicalized and validated against the workspace root; path traversal (`..` escaping root) and symlink escapes are rejected with `LokiroError::PolicyViolation`.
 3. **Zero Credential Persistence**: Lokiro never writes `OPENAI_API_KEY`, `GEMINI_API_KEY`, or external session credentials to SQLite or `audit_events`. Secrets remain in process environment variables only.
 4. **Deterministic Replayability**: Every workflow run captures an immutable `CompiledPlan` snapshot (`plan_hash`), task input `ContextPacket` hashes, and ordered `audit_events` (`seq` monotonic integer) so any run can be reconstructed step-by-step in the Timeline Replay UI.

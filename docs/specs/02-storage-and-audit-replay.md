@@ -1,6 +1,6 @@
 # Spec 02: Storage, Transactional Invariants & Audit Replay
 
-**Crate Owner**: `crates/lokiro-store` (`db.rs`, `migrations/`, `repo.rs`, `audit.rs`)
+**Crate Owner**: `crates/lokiro-store` (`db.rs`, `migrations/`, `repo.rs`)
 
 ---
 

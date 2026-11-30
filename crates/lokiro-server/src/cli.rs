@@ -33,13 +33,13 @@ pub enum Commands {
         web_dir: PathBuf,
     },
 
-    /// Run an MCP stdio bridge connected to a Lokiro hub or local SQLite database.
+    /// Run an MCP stdio bridge connected to a Lokiro hub (`--hub`) or direct local SQLite (`--db`).
     McpStdio {
-        /// URL of the running Lokiro control plane hub.
-        #[arg(long, alias = "server-url", default_value = "http://127.0.0.1:7420")]
-        hub: String,
+        /// URL of the running Lokiro control plane hub (enables stdio-to-HTTP proxy mode).
+        #[arg(long, alias = "server-url")]
+        hub: Option<String>,
 
-        /// Path to the SQLite WAL database file for direct local access.
+        /// Path to the SQLite WAL database file for direct local access when `--hub` is omitted.
         #[arg(long, default_value = ".lokiro/lokiro.db")]
         db: PathBuf,
     },

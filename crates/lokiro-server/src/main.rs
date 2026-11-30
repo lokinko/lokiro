@@ -3,10 +3,14 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use axum::Router;
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
+use lokiro_mcp::{
+    build_streamable_http_service_with_managers, run_stdio_proxy, run_stdio_server,
+};
 use lokiro_runtime::AntigravityConnector;
 use lokiro_store::Store;
 
@@ -17,7 +21,9 @@ use lokiro_server::state::AppState;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Write logs to stderr so `lokiro mcp-stdio` never pollutes JSON-RPC on stdout.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -41,8 +47,12 @@ async fn run_serve(host: String, port: u16, db: PathBuf, web_dir: PathBuf) -> an
     let (state, cmd_rx) = AppState::with_port(store, port);
     let _orchestrator = spawn_orchestrator(state.clone(), cmd_rx);
 
-    // TODO(checkpoint-2): wire lokiro_mcp::build_streamable_http_service
-    let mcp_router: Option<axum::Router> = None;
+    let mcp_service = build_streamable_http_service_with_managers(
+        state.store.clone(),
+        state.worktree_mgr.clone(),
+        state.lease_mgr.clone(),
+    );
+    let mcp_router = Some(Router::new().nest_service("/mcp", mcp_service));
     let web_dist = if web_dir.is_dir() {
         Some(web_dir)
     } else {
@@ -57,15 +67,15 @@ async fn run_serve(host: String, port: u16, db: PathBuf, web_dir: PathBuf) -> an
     Ok(())
 }
 
-async fn run_mcp_stdio(hub: String, db: PathBuf) -> anyhow::Result<()> {
-    let _store = Store::connect_path(&db).await?;
-    // TODO(checkpoint-2): wire lokiro_mcp::run_stdio_server(store, &hub)
-    tracing::info!(
-        %hub,
-        db = %db.display(),
-        "MCP stdio transport awaiting checkpoint-2 lokiro-mcp wiring"
-    );
-    Ok(())
+async fn run_mcp_stdio(hub: Option<String>, db: PathBuf) -> anyhow::Result<()> {
+    if let Some(hub_url) = hub {
+        tracing::info!(%hub_url, "Starting Lokiro MCP stdio proxy");
+        run_stdio_proxy(&hub_url).await
+    } else {
+        tracing::info!(db = %db.display(), "Starting direct Lokiro MCP stdio server");
+        let store = Store::connect_path(&db).await?;
+        run_stdio_server(store).await
+    }
 }
 
 async fn run_init_connectors(workspace: PathBuf, port: u16) -> anyhow::Result<()> {
