@@ -1,9 +1,15 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
+  AlertTriangle,
+  ArrowUpRight,
   Bot,
   Check,
+  ChevronDown,
   FileDiff,
+  FileText,
+  FolderGit2,
   GitFork,
+  Layers,
   Lock,
   MessageSquare,
   Pause,
@@ -16,7 +22,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import type { AgentProvider } from "../../types";
+import type { AgentProvider, TaskNode, TaskStatus, WorkflowRun } from "../../types";
 import { readStr, resolveModelDisplay } from "../../utils/modelPresets";
 import {
   AuthorBadge,
@@ -32,18 +38,147 @@ interface WavesViewProps {
   store: LokiroStore;
 }
 
-export function WavesView({ store }: WavesViewProps) {
-  const { t, runStatusLabel } = useI18n();
-  const run = store.activeRun;
-  const taskMap = new Map(store.tasks.map((item) => [item.id, item]));
-  const stepByTask = new Map(
-    (run ? store.runSteps.filter((s) => s.run_id === run.id) : []).map((s) => [s.task_id, s])
+const UUID_REGEX =
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+function escapeRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function taskTitleOf(taskId: string, taskMap: Map<string, TaskNode>): string {
+  const title = taskMap.get(taskId)?.title?.trim();
+  if (title) return title;
+  return taskId.length > 12 ? taskId.slice(0, 8) : taskId;
+}
+
+function formatReadableTaskText(text: string, taskMap: Map<string, TaskNode>): string {
+  if (!text || taskMap.size === 0) return text;
+
+  let out = text.replace(
+    /\bhandoff:([^\s,'"\])]+)->([^\s,'"\])]+)/g,
+    (full, fromId: string, toId: string) => {
+      if (!taskMap.has(fromId) && !taskMap.has(toId)) return full;
+      return `handoff:${taskTitleOf(fromId, taskMap)} → ${taskTitleOf(toId, taskMap)}`;
+    }
   );
-  const agentMap = new Map(store.agents.map((a) => [a.id, a]));
+
+  out = out.replace(/\btask:([^\s,'"\])]+)/g, (full, tid: string) => {
+    if (!taskMap.has(tid)) return full;
+    return `task:${taskTitleOf(tid, taskMap)}`;
+  });
+
+  out = out.replace(UUID_REGEX, (match, offset: number, source: string) => {
+    const task = taskMap.get(match);
+    const title = task?.title?.trim();
+    if (!title) return match;
+    if (source.slice(0, offset).endsWith(`${title} (`)) {
+      return match.slice(0, 8);
+    }
+    return `${title} (${match.slice(0, 8)})`;
+  });
+
+  const nonUuidIds = Array.from(taskMap.keys())
+    .filter((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))
+    .sort((a, b) => b.length - a.length);
+
+  for (const id of nonUuidIds) {
+    const title = taskMap.get(id)?.title?.trim();
+    if (!title || title === id) continue;
+    const escaped = escapeRegex(id);
+    const label = `${title} (${id.slice(0, 8)})`;
+    if (id.length >= 6) {
+      const re = new RegExp(`(^|[^A-Za-z0-9_-])(${escaped})(?=$|[^A-Za-z0-9_-])`, "g");
+      out = out.replace(re, (full, prefix: string, _m: string, offset: number, source: string) => {
+        if (source.slice(0, offset + prefix.length).endsWith(`${title} (`)) {
+          return full;
+        }
+        return `${prefix}${label}`;
+      });
+    } else {
+      const quotedRe = new RegExp(`(['"\\[])${escaped}(['"\\]])`, "g");
+      out = out.replace(quotedRe, `$1${label}$2`);
+    }
+  }
+
+  return out;
+}
+
+function formatReadableChannelName(
+  channelName: string,
+  taskMap: Map<string, TaskNode>,
+  t: (zh: string, en: string) => string
+): string {
+  if (channelName.startsWith("handoff:")) {
+    const rest = channelName.slice("handoff:".length);
+    const arrowIdx = rest.indexOf("->");
+    if (arrowIdx !== -1) {
+      const fromId = rest.slice(0, arrowIdx);
+      const toId = rest.slice(arrowIdx + 2);
+      return `${t("交接：", "Handoff: ")}${taskTitleOf(fromId, taskMap)} → ${taskTitleOf(toId, taskMap)}`;
+    }
+  }
+  if (channelName.startsWith("task:")) {
+    const tid = channelName.slice("task:".length);
+    return `${t("任务：", "Task: ")}${taskTitleOf(tid, taskMap)}`;
+  }
+  if (channelName.startsWith("wave:")) {
+    const idx = Number(channelName.slice("wave:".length));
+    if (!Number.isNaN(idx)) {
+      return t(`波次 ${idx + 1} 协同`, `Wave ${idx + 1} Sync`);
+    }
+  }
+  if (channelName === "workspace:run") {
+    return t("工作区全局频道", "Workspace Run");
+  }
+  return formatReadableTaskText(channelName, taskMap);
+}
+
+function formatRunSelectorOption(
+  runItem: WorkflowRun,
+  taskMap: Map<string, TaskNode>,
+  statusText: string
+): string {
+  const entryIds = runItem.compiled_plan.entry_task_ids ?? [];
+  const entryTitles = entryIds.map((id) => taskTitleOf(id, taskMap));
+  const summary =
+    entryTitles.length === 0
+      ? runItem.id.slice(0, 8)
+      : entryTitles.length <= 2
+      ? entryTitles.join(" / ")
+      : `${entryTitles.slice(0, 2).join(" / ")} +${entryTitles.length - 2}`;
+  return `${summary} · ${statusText} · #${runItem.id.slice(0, 8)}`;
+}
+
+export function WavesView({ store }: WavesViewProps) {
+  const { t, runStatusLabel, discoveryModeLabel } = useI18n();
+  const run = store.activeRun;
+  const taskMap = useMemo(
+    () => new Map(store.tasks.map((item) => [item.id, item])),
+    [store.tasks]
+  );
+  const docMap = useMemo(
+    () => new Map(store.docs.map((item) => [item.id, item])),
+    [store.docs]
+  );
+  const stepByTask = useMemo(
+    () =>
+      new Map(
+        (run ? store.runSteps.filter((s) => s.run_id === run.id) : []).map((s) => [s.task_id, s])
+      ),
+    [run, store.runSteps]
+  );
+  const agentMap = useMemo(
+    () => new Map(store.agents.map((a) => [a.id, a])),
+    [store.agents]
+  );
   const [notesByApproval, setNotesByApproval] = useState<Record<string, string>>({});
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [retryingConflictId, setRetryingConflictId] = useState<string | null>(null);
+
+  const activeWorkspace = run
+    ? store.workspaces.find((w) => w.id === run.workspace_id) ?? store.activeWorkspace
+    : store.activeWorkspace;
 
   if (!run) {
     return (
@@ -51,6 +186,12 @@ export function WavesView({ store }: WavesViewProps) {
         <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-zinc-100 text-zinc-400 dark:bg-zinc-900">
           <Workflow className="h-5 w-5" />
         </div>
+        {activeWorkspace && (
+          <div className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1 text-[11px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
+            <FolderGit2 className="h-3.5 w-3.5 text-indigo-500" />
+            <span className="font-medium">{activeWorkspace.name}</span>
+          </div>
+        )}
         <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
           {t("暂无活跃运行", "No Active Run")}
         </h2>
@@ -99,6 +240,49 @@ export function WavesView({ store }: WavesViewProps) {
 
   const totalWaves = Math.max(1, run.compiled_plan.waves.length);
   const runConflicts = store.worktreeConflicts.filter((c) => c.run_id === run.id);
+  const leafSet = new Set(run.compiled_plan.leaf_task_ids ?? []);
+  const contextPlanByTask = new Map(
+    (run.compiled_plan.context_plan ?? []).map((entry) => [entry.task_id, entry])
+  );
+
+  const effectiveStatusForTask = (taskId: string): TaskStatus =>
+    stepByTask.get(taskId)?.status ?? taskMap.get(taskId)?.status ?? "backlog";
+
+  // Global step progress statistics across all compiled lanes in this run
+  const globalStats = (() => {
+    let total = 0;
+    let done = 0;
+    let running = 0;
+    let inReview = 0;
+    let failed = 0;
+    for (const wave of run.compiled_plan.waves) {
+      for (const lane of wave.lanes) {
+        total += 1;
+        const st = effectiveStatusForTask(lane.task_id);
+        if (st === "done") done += 1;
+        else if (st === "running" || st === "claimed") running += 1;
+        else if (st === "in_review") inReview += 1;
+        else if (st === "failed") failed += 1;
+      }
+    }
+    return { total, done, running, inReview, failed };
+  })();
+
+  const contextSummaryCounts = (() => {
+    const docIds = new Set<string>();
+    let handoffLinks = 0;
+    for (const entry of run.compiled_plan.context_plan ?? []) {
+      for (const did of entry.pinned_doc_ids ?? []) docIds.add(did);
+      for (const did of entry.doc_ids ?? []) docIds.add(did);
+      handoffLinks += entry.upstream_handoff_task_ids?.length ?? 0;
+    }
+    return {
+      uniqueDocs: docIds.size,
+      handoffLinks,
+      channelsCount: run.compiled_plan.channels?.length ?? 0,
+      visibilityCount: run.compiled_plan.visibility_matrix?.length ?? 0,
+    };
+  })();
 
   const handleControlRun = async (action: "pause" | "resume" | "cancel") => {
     try {
@@ -128,77 +312,327 @@ export function WavesView({ store }: WavesViewProps) {
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* Slim Run Control Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200/80 bg-white/70 px-5 py-2.5 backdrop-blur-xs dark:border-zinc-800/80 dark:bg-zinc-950/70">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <select
-            aria-label={t("选择运行", "Select Run")}
-            value={run.id}
-            onChange={(e) => void store.selectRun(e.target.value)}
-            className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 font-mono text-xs font-medium text-zinc-800 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
-          >
-            {store.runs.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.id} ({runStatusLabel(r.status)})
-              </option>
-            ))}
-          </select>
-          <RunStatusPill status={run.status} />
-          <span
-            title={`Plan hash: ${run.plan_hash}`}
-            className="font-mono text-[11px] text-zinc-400"
-          >
-            {t(`第 ${run.current_wave + 1} / ${totalWaves} 波次`, `Wave ${run.current_wave + 1} / ${totalWaves}`)}
-          </span>
+      {/* Run Control Header with Workspace Identity, Readable Run Selector & Global Step Progress */}
+      <div className="border-b border-zinc-200/80 bg-white/75 px-5 py-2.5 backdrop-blur-xs dark:border-zinc-800/80 dark:bg-zinc-950/75">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {activeWorkspace && (
+              <div
+                title={
+                  activeWorkspace.root_path
+                    ? `${activeWorkspace.name} · ${activeWorkspace.root_path}`
+                    : activeWorkspace.name
+                }
+                className="inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-zinc-50 px-2 py-1 text-[11px] dark:border-zinc-800 dark:bg-zinc-900"
+              >
+                <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">
+                  {activeWorkspace.name}
+                </span>
+                <IsolationBadge mode={activeWorkspace.default_isolation} />
+              </div>
+            )}
+
+            <select
+              aria-label={t("选择运行", "Select Run")}
+              value={run.id}
+              onChange={(e) => void store.selectRun(e.target.value)}
+              className="max-w-sm rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+            >
+              {store.runs.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {formatRunSelectorOption(r, taskMap, runStatusLabel(r.status))}
+                </option>
+              ))}
+            </select>
+
+            <RunStatusPill status={run.status} />
+
+            <span
+              title={`Plan hash: ${run.plan_hash}`}
+              className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400"
+            >
+              {t(
+                `第 ${run.current_wave + 1} / ${totalWaves} 波次`,
+                `Wave ${run.current_wave + 1} / ${totalWaves}`
+              )}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {run.status === "running" && (
+              <button
+                type="button"
+                onClick={() => void handleControlRun("pause")}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <Pause className="h-3.5 w-3.5" />
+                {t("暂停", "Pause")}
+              </button>
+            )}
+            {run.status === "paused" && (
+              <button
+                type="button"
+                onClick={() => void handleControlRun("resume")}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-emerald-500"
+              >
+                <Play className="h-3.5 w-3.5" />
+                {t("恢复", "Resume")}
+              </button>
+            )}
+            {(run.status === "running" ||
+              run.status === "paused" ||
+              run.status === "waiting_approval") && (
+              <>
+                <button
+                  type="button"
+                  disabled={recovering}
+                  onClick={() => void handleRecoverRun()}
+                  title={t("检查并恢复卡住或中断的任务", "Recover stuck or interrupted tasks")}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+                >
+                  <RotateCcw className={`h-3.5 w-3.5 ${recovering ? "animate-spin" : ""}`} />
+                  {t("故障恢复", "Recover")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleControlRun("cancel")}
+                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400"
+                >
+                  <Square className="h-3 w-3" />
+                  {t("停止", "Stop")}
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          {run.status === "running" && (
-            <button
-              type="button"
-              onClick={() => void handleControlRun("pause")}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+        {/* Global Step Progress Strip */}
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+            {t(
+              `完成 ${globalStats.done}/${globalStats.total}`,
+              `Done ${globalStats.done}/${globalStats.total}`
+            )}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium ${
+              globalStats.running > 0
+                ? "bg-amber-500/12 text-amber-800 dark:text-amber-300"
+                : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800/80 dark:text-zinc-400"
+            }`}
+          >
+            {t(`执行中 ${globalStats.running}`, `Running ${globalStats.running}`)}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium ${
+              globalStats.inReview > 0
+                ? "bg-violet-500/12 text-violet-700 dark:text-violet-300"
+                : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800/80 dark:text-zinc-400"
+            }`}
+          >
+            {t(`待验收 ${globalStats.inReview}`, `In Review ${globalStats.inReview}`)}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium ${
+              globalStats.failed > 0
+                ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800/80 dark:text-zinc-400"
+            }`}
+          >
+            {t(`失败 ${globalStats.failed}`, `Failed ${globalStats.failed}`)}
+          </span>
+          {activeWorkspace?.root_path && (
+            <span
+              title={activeWorkspace.root_path}
+              className="ml-auto hidden max-w-xs truncate font-mono text-[10px] text-zinc-400 lg:inline"
             >
-              <Pause className="h-3.5 w-3.5" />
-              {t("暂停", "Pause")}
-            </button>
-          )}
-          {run.status === "paused" && (
-            <button
-              type="button"
-              onClick={() => void handleControlRun("resume")}
-              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-emerald-500"
-            >
-              <Play className="h-3.5 w-3.5" />
-              {t("恢复", "Resume")}
-            </button>
-          )}
-          {(run.status === "running" ||
-            run.status === "paused" ||
-            run.status === "waiting_approval") && (
-            <>
-              <button
-                type="button"
-                disabled={recovering}
-                onClick={() => void handleRecoverRun()}
-                title={t("检查并恢复卡住或中断的任务", "Recover stuck or interrupted tasks")}
-                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
-              >
-                <RotateCcw className={`h-3.5 w-3.5 ${recovering ? "animate-spin" : ""}`} />
-                {t("故障恢复", "Recover")}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleControlRun("cancel")}
-                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400"
-              >
-                <Square className="h-3 w-3" />
-                {t("停止", "Stop")}
-              </button>
-            </>
+              {activeWorkspace.root_path}
+            </span>
           )}
         </div>
       </div>
+
+      {/* Collapsible Context & Channels Plan Summary */}
+      {(run.compiled_plan.context_plan.length > 0 ||
+        run.compiled_plan.channels.length > 0 ||
+        run.compiled_plan.visibility_matrix.length > 0) && (
+        <details className="group border-b border-zinc-200/80 bg-zinc-50/70 dark:border-zinc-800/80 dark:bg-zinc-900/40">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-5 py-2 text-[11px] font-medium text-zinc-600 transition hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200">
+            <span className="inline-flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-zinc-700 dark:text-zinc-200">
+                <FileText className="h-3.5 w-3.5 text-indigo-500" />
+                {t("当前运行上下文与频道计划", "Active Run Context & Channels Plan")}
+              </span>
+              <span className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                {t(`${contextSummaryCounts.uniqueDocs} 文档`, `${contextSummaryCounts.uniqueDocs} docs`)}
+              </span>
+              <span className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                {t(
+                  `${contextSummaryCounts.handoffLinks} 上游交接`,
+                  `${contextSummaryCounts.handoffLinks} handoffs`
+                )}
+              </span>
+              <span className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                {t(
+                  `${contextSummaryCounts.channelsCount} 频道`,
+                  `${contextSummaryCounts.channelsCount} channels`
+                )}
+              </span>
+            </span>
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400 transition group-open:rotate-180" />
+          </summary>
+
+          <div className="grid max-h-64 gap-3 overflow-y-auto border-t border-zinc-200/80 bg-white/80 px-5 py-3 text-xs dark:border-zinc-800/80 dark:bg-zinc-950/60 lg:grid-cols-2">
+            {/* Context Plan Column */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
+                {t(
+                  `上下文注入计划 (${run.compiled_plan.context_plan.length})`,
+                  `Context Injection Plan (${run.compiled_plan.context_plan.length})`
+                )}
+              </div>
+              {run.compiled_plan.context_plan.length === 0 ? (
+                <p className="text-[11px] text-zinc-400">
+                  {t("暂无上下文注入条目", "No context plan entries")}
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {run.compiled_plan.context_plan.map((entry) => {
+                    const pinnedTitles = (entry.pinned_doc_ids ?? []).map(
+                      (did) => docMap.get(did)?.title ?? docMap.get(did)?.slug ?? did
+                    );
+                    const scopedTitles = (entry.doc_ids ?? []).map(
+                      (did) => docMap.get(did)?.title ?? docMap.get(did)?.slug ?? did
+                    );
+                    const handoffTitles = (entry.upstream_handoff_task_ids ?? []).map((uid) =>
+                      taskTitleOf(uid, taskMap)
+                    );
+                    return (
+                      <div
+                        key={entry.task_id}
+                        className="rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-2 dark:border-zinc-800 dark:bg-zinc-900/60"
+                      >
+                        <div className="font-medium text-zinc-900 dark:text-zinc-100">
+                          {taskTitleOf(entry.task_id, taskMap)}
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-1 text-[10px]">
+                          {pinnedTitles.map((label, i) => (
+                            <span
+                              key={`pin-${entry.task_id}-${i}`}
+                              className="rounded bg-amber-500/10 px-1.5 py-0.5 text-amber-800 dark:text-amber-300"
+                            >
+                              {t("置顶", "Pin")}: {label}
+                            </span>
+                          ))}
+                          {scopedTitles.map((label, i) => (
+                            <span
+                              key={`doc-${entry.task_id}-${i}`}
+                              className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                            >
+                              {label}
+                            </span>
+                          ))}
+                          {handoffTitles.map((label, i) => (
+                            <span
+                              key={`up-${entry.task_id}-${i}`}
+                              className="inline-flex items-center gap-0.5 rounded bg-indigo-500/10 px-1.5 py-0.5 text-indigo-700 dark:text-indigo-300"
+                            >
+                              <ArrowUpRight className="h-2.5 w-2.5" />
+                              {label}
+                            </span>
+                          ))}
+                          {pinnedTitles.length === 0 &&
+                            scopedTitles.length === 0 &&
+                            handoffTitles.length === 0 && (
+                              <span className="text-zinc-400">
+                                {t("仅基础任务说明", "Task description only")}
+                              </span>
+                            )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Channels & Visibility Column */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
+                {t(
+                  `频道预算与可见性 (${run.compiled_plan.channels.length} 频道 · ${run.compiled_plan.visibility_matrix.length} 节点)`,
+                  `Channels & Visibility (${run.compiled_plan.channels.length} channels · ${run.compiled_plan.visibility_matrix.length} nodes)`
+                )}
+              </div>
+              {run.compiled_plan.channels.length > 0 && (
+                <div className="space-y-1.5">
+                  {run.compiled_plan.channels.map((ch) => (
+                    <div
+                      key={ch.name}
+                      className="rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-2 dark:border-zinc-800 dark:bg-zinc-900/60"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          title={ch.name}
+                          className="truncate font-medium text-zinc-900 dark:text-zinc-100"
+                        >
+                          {formatReadableChannelName(ch.name, taskMap, t)}
+                        </span>
+                        <span className="shrink-0 rounded-full bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
+                          {t(`预算 ${ch.message_budget}`, `Budget ${ch.message_budget}`)}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+                        {formatReadableTaskText(ch.topic, taskMap)}
+                      </p>
+                      {ch.participant_task_ids.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-zinc-600 dark:text-zinc-300">
+                          {ch.participant_task_ids.map((pid) => (
+                            <span
+                              key={`${ch.name}-${pid}`}
+                              className="rounded bg-white px-1.5 py-0.5 shadow-2xs dark:bg-zinc-950"
+                            >
+                              {taskTitleOf(pid, taskMap)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {run.compiled_plan.visibility_matrix.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {run.compiled_plan.visibility_matrix.map((vis) => (
+                    <span
+                      key={vis.task_id}
+                      title={
+                        vis.visible_peer_task_ids.length > 0
+                          ? `${t("可见同伴", "Peers")}: ${vis.visible_peer_task_ids
+                              .map((pid) => taskTitleOf(pid, taskMap))
+                              .join(", ")}`
+                          : t("无可见同伴", "No visible peers")
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-200/80 bg-white px-1.5 py-0.5 text-[10px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                    >
+                      <span className="font-medium text-zinc-800 dark:text-zinc-100">
+                        {taskTitleOf(vis.task_id, taskMap)}
+                      </span>
+                      <span className="text-zinc-400">·</span>
+                      <span>{discoveryModeLabel(vis.discovery_mode)}</span>
+                      <span className="text-zinc-400">
+                        ({vis.visible_peer_task_ids.length})
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </details>
+      )}
 
       {isDecomposing && (
         <div className="border-b border-indigo-500/20 bg-indigo-500/8 px-5 py-2 text-xs text-indigo-700 dark:text-indigo-300">
@@ -340,11 +774,19 @@ export function WavesView({ store }: WavesViewProps) {
               wave.wave_index === run.current_wave &&
               (run.status === "running" || run.status === "waiting_approval");
             const isWaitingApproval = isCurrent && run.status === "waiting_approval";
+            const waveTotal = wave.lanes.length;
+            const waveDone = wave.lanes.filter(
+              (lane) => effectiveStatusForTask(lane.task_id) === "done"
+            ).length;
+            const formattedBarrierReason = wave.barrier_reason
+              ? formatReadableTaskText(wave.barrier_reason, taskMap)
+              : null;
+
             return (
               <div key={wave.wave_index} className="flex items-stretch gap-3">
                 {wave.is_serial_barrier && (
                   <div
-                    title={wave.barrier_reason ?? t("串行屏障", "Serial barrier")}
+                    title={formattedBarrierReason ?? t("串行屏障", "Serial barrier")}
                     className="flex w-9 shrink-0 flex-col items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/8 px-1 py-3 text-center"
                   >
                     <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
@@ -360,10 +802,22 @@ export function WavesView({ store }: WavesViewProps) {
                       : "border-zinc-200/80 bg-zinc-100/60 dark:border-zinc-800/80 dark:bg-zinc-900/40"
                   }`}
                 >
-                  <div className="mb-3 flex items-center justify-between">
+                  <div className="mb-3 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                         {t(`波次 ${wave.wave_index + 1}`, `Wave ${wave.wave_index + 1}`)}
+                      </span>
+                      <span
+                        title={t("本波次完成进度", "Wave completion progress")}
+                        className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                          waveTotal > 0 && waveDone === waveTotal
+                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                            : waveDone > 0
+                            ? "bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+                            : "bg-zinc-200/70 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400"
+                        }`}
+                      >
+                        {waveDone}/{waveTotal}
                       </span>
                       {isCurrent && (
                         <span
@@ -386,9 +840,9 @@ export function WavesView({ store }: WavesViewProps) {
                     </span>
                   </div>
 
-                  {wave.barrier_reason && (
-                    <div className="mb-3 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
-                      {wave.barrier_reason}
+                  {formattedBarrierReason && (
+                    <div className="mb-3 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
+                      {formattedBarrierReason}
                     </div>
                   )}
 
@@ -445,6 +899,19 @@ export function WavesView({ store }: WavesViewProps) {
                       const requiresConfirm =
                         lane.requires_human_confirmation ||
                         Boolean(run.compiled_plan.human_confirm_task_ids?.includes(lane.task_id));
+                      const isLeaf =
+                        typeof lane.is_leaf === "boolean"
+                          ? lane.is_leaf
+                          : leafSet.has(lane.task_id);
+                      const ctxEntry = contextPlanByTask.get(lane.task_id);
+                      const upstreamIds = ctxEntry?.upstream_handoff_task_ids ?? [];
+                      const upstreamTitles = upstreamIds.map((uid) => taskTitleOf(uid, taskMap));
+                      const laneDocCount = new Set([
+                        ...(ctxEntry?.pinned_doc_ids ?? []),
+                        ...(ctxEntry?.doc_ids ?? []),
+                      ]).size;
+                      const isSharedLockEmptyScope =
+                        lane.isolation_mode === "shared_lock" && lane.write_scope.length === 0;
                       const pendingApproval = store.approvals.find(
                         (a) =>
                           a.status === "pending" &&
@@ -459,13 +926,26 @@ export function WavesView({ store }: WavesViewProps) {
                           className="rounded-xl border border-zinc-200/80 bg-white p-3 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900"
                         >
                           <div className="mb-2 flex items-start justify-between gap-2">
-                            <span className="text-[13px] font-medium leading-snug text-zinc-900 dark:text-zinc-100">
+                            <span
+                              title={`${task?.title ?? lane.task_id} (${lane.task_id})`}
+                              className="text-[13px] font-medium leading-snug text-zinc-900 dark:text-zinc-100"
+                            >
                               {task?.title ?? lane.task_id}
                             </span>
                             <TaskStatusPill status={step?.status ?? task?.status ?? "backlog"} />
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                isLeaf
+                                  ? "bg-teal-500/10 text-teal-700 dark:text-teal-300"
+                                  : "bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                              }`}
+                            >
+                              <Layers className="h-2.5 w-2.5" />
+                              {isLeaf ? t("叶子", "Leaf") : t("汇总", "Rollup")}
+                            </span>
                             <AuthorBadge authorType={lane.created_by_type ?? task?.created_by_type} />
                             {requiresConfirm && <HumanConfirmBadge />}
                             <IsolationBadge mode={lane.isolation_mode} />
@@ -501,6 +981,68 @@ export function WavesView({ store }: WavesViewProps) {
                               <span className="truncate">
                                 {step?.worktree_path ?? lane.worktree_branch}
                               </span>
+                            </div>
+                          )}
+
+                          {/* Declared Write Scope Hint */}
+                          {isSharedLockEmptyScope ? (
+                            <div
+                              title={t(
+                                "shared_lock 未声明 write_scope，按 **/* 全仓加锁",
+                                "shared_lock with empty write_scope; conservatively locks **/*"
+                              )}
+                              className="mt-1.5 inline-flex items-center gap-1 rounded-md bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+                            >
+                              <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                              {t("空写入范围 (**/* 锁)", "Empty scope (**/* lock)")}
+                            </div>
+                          ) : (
+                            lane.write_scope.length > 0 && (
+                              <div
+                                title={lane.write_scope.join(", ")}
+                                className="mt-1.5 flex flex-wrap items-center gap-1"
+                              >
+                                {lane.write_scope.slice(0, 2).map((scope) => (
+                                  <span
+                                    key={scope}
+                                    className="max-w-[200px] truncate rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 dark:bg-zinc-800/80 dark:text-zinc-400"
+                                  >
+                                    {scope}
+                                  </span>
+                                ))}
+                                {lane.write_scope.length > 2 && (
+                                  <span className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[9px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                                    +{lane.write_scope.length - 2}
+                                  </span>
+                                )}
+                              </div>
+                            )
+                          )}
+
+                          {/* Upstream Handoffs & Context Docs Hint */}
+                          {(upstreamTitles.length > 0 || laneDocCount > 0) && (
+                            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[10px] text-zinc-500 dark:text-zinc-400">
+                              {upstreamTitles.length > 0 && (
+                                <span
+                                  title={upstreamTitles.join(", ")}
+                                  className="inline-flex max-w-full items-center gap-1 truncate"
+                                >
+                                  <ArrowUpRight className="h-2.5 w-2.5 shrink-0 text-indigo-400" />
+                                  <span className="truncate">
+                                    {t("上游交接：", "Upstream: ")}
+                                    {upstreamTitles.slice(0, 2).join(", ")}
+                                    {upstreamTitles.length > 2
+                                      ? ` +${upstreamTitles.length - 2}`
+                                      : ""}
+                                  </span>
+                                </span>
+                              )}
+                              {laneDocCount > 0 && (
+                                <span className="inline-flex shrink-0 items-center gap-0.5 text-zinc-400">
+                                  <FileText className="h-2.5 w-2.5" />
+                                  {t(`${laneDocCount} 文档`, `${laneDocCount} docs`)}
+                                </span>
+                              )}
                             </div>
                           )}
 
