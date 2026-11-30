@@ -1,51 +1,54 @@
-import { ReactFlow, Background, Controls, type Node, type Edge } from "@xyflow/react";
-import { Layers, GitBranch, ShieldCheck } from "lucide-react";
-
-const initialNodes: Node[] = [
-  {
-    id: "master-context",
-    position: { x: 80, y: 80 },
-    data: { label: "Master Context (Pinned)" },
-  },
-  {
-    id: "wave-1",
-    position: { x: 340, y: 80 },
-    data: { label: "Wave 1 · Compile & Run" },
-  },
-];
-
-const initialEdges: Edge[] = [
-  { id: "e1", source: "master-context", target: "wave-1", animated: true },
-];
+import { BoardAndDagWorkbench } from "./components/BoardAndDag/BoardAndDagWorkbench";
+import { Header } from "./components/Layout/Header";
+import { CompiledPlanModal } from "./components/Waves/CompiledPlanModal";
+import { WavesView } from "./components/Waves/WavesView";
+import { MasterContextView } from "./components/Context/MasterContextView";
+import { DiscussionView } from "./components/Discussion/DiscussionView";
+import { ApprovalsView } from "./components/Approvals/ApprovalsView";
+import { ConnectorsView } from "./components/Connectors/ConnectorsView";
+import { TimelineReplayView } from "./components/Replay/TimelineReplayView";
+import { useLokiroStore } from "./state/useLokiroStore";
 
 export default function App() {
+  const store = useLokiroStore();
+
   return (
-    <div className="flex h-screen w-screen flex-col bg-slate-950 text-slate-100">
-      <header className="flex items-center justify-between border-b border-slate-800 px-5 py-3">
-        <div className="flex items-center gap-3">
-          <Layers className="h-5 w-5 text-indigo-400" />
-          <span className="text-base font-semibold tracking-tight">Lokiro Working Space</span>
-          <span className="rounded bg-indigo-500/15 px-2 py-0.5 text-xs text-indigo-300">
-            Bootstrap
-          </span>
-        </div>
-        <div className="flex items-center gap-4 text-xs text-slate-400">
-          <span className="flex items-center gap-1.5">
-            <GitBranch className="h-3.5 w-3.5 text-emerald-400" />
-            Kanban + DAG
-          </span>
-          <span className="flex items-center gap-1.5">
-            <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
-            MCP Ready
-          </span>
-        </div>
-      </header>
-      <main className="flex-1">
-        <ReactFlow nodes={initialNodes} edges={initialEdges} fitView>
-          <Background />
-          <Controls />
-        </ReactFlow>
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <Header store={store} />
+
+      <main className="relative flex-1 overflow-hidden">
+        {store.activeTab === "board" && <BoardAndDagWorkbench store={store} />}
+        {store.activeTab === "waves" && <WavesView store={store} />}
+        {store.activeTab === "context" && <MasterContextView store={store} />}
+        {store.activeTab === "discussions" && <DiscussionView store={store} />}
+        {store.activeTab === "approvals" && <ApprovalsView store={store} />}
+        {store.activeTab === "connectors" && <ConnectorsView store={store} />}
+        {store.activeTab === "replay" && <TimelineReplayView store={store} />}
+
+        {/* Toast Notification */}
+        {store.toast && (
+          <div
+            className={`fixed bottom-4 right-4 z-50 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-xl backdrop-blur ${
+              store.toast.kind === "error"
+                ? "border-rose-500/40 bg-rose-950/90 text-rose-100"
+                : store.toast.kind === "success"
+                ? "border-emerald-500/40 bg-emerald-950/90 text-emerald-100"
+                : "border-slate-700 bg-slate-900/95 text-slate-100"
+            }`}
+          >
+            {store.toast.text}
+          </div>
+        )}
       </main>
+
+      {/* Compile & Run from Here Modal */}
+      {store.compileModalEntryIds && (
+        <CompiledPlanModal
+          store={store}
+          entryTaskIds={store.compileModalEntryIds}
+          onClose={() => store.setCompileModalEntryIds(null)}
+        />
+      )}
     </div>
   );
 }
