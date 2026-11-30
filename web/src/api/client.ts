@@ -4,18 +4,29 @@ import type {
   AuditEvent,
   CompileOptions,
   CompiledPlan,
+  ConnectorProfile,
   ConnectorsStatusResponse,
   ContextPatchProposal,
+  CreateConnectorProfileRequest,
   CreateContextDocRequest,
   CreateEdgeRequest,
+  CreateSubtaskRequest,
+  CreateSubtaskResponse,
   CreateTaskRequest,
   CreateWorkspaceRequest,
+  DashboardRange,
+  DashboardSnapshot,
+  DecomposeBatchRequest,
+  DecomposeBatchResponse,
+  DecomposeTaskRequest,
+  DecomposeTaskResponse,
   DiscussionChannel,
   DiscussionMessage,
   FileLease,
   HealthResponse,
   InitConnectorsRequest,
   InitConnectorsResponse,
+  LlmUsageRecord,
   MasterContextDoc,
   MasterContextRevision,
   PostChannelMessageRequest,
@@ -23,14 +34,20 @@ import type {
   ResolvePatchProposalRequest,
   RunStep,
   StartRunRequest,
+  SummarizeApprovalRequest,
+  SummarizeApprovalResponse,
+  SummarizePendingApprovalsRequest,
+  SummarizePendingApprovalsResponse,
   TaskEdge,
   TaskNode,
+  UpdateConnectorProfileRequest,
   UpdateContextDocRequest,
   UpdateTaskRequest,
   WorkflowRun,
   WorkflowRunDetail,
   Workspace,
   WorkspaceContextResponse,
+  WorktreeMergeConflict,
 } from "../types";
 
 export class ApiError extends Error {
@@ -83,6 +100,15 @@ async function request<T>(
         (errObj?.message as string | undefined) ??
         (typeof body === "string" && body.trim() ? body : `HTTP ${res.status} ${res.statusText}`);
       throw new ApiError(msg, res.status, errObj?.code as string | undefined, body);
+    }
+
+    if (path.startsWith("/api/") && !isJson) {
+      throw new ApiError(
+        "Unexpected non-JSON response from Lokiro API (server may need restart)",
+        res.status,
+        "NON_JSON_RESPONSE",
+        body
+      );
     }
 
     return body as T;
@@ -203,6 +229,35 @@ export const lokiroApi = {
       body: JSON.stringify(payload),
     }),
 
+  createSubtask: (parentTaskId: string, payload: CreateSubtaskRequest) =>
+    request<CreateSubtaskResponse>(
+      `/api/v1/tasks/${encodeURIComponent(parentTaskId)}/subtasks`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  decomposeTask: (taskId: string, payload: DecomposeTaskRequest) =>
+    request<DecomposeTaskResponse>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/decompose`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      120_000
+    ),
+
+  decomposeTasksBatch: (workspaceId: string, payload: DecomposeBatchRequest) =>
+    request<DecomposeBatchResponse>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tasks/decompose-batch`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      180_000
+    ),
+
   updateTask: (taskId: string, payload: UpdateTaskRequest) =>
     request<TaskNode>(`/api/v1/tasks/${encodeURIComponent(taskId)}`, {
       method: "PATCH",
@@ -281,6 +336,11 @@ export const lokiroApi = {
       method: "POST",
     }),
 
+  recoverRun: (runId: string) =>
+    request<Record<string, number>>(`/api/v1/runs/${encodeURIComponent(runId)}/recover`, {
+      method: "POST",
+    }),
+
   // Agents & Leases
   listAgents: async (workspaceId: string): Promise<AgentInfo[]> => {
     const res = await request<AgentInfo[] | { agents: AgentInfo[] }>(
@@ -350,6 +410,27 @@ export const lokiroApi = {
       }
     ),
 
+  summarizeApproval: (approvalId: string, payload: SummarizeApprovalRequest = {}) =>
+    request<SummarizeApprovalResponse>(
+      `/api/v1/approvals/${encodeURIComponent(approvalId)}/summarize`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  summarizePendingApprovals: (
+    workspaceId: string,
+    payload: SummarizePendingApprovalsRequest = {}
+  ) =>
+    request<SummarizePendingApprovalsResponse>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/approvals/summarize-pending`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
   // Connectors
   getConnectorsStatus: (workspaceId: string) =>
     request<ConnectorsStatusResponse>(
@@ -365,20 +446,118 @@ export const lokiroApi = {
       }
     ),
 
+  listConnectorProfiles: async (workspaceId: string): Promise<ConnectorProfile[]> => {
+    const res = await request<ConnectorProfile[] | { profiles: ConnectorProfile[] }>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connectors/profiles`
+    );
+    return unwrapArray<ConnectorProfile>(res, "profiles");
+  },
+
+  createConnectorProfile: (workspaceId: string, payload: CreateConnectorProfileRequest) =>
+    request<ConnectorProfile>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connectors/profiles`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  updateConnectorProfile: (profileId: string, payload: UpdateConnectorProfileRequest) =>
+    request<ConnectorProfile>(`/api/v1/connectors/profiles/${encodeURIComponent(profileId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteConnectorProfile: (profileId: string) =>
+    request<void>(`/api/v1/connectors/profiles/${encodeURIComponent(profileId)}`, {
+      method: "DELETE",
+    }),
+
   // Audit Replay
   listAuditEvents: async (
     workspaceId: string,
-    params: { run_id?: string; after_seq?: number; limit?: number; event_type?: string } = {}
+    params: {
+      run_id?: string;
+      after_seq?: number;
+      limit?: number;
+      event_type?: string;
+      latest?: boolean;
+    } = {}
   ): Promise<AuditEvent[]> => {
     const qs = new URLSearchParams();
     if (params.run_id) qs.set("run_id", params.run_id);
     if (params.after_seq !== undefined) qs.set("after_seq", String(params.after_seq));
     if (params.limit !== undefined) qs.set("limit", String(params.limit));
     if (params.event_type) qs.set("event_type", params.event_type);
+    if (params.latest) qs.set("latest", "true");
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const res = await request<AuditEvent[] | { events: AuditEvent[] }>(
       `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/audit${suffix}`
     );
     return unwrapArray<AuditEvent>(res, "events");
   },
+
+  // Telemetry & Dashboard
+  getDashboard: (
+    workspaceId: string,
+    params: { range?: DashboardRange; date?: string; provider?: string; run_id?: string } = {}
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.range) qs.set("range", params.range);
+    if (params.date) qs.set("date", params.date);
+    if (params.provider) qs.set("provider", params.provider);
+    if (params.run_id) qs.set("run_id", params.run_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<DashboardSnapshot>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/dashboard${suffix}`
+    );
+  },
+
+  listTelemetryUsage: async (
+    workspaceId: string,
+    params: { run_id?: string; task_id?: string; limit?: number } = {}
+  ): Promise<LlmUsageRecord[]> => {
+    const qs = new URLSearchParams();
+    if (params.run_id) qs.set("run_id", params.run_id);
+    if (params.task_id) qs.set("task_id", params.task_id);
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await request<LlmUsageRecord[] | { records: LlmUsageRecord[] }>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/telemetry/usage${suffix}`
+    );
+    return unwrapArray<LlmUsageRecord>(res, "records");
+  },
+
+  recordTelemetryUsage: (
+    workspaceId: string,
+    payload: Partial<LlmUsageRecord> & { model: string }
+  ) =>
+    request<LlmUsageRecord>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/telemetry/usage`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  // Worktree Merge Conflicts
+  listWorktreeConflicts: async (
+    workspaceId: string,
+    runId?: string
+  ): Promise<WorktreeMergeConflict[]> => {
+    const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+    const res = await request<WorktreeMergeConflict[] | { conflicts: WorktreeMergeConflict[] }>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/worktree-conflicts${qs}`
+    );
+    return unwrapArray<WorktreeMergeConflict>(res, "conflicts");
+  },
+
+  retryWorktreeConflict: (conflictId: string, guidance?: string) =>
+    request<WorktreeMergeConflict>(
+      `/api/v1/worktree-conflicts/${encodeURIComponent(conflictId)}/retry`,
+      {
+        method: "POST",
+        body: JSON.stringify(guidance ? { guidance } : {}),
+      }
+    ),
 };

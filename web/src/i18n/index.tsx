@@ -1,0 +1,190 @@
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import type {
+  ApprovalKind,
+  ApprovalPolicy,
+  DiscoveryMode,
+  EdgeKind,
+  IsolationMode,
+  RunStatus,
+  TaskAuthorType,
+  TaskStatus,
+} from "../types";
+
+export type Locale = "zh" | "en";
+
+interface I18nContextValue {
+  locale: Locale;
+  setLocale: (next: Locale) => void;
+  toggleLocale: () => void;
+  t: (zh: string, en: string) => string;
+  tr: (zh: string, en: string) => string;
+  taskStatusLabel: (status: TaskStatus, short?: boolean) => string;
+  runStatusLabel: (status: RunStatus) => string;
+  isolationLabel: (mode: IsolationMode) => string;
+  edgeKindLabel: (kind: EdgeKind) => string;
+  discoveryModeLabel: (mode: DiscoveryMode) => string;
+  approvalPolicyLabel: (policy: ApprovalPolicy) => string;
+  approvalKindLabel: (kind: ApprovalKind) => string;
+  authorLabel: (author?: TaskAuthorType | null) => string;
+  wsStateLabel: (state: string) => string;
+}
+
+const I18nContext = createContext<I18nContextValue | null>(null);
+
+function detectInitialLocale(): Locale {
+  if (typeof window === "undefined") return "zh";
+  const saved = window.localStorage.getItem("lokiro-locale");
+  if (saved === "zh" || saved === "en") return saved;
+  return "zh";
+}
+
+let activeLocale: Locale = detectInitialLocale();
+
+export function getCurrentLocale(): Locale {
+  return activeLocale;
+}
+
+export function tFor(locale: Locale, zh: string, en: string): string {
+  return locale === "zh" ? zh : en;
+}
+
+export function I18nProvider({ children }: { children: ReactNode }) {
+  const [locale, setLocaleState] = useState<Locale>(detectInitialLocale);
+
+  useEffect(() => {
+    activeLocale = locale;
+    window.localStorage.setItem("lokiro-locale", locale);
+    document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+    document.title =
+      locale === "zh"
+        ? "Lokiro — 多智能体协同工作空间"
+        : "Lokiro — Multi-Agent Collaborative Working Space";
+  }, [locale]);
+
+  const setLocale = (next: Locale) => setLocaleState(next);
+  const toggleLocale = () => setLocaleState((prev) => (prev === "zh" ? "en" : "zh"));
+  const t = (zh: string, en: string) => (locale === "zh" ? zh : en);
+
+  const taskStatusLabel = (status: TaskStatus, short = true): string => {
+    const map: Record<TaskStatus, [string, string, string, string]> = {
+      backlog: ["待办", "待办（草稿）", "Backlog", "Backlog (Draft)"],
+      ready: ["就绪", "就绪", "Ready", "Ready"],
+      claimed: ["已认领", "已认领", "Claimed", "Claimed"],
+      running: ["执行中", "执行中", "Running", "Running"],
+      in_review: ["待审批", "待审批（验收）", "In Review", "In Review (Approval)"],
+      done: ["已完成", "已完成", "Done", "Done (Completed)"],
+      blocked: ["已阻塞", "已阻塞", "Blocked", "Blocked"],
+      failed: ["失败", "失败", "Failed", "Failed"],
+      cancelled: ["已取消", "已取消", "Cancelled", "Cancelled"],
+    };
+    const entry = map[status] ?? map.backlog;
+    if (locale === "zh") return short ? entry[0] : entry[1];
+    return short ? entry[2] : entry[3];
+  };
+
+  const runStatusLabel = (status: RunStatus): string => {
+    const map: Record<RunStatus, [string, string]> = {
+      pending: ["待启动", "Pending"],
+      running: ["运行中", "Running"],
+      paused: ["已暂停", "Paused"],
+      waiting_approval: ["等待审批", "Waiting Approval"],
+      completed: ["已完成", "Completed"],
+      failed: ["已失败", "Failed"],
+      cancelled: ["已取消", "Cancelled"],
+    };
+    const pair = map[status] ?? map.pending;
+    return locale === "zh" ? pair[0] : pair[1];
+  };
+
+  const isolationLabel = (mode: IsolationMode): string => {
+    if (mode === "git_worktree") return t("Git 工作树", "GitWorktree");
+    if (mode === "read_only") return t("只读", "ReadOnly");
+    return t("共享文件锁", "SharedLock");
+  };
+
+  const edgeKindLabel = (kind: EdgeKind): string => {
+    if (kind === "artifact_handoff") return t("产物交接", "ArtifactHandoff");
+    if (kind === "soft_context") return t("软上下文", "SoftContext");
+    return t("硬依赖", "HardDep");
+  };
+
+  const discoveryModeLabel = (mode: DiscoveryMode): string => {
+    const map: Record<DiscoveryMode, [string, string]> = {
+      isolated: ["完全隔离", "Isolated"],
+      up_down_only: ["仅上下游", "UpDownOnly"],
+      same_wave: ["同波次可见", "SameWave"],
+      channel_scoped: ["频道限定", "ChannelScoped"],
+      workspace_wide: ["工作区全局", "WorkspaceWide"],
+    };
+    const pair = map[mode] ?? map.up_down_only;
+    return locale === "zh" ? pair[0] : pair[1];
+  };
+
+  const approvalPolicyLabel = (policy: ApprovalPolicy): string => {
+    const map: Record<ApprovalPolicy, [string, string]> = {
+      none: ["无（叶子默认验收）", "None"],
+      before_execute: ["执行前审批", "BeforeExecute"],
+      on_context_write: ["写上下文审批", "OnContextWrite"],
+      on_complete: ["完成后验收", "OnComplete"],
+      always: ["始终审批", "Always"],
+    };
+    const pair = map[policy] ?? map.none;
+    return locale === "zh" ? pair[0] : pair[1];
+  };
+
+  const approvalKindLabel = (kind: ApprovalKind): string => {
+    const map: Record<ApprovalKind, [string, string]> = {
+      command_execution: ["运行时命令审批", "Runtime Command Approval"],
+      context_patch: ["主上下文变更提案", "Master Context Patch"],
+      task_completion: ["任务交付与验收", "Handoff & Completion"],
+      task_execution: ["任务启动闸门", "Task Start Gate"],
+      file_conflict_override: ["文件冲突覆盖", "File Conflict Override"],
+      custom: ["智能体升级审批", "Agent Escalation"],
+    };
+    const pair = map[kind] ?? map.custom;
+    return locale === "zh" ? pair[0] : pair[1];
+  };
+
+  const authorLabel = (author?: TaskAuthorType | null): string => {
+    if (author === "agent") return "Agent";
+    return t("人工", "Human");
+  };
+
+  const wsStateLabel = (state: string): string => {
+    if (state === "connected") return t("实时", "Live");
+    if (state === "connecting") return t("连接中...", "Connecting...");
+    if (state === "reconnecting") return t("重连中...", "Reconnecting...");
+    return t("已断开", "Disconnected");
+  };
+
+  return (
+    <I18nContext.Provider
+      value={{
+        locale,
+        setLocale,
+        toggleLocale,
+        t,
+        tr: t,
+        taskStatusLabel,
+        runStatusLabel,
+        isolationLabel,
+        edgeKindLabel,
+        discoveryModeLabel,
+        approvalPolicyLabel,
+        approvalKindLabel,
+        authorLabel,
+        wsStateLabel,
+      }}
+    >
+      {children}
+    </I18nContext.Provider>
+  );
+}
+
+export function useI18n(): I18nContextValue {
+  const ctx = useContext(I18nContext);
+  if (!ctx) {
+    throw new Error("useI18n must be used within an I18nProvider");
+  }
+  return ctx;
+}

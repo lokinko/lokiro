@@ -1,151 +1,131 @@
 import {
-  Bot,
-  Cpu,
-  GitFork,
-  Lock,
-  Eye,
-  Sparkles,
-  Terminal,
   AlertTriangle,
+  Bot,
   CheckCircle2,
   Clock,
+  Cpu,
+  Eye,
+  GitFork,
+  Lock,
   PauseCircle,
   PlayCircle,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  User,
   XCircle,
 } from "lucide-react";
+import { useI18n } from "../../i18n";
 import type {
   AgentProvider,
   IsolationMode,
   RunStatus,
+  TaskAuthorType,
   TaskStatus,
 } from "../../types";
+import type { ModelDisplayInfo } from "../../utils/modelPresets";
 
 export const TASK_STATUS_META: Record<
   TaskStatus,
   { label: string; shortLabel: string; badgeClass: string; dotClass: string; borderClass: string }
 > = {
   backlog: {
-    label: "Backlog (Draft)",
+    label: "Backlog",
     shortLabel: "Backlog",
-    badgeClass:
-      "bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800/80 dark:text-slate-300 dark:border-slate-700",
-    dotClass: "bg-slate-400",
-    borderClass: "border-slate-300 dark:border-slate-700",
+    badgeClass: "bg-zinc-100 text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-400",
+    dotClass: "bg-zinc-400",
+    borderClass: "border-zinc-200/90 dark:border-zinc-800",
   },
   ready: {
     label: "Ready",
     shortLabel: "Ready",
-    badgeClass:
-      "bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30",
+    badgeClass: "bg-sky-500/10 text-sky-700 dark:text-sky-300",
     dotClass: "bg-sky-400",
-    borderClass: "border-sky-300 dark:border-sky-500/40",
+    borderClass: "border-zinc-200/90 dark:border-zinc-800",
   },
   claimed: {
     label: "Claimed",
     shortLabel: "Claimed",
-    badgeClass:
-      "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/30",
+    badgeClass: "bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
     dotClass: "bg-indigo-400",
-    borderClass: "border-indigo-300 dark:border-indigo-500/40",
+    borderClass: "border-indigo-300/70 dark:border-indigo-500/35",
   },
   running: {
     label: "Running",
     shortLabel: "Running",
-    badgeClass:
-      "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30",
+    badgeClass: "bg-amber-500/10 text-amber-700 dark:text-amber-300",
     dotClass: "bg-amber-400 animate-pulse",
-    borderClass: "border-amber-400 dark:border-amber-500/60",
+    borderClass: "border-amber-300/80 dark:border-amber-500/45",
   },
   in_review: {
-    label: "In Review (Approval)",
-    shortLabel: "In Review",
-    badgeClass:
-      "bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-500/15 dark:text-violet-300 dark:border-violet-500/30",
+    label: "In Review",
+    shortLabel: "Review",
+    badgeClass: "bg-violet-500/10 text-violet-700 dark:text-violet-300",
     dotClass: "bg-violet-400",
-    borderClass: "border-violet-400 dark:border-violet-500/50",
+    borderClass: "border-violet-300/80 dark:border-violet-500/45",
   },
   done: {
-    label: "Done (Completed)",
+    label: "Done",
     shortLabel: "Done",
-    badgeClass:
-      "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30",
+    badgeClass: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
     dotClass: "bg-emerald-400",
-    borderClass: "border-emerald-300 dark:border-emerald-500/40",
+    borderClass: "border-emerald-300/60 dark:border-emerald-500/30",
   },
   blocked: {
     label: "Blocked",
     shortLabel: "Blocked",
-    badgeClass:
-      "bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-500/15 dark:text-orange-300 dark:border-orange-500/30",
-    dotClass: "bg-orange-500",
-    borderClass: "border-orange-400 dark:border-orange-500/50",
+    badgeClass: "bg-orange-500/10 text-orange-700 dark:text-orange-300",
+    dotClass: "bg-orange-400",
+    borderClass: "border-orange-300/70 dark:border-orange-500/40",
   },
   failed: {
     label: "Failed",
     shortLabel: "Failed",
-    badgeClass:
-      "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30",
+    badgeClass: "bg-rose-500/10 text-rose-700 dark:text-rose-300",
     dotClass: "bg-rose-500",
-    borderClass: "border-rose-400 dark:border-rose-500/50",
+    borderClass: "border-rose-300/80 dark:border-rose-500/45",
   },
   cancelled: {
     label: "Cancelled",
     shortLabel: "Cancelled",
-    badgeClass:
-      "bg-zinc-100 text-zinc-600 border-zinc-300 dark:bg-zinc-800 dark:text-zinc-400 dark:border-zinc-700",
-    dotClass: "bg-zinc-500",
-    borderClass: "border-zinc-400 dark:border-zinc-700",
+    badgeClass: "bg-zinc-100 text-zinc-500 dark:bg-zinc-800/60 dark:text-zinc-500",
+    dotClass: "bg-zinc-400",
+    borderClass: "border-zinc-200 dark:border-zinc-800",
   },
 };
 
 export function TaskStatusPill({ status }: { status: TaskStatus }) {
+  const { taskStatusLabel } = useI18n();
   const meta = TASK_STATUS_META[status] ?? TASK_STATUS_META.backlog;
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}
+      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}
     >
       <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}`} />
-      {meta.shortLabel}
+      {taskStatusLabel(status, true)}
     </span>
   );
 }
 
 export function IsolationBadge({ mode }: { mode: IsolationMode }) {
-  if (mode === "git_worktree") {
-    return (
-      <span className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-        <GitFork className="h-3 w-3" />
-        GitWorktree
-      </span>
-    );
-  }
-  if (mode === "read_only") {
-    return (
-      <span className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
-        <Eye className="h-3 w-3" />
-        ReadOnly
-      </span>
-    );
-  }
+  const { isolationLabel } = useI18n();
+  const Icon = mode === "git_worktree" ? GitFork : mode === "read_only" ? Eye : Lock;
+  const iconCls =
+    mode === "git_worktree"
+      ? "text-emerald-500"
+      : mode === "read_only"
+      ? "text-sky-500"
+      : "text-amber-500";
   return (
-    <span className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-      <Lock className="h-3 w-3" />
-      SharedLock
+    <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-300">
+      <Icon className={`h-2.5 w-2.5 ${iconCls}`} />
+      {isolationLabel(mode)}
     </span>
   );
 }
 
 export function ProviderBadge({ provider }: { provider?: AgentProvider | null }) {
   if (!provider) return null;
-  const styles: Record<AgentProvider, string> = {
-    antigravity:
-      "border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
-    codex: "border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300",
-    gemini: "border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300",
-    claude: "border-orange-500/30 bg-orange-500/10 text-orange-700 dark:text-orange-300",
-    custom: "border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-300",
-    mock: "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-300",
-  };
   const Icon =
     provider === "codex"
       ? Terminal
@@ -156,50 +136,72 @@ export function ProviderBadge({ provider }: { provider?: AgentProvider | null })
       : Bot;
 
   return (
-    <span
-      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium capitalize ${styles[provider]}`}
-    >
-      <Icon className="h-2.5 w-2.5" />
+    <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium capitalize text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-300">
+      <Icon className="h-2.5 w-2.5 text-zinc-400" />
       {provider}
     </span>
   );
 }
 
+export function AuthorBadge({ authorType }: { authorType?: TaskAuthorType | null }) {
+  const { authorLabel } = useI18n();
+  const isAgent = authorType === "agent";
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+        isAgent
+          ? "bg-violet-500/10 text-violet-700 dark:text-violet-300"
+          : "bg-zinc-100 text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-300"
+      }`}
+    >
+      {isAgent ? <Bot className="h-2.5 w-2.5" /> : <User className="h-2.5 w-2.5" />}
+      {authorLabel(authorType)}
+    </span>
+  );
+}
+
+export function HumanConfirmBadge({ label }: { label?: string }) {
+  const { t } = useI18n();
+  return (
+    <span
+      title={t("推进前需人工确认", "Requires human confirmation before advancing")}
+      className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+    >
+      <ShieldCheck className="h-2.5 w-2.5" />
+      {label ?? t("需验收", "Confirm")}
+    </span>
+  );
+}
+
 export function RunStatusPill({ status }: { status: RunStatus }) {
-  const map: Record<RunStatus, { cls: string; label: string; Icon: typeof PlayCircle }> = {
+  const { runStatusLabel } = useI18n();
+  const map: Record<RunStatus, { cls: string; Icon: typeof PlayCircle }> = {
     pending: {
-      cls: "border-slate-500/30 bg-slate-500/10 text-slate-600 dark:text-slate-300",
-      label: "Pending",
+      cls: "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300",
       Icon: Clock,
     },
     running: {
-      cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-      label: "Running",
+      cls: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
       Icon: PlayCircle,
     },
     paused: {
-      cls: "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300",
-      label: "Paused",
+      cls: "bg-amber-500/10 text-amber-700 dark:text-amber-300",
       Icon: PauseCircle,
     },
     waiting_approval: {
-      cls: "border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300",
-      label: "Waiting Approval",
+      cls: "bg-violet-500/10 text-violet-700 dark:text-violet-300",
       Icon: AlertTriangle,
     },
     completed: {
-      cls: "border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300",
-      label: "Completed",
+      cls: "bg-sky-500/10 text-sky-700 dark:text-sky-300",
       Icon: CheckCircle2,
     },
     failed: {
-      cls: "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300",
-      label: "Failed",
+      cls: "bg-rose-500/10 text-rose-700 dark:text-rose-300",
       Icon: XCircle,
     },
     cancelled: {
-      cls: "border-zinc-500/40 bg-zinc-500/15 text-zinc-600 dark:text-zinc-400",
-      label: "Cancelled",
+      cls: "bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400",
       Icon: XCircle,
     },
   };
@@ -207,10 +209,99 @@ export function RunStatusPill({ status }: { status: RunStatus }) {
   const Icon = cfg.Icon;
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${cfg.cls}`}
+      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${cfg.cls}`}
     >
-      <Icon className="h-3.5 w-3.5" />
-      {cfg.label}
+      <Icon className="h-3 w-3" />
+      {runStatusLabel(status)}
     </span>
+  );
+}
+
+export function ModelTelemetryBadges({
+  info,
+  compact = false,
+  showReason = false,
+}: {
+  info: ModelDisplayInfo;
+  compact?: boolean;
+  showReason?: boolean;
+}) {
+  const { t } = useI18n();
+  const hasAny = Boolean(info.primaryModel || info.fallbackUsed || info.fallbackReason);
+  if (!hasAny) return null;
+
+  const targetAfterFallback = info.effectiveModel ?? info.primaryModel;
+  const fallbackRoute =
+    info.fallbackFrom && targetAfterFallback && info.fallbackFrom !== targetAfterFallback
+      ? `${info.fallbackFrom} → ${targetAfterFallback}`
+      : info.fallbackFrom;
+
+  const tooltipParts = [
+    info.requestedModel ? `${t("请求模型", "Requested")}: ${info.requestedModel}` : null,
+    info.effectiveModel ? `${t("生效档位/模型", "Effective")}: ${info.effectiveModel}` : null,
+    info.actualModel ? `${t("实际模型", "Actual")}: ${info.actualModel}` : null,
+    info.fallbackUsed
+      ? `${t("回退", "Fallback")}: ${fallbackRoute ?? t("已触发", "triggered")}`
+      : null,
+    info.fallbackReason ? `${t("原因", "Reason")}: ${info.fallbackReason}` : null,
+  ].filter(Boolean);
+
+  return (
+    <div className="flex flex-col gap-1" title={tooltipParts.join(" | ") || undefined}>
+      <div className="flex flex-wrap items-center gap-1">
+        {info.primaryModel && (
+          <span
+            className={`inline-flex items-center gap-1 rounded-md bg-indigo-500/10 px-1.5 py-0.5 font-mono font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300 ${
+              compact ? "max-w-[140px] truncate text-[9px]" : "text-[10px]"
+            }`}
+          >
+            <Cpu className="h-2.5 w-2.5 shrink-0" />
+            <span className="truncate">{info.primaryModel}</span>
+            {!compact &&
+              info.actualModel &&
+              info.effectiveModel &&
+              info.actualModel !== info.effectiveModel && (
+                <span className="font-sans text-[9px] opacity-75">
+                  ({info.effectiveModel})
+                </span>
+              )}
+          </span>
+        )}
+
+        {info.fallbackUsed && (
+          <span
+            className={`inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 ${
+              compact ? "max-w-[160px] truncate text-[9px]" : "text-[10px]"
+            }`}
+          >
+            <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+            <span className="truncate">
+              {fallbackRoute
+                ? `${t("回退", "Fallback")}: ${fallbackRoute}`
+                : t("模型已回退", "Fallback used")}
+            </span>
+          </span>
+        )}
+
+        {!info.fallbackUsed &&
+          info.requestedModel &&
+          info.primaryModel &&
+          info.requestedModel !== info.primaryModel && (
+            <span
+              className={`inline-flex items-center gap-1 rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300 ${
+                compact ? "max-w-[140px] truncate text-[9px]" : "text-[10px]"
+              }`}
+            >
+              {t("请求", "Req")}: {info.requestedModel}
+            </span>
+          )}
+      </div>
+
+      {showReason && info.fallbackReason && (
+        <div className="rounded-md bg-amber-500/8 px-2 py-1 text-[10px] leading-snug text-amber-800 dark:text-amber-200">
+          {info.fallbackReason}
+        </div>
+      )}
+    </div>
   );
 }

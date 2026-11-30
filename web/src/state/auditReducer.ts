@@ -5,6 +5,11 @@ import type {
   RunStatus,
   TaskStatus,
 } from "../types";
+import {
+  extractModelTelemetryFromEvent,
+  mergeTelemetryFields,
+  readStr,
+} from "../utils/modelPresets";
 
 export interface ReplayTaskSnapshot {
   id: string;
@@ -12,6 +17,16 @@ export interface ReplayTaskSnapshot {
   status: TaskStatus;
   assigned_agent_id?: string | null;
   last_progress?: string;
+  provider?: string;
+  transport?: string;
+  requestedModel?: string;
+  effectiveModel?: string;
+  actualModel?: string;
+  model?: string;
+  fallbackUsed?: boolean;
+  fallbackFrom?: string;
+  fallbackReason?: string;
+  conversationId?: string;
 }
 
 export interface ReplayStateSnapshot {
@@ -20,8 +35,14 @@ export interface ReplayStateSnapshot {
   runStatus: RunStatus;
   currentWave: number;
   tasks: Record<string, ReplayTaskSnapshot>;
-  activeLeases: Record<string, { id: string; task_id: string; agent_id: string; glob: string }>;
-  pendingApprovals: Record<string, { id: string; title: string; kind: string }>;
+  activeLeases: Record<
+    string,
+    { id: string; task_id: string; agent_id: string; run_id?: string | null; glob: string }
+  >;
+  pendingApprovals: Record<
+    string,
+    { id: string; title: string; kind: string; task_id?: string | null; run_id?: string | null }
+  >;
   agents: Record<string, { id: string; status: AgentStatus }>;
   discussionCount: number;
   contextVersion: Record<string, number>;
@@ -72,6 +93,52 @@ export function applyAuditEventToSnapshot(
 
   const payload = ev.payload ?? {};
   const taskId = ev.task_id ?? (payload.task_id as string | undefined);
+  const tel = extractModelTelemetryFromEvent(ev);
+
+  const mergeModelFields = (cur: ReplayTaskSnapshot): Partial<ReplayTaskSnapshot> =>
+    mergeTelemetryFields(cur, tel);
+
+  const releaseTaskResources = (tid: string, explicitAgentId?: string | null) => {
+    const freedAgents = new Set<string>();
+    if (explicitAgentId) freedAgents.add(explicitAgentId);
+    const assigned = next.tasks[tid]?.assigned_agent_id;
+    if (assigned) freedAgents.add(assigned);
+    for (const [lid, lease] of Object.entries(next.activeLeases)) {
+      if (lease.task_id === tid) {
+        if (lease.agent_id) freedAgents.add(lease.agent_id);
+        delete next.activeLeases[lid];
+      }
+    }
+    for (const aid of freedAgents) {
+      if (next.agents[aid] && next.agents[aid].status === "busy") {
+        next.agents[aid] = { ...next.agents[aid], status: "idle" };
+      }
+    }
+  };
+
+  const expireTaskApprovals = (tid: string, allKinds: boolean) => {
+    for (const [aid, app] of Object.entries(next.pendingApprovals)) {
+      if (app.task_id === tid && (allKinds || app.kind === "task_completion")) {
+        delete next.pendingApprovals[aid];
+      }
+    }
+  };
+
+  const clearRunResources = (rid?: string | null) => {
+    for (const [lid, lease] of Object.entries(next.activeLeases)) {
+      if (!rid || !lease.run_id || lease.run_id === rid) {
+        if (lease.agent_id && next.agents[lease.agent_id]?.status === "busy") {
+          next.agents[lease.agent_id] = { ...next.agents[lease.agent_id], status: "idle" };
+        }
+        delete next.activeLeases[lid];
+      }
+    }
+    for (const [aid, app] of Object.entries(next.pendingApprovals)) {
+      if (!rid || !app.run_id || app.run_id === rid) {
+        delete next.pendingApprovals[aid];
+      }
+    }
+  };
 
   switch (ev.event_type) {
     case "run.started":
@@ -81,6 +148,14 @@ export function applyAuditEventToSnapshot(
     case "run.paused":
       next.runStatus = "paused";
       break;
+    case "run.waiting_approval":
+      next.runStatus = "waiting_approval";
+      break;
+    case "run.status_changed": {
+      const status = payload.status as RunStatus | undefined;
+      if (status) next.runStatus = status;
+      break;
+    }
     case "run.wave_started": {
       const waveIdx = Number(payload.wave_index ?? next.currentWave);
       if (!Number.isNaN(waveIdx)) next.currentWave = waveIdx;
@@ -92,26 +167,67 @@ export function applyAuditEventToSnapshot(
       break;
     case "run.failed":
       next.runStatus = "failed";
+      clearRunResources(ev.run_id);
       break;
     case "run.cancelled":
       next.runStatus = "cancelled";
+      clearRunResources(ev.run_id);
       break;
     case "task.created":
+    case "task.subtask_created":
       if (taskId) {
         next.tasks[taskId] = {
           id: taskId,
           title: String(payload.title ?? taskId),
-          status: (payload.status as TaskStatus) ?? "backlog",
+          status:
+            (payload.status as TaskStatus) ??
+            (ev.event_type === "task.subtask_created" ? "ready" : "backlog"),
         };
+      }
+      break;
+    case "task.deleted":
+      if (taskId) {
+        releaseTaskResources(taskId, ev.agent_id);
+        expireTaskApprovals(taskId, true);
+        delete next.tasks[taskId];
       }
       break;
     case "task.updated":
       if (taskId) {
         const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "ready" };
+        const nextStatus = (payload.status as TaskStatus) ?? cur.status;
+        if (nextStatus !== "claimed" && nextStatus !== "running") {
+          releaseTaskResources(taskId, ev.agent_id);
+        }
+        if (nextStatus !== "in_review") {
+          expireTaskApprovals(taskId, nextStatus === "done" || nextStatus === "cancelled");
+        }
+        const clearAssignment =
+          nextStatus === "backlog" ||
+          nextStatus === "ready" ||
+          nextStatus === "blocked" ||
+          nextStatus === "cancelled";
         next.tasks[taskId] = {
           ...cur,
           title: (payload.title as string) ?? cur.title,
-          status: (payload.status as TaskStatus) ?? cur.status,
+          status: nextStatus,
+          assigned_agent_id: clearAssignment ? null : cur.assigned_agent_id,
+        };
+      }
+      break;
+    case "task.released":
+    case "run.step_recovered":
+      if (taskId) {
+        const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "ready" };
+        releaseTaskResources(taskId, ev.agent_id);
+        next.tasks[taskId] = {
+          ...cur,
+          status: (payload.status as TaskStatus) ?? "ready",
+          assigned_agent_id: null,
+          last_progress: String(
+            payload.reason ??
+              (ev.event_type === "run.step_recovered" ? "Recovered" : cur.last_progress ?? "")
+          ),
         };
       }
       break;
@@ -119,20 +235,87 @@ export function applyAuditEventToSnapshot(
     case "run.step_started":
       if (taskId) {
         const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "running" };
+        const assignedAgentId =
+          ev.agent_id ?? (payload.agent_id as string | undefined) ?? cur.assigned_agent_id;
+        if (assignedAgentId) {
+          next.agents[assignedAgentId] = { id: assignedAgentId, status: "busy" };
+        }
         next.tasks[taskId] = {
           ...cur,
+          ...mergeModelFields(cur),
           status: ev.event_type === "task.claimed" ? "claimed" : "running",
-          assigned_agent_id: ev.agent_id ?? (payload.agent_id as string | undefined) ?? cur.assigned_agent_id,
+          assigned_agent_id: assignedAgentId,
+        };
+      }
+      break;
+    case "task.decompose_dispatched":
+    case "orchestrator.step_dispatched":
+      if (taskId) {
+        const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "running" };
+        const requestedModel = tel.requestedModel;
+        next.tasks[taskId] = {
+          ...cur,
+          status: ev.event_type === "orchestrator.step_dispatched" ? "running" : cur.status,
+          assigned_agent_id:
+            ev.agent_id ?? (payload.agent_id as string | undefined) ?? cur.assigned_agent_id,
+          provider: tel.provider ?? cur.provider,
+          transport: tel.transport ?? cur.transport,
+          requestedModel,
+          effectiveModel: tel.effectiveModel,
+          actualModel: tel.actualModel,
+          model: tel.displayModel ?? requestedModel,
+          fallbackUsed: tel.fallbackUsed,
+          fallbackFrom: tel.fallbackFrom,
+          fallbackReason: tel.fallbackReason,
+          conversationId: undefined,
+        };
+      }
+      break;
+    case "orchestrator.awaiting_mcp_agent":
+      if (taskId) {
+        const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "ready" };
+        next.tasks[taskId] = {
+          ...cur,
+          ...mergeModelFields(cur),
+          last_progress: tel.fallbackReason ?? cur.last_progress,
+        };
+      }
+      break;
+    case "task.conversation_state":
+      if (taskId) {
+        const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "running" };
+        const summary = readStr(payload.summary);
+        next.tasks[taskId] = {
+          ...cur,
+          ...mergeModelFields(cur),
+          last_progress: summary ?? cur.last_progress,
+        };
+      }
+      break;
+    case "task.decompose_completed":
+    case "task.decompose_failed":
+      if (taskId) {
+        const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "ready" };
+        const detail = readStr(payload.summary) ?? readStr(payload.error);
+        next.tasks[taskId] = {
+          ...cur,
+          ...mergeModelFields(cur),
+          last_progress: detail ?? cur.last_progress,
         };
       }
       break;
     case "task.progress":
       if (taskId) {
         const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "running" };
+        const nextStatus =
+          cur.status === "done" || cur.status === "cancelled" || cur.status === "in_review"
+            ? cur.status
+            : "running";
         next.tasks[taskId] = {
           ...cur,
-          status: "running",
-          last_progress: String(payload.message ?? ""),
+          ...mergeModelFields(cur),
+          status: nextStatus,
+          last_progress: String(payload.message ?? cur.last_progress ?? ""),
         };
       }
       break;
@@ -140,9 +323,14 @@ export function applyAuditEventToSnapshot(
     case "run.step_completed":
       if (taskId) {
         const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "done" };
-        const st = (payload.task_status as TaskStatus) ?? "done";
+        const st =
+          (payload.status as TaskStatus) ??
+          (payload.task_status as TaskStatus) ??
+          "done";
+        releaseTaskResources(taskId, ev.agent_id);
         next.tasks[taskId] = {
           ...cur,
+          ...mergeModelFields(cur),
           status: st,
           last_progress: String(payload.handoff_summary ?? payload.diff_summary ?? cur.last_progress ?? ""),
         };
@@ -151,9 +339,12 @@ export function applyAuditEventToSnapshot(
     case "task.failed":
       if (taskId) {
         const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "failed" };
+        releaseTaskResources(taskId, ev.agent_id);
         next.tasks[taskId] = {
           ...cur,
+          ...mergeModelFields(cur),
           status: "failed",
+          assigned_agent_id: null,
           last_progress: String(payload.reason ?? payload.error ?? "Failed"),
         };
       }
@@ -164,6 +355,7 @@ export function applyAuditEventToSnapshot(
         id: leaseId,
         task_id: taskId ?? "",
         agent_id: ev.agent_id ?? "",
+        run_id: ev.run_id ?? null,
         glob: String(payload.glob_pattern ?? "**/*"),
       };
       break;
@@ -179,24 +371,36 @@ export function applyAuditEventToSnapshot(
       break;
     case "approval.requested": {
       const appId = String(payload.approval_id ?? ev.id);
+      const kind = String(payload.kind ?? "custom");
       next.pendingApprovals[appId] = {
         id: appId,
         title: String(payload.title ?? "Approval Requested"),
-        kind: String(payload.kind ?? "custom"),
+        kind,
+        task_id: taskId ?? null,
+        run_id: ev.run_id ?? null,
       };
-      if (taskId && next.tasks[taskId]) {
+      if (kind === "task_completion" && taskId && next.tasks[taskId]) {
         next.tasks[taskId] = { ...next.tasks[taskId], status: "in_review" };
       }
       break;
     }
     case "approval.resolved": {
       const appId = String(payload.approval_id ?? "");
+      const existingPending = appId ? next.pendingApprovals[appId] : undefined;
       if (appId) delete next.pendingApprovals[appId];
       const decision = payload.status as ApprovalStatus | undefined;
-      if (taskId && next.tasks[taskId]) {
+      const kind = readStr(payload.kind) ?? existingPending?.kind;
+      const explicitTaskStatus = payload.task_status as TaskStatus | undefined;
+      const isSupplement = payload.action === "continue_with_supplement";
+      if (taskId && next.tasks[taskId] && (explicitTaskStatus || kind === "task_completion")) {
+        const resolvedStatus =
+          explicitTaskStatus ??
+          (isSupplement ? "ready" : decision === "rejected" ? "blocked" : "done");
         next.tasks[taskId] = {
           ...next.tasks[taskId],
-          status: decision === "rejected" ? "blocked" : "done",
+          status: resolvedStatus,
+          assigned_agent_id:
+            resolvedStatus === "done" ? next.tasks[taskId].assigned_agent_id : null,
         };
       }
       break;
@@ -221,6 +425,29 @@ export function applyAuditEventToSnapshot(
         next.agents[ev.agent_id] = { id: ev.agent_id, status: "offline" };
       }
       break;
+    case "worktree.merge_conflict":
+    case "worktree.conflict_party_responded":
+    case "worktree.merge_conflict_resolved":
+    case "worktree.merge_conflict_escalated": {
+      const targetTaskId =
+        taskId ?? readStr(payload.incoming_task_id) ?? readStr(payload.counterparty_task_id);
+      if (targetTaskId && next.tasks[targetTaskId]) {
+        const cur = next.tasks[targetTaskId];
+        const msg =
+          readStr(payload.summary) ??
+          readStr(payload.error) ??
+          (ev.event_type === "worktree.merge_conflict_resolved"
+            ? "Worktree conflict resolved jointly"
+            : ev.event_type === "worktree.merge_conflict_escalated"
+            ? "Worktree conflict escalated for review"
+            : "Resolving worktree merge conflict");
+        next.tasks[targetTaskId] = {
+          ...cur,
+          last_progress: msg,
+        };
+      }
+      break;
+    }
   }
 
   return next;

@@ -1,23 +1,31 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
+  ChevronDown,
   Lock,
   Play,
   Plus,
   Save,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
+import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import type {
-  AgentProvider,
-  ApprovalPolicy,
-  DiscoveryMode,
-  IsolationMode,
-  TaskNode,
-  TaskStatus,
+import {
+  MAX_CHILDREN_PER_PARENT,
+  type AgentProvider,
+  type ApprovalPolicy,
+  type DiscoveryMode,
+  type IsolationMode,
+  type ReasoningEffort,
+  type TaskNode,
+  type TaskStatus,
 } from "../../types";
-import { IsolationBadge, TaskStatusPill } from "../shared/StatusBadges";
+import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
+import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
+import { AuthorBadge, TaskStatusPill } from "../shared/StatusBadges";
+import { TaskConversationBadge } from "../shared/TaskConversationBadge";
 
 interface TaskInspectorDrawerProps {
   store: LokiroStore;
@@ -26,6 +34,10 @@ interface TaskInspectorDrawerProps {
 }
 
 export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawerProps) {
+  const { t, edgeKindLabel, taskStatusLabel, isolationLabel, approvalPolicyLabel, discoveryModeLabel } =
+    useI18n();
+  const [drawerTab, setDrawerTab] = useState<"overview" | "settings">("overview");
+
   const [title, setTitle] = useState(task.title);
   const [description, setDescription] = useState(task.description);
   const [acceptanceCriteria, setAcceptanceCriteria] = useState(
@@ -33,6 +45,13 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   );
   const [roleTag, setRoleTag] = useState(String(task.metadata?.role_tag ?? ""));
   const [runtimeHint, setRuntimeHint] = useState(String(task.metadata?.runtime_hint ?? ""));
+  const [connectorProfileId, setConnectorProfileId] = useState(
+    String(task.metadata?.connector_profile_id ?? "")
+  );
+  const [modelOverride, setModelOverride] = useState(String(task.metadata?.model ?? ""));
+  const [effortOverride, setEffortOverride] = useState<ReasoningEffort | "">(
+    (task.metadata?.effort as ReasoningEffort | undefined) ?? ""
+  );
   const [status, setStatus] = useState<TaskStatus>(task.status);
   const [priority, setPriority] = useState<number>(task.priority);
   const [isolationMode, setIsolationMode] = useState<IsolationMode>(task.isolation_mode);
@@ -60,7 +79,26 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     task.discovery_policy.allow_direct_peer_messaging
   );
 
+  const [showDiscovery, setShowDiscovery] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [showAddSubtask, setShowAddSubtask] = useState(false);
+  const [subTitle, setSubTitle] = useState("");
+  const [subDesc, setSubDesc] = useState("");
+  const [subScope, setSubScope] = useState("");
+  const [subCreating, setSubCreating] = useState(false);
+  const activity = store.taskActivityById[task.id];
+  const decomposing =
+    Boolean(store.decomposingTaskIds[task.id]) ||
+    Boolean(activity?.phase === "decomposing" && activity.active);
+  const [decomposeNote, setDecomposeNote] = useState("");
+
+  useEffect(() => {
+    setDecomposeNote("");
+    setShowAddSubtask(false);
+    setConfirmDelete(false);
+  }, [task.id]);
 
   useEffect(() => {
     setTitle(task.title);
@@ -68,6 +106,9 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     setAcceptanceCriteria(String(task.metadata?.acceptance_criteria ?? ""));
     setRoleTag(String(task.metadata?.role_tag ?? ""));
     setRuntimeHint(String(task.metadata?.runtime_hint ?? ""));
+    setConnectorProfileId(String(task.metadata?.connector_profile_id ?? ""));
+    setModelOverride(String(task.metadata?.model ?? ""));
+    setEffortOverride((task.metadata?.effort as ReasoningEffort | undefined) ?? "");
     setStatus(task.status);
     setPriority(task.priority);
     setIsolationMode(task.isolation_mode);
@@ -85,12 +126,36 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
         : []
     );
     setAllowDirectPeer(task.discovery_policy.allow_direct_peer_messaging);
-  }, [task]);
+    // Sync form fields only when the task identity or server version/timestamp actually changes,
+    // so unrelated WebSocket listTasks refreshes never wipe in-progress user edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [task.id, task.version, task.updated_at]);
 
   const incomingEdges = store.edges.filter((e) => e.to_task_id === task.id);
   const outgoingEdges = store.edges.filter((e) => e.from_task_id === task.id);
   const taskLeases = store.leases.filter((l) => l.task_id === task.id);
-  const taskMap = new Map(store.tasks.map((t) => [t.id, t]));
+  const taskMap = new Map(store.tasks.map((item) => [item.id, item]));
+  const presets = useMemo(
+    () => mergeProviderPresets(store.connectors?.provider_presets),
+    [store.connectors?.provider_presets]
+  );
+  const childTaskIds = Array.from(
+    new Set([
+      ...store.tasks
+        .filter((item) => item.parent_task_id === task.id && item.status !== "cancelled")
+        .map((item) => item.id),
+      ...outgoingEdges
+        .map((e) => e.to_task_id)
+        .filter((tid) => {
+          const ct = taskMap.get(tid);
+          return ct && ct.status !== "cancelled";
+        }),
+    ])
+  );
+  const childrenCount = childTaskIds.length;
+  const remainingSlots = Math.max(0, MAX_CHILDREN_PER_PARENT - childrenCount);
+  const isHumanCreated = (task.created_by_type ?? "human") === "human";
+  const parentTask = task.parent_task_id ? taskMap.get(task.parent_task_id) : undefined;
 
   const addGlob = (
     val: string,
@@ -138,529 +203,1014 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
           acceptance_criteria: acceptanceCriteria,
           role_tag: roleTag.trim() || undefined,
           runtime_hint: runtimeHint.trim() || undefined,
+          connector_profile_id: connectorProfileId || undefined,
+          model: modelOverride.trim() || undefined,
+          effort: effortOverride || undefined,
           group_id: groupId.trim() || undefined,
           allowed_roles: allowedRoles,
         },
         expected_version: task.version,
       });
-      store.notify("success", `Saved "${title}" (v${task.version + 1})`);
+      store.notify("success", t(`已保存「${title}」`, `Saved "${title}"`));
+    } catch {
+      // updateTask already displays error toast on 409 conflict or API failure
     } finally {
       setSaving(false);
     }
   };
 
+  const handleDelete = async () => {
+    setDeleting(true);
+    try {
+      await store.deleteTask(task.id);
+    } catch (err) {
+      store.notify(
+        "error",
+        err instanceof Error ? err.message : t("删除任务失败", "Failed to delete task")
+      );
+    } finally {
+      setDeleting(false);
+      setConfirmDelete(false);
+    }
+  };
+
+  const handleDeleteEdge = async (edgeId: string) => {
+    try {
+      await store.deleteEdge(edgeId);
+    } catch (err) {
+      store.notify(
+        "error",
+        err instanceof Error ? err.message : t("断开连线失败", "Failed to remove edge")
+      );
+    }
+  };
+
+  const fieldCls =
+    "w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100";
+
   return (
-    <aside className="flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900">
-      {/* Drawer Header */}
-      <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <TaskStatusPill status={task.status} />
-            <IsolationBadge mode={task.isolation_mode} />
-            <span className="font-mono text-[10px] text-slate-400">v{task.version}</span>
-          </div>
-          <p className="mt-1 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
-            {task.id}
-          </p>
+    <>
+      {/* Mobile backdrop for overlay sheet */}
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="fixed inset-0 z-30 bg-zinc-950/40 backdrop-blur-[1px] md:hidden"
+      />
+      <aside className="fixed inset-y-0 right-0 z-40 flex h-full w-full max-w-[420px] flex-col border-l border-zinc-200/80 bg-white shadow-2xl md:static md:z-auto md:w-[400px] md:shrink-0 md:shadow-none dark:border-zinc-800/80 dark:bg-zinc-900">
+      {/* Clean Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-200/80 px-4 py-3 dark:border-zinc-800/80">
+        <div className="flex min-w-0 items-center gap-2">
+          <TaskStatusPill status={task.status} />
+          <AuthorBadge authorType={task.created_by_type} />
+          <span
+            title={`${task.id} · v${task.version}`}
+            className="truncate font-mono text-[10px] text-zinc-400"
+          >
+            v{task.version}
+          </span>
         </div>
-        <div className="flex items-center gap-1.5">
+
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
+            title={t("从此处编译并运行", "Compile & Run from Here")}
             onClick={() => store.setCompileModalEntryIds([task.id])}
-            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-500"
+            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-indigo-500"
           >
             <Play className="h-3 w-3 fill-current" />
-            Compile &amp; Run from Here
+            {t("运行", "Run")}
           </button>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            aria-label="Close inspector"
+            className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
       </div>
 
-      {/* Scrollable Editor Form */}
-      <form onSubmit={handleSave} className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
-        <div>
-          <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-            Title
-          </label>
-          <input
-            required
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-          />
-        </div>
-
-        <div>
-          <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-            Description
-          </label>
-          <textarea
-            rows={3}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-          />
-        </div>
-
-        <div>
-          <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-            Acceptance Criteria
-          </label>
-          <textarea
-            rows={2}
-            value={acceptanceCriteria}
-            onChange={(e) => setAcceptanceCriteria(e.target.value)}
-            placeholder="Tests, invariants, or handoff expectations..."
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-          />
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-              Status
-            </label>
-            <select
-              value={status}
-              onChange={(e) => setStatus(e.target.value as TaskStatus)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-            >
-              <option value="backlog">Backlog (Draft)</option>
-              <option value="ready">Ready</option>
-              <option value="claimed">Claimed</option>
-              <option value="running">Running</option>
-              <option value="in_review">In Review (Approval)</option>
-              <option value="done">Done (Completed)</option>
-              <option value="blocked">Blocked</option>
-              <option value="failed">Failed</option>
-              <option value="cancelled">Cancelled</option>
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-              Priority
-            </label>
-            <input
-              type="number"
-              value={priority}
-              onChange={(e) => setPriority(Number(e.target.value))}
-              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-            />
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-              Role Tag
-            </label>
-            <input
-              value={roleTag}
-              onChange={(e) => setRoleTag(e.target.value)}
-              placeholder="e.g. rust-architect"
-              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-              Runtime Hint
-            </label>
-            <input
-              value={runtimeHint}
-              onChange={(e) => setRuntimeHint(e.target.value)}
-              placeholder="e.g. codex-app-server"
-              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-            />
-          </div>
-        </div>
-
-        <div className="grid grid-cols-3 gap-2">
-          <div>
-            <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-              Isolation
-            </label>
-            <select
-              value={isolationMode}
-              onChange={(e) => setIsolationMode(e.target.value as IsolationMode)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-            >
-              <option value="shared_lock">SharedLock</option>
-              <option value="git_worktree">GitWorktree</option>
-              <option value="read_only">ReadOnly</option>
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-              Approval
-            </label>
-            <select
-              value={approvalPolicy}
-              onChange={(e) => setApprovalPolicy(e.target.value as ApprovalPolicy)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-            >
-              <option value="none">None</option>
-              <option value="before_execute">BeforeExecute</option>
-              <option value="on_context_write">OnContextWrite</option>
-              <option value="on_complete">OnComplete</option>
-              <option value="always">Always</option>
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block font-semibold text-slate-700 dark:text-slate-300">
-              Provider
-            </label>
-            <select
-              value={preferredProvider}
-              onChange={(e) => setPreferredProvider(e.target.value as AgentProvider | "")}
-              className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-            >
-              <option value="">Any</option>
-              <option value="antigravity">Antigravity</option>
-              <option value="codex">Codex</option>
-              <option value="gemini">Gemini</option>
-              <option value="claude">Claude</option>
-              <option value="mock">Mock</option>
-              <option value="custom">Custom</option>
-            </select>
-          </div>
-        </div>
-
-        {/* Write Scope Globs */}
-        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-          <label className="mb-1.5 block font-semibold text-slate-700 dark:text-slate-300">
-            Write Scope (Glob Tags)
-          </label>
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {writeScope.length === 0 && (
-              <span className="text-[11px] italic text-slate-400">
-                No write globs (ReadOnly or wildcard warning for SharedLock)
-              </span>
-            )}
-            {writeScope.map((g) => (
-              <span
-                key={g}
-                className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-800 dark:text-amber-300"
-              >
-                {g}
-                <button
-                  type="button"
-                  onClick={() => setWriteScope(writeScope.filter((x) => x !== g))}
-                  className="hover:text-rose-500"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-          </div>
-          <div className="flex gap-1.5">
-            <input
-              value={newWriteGlob}
-              onChange={(e) => setNewWriteGlob(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  addGlob(newWriteGlob, writeScope, setWriteScope, () => setNewWriteGlob(""));
-                }
-              }}
-              placeholder="e.g. crates/lokiro-core/**"
-              className="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-            />
-            <button
-              type="button"
-              onClick={() =>
-                addGlob(newWriteGlob, writeScope, setWriteScope, () => setNewWriteGlob(""))
-              }
-              className="rounded border border-slate-300 bg-white px-2 py-1 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          <label className="mb-1.5 mt-3 block font-semibold text-slate-700 dark:text-slate-300">
-            Read Scope
-          </label>
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {readScope.map((g) => (
-              <span
-                key={g}
-                className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-700 dark:text-sky-300"
-              >
-                {g}
-                <button
-                  type="button"
-                  onClick={() => setReadScope(readScope.filter((x) => x !== g))}
-                  className="hover:text-rose-500"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-          </div>
-          <div className="flex gap-1.5">
-            <input
-              value={newReadGlob}
-              onChange={(e) => setNewReadGlob(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  addGlob(newReadGlob, readScope, setReadScope, () => setNewReadGlob(""));
-                }
-              }}
-              placeholder="e.g. docs/specs/**"
-              className="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-            />
-            <button
-              type="button"
-              onClick={() =>
-                addGlob(newReadGlob, readScope, setReadScope, () => setNewReadGlob(""))
-              }
-              className="rounded border border-slate-300 bg-white px-2 py-1 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Bounded Discovery Scope */}
-        <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
-          <div className="font-semibold text-slate-700 dark:text-slate-300">
-            Bounded Discovery Scope
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="mb-1 block text-[11px] text-slate-500">Mode</label>
-              <select
-                value={discMode}
-                onChange={(e) => setDiscMode(e.target.value as DiscoveryMode)}
-                className="w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-              >
-                <option value="isolated">Isolated</option>
-                <option value="up_down_only">UpDownOnly</option>
-                <option value="same_wave">SameWave</option>
-                <option value="channel_scoped">ChannelScoped</option>
-                <option value="workspace_wide">WorkspaceWide</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] text-slate-500">Max Messages</label>
-              <input
-                type="number"
-                min={0}
-                max={200}
-                value={maxMessages}
-                onChange={(e) => setMaxMessages(Number(e.target.value))}
-                className="w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-              />
-            </div>
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-slate-500">Group ID / Channel</label>
-            <input
-              value={groupId}
-              onChange={(e) => setGroupId(e.target.value)}
-              placeholder="e.g. backend-api"
-              className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-slate-500">Allowed Roles</label>
-            <div className="mb-1.5 flex flex-wrap gap-1">
-              {allowedRoles.map((r) => (
-                <span
-                  key={r}
-                  className="inline-flex items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
-                >
-                  {r}
-                  <button
-                    type="button"
-                    onClick={() => setAllowedRoles(allowedRoles.filter((x) => x !== r))}
-                  >
-                    <X className="h-2.5 w-2.5" />
-                  </button>
-                </span>
-              ))}
-            </div>
-            <div className="flex gap-1">
-              <input
-                value={newAllowedRole}
-                onChange={(e) => setNewAllowedRole(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    addGlob(newAllowedRole, allowedRoles, setAllowedRoles, () =>
-                      setNewAllowedRole("")
-                    );
-                  }
-                }}
-                placeholder="e.g. security-reviewer"
-                className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  addGlob(newAllowedRole, allowedRoles, setAllowedRoles, () =>
-                    setNewAllowedRole("")
-                  )
-                }
-                className="rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-900"
-              >
-                <Plus className="h-3 w-3" />
-              </button>
-            </div>
-          </div>
-          <label className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-            <input
-              type="checkbox"
-              checked={allowDirectPeer}
-              onChange={(e) => setAllowDirectPeer(e.target.checked)}
-              className="rounded border-slate-300"
-            />
-            Allow direct peer messaging inside discovery boundary
-          </label>
-        </div>
-
-        {/* Scoped Context Docs */}
-        {store.docs.length > 0 && (
-          <div>
-            <label className="mb-1.5 block font-semibold text-slate-700 dark:text-slate-300">
-              Scoped Master Context Docs
-            </label>
-            <div className="space-y-1">
-              {store.docs.map((doc) => {
-                const checked = contextDocIds.includes(doc.id) || doc.pinned;
-                return (
-                  <label
-                    key={doc.id}
-                    className="flex items-center justify-between rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-800"
-                  >
-                    <span className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        disabled={doc.pinned}
-                        checked={checked}
-                        onChange={(e) => {
-                          if (e.target.checked) {
-                            setContextDocIds([...contextDocIds, doc.id]);
-                          } else {
-                            setContextDocIds(contextDocIds.filter((id) => id !== doc.id));
-                          }
-                        }}
-                      />
-                      <span className="font-medium text-slate-800 dark:text-slate-200">
-                        {doc.title}
-                      </span>
-                    </span>
-                    {doc.pinned && (
-                      <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-600 dark:text-indigo-300">
-                        Pinned
-                      </span>
-                    )}
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Active Leases & Edges */}
-        {(taskLeases.length > 0 || incomingEdges.length > 0 || outgoingEdges.length > 0) && (
-          <div className="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-            {taskLeases.length > 0 && (
-              <div>
-                <div className="mb-1 flex items-center gap-1 font-semibold text-amber-600 dark:text-amber-400">
-                  <Lock className="h-3 w-3" /> Active File Leases
-                </div>
-                {taskLeases.map((l) => (
-                  <div
-                    key={l.id}
-                    className="flex items-center justify-between font-mono text-[11px] text-slate-600 dark:text-slate-300"
-                  >
-                    <span>{l.glob_pattern}</span>
-                    <span>{l.exclusive ? "Exclusive" : "Shared"}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-            {(incomingEdges.length > 0 || outgoingEdges.length > 0) && (
-              <div>
-                <div className="mb-1 font-semibold text-slate-700 dark:text-slate-300">
-                  DAG Dependencies
-                </div>
-                <div className="space-y-1">
-                  {incomingEdges.map((edge) => (
-                    <div
-                      key={edge.id}
-                      className="flex items-center justify-between rounded bg-slate-100 px-2 py-1 text-[11px] dark:bg-slate-800"
-                    >
-                      <span className="flex items-center gap-1 truncate">
-                        <span className="font-medium">
-                          {taskMap.get(edge.from_task_id)?.title ?? edge.from_task_id}
-                        </span>
-                        <ArrowRight className="h-3 w-3 shrink-0 text-slate-400" />
-                        <span className="font-mono text-[10px] text-indigo-500">{edge.kind}</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void store.deleteEdge(edge.id)}
-                        className="text-slate-400 hover:text-rose-500"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
-                  {outgoingEdges.map((edge) => (
-                    <div
-                      key={edge.id}
-                      className="flex items-center justify-between rounded bg-slate-100 px-2 py-1 text-[11px] dark:bg-slate-800"
-                    >
-                      <span className="flex items-center gap-1 truncate">
-                        <span className="font-mono text-[10px] text-teal-500">{edge.kind}</span>
-                        <ArrowRight className="h-3 w-3 shrink-0 text-slate-400" />
-                        <span className="font-medium">
-                          {taskMap.get(edge.to_task_id)?.title ?? edge.to_task_id}
-                        </span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void store.deleteEdge(edge.id)}
-                        className="text-slate-400 hover:text-rose-500"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Save / Delete footer */}
-        <div className="flex items-center justify-between border-t border-slate-200 pt-3 dark:border-slate-800">
+      {/* Two-tab switcher */}
+      <div className="border-b border-zinc-200/80 px-4 py-2 dark:border-zinc-800/80">
+        <div className="grid grid-cols-2 rounded-lg bg-zinc-100 p-0.5 text-xs dark:bg-zinc-950">
           <button
             type="button"
-            onClick={() => void store.deleteTask(task.id)}
-            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+            onClick={() => setDrawerTab("overview")}
+            className={`rounded-md py-1 font-medium transition ${
+              drawerTab === "overview"
+                ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
+                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+            }`}
           >
-            <Trash2 className="h-3.5 w-3.5" />
-            Delete Task
+            {t("概览", "Overview")}
           </button>
+          <button
+            type="button"
+            onClick={() => setDrawerTab("settings")}
+            className={`rounded-md py-1 font-medium transition ${
+              drawerTab === "settings"
+                ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
+                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+            }`}
+          >
+            {t("智能体与范围", "Agent & Scope")}
+          </button>
+        </div>
+      </div>
+
+      {/* Form Body */}
+      <form onSubmit={handleSave} className="flex flex-1 flex-col overflow-hidden">
+        <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
+          {drawerTab === "overview" ? (
+            <>
+              {activity && (
+                <div>
+                  <label className="mb-1.5 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    {t("关联对话与拆解状态", "Linked Conversation & Decompose State")}
+                  </label>
+                  <TaskConversationBadge
+                    activity={activity}
+                    variant="detailed"
+                    onCopied={(convId) =>
+                      store.notify(
+                        "info",
+                        t(`已复制对话 ID ${convId.slice(0, 8)}`, `Copied conversation ID ${convId.slice(0, 8)}`)
+                      )
+                    }
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  {t("标题", "Title")}
+                </label>
+                <input
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  {t("描述", "Description")}
+                </label>
+                <textarea
+                  rows={3}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder={t("补充任务目标与背景...", "Describe the goal and context...")}
+                  className={fieldCls}
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    {t("状态", "Status")}
+                  </label>
+                  <select
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value as TaskStatus)}
+                    className={fieldCls}
+                  >
+                    {(
+                      [
+                        "backlog",
+                        "ready",
+                        "claimed",
+                        "running",
+                        "in_review",
+                        "done",
+                        "blocked",
+                        "failed",
+                        "cancelled",
+                      ] as TaskStatus[]
+                    ).map((s) => (
+                      <option key={s} value={s}>
+                        {taskStatusLabel(s, true)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    {t("优先级", "Priority")}
+                  </label>
+                  <input
+                    type="number"
+                    value={priority}
+                    onChange={(e) => setPriority(Number(e.target.value))}
+                    className={fieldCls}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  {t("验收标准", "Acceptance Criteria")}
+                </label>
+                <textarea
+                  rows={2}
+                  value={acceptanceCriteria}
+                  onChange={(e) => setAcceptanceCriteria(e.target.value)}
+                  placeholder={t("可选：测试要求或交付标准...", "Optional tests or verification criteria...")}
+                  className={fieldCls}
+                />
+              </div>
+
+              {/* Subtasks & Top-Down Decomposition */}
+              <div className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                    {t("子任务", "Subtasks")}{" "}
+                    <span className="font-mono text-[11px] text-zinc-400">
+                      {childrenCount}/{MAX_CHILDREN_PER_PARENT}
+                    </span>
+                  </span>
+                  {parentTask && (
+                    <button
+                      type="button"
+                      onClick={() => store.setSelectedTaskId(parentTask.id)}
+                      className="truncate text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                    >
+                      ↑ {parentTask.title}
+                    </button>
+                  )}
+                </div>
+
+                {(Boolean(task.metadata?.decomposition_summary) ||
+                  Boolean(task.metadata?.shared_conversation_id)) && (
+                  <div className="space-y-1 rounded-lg border border-emerald-200/70 bg-emerald-500/5 px-2.5 py-2 text-[11px] dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-medium text-emerald-700 dark:text-emerald-300">
+                        {t("继承父上下文", "Inherited Context")}
+                      </span>
+                      {typeof task.metadata?.shared_conversation_id === "string" &&
+                        task.metadata.shared_conversation_id && (
+                          <span
+                            title={task.metadata.shared_conversation_id}
+                            className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:bg-zinc-900/70 dark:text-emerald-200"
+                          >
+                            #{task.metadata.shared_conversation_id.slice(0, 8)}
+                          </span>
+                        )}
+                    </div>
+                    {typeof task.metadata?.decomposition_summary === "string" &&
+                      task.metadata.decomposition_summary && (
+                        <p className="whitespace-pre-wrap break-words text-[10px] leading-relaxed text-zinc-600 dark:text-zinc-300">
+                          {task.metadata.decomposition_summary}
+                        </p>
+                      )}
+                  </div>
+                )}
+
+                {!isHumanCreated ? (
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    {t(
+                      "智能体生成的叶子节点（仅可在人工节点下扩 1 层）。",
+                      "Agent leaf node (max 1 layer below human tasks)."
+                    )}
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        disabled={remainingSlots === 0 || decomposing}
+                        onClick={async () => {
+                          setDecomposeNote("");
+                          try {
+                            const res = await store.decomposeTask(task.id, {
+                              max_subtasks: remainingSlots,
+                              use_mock: false,
+                            });
+                            setDecomposeNote(res.summary);
+                          } catch (err) {
+                            store.notify(
+                              "error",
+                              err instanceof Error ? err.message : t("AI 拆解失败", "AI Decompose failed")
+                            );
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-40"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        {decomposing ? t("拆解中...", "Decomposing...") : t("AI 拆解", "AI Decompose")}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={remainingSlots === 0}
+                        onClick={() => setShowAddSubtask((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 transition hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                      >
+                        <Plus className="h-3 w-3" />
+                        {t("添加子任务", "Add Subtask")}
+                      </button>
+                    </div>
+
+                    {decomposeNote && (
+                      <p className="rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                        {decomposeNote}
+                      </p>
+                    )}
+
+                    {showAddSubtask && remainingSlots > 0 && (
+                      <div className="space-y-2 rounded-xl border border-zinc-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-900">
+                        <input
+                          value={subTitle}
+                          onChange={(e) => setSubTitle(e.target.value)}
+                          placeholder={t("子任务标题...", "Subtask title...")}
+                          className={fieldCls}
+                        />
+                        <textarea
+                          rows={2}
+                          value={subDesc}
+                          onChange={(e) => setSubDesc(e.target.value)}
+                          placeholder={t("目标说明（可选）...", "Goal / criteria (optional)...")}
+                          className={fieldCls}
+                        />
+                        <input
+                          value={subScope}
+                          onChange={(e) => setSubScope(e.target.value)}
+                          placeholder={t("写入范围（可选）", "Write scope globs (optional)")}
+                          className={`${fieldCls} font-mono text-[11px]`}
+                        />
+                        <div className="flex justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setShowAddSubtask(false)}
+                            className="rounded-md px-2 py-1 text-[11px] text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                          >
+                            {t("取消", "Cancel")}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={subCreating || !subTitle.trim()}
+                            onClick={async () => {
+                              setSubCreating(true);
+                              try {
+                                await store.createSubtask(task.id, {
+                                  title: subTitle.trim(),
+                                  description: subDesc.trim(),
+                                  created_by_type: "human",
+                                  created_by_id: "human_director",
+                                  approval_policy: "on_complete",
+                                  write_scope: subScope
+                                    .split(",")
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                });
+                                setSubTitle("");
+                                setSubDesc("");
+                                setSubScope("");
+                                setShowAddSubtask(false);
+                              } catch (err) {
+                                store.notify(
+                                  "error",
+                                  err instanceof Error
+                                    ? err.message
+                                    : t("添加子任务失败", "Failed to add subtask")
+                                );
+                              } finally {
+                                setSubCreating(false);
+                              }
+                            }}
+                            className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                          >
+                            {subCreating ? t("添加中...", "Adding...") : t("添加", "Add")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {childTaskIds.length > 0 && (
+                  <div className="space-y-1 pt-0.5">
+                    {childTaskIds.map((cid) => {
+                      const c = taskMap.get(cid);
+                      if (!c) return null;
+                      return (
+                        <button
+                          key={cid}
+                          type="button"
+                          onClick={() => store.setSelectedTaskId(cid)}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-left text-[11px] transition hover:border-indigo-400 dark:border-zinc-800 dark:bg-zinc-900"
+                        >
+                          <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">
+                            {c.title}
+                          </span>
+                          <TaskStatusPill status={c.status} />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Dependencies & Active Leases */}
+              {(taskLeases.length > 0 || incomingEdges.length > 0 || outgoingEdges.length > 0) && (
+                <div className="space-y-2.5 rounded-xl border border-zinc-200/80 p-3 dark:border-zinc-800">
+                  {taskLeases.length > 0 && (
+                    <div>
+                      <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                        <Lock className="h-3 w-3" /> {t("活跃文件租约", "Active File Leases")}
+                      </div>
+                      {taskLeases.map((l) => (
+                        <div
+                          key={l.id}
+                          className="flex items-center justify-between font-mono text-[11px] text-zinc-600 dark:text-zinc-300"
+                        >
+                          <span className="truncate">{l.glob_pattern}</span>
+                          <span className="text-[10px] text-zinc-400">
+                            {l.exclusive ? t("独占", "Exclusive") : t("共享", "Shared")}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {(incomingEdges.length > 0 || outgoingEdges.length > 0) && (
+                    <div>
+                      <div className="mb-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                        {t("依赖关系", "Dependencies")}
+                      </div>
+                      <div className="space-y-1">
+                        {incomingEdges.map((edge) => (
+                          <div
+                            key={edge.id}
+                            className="flex items-center justify-between gap-2 rounded-lg bg-zinc-50 px-2.5 py-1 text-[11px] dark:bg-zinc-950"
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5 truncate">
+                              <span className="truncate font-medium text-zinc-700 dark:text-zinc-200">
+                                {taskMap.get(edge.from_task_id)?.title ?? edge.from_task_id}
+                              </span>
+                              <ArrowRight className="h-3 w-3 shrink-0 text-zinc-400" />
+                              <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+                                {edgeKindLabel(edge.kind)}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteEdge(edge.id)}
+                              className="text-zinc-400 transition hover:text-rose-500"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ))}
+                        {outgoingEdges.map((edge) => (
+                          <div
+                            key={edge.id}
+                            className="flex items-center justify-between gap-2 rounded-lg bg-zinc-50 px-2.5 py-1 text-[11px] dark:bg-zinc-950"
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5 truncate">
+                              <span className="shrink-0 font-mono text-[10px] text-teal-600 dark:text-teal-400">
+                                {edgeKindLabel(edge.kind)}
+                              </span>
+                              <ArrowRight className="h-3 w-3 shrink-0 text-zinc-400" />
+                              <span className="truncate font-medium text-zinc-700 dark:text-zinc-200">
+                                {taskMap.get(edge.to_task_id)?.title ?? edge.to_task_id}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteEdge(edge.id)}
+                              className="text-zinc-400 transition hover:text-rose-500"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {/* Agent & Model Profile */}
+              <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
+                <div className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">
+                  {t("智能体与模型", "Agent & Model")}
+                </div>
+
+                {(store.connectors?.profiles?.length ?? 0) > 0 && (
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-500">
+                      {t("连接器配置", "Connector Profile")}
+                    </label>
+                    <select
+                      value={connectorProfileId}
+                      onChange={(e) => {
+                        const pid = e.target.value;
+                        setConnectorProfileId(pid);
+                        const prof = store.connectors?.profiles?.find((p) => p.id === pid);
+                        if (prof) {
+                          setPreferredProvider(prof.provider);
+                          setRuntimeHint(prof.transport);
+                          setModelOverride(
+                            prof.model ??
+                              findProviderPreset(presets, prof.provider)?.default_model ??
+                              ""
+                          );
+                          setEffortOverride(prof.effort ?? "");
+                        }
+                      }}
+                      className={fieldCls}
+                    >
+                      <option value="">{t("手动 / 默认", "Manual / Default")}</option>
+                      {store.connectors?.profiles?.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.provider}
+                          {p.model ? ` · ${p.model}` : ""}
+                          {p.effort ? ` · ${p.effort}` : ""})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-500">
+                      {t("提供方", "Provider")}
+                    </label>
+                    <select
+                      value={preferredProvider}
+                      onChange={(e) => {
+                        const nextProv = e.target.value as AgentProvider | "";
+                        setPreferredProvider(nextProv);
+                        if (connectorProfileId) {
+                          const linked = store.connectors?.profiles?.find(
+                            (p) => p.id === connectorProfileId
+                          );
+                          if (linked && linked.provider !== nextProv) {
+                            setConnectorProfileId("");
+                          }
+                        }
+                        const preset = findProviderPreset(presets, nextProv);
+                        setModelOverride(preset?.default_model ?? "");
+                      }}
+                      className={fieldCls}
+                    >
+                      <option value="">{t("任意", "Any")}</option>
+                      <option value="antigravity">Antigravity</option>
+                      <option value="codex">Codex</option>
+                      <option value="gemini">Gemini</option>
+                      <option value="claude">Claude</option>
+                      <option value="mock">Mock</option>
+                      <option value="custom">Custom</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-500">
+                      {t("推理强度", "Reasoning Effort")}
+                    </label>
+                    <select
+                      value={effortOverride}
+                      onChange={(e) => setEffortOverride(e.target.value as ReasoningEffort | "")}
+                      className={fieldCls}
+                    >
+                      <option value="">{t("默认", "Default")}</option>
+                      <option value="minimal">Minimal</option>
+                      <option value="low">Low</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                      <option value="xhigh">XHigh</option>
+                      <option value="max">Max</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] text-zinc-500">
+                    {t("模型", "Model")}
+                  </label>
+                  <ModelSelector
+                    ariaLabel={t("模型", "Model")}
+                    value={modelOverride}
+                    onChange={setModelOverride}
+                    presets={presets}
+                    provider={preferredProvider}
+                    placement="bottom"
+                    allowEmpty
+                    emptyLabel={t("默认（跟随提供方/配置）", "Default (follow provider / profile)")}
+                    placeholder={t("选择预设或输入模型 ID...", "Select preset or custom model...")}
+                    dropdownClassName="w-full"
+                  />
+                  <ModelTierCorrespondenceHint
+                    provider={preferredProvider}
+                    selectedModel={modelOverride}
+                    onSelectModel={setModelOverride}
+                    compact
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-500">
+                      {t("角色标签", "Role Tag")}
+                    </label>
+                    <input
+                      value={roleTag}
+                      onChange={(e) => setRoleTag(e.target.value)}
+                      placeholder="e.g. rust-dev"
+                      className={`${fieldCls} font-mono text-[11px]`}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-500">
+                      {t("运行时提示", "Runtime Hint")}
+                    </label>
+                    <input
+                      value={runtimeHint}
+                      onChange={(e) => setRuntimeHint(e.target.value)}
+                      placeholder="e.g. codex_app_server"
+                      className={`${fieldCls} font-mono text-[11px]`}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Isolation & File Scopes */}
+              <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
+                <div className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">
+                  {t("隔离与文件范围", "Isolation & File Scopes")}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-500">
+                      {t("隔离模式", "Isolation")}
+                    </label>
+                    <select
+                      value={isolationMode}
+                      onChange={(e) => setIsolationMode(e.target.value as IsolationMode)}
+                      className={fieldCls}
+                    >
+                      {(["git_worktree", "shared_lock", "read_only"] as IsolationMode[]).map(
+                        (m) => (
+                          <option key={m} value={m}>
+                            {isolationLabel(m)}
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-500">
+                      {t("审批策略", "Approval Gate")}
+                    </label>
+                    <select
+                      value={approvalPolicy}
+                      onChange={(e) => setApprovalPolicy(e.target.value as ApprovalPolicy)}
+                      className={fieldCls}
+                    >
+                      {(
+                        [
+                          "none",
+                          "before_execute",
+                          "on_context_write",
+                          "on_complete",
+                          "always",
+                        ] as ApprovalPolicy[]
+                      ).map((p) => (
+                        <option key={p} value={p}>
+                          {approvalPolicyLabel(p)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-500">
+                    {t("写入范围", "Write Scope")}
+                  </label>
+                  {writeScope.length > 0 && (
+                    <div className="mb-1.5 flex flex-wrap gap-1">
+                      {writeScope.map((g) => (
+                        <span
+                          key={g}
+                          className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-800 dark:text-amber-300"
+                        >
+                          {g}
+                          <button
+                            type="button"
+                            onClick={() => setWriteScope(writeScope.filter((x) => x !== g))}
+                            className="hover:text-rose-500"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex gap-1.5">
+                    <input
+                      value={newWriteGlob}
+                      onChange={(e) => setNewWriteGlob(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addGlob(newWriteGlob, writeScope, setWriteScope, () =>
+                            setNewWriteGlob("")
+                          );
+                        }
+                      }}
+                      placeholder="e.g. crates/lokiro-core/**"
+                      className={`${fieldCls} font-mono text-[11px]`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        addGlob(newWriteGlob, writeScope, setWriteScope, () => setNewWriteGlob(""))
+                      }
+                      className="rounded-lg border border-zinc-200 bg-white px-2 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] text-zinc-500">
+                    {t("读取范围", "Read Scope")}
+                  </label>
+                  {readScope.length > 0 && (
+                    <div className="mb-1.5 flex flex-wrap gap-1">
+                      {readScope.map((g) => (
+                        <span
+                          key={g}
+                          className="inline-flex items-center gap-1 rounded-md bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-700 dark:text-sky-300"
+                        >
+                          {g}
+                          <button
+                            type="button"
+                            onClick={() => setReadScope(readScope.filter((x) => x !== g))}
+                            className="hover:text-rose-500"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex gap-1.5">
+                    <input
+                      value={newReadGlob}
+                      onChange={(e) => setNewReadGlob(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addGlob(newReadGlob, readScope, setReadScope, () => setNewReadGlob(""));
+                        }
+                      }}
+                      placeholder="e.g. docs/specs/**"
+                      className={`${fieldCls} font-mono text-[11px]`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        addGlob(newReadGlob, readScope, setReadScope, () => setNewReadGlob(""))
+                      }
+                      className="rounded-lg border border-zinc-200 bg-white px-2 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Collapsible Advanced Discovery & Context Docs */}
+              <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setShowDiscovery((v) => !v)}
+                  className="flex w-full items-center justify-between px-3 py-2.5 text-left text-[11px] font-semibold text-zinc-700 dark:text-zinc-300"
+                >
+                  <span>{t("协同边界与上下文文档", "Discovery & Context Docs")}</span>
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 text-zinc-400 transition-transform ${
+                      showDiscovery ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+
+                {showDiscovery && (
+                  <div className="space-y-3 border-t border-zinc-200/80 p-3 dark:border-zinc-800">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="mb-1 block text-[11px] text-zinc-500">
+                          {t("发现范围", "Discovery Mode")}
+                        </label>
+                        <select
+                          value={discMode}
+                          onChange={(e) => setDiscMode(e.target.value as DiscoveryMode)}
+                          className={fieldCls}
+                        >
+                          {(
+                            [
+                              "isolated",
+                              "up_down_only",
+                              "same_wave",
+                              "channel_scoped",
+                              "workspace_wide",
+                            ] as DiscoveryMode[]
+                          ).map((m) => (
+                            <option key={m} value={m}>
+                              {discoveryModeLabel(m)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-zinc-500">
+                          {t("消息上限", "Max Messages")}
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={200}
+                          value={maxMessages}
+                          onChange={(e) => setMaxMessages(Number(e.target.value))}
+                          className={fieldCls}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-500">
+                        {t("频道 / 分组 ID", "Channel / Group ID")}
+                      </label>
+                      <input
+                        value={groupId}
+                        onChange={(e) => setGroupId(e.target.value)}
+                        placeholder="e.g. backend-api"
+                        className={`${fieldCls} font-mono text-[11px]`}
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-500">
+                        {t("允许通信的角色", "Allowed Roles")}
+                      </label>
+                      {allowedRoles.length > 0 && (
+                        <div className="mb-1.5 flex flex-wrap gap-1">
+                          {allowedRoles.map((r) => (
+                            <span
+                              key={r}
+                              className="inline-flex items-center gap-1 rounded-md bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
+                            >
+                              {r}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setAllowedRoles(allowedRoles.filter((x) => x !== r))
+                                }
+                              >
+                                <X className="h-2.5 w-2.5" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex gap-1.5">
+                        <input
+                          value={newAllowedRole}
+                          onChange={(e) => setNewAllowedRole(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addGlob(newAllowedRole, allowedRoles, setAllowedRoles, () =>
+                                setNewAllowedRole("")
+                              );
+                            }
+                          }}
+                          placeholder="e.g. security-reviewer"
+                          className={`${fieldCls} font-mono text-[11px]`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            addGlob(newAllowedRole, allowedRoles, setAllowedRoles, () =>
+                              setNewAllowedRole("")
+                            )
+                          }
+                          className="rounded-lg border border-zinc-200 bg-white px-2 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <label className="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-300">
+                      <input
+                        type="checkbox"
+                        checked={allowDirectPeer}
+                        onChange={(e) => setAllowDirectPeer(e.target.checked)}
+                        className="rounded accent-indigo-600"
+                      />
+                      {t("允许边界内直接私信协作", "Allow direct peer messaging")}
+                    </label>
+
+                    {store.docs.length > 0 && (
+                      <div className="space-y-1 pt-1">
+                        <div className="text-[11px] text-zinc-500">
+                          {t("关联上下文文档", "Scoped Context Docs")}
+                        </div>
+                        {store.docs.map((doc) => {
+                          const checked = contextDocIds.includes(doc.id) || doc.pinned;
+                          return (
+                            <label
+                              key={doc.id}
+                              className="flex items-center justify-between rounded-lg border border-zinc-200/70 px-2.5 py-1.5 dark:border-zinc-800"
+                            >
+                              <span className="flex items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  disabled={doc.pinned}
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      setContextDocIds([...contextDocIds, doc.id]);
+                                    } else {
+                                      setContextDocIds(
+                                        contextDocIds.filter((id) => id !== doc.id)
+                                      );
+                                    }
+                                  }}
+                                  className="accent-indigo-600"
+                                />
+                                <span className="text-zinc-800 dark:text-zinc-200">
+                                  {doc.title}
+                                </span>
+                              </span>
+                              {doc.pinned && (
+                                <span className="text-[10px] text-indigo-500">
+                                  {t("置顶", "Pinned")}
+                                </span>
+                              )}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Sticky Minimal Footer */}
+        <div className="flex items-center justify-between gap-2 border-t border-zinc-200/80 px-4 py-3 dark:border-zinc-800/80">
+          {confirmDelete ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleDelete()}
+                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-rose-500 disabled:opacity-50"
+              >
+                {deleting ? t("删除中...", "Deleting...") : t("确认删除", "Confirm")}
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setConfirmDelete(false)}
+                className="rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+              >
+                {t("取消", "Cancel")}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(true)}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 transition hover:bg-rose-500/10 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t("删除", "Delete")}
+            </button>
+          )}
           <button
             type="submit"
             disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50 dark:bg-indigo-600 dark:hover:bg-indigo-500"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
           >
             <Save className="h-3.5 w-3.5" />
-            {saving ? "Saving..." : "Save Changes"}
+            {saving ? t("保存中...", "Saving...") : t("保存修改", "Save Changes")}
           </button>
         </div>
       </form>
-    </aside>
+      </aside>
+    </>
   );
 }

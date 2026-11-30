@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  BarChart3,
   BookOpen,
   CheckSquare,
-  FolderGit2,
+  ChevronDown,
   GitBranch,
   History,
   Layers,
@@ -12,21 +13,21 @@ import {
   Plus,
   RefreshCw,
   Sun,
-  Wifi,
-  WifiOff,
   Workflow,
   X,
 } from "lucide-react";
+import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { ConsoleTab, IsolationMode } from "../../types";
-import { RunStatusPill } from "../shared/StatusBadges";
 
 interface HeaderProps {
   store: LokiroStore;
 }
 
 export function Header({ store }: HeaderProps) {
+  const { locale, toggleLocale, t, wsStateLabel } = useI18n();
   const [showNewWs, setShowNewWs] = useState(false);
+  const [showAdvancedWs, setShowAdvancedWs] = useState(false);
   const [wsName, setWsName] = useState("");
   const [wsPath, setWsPath] = useState("");
   const [wsDesc, setWsDesc] = useState("");
@@ -44,24 +45,37 @@ export function Header({ store }: HeaderProps) {
     Icon: typeof GitBranch;
     badge?: number;
   }> = [
-    { id: "board", label: "Board & DAG", Icon: GitBranch },
-    { id: "waves", label: "Waves", Icon: Workflow },
-    {
-      id: "context",
-      label: "Master Context",
-      Icon: BookOpen,
-      badge: store.pendingProposalsCount > 0 ? store.pendingProposalsCount : undefined,
-    },
-    { id: "discussions", label: "Discussions", Icon: MessageSquare },
+    { id: "board", label: t("任务板", "Board"), Icon: GitBranch },
+    { id: "dashboard", label: t("看板", "Dashboard"), Icon: BarChart3 },
+    { id: "waves", label: t("波次", "Waves"), Icon: Workflow },
     {
       id: "approvals",
-      label: "Approvals",
+      label: t("审批", "Approvals"),
       Icon: CheckSquare,
       badge: store.pendingApprovalsCount > 0 ? store.pendingApprovalsCount : undefined,
     },
-    { id: "connectors", label: "Agents & Connectors", Icon: Plug },
-    { id: "replay", label: "Timeline Replay", Icon: History },
+    {
+      id: "context",
+      label: t("上下文", "Context"),
+      Icon: BookOpen,
+      badge: store.pendingProposalsCount > 0 ? store.pendingProposalsCount : undefined,
+    },
+    { id: "discussions", label: t("讨论", "Discussions"), Icon: MessageSquare },
+    { id: "connectors", label: t("连接器", "Connectors"), Icon: Plug },
+    { id: "replay", label: t("回放", "Replay"), Icon: History },
   ];
+
+  useEffect(() => {
+    if (!showNewWs) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setShowNewWs(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showNewWs]);
 
   const handleCreateWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,284 +89,310 @@ export function Header({ store }: HeaderProps) {
         default_isolation: wsIso,
       });
       setShowNewWs(false);
+      setShowAdvancedWs(false);
       setWsName("");
       setWsPath("");
       setWsDesc("");
+    } catch (err) {
+      store.notify(
+        "error",
+        err instanceof Error ? err.message : t("创建工作区失败", "Failed to create workspace")
+      );
     } finally {
       setCreating(false);
     }
   };
 
+  const isRunLive =
+    store.activeRun &&
+    (store.activeRun.status === "running" || store.activeRun.status === "waiting_approval");
+
   return (
     <>
-      <header className="flex flex-col border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-950/95">
-        {/* Top bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm shadow-indigo-600/30">
-                <Layers className="h-4 w-4" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-white">
-                    Lokiro
-                  </span>
-                  <span className="rounded bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
-                    Control Plane
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="h-5 w-px bg-slate-200 dark:bg-slate-800" />
-
-            {/* Workspace selector + creator */}
-            <div className="flex items-center gap-1.5">
-              <FolderGit2 className="h-4 w-4 text-slate-400" />
-              <select
-                aria-label="Active Workspace"
-                value={store.activeWorkspaceId}
-                onChange={(e) => void store.selectWorkspace(e.target.value)}
-                className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-800 outline-none transition hover:border-slate-300 focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-              >
-                {store.workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.name} ({ws.root_path})
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={() => setShowNewWs(true)}
-                title="Create Workspace"
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                New
-              </button>
-            </div>
-
-            {/* Active Run status pill */}
-            {store.activeRun && (
-              <div className="hidden items-center gap-2 sm:flex">
-                <span className="text-[11px] text-slate-400">Run:</span>
-                <button
-                  type="button"
-                  onClick={() => store.setActiveTab("waves")}
-                  className="flex items-center gap-1.5 rounded-full transition hover:opacity-85"
-                >
-                  <RunStatusPill status={store.activeRun.status} />
-                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    Wave {store.activeRun.current_wave}
-                  </span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Right status badges + Theme toggle */}
-          <div className="flex items-center gap-2.5">
-            {/* Pending approvals quick pill */}
+      <header className="z-20 border-b border-zinc-200/80 bg-white/90 backdrop-blur-md dark:border-zinc-800/80 dark:bg-zinc-950/90">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-4 py-2 lg:h-13 lg:flex-nowrap lg:py-0">
+          {/* Left: Brand & Workspace */}
+          <div className="order-1 flex min-w-0 shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={() => store.setActiveTab("approvals")}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition ${
-                store.pendingApprovalsCount > 0
-                  ? "border-violet-400/50 bg-violet-500/15 text-violet-700 hover:bg-violet-500/25 dark:text-violet-300"
-                  : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400"
-              }`}
+              onClick={() => store.setActiveTab("board")}
+              className="flex items-center gap-2 rounded-lg pr-1 transition hover:opacity-85"
             >
-              <CheckSquare className="h-3.5 w-3.5" />
-              Approvals
-              <span
-                className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] font-semibold ${
-                  store.pendingApprovalsCount > 0
-                    ? "bg-violet-600 text-white"
-                    : "bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                }`}
-              >
-                {store.pendingApprovalsCount}
+              <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-xs">
+                <Layers className="h-3.5 w-3.5" />
+              </div>
+              <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+                Lokiro
               </span>
             </button>
 
-            {/* Live WebSocket Badge */}
-            <div
-              title={
-                store.backendMode === "live"
-                  ? `WebSocket ${store.wsState} (#${lastSeq})`
-                  : "Offline / Demo Mode"
-              }
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
-                store.wsState === "connected"
-                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                  : store.wsState === "connecting" || store.wsState === "reconnecting"
-                  ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                  : "border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400"
-              }`}
-            >
-              {store.wsState === "connected" ? (
-                <Wifi className="h-3.5 w-3.5" />
-              ) : (
-                <WifiOff className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {store.backendMode === "live"
-                  ? store.wsState === "connected"
-                    ? "WS Live"
-                    : store.wsState
-                  : "Demo Mode"}
-              </span>
-              <span className="font-mono text-[10px] opacity-80">#{lastSeq}</span>
-            </div>
+            <span className="text-zinc-300 dark:text-zinc-700">/</span>
 
-            {/* Theme toggle */}
+            <div className="flex min-w-0 items-center gap-1">
+              <div className="relative flex items-center">
+                <select
+                  aria-label={t("当前工作区", "Active Workspace")}
+                  title={store.activeWorkspace?.root_path ?? t("选择工作区", "Select workspace")}
+                  value={store.activeWorkspaceId}
+                  onChange={(e) => void store.selectWorkspace(e.target.value)}
+                  className="max-w-[120px] appearance-none truncate rounded-lg border border-transparent bg-transparent py-1 pl-2 pr-6 text-xs font-medium text-zinc-700 outline-none transition hover:bg-zinc-100 focus:border-zinc-300 sm:max-w-[170px] dark:text-zinc-200 dark:hover:bg-zinc-900 dark:focus:border-zinc-700"
+                >
+                  {store.workspaces.map((ws) => (
+                    <option key={ws.id} value={ws.id} className="bg-white dark:bg-zinc-900">
+                      {ws.name}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-1.5 h-3.5 w-3.5 text-zinc-400" />
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNewWs(true)}
+                title={t("新建工作区", "New Workspace")}
+                aria-label={t("新建工作区", "New Workspace")}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Center: Minimal Navigation */}
+          <nav
+            aria-label="Primary"
+            className="order-3 flex w-full items-center gap-0.5 overflow-x-auto pb-0.5 lg:order-2 lg:w-auto lg:min-w-0 lg:py-1"
+          >
+            {navItems.map(({ id, label, Icon, badge }) => {
+              const active = store.activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => store.setActiveTab(id)}
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                    active
+                      ? "bg-zinc-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-950"
+                      : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span>{label}</span>
+                  {badge !== undefined && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                        active
+                          ? "bg-white/20 text-white dark:bg-zinc-900/20 dark:text-zinc-950"
+                          : "bg-indigo-600 text-white"
+                      }`}
+                    >
+                      {badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Right: Active run, connection, language & theme */}
+          <div className="order-2 flex shrink-0 items-center gap-1.5 lg:order-3">
+            {isRunLive && store.activeRun && (
+              <button
+                type="button"
+                onClick={() => store.setActiveTab("waves")}
+                title={t(
+                  `当前运行 · 第 ${store.activeRun.current_wave + 1} 波次`,
+                  `Active run · Wave ${store.activeRun.current_wave + 1}`
+                )}
+                className="hidden items-center gap-1.5 rounded-full bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-600 transition hover:bg-indigo-500/15 lg:inline-flex dark:text-indigo-300"
+              >
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-500" />
+                {t(`波次 ${store.activeRun.current_wave + 1}`, `Wave ${store.activeRun.current_wave + 1}`)}
+              </button>
+            )}
+
+            {store.backendMode === "live" ? (
+              <div
+                title={`WebSocket ${store.wsState} · #${lastSeq}`}
+                className="hidden items-center gap-1.5 rounded-full px-2 py-1 text-[11px] font-medium text-zinc-500 sm:inline-flex dark:text-zinc-400"
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    store.wsState === "connected"
+                      ? "bg-emerald-500"
+                      : "bg-amber-400 animate-pulse"
+                  }`}
+                />
+                <span>{wsStateLabel(store.wsState)}</span>
+              </div>
+            ) : store.backendMode === "connecting" ? (
+              <div className="hidden items-center gap-1.5 rounded-full px-2 py-1 text-[11px] font-medium text-zinc-400 sm:inline-flex">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zinc-400" />
+                <span>{t("连接中...", "Connecting...")}</span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void store.connectOrRetry()}
+                title={
+                  store.bannerError ??
+                  t("演示模式 — 点击重试连接本地服务", "Demo mode — click to reconnect")
+                }
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-300/70 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 transition hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                <span>{t("演示", "Demo")}</span>
+                <RefreshCw className="h-3 w-3 opacity-70" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={toggleLocale}
+              title={locale === "zh" ? "Switch to English" : "切换为中文"}
+              aria-label="Toggle language"
+              className="inline-flex h-7 items-center justify-center rounded-lg px-2 text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+            >
+              {locale === "zh" ? "EN" : "中"}
+            </button>
+
             <button
               type="button"
               onClick={store.toggleTheme}
-              title={store.theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+              title={
+                store.theme === "dark"
+                  ? t("切换浅色主题", "Light mode")
+                  : t("切换深色主题", "Dark mode")
+              }
+              aria-label="Toggle theme"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
             >
               {store.theme === "dark" ? (
-                <Sun className="h-4 w-4 text-amber-400" />
+                <Sun className="h-4 w-4" />
               ) : (
-                <Moon className="h-4 w-4 text-slate-700" />
+                <Moon className="h-4 w-4" />
               )}
             </button>
           </div>
         </div>
-
-        {/* Navigation tabs */}
-        <nav className="flex items-center gap-1 overflow-x-auto px-4 pb-0">
-          {navItems.map(({ id, label, Icon, badge }) => {
-            const active = store.activeTab === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => store.setActiveTab(id)}
-                className={`relative inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs font-medium transition ${
-                  active
-                    ? "border-indigo-500 text-indigo-600 dark:text-indigo-300"
-                    : "border-transparent text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200"
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {label}
-                {badge !== undefined && (
-                  <span className="rounded-full bg-violet-600 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-white">
-                    {badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Graceful offline / demo banner */}
-        {store.bannerError && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-300/60 bg-amber-50 px-4 py-1.5 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/50 dark:text-amber-200">
-            <div className="flex items-center gap-2">
-              <span className="inline-block h-2 w-2 rounded-full bg-amber-500" />
-              <span>{store.bannerError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void store.connectOrRetry()}
-              className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-white/70 px-2 py-0.5 text-[11px] font-medium text-amber-900 transition hover:bg-white dark:bg-amber-900/40 dark:text-amber-100 dark:hover:bg-amber-900/70"
-            >
-              <RefreshCw className="h-3 w-3" />
-              Retry Backend
-            </button>
-          </div>
-        )}
       </header>
 
       {/* Create Workspace Modal */}
       {showNewWs && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 p-4 backdrop-blur-xs"
+          onClick={() => setShowNewWs(false)}
+        >
           <form
+            onClick={(e) => e.stopPropagation()}
             onSubmit={handleCreateWorkspace}
-            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+            className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
           >
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Register / Create Workspace
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                {t("新建工作区", "New Workspace")}
               </h2>
               <button
                 type="button"
                 onClick={() => setShowNewWs(false)}
-                className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="space-y-3 text-xs">
+
+            <div className="space-y-3.5 text-xs">
               <div>
-                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  Workspace Name
+                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">
+                  {t("名称", "Name")}
                 </label>
                 <input
                   required
+                  autoFocus
                   value={wsName}
                   onChange={(e) => setWsName(e.target.value)}
                   placeholder="e.g. lokiro-backend"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 />
               </div>
+
               <div>
-                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  Repository Root Path
+                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">
+                  {t("仓库根目录", "Repository Path")}
                 </label>
                 <input
                   required
                   value={wsPath}
                   onChange={(e) => setWsPath(e.target.value)}
                   placeholder="e.g. D:/workspace/lokiro"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 />
               </div>
-              <div>
-                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  Default Isolation Mode
-                </label>
-                <select
-                  value={wsIso}
-                  onChange={(e) => setWsIso(e.target.value as IsolationMode)}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-                >
-                  <option value="git_worktree">GitWorktree (isolated branch/worktree)</option>
-                  <option value="shared_lock">SharedLock (glob file leases)</option>
-                  <option value="read_only">ReadOnly</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  Description
-                </label>
-                <textarea
-                  rows={2}
-                  value={wsDesc}
-                  onChange={(e) => setWsDesc(e.target.value)}
-                  placeholder="Optional workspace summary"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+
+              <button
+                type="button"
+                onClick={() => setShowAdvancedWs((v) => !v)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    showAdvancedWs ? "rotate-180" : ""
+                  }`}
                 />
-              </div>
+                {t("更多选项", "More options")}
+              </button>
+
+              {showAdvancedWs && (
+                <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+                  <div>
+                    <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">
+                      {t("默认隔离模式", "Default Isolation")}
+                    </label>
+                    <select
+                      value={wsIso}
+                      onChange={(e) => setWsIso(e.target.value as IsolationMode)}
+                      className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                    >
+                      <option value="git_worktree">
+                        {t("Git 工作树（分支隔离）", "Git Worktree (isolated branches)")}
+                      </option>
+                      <option value="shared_lock">
+                        {t("共享文件锁（Glob 租约）", "Shared Lock (file globs)")}
+                      </option>
+                      <option value="read_only">{t("只读", "Read Only")}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">
+                      {t("简介", "Description")}
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={wsDesc}
+                      onChange={(e) => setWsDesc(e.target.value)}
+                      placeholder={t("可选描述", "Optional summary")}
+                      className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
+
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowNewWs(false)}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
               >
-                Cancel
+                {t("取消", "Cancel")}
               </button>
               <button
                 type="submit"
                 disabled={creating}
-                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
               >
-                {creating ? "Creating..." : "Create Workspace"}
+                {creating ? t("创建中...", "Creating...") : t("创建", "Create")}
               </button>
             </div>
           </form>

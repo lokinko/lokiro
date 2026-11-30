@@ -13,6 +13,7 @@ import type {
   DiscussionMessage,
   ExecutionWave,
   FileLease,
+  LlmUsageRecord,
   MasterContextDoc,
   MasterContextRevision,
   RunStep,
@@ -23,6 +24,8 @@ import type {
   WorkflowRun,
   Workspace,
 } from "../types";
+import { defaultContextWindow, estimateUsageCost } from "../utils/dashboardAggregator";
+import { DEFAULT_PROVIDER_PRESETS } from "../utils/modelPresets";
 
 export interface DemoSnapshot {
   workspaces: Workspace[];
@@ -40,6 +43,7 @@ export interface DemoSnapshot {
   approvals: ApprovalRequest[];
   auditEvents: AuditEvent[];
   connectors: ConnectorsStatusResponse;
+  usageRecords: LlmUsageRecord[];
 }
 
 const now = Date.now();
@@ -110,7 +114,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       content: [
         "# Web Console UX",
         "",
-        "- Dual Kanban + `@xyflow/react` DAG workbench with 1:1 Rust DTO parity.",
+        "- Dual Kanban + hierarchical TaskTreeView DAG workbench with 1:1 Rust DTO parity.",
         "- Every task card/node provides a direct 'Compile & Run from Here' action.",
         "- `[HUMAN DIRECTOR]` messages bypass agent budgets across all channels.",
       ].join("\n"),
@@ -480,11 +484,15 @@ export function createDemoSnapshot(): DemoSnapshot {
 
   const initialPlan = compilePlanLocally(wsId, tasks, edges, docs, {
     entry_task_ids: ["t-sqlite-store", "t-runtime-adapters"],
-    unmet_upstream_strategy: "block_and_warn",
+    include_pinned_context: true,
+  });
+  const historyPlan = compilePlanLocally(wsId, [tasks[0]], [], docs, {
+    entry_task_ids: ["t-core-dto"],
     include_pinned_context: true,
   });
 
   const runId = "run-demo-01";
+  const historyRunId = "run-demo-00";
   const runs: WorkflowRun[] = [
     {
       id: runId,
@@ -498,9 +506,44 @@ export function createDemoSnapshot(): DemoSnapshot {
       finished_at: null,
       created_at: iso(-610),
     },
+    {
+      id: historyRunId,
+      workspace_id: wsId,
+      plan_hash: historyPlan.plan_hash,
+      compiled_plan: historyPlan,
+      status: "completed",
+      current_wave: 0,
+      triggered_by: "human_director",
+      started_at: iso(-5350),
+      finished_at: iso(-2400),
+      created_at: iso(-5380),
+    },
   ];
 
   const runSteps: Record<string, RunStep[]> = {
+    [historyRunId]: [
+      {
+        id: "step-hist-1",
+        run_id: historyRunId,
+        task_id: "t-core-dto",
+        wave_index: 0,
+        lane_index: 0,
+        agent_id: "agent-antigravity",
+        status: "done",
+        provider: "antigravity",
+        transport: "antigravity_conversation",
+        requested_model: "gemini-4-hydrogen-high",
+        effective_model: "pro",
+        actual_model: "gemini-2.5-pro",
+        fallback_from: "gemini-4-hydrogen-high",
+        fallback_used: true,
+        fallback_reason: "Requested model unavailable in ConversationService; fell back to pro tier",
+        diff_summary: "crates/lokiro-core/src/compiler.rs | 184 +++",
+        handoff_summary: "Core DTOs & DAG compiler completed with full unit test coverage.",
+        started_at: iso(-5340),
+        finished_at: iso(-2400),
+      },
+    ],
     [runId]: [
       {
         id: "step-1",
@@ -747,6 +790,91 @@ export function createDemoSnapshot(): DemoSnapshot {
   const auditEvents: AuditEvent[] = [
     {
       seq: 1,
+      id: "evt-hist-1",
+      workspace_id: wsId,
+      run_id: historyRunId,
+      task_id: "t-core-dto",
+      agent_id: "agent-antigravity",
+      event_type: "orchestrator.step_dispatched",
+      actor: "system",
+      payload: {
+        provider: "antigravity",
+        transport: "antigravity_conversation",
+        model: "gemini-4-hydrogen-high",
+        requested_model: "gemini-4-hydrogen-high",
+        effort: "high",
+        agent_id: "agent-antigravity",
+      },
+      created_at: iso(-5340),
+    },
+    {
+      seq: 2,
+      id: "evt-hist-2",
+      workspace_id: wsId,
+      run_id: historyRunId,
+      task_id: "t-core-dto",
+      agent_id: "agent-antigravity",
+      event_type: "task.progress",
+      actor: "agent:agent-antigravity",
+      payload: {
+        percent: 30,
+        message:
+          "Started Antigravity conversation conv-agy-9f1a2b with model pro (fallback from gemini-4-hydrogen-high) (Lokiro: Core DTOs & DAG Compiler)",
+        requested_model: "gemini-4-hydrogen-high",
+        effective_model: "pro",
+        fallback_from: "gemini-4-hydrogen-high",
+        fallback_used: true,
+        fallback_reason: "Requested model unavailable in ConversationService; fell back to pro tier",
+      },
+      created_at: iso(-5330),
+    },
+    {
+      seq: 3,
+      id: "evt-hist-3",
+      workspace_id: wsId,
+      run_id: historyRunId,
+      task_id: "t-core-dto",
+      agent_id: "agent-antigravity",
+      event_type: "task.conversation_state",
+      actor: "agent:agent-antigravity",
+      payload: {
+        phase: "executing",
+        conversation_id: "conv-agy-9f1a2b",
+        provider: "antigravity",
+        model: "pro",
+        requested_model: "gemini-4-hydrogen-high",
+        effective_model: "pro",
+        actual_model: "gemini-2.5-pro",
+        fallback_from: "gemini-4-hydrogen-high",
+        fallback_used: true,
+        fallback_reason: "Requested model unavailable in ConversationService; fell back to pro tier",
+        run_state: "RUN_STATE_IDLE",
+        summary: "Core DTOs & DAG compiler completed and verified.",
+      },
+      created_at: iso(-2410),
+    },
+    {
+      seq: 4,
+      id: "evt-hist-4",
+      workspace_id: wsId,
+      run_id: historyRunId,
+      task_id: "t-core-dto",
+      agent_id: "agent-antigravity",
+      event_type: "run.step_completed",
+      actor: "agent:agent-antigravity",
+      payload: {
+        task_status: "done",
+        actual_model: "gemini-2.5-pro",
+        effective_model: "pro",
+        requested_model: "gemini-4-hydrogen-high",
+        fallback_from: "gemini-4-hydrogen-high",
+        fallback_used: true,
+        handoff_summary: "Core DTOs & DAG compiler completed with full unit test coverage.",
+      },
+      created_at: iso(-2400),
+    },
+    {
+      seq: 5,
       id: "evt-1",
       workspace_id: wsId,
       run_id: runId,
@@ -756,7 +884,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-610),
     },
     {
-      seq: 2,
+      seq: 6,
       id: "evt-2",
       workspace_id: wsId,
       run_id: runId,
@@ -766,7 +894,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-600),
     },
     {
-      seq: 3,
+      seq: 7,
       id: "evt-3",
       workspace_id: wsId,
       run_id: runId,
@@ -776,7 +904,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-595),
     },
     {
-      seq: 4,
+      seq: 8,
       id: "evt-4",
       workspace_id: wsId,
       run_id: runId,
@@ -788,8 +916,27 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-420),
     },
     {
-      seq: 5,
+      seq: 9,
       id: "evt-5",
+      workspace_id: wsId,
+      run_id: runId,
+      task_id: "t-runtime-adapters",
+      agent_id: "agent-codex-app",
+      event_type: "orchestrator.step_dispatched",
+      actor: "system",
+      payload: {
+        provider: "codex",
+        transport: "codex_app_server",
+        model: "codex/gpt-6.2-sol",
+        requested_model: "codex/gpt-6.2-sol",
+        effort: "high",
+        agent_id: "agent-codex-app",
+      },
+      created_at: iso(-410),
+    },
+    {
+      seq: 10,
+      id: "evt-5b",
       workspace_id: wsId,
       run_id: runId,
       task_id: "t-runtime-adapters",
@@ -800,7 +947,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-400),
     },
     {
-      seq: 6,
+      seq: 11,
       id: "evt-6",
       workspace_id: wsId,
       run_id: runId,
@@ -812,7 +959,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-380),
     },
     {
-      seq: 7,
+      seq: 12,
       id: "evt-7",
       workspace_id: wsId,
       run_id: runId,
@@ -824,7 +971,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-350),
     },
     {
-      seq: 8,
+      seq: 13,
       id: "evt-8",
       workspace_id: wsId,
       run_id: runId,
@@ -836,7 +983,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-300),
     },
     {
-      seq: 9,
+      seq: 14,
       id: "evt-9",
       workspace_id: wsId,
       run_id: runId,
@@ -846,7 +993,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-290),
     },
     {
-      seq: 10,
+      seq: 15,
       id: "evt-10",
       workspace_id: wsId,
       run_id: runId,
@@ -858,7 +1005,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       created_at: iso(-180),
     },
     {
-      seq: 11,
+      seq: 16,
       id: "evt-11",
       workspace_id: wsId,
       run_id: runId,
@@ -896,7 +1043,556 @@ export function createDemoSnapshot(): DemoSnapshot {
       OPENAI_API_KEY: false,
       GEMINI_API_KEY: false,
     },
+    profiles: [
+      {
+        id: "prof-agy-neon",
+        workspace_id: wsId,
+        name: "Antigravity Architect (High)",
+        provider: "antigravity",
+        transport: "mcp_streamable_http",
+        model: "gemini-4-neon-high",
+        effort: "high",
+        roles: ["architect", "reviewer"],
+        mcp_server_name: "lokiro",
+        custom_mcp_url: null,
+        extra_config: {},
+        enabled: true,
+        created_at: iso(-3600),
+        updated_at: iso(-3600),
+      },
+      {
+        id: "prof-codex-sol",
+        workspace_id: wsId,
+        name: "Codex Sol Implementer",
+        provider: "codex",
+        transport: "codex_app_server",
+        model: "codex/gpt-6.2-sol",
+        effort: "high",
+        roles: ["backend", "tests"],
+        mcp_server_name: "lokiro",
+        custom_mcp_url: null,
+        extra_config: {},
+        enabled: true,
+        created_at: iso(-1800),
+        updated_at: iso(-1800),
+      },
+    ],
+    provider_presets: DEFAULT_PROVIDER_PRESETS,
   };
+
+  const makeUsage = (spec: {
+    id: string;
+    run_id?: string | null;
+    task_id?: string | null;
+    agent_id?: string | null;
+    provider: LlmUsageRecord["provider"];
+    transport: LlmUsageRecord["transport"];
+    model: string;
+    phase: string;
+    input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    output_tokens: number;
+    thinking_tokens: number;
+    ttft_ms: number;
+    streaming_ms: number;
+    duration_ms: number;
+    tool_calls_count: number;
+    tool_exec_ms: number;
+    estimated?: boolean;
+    offsetSec: number;
+  }): LlmUsageRecord => {
+    const { costUsd, savingsUsd } = estimateUsageCost(
+      spec.model,
+      spec.input_tokens,
+      spec.cache_read_tokens,
+      spec.cache_write_tokens,
+      spec.output_tokens
+    );
+    const totalIn =
+      spec.input_tokens + spec.cache_read_tokens + spec.cache_write_tokens;
+    return {
+      id: spec.id,
+      workspace_id: wsId,
+      run_id: spec.run_id ?? null,
+      task_id: spec.task_id ?? null,
+      step_id: null,
+      agent_id: spec.agent_id ?? null,
+      provider: spec.provider,
+      transport: spec.transport,
+      model: spec.model,
+      phase: spec.phase,
+      input_tokens: spec.input_tokens,
+      cache_read_tokens: spec.cache_read_tokens,
+      cache_write_tokens: spec.cache_write_tokens,
+      output_tokens: spec.output_tokens,
+      thinking_tokens: spec.thinking_tokens,
+      context_window: defaultContextWindow(spec.model),
+      context_used_tokens: totalIn + spec.output_tokens,
+      ttft_ms: spec.ttft_ms,
+      streaming_ms: spec.streaming_ms,
+      duration_ms: spec.duration_ms,
+      tool_calls_count: spec.tool_calls_count,
+      tool_exec_ms: spec.tool_exec_ms,
+      cost_usd: costUsd,
+      cache_savings_usd: savingsUsd,
+      estimated: spec.estimated ?? false,
+      metadata: {},
+      created_at: iso(spec.offsetSec),
+    };
+  };
+
+  const day = 86400;
+  const usageRecords: LlmUsageRecord[] = [
+    // Today (active & completed workflow runs)
+    makeUsage({
+      id: "use-01",
+      run_id: runId,
+      task_id: "t-runtime-adapters",
+      agent_id: "agent-codex-app",
+      provider: "codex",
+      transport: "codex_app_server",
+      model: "codex/gpt-6.2-sol",
+      phase: "executing",
+      input_tokens: 4200,
+      cache_read_tokens: 28400,
+      cache_write_tokens: 1800,
+      output_tokens: 3420,
+      thinking_tokens: 1180,
+      ttft_ms: 580,
+      streaming_ms: 14200,
+      duration_ms: 18900,
+      tool_calls_count: 6,
+      tool_exec_ms: 4120,
+      offsetSec: -180,
+    }),
+    makeUsage({
+      id: "use-02",
+      run_id: runId,
+      task_id: "t-server-api",
+      agent_id: "agent-codex-app",
+      provider: "codex",
+      transport: "codex_app_server",
+      model: "codex/gpt-6.2-sol",
+      phase: "executing",
+      input_tokens: 2650,
+      cache_read_tokens: 34800,
+      cache_write_tokens: 900,
+      output_tokens: 2890,
+      thinking_tokens: 840,
+      ttft_ms: 490,
+      streaming_ms: 11800,
+      duration_ms: 15200,
+      tool_calls_count: 5,
+      tool_exec_ms: 2910,
+      offsetSec: -340,
+    }),
+    makeUsage({
+      id: "use-03",
+      run_id: runId,
+      task_id: "t-mcp-tools",
+      agent_id: "agent-antigravity",
+      provider: "antigravity",
+      transport: "antigravity_conversation",
+      model: "gemini-4-neon",
+      phase: "executing",
+      input_tokens: 3100,
+      cache_read_tokens: 41200,
+      cache_write_tokens: 2200,
+      output_tokens: 4150,
+      thinking_tokens: 1620,
+      ttft_ms: 420,
+      streaming_ms: 15600,
+      duration_ms: 19400,
+      tool_calls_count: 7,
+      tool_exec_ms: 3380,
+      offsetSec: -510,
+    }),
+    makeUsage({
+      id: "use-04",
+      run_id: historyRunId,
+      task_id: "t-core-dto",
+      agent_id: "agent-antigravity",
+      provider: "antigravity",
+      transport: "antigravity_conversation",
+      model: "gemini-4-neon",
+      phase: "executing",
+      input_tokens: 5800,
+      cache_read_tokens: 18600,
+      cache_write_tokens: 3400,
+      output_tokens: 3780,
+      thinking_tokens: 1410,
+      ttft_ms: 640,
+      streaming_ms: 14900,
+      duration_ms: 18600,
+      tool_calls_count: 4,
+      tool_exec_ms: 3060,
+      offsetSec: -2500,
+    }),
+    makeUsage({
+      id: "use-05",
+      run_id: historyRunId,
+      task_id: "t-core-dto",
+      agent_id: "agent-antigravity",
+      provider: "antigravity",
+      transport: "antigravity_conversation",
+      model: "gemini-4-neon",
+      phase: "decomposing",
+      input_tokens: 7200,
+      cache_read_tokens: 9400,
+      cache_write_tokens: 4600,
+      output_tokens: 1960,
+      thinking_tokens: 680,
+      ttft_ms: 820,
+      streaming_ms: 8400,
+      duration_ms: 10300,
+      tool_calls_count: 3,
+      tool_exec_ms: 1080,
+      offsetSec: -5300,
+    }),
+    makeUsage({
+      id: "use-06",
+      task_id: "t-e2e-audit",
+      agent_id: "agent-gemini-audit",
+      provider: "gemini",
+      transport: "gemini_api",
+      model: "gemini-2.5-flash",
+      phase: "executing",
+      input_tokens: 2100,
+      cache_read_tokens: 24900,
+      cache_write_tokens: 0,
+      output_tokens: 1640,
+      thinking_tokens: 410,
+      ttft_ms: 310,
+      streaming_ms: 5900,
+      duration_ms: 7200,
+      tool_calls_count: 2,
+      tool_exec_ms: 990,
+      offsetSec: -6800,
+    }),
+    // Day -1 to Day -6 (last 7 days)
+    makeUsage({
+      id: "use-07",
+      task_id: "t-sqlite-store",
+      agent_id: "agent-codex-app",
+      provider: "codex",
+      transport: "codex_api",
+      model: "codex/gpt-6.2-sol",
+      phase: "executing",
+      input_tokens: 3400,
+      cache_read_tokens: 29800,
+      cache_write_tokens: 1200,
+      output_tokens: 2740,
+      thinking_tokens: 920,
+      ttft_ms: 540,
+      streaming_ms: 11200,
+      duration_ms: 14100,
+      tool_calls_count: 4,
+      tool_exec_ms: 2360,
+      offsetSec: -1 * day - 1200,
+    }),
+    makeUsage({
+      id: "use-08",
+      task_id: "t-server-api",
+      agent_id: "agent-codex-app",
+      provider: "claude",
+      transport: "mcp_streamable_http",
+      model: "claude-sonnet-4",
+      phase: "mcp_reported",
+      input_tokens: 2900,
+      cache_read_tokens: 38200,
+      cache_write_tokens: 4100,
+      output_tokens: 2480,
+      thinking_tokens: 790,
+      ttft_ms: 760,
+      streaming_ms: 12400,
+      duration_ms: 15800,
+      tool_calls_count: 5,
+      tool_exec_ms: 2640,
+      offsetSec: -1 * day - 4800,
+    }),
+    makeUsage({
+      id: "use-09",
+      task_id: "t-mcp-tools",
+      agent_id: "agent-antigravity",
+      provider: "antigravity",
+      transport: "antigravity_cli",
+      model: "gemini-4-neon",
+      phase: "executing",
+      input_tokens: 2400,
+      cache_read_tokens: 31600,
+      cache_write_tokens: 1400,
+      output_tokens: 3120,
+      thinking_tokens: 1050,
+      ttft_ms: 480,
+      streaming_ms: 11800,
+      duration_ms: 14600,
+      tool_calls_count: 4,
+      tool_exec_ms: 2320,
+      offsetSec: -2 * day - 3000,
+    }),
+    makeUsage({
+      id: "use-10",
+      task_id: "t-runtime-adapters",
+      agent_id: "agent-codex-app",
+      provider: "codex",
+      transport: "codex_exec",
+      model: "codex/gpt-6.2-sol",
+      phase: "decomposing",
+      input_tokens: 5100,
+      cache_read_tokens: 15400,
+      cache_write_tokens: 2200,
+      output_tokens: 1850,
+      thinking_tokens: 540,
+      ttft_ms: 690,
+      streaming_ms: 7800,
+      duration_ms: 9900,
+      tool_calls_count: 2,
+      tool_exec_ms: 1410,
+      offsetSec: -2 * day - 9600,
+    }),
+    makeUsage({
+      id: "use-11",
+      task_id: "t-e2e-audit",
+      agent_id: "agent-gemini-audit",
+      provider: "gemini",
+      transport: "gemini_api",
+      model: "gemini-2.5-flash",
+      phase: "executing",
+      input_tokens: 1950,
+      cache_read_tokens: 19200,
+      cache_write_tokens: 0,
+      output_tokens: 1490,
+      thinking_tokens: 320,
+      ttft_ms: 290,
+      streaming_ms: 4900,
+      duration_ms: 6100,
+      tool_calls_count: 2,
+      tool_exec_ms: 910,
+      offsetSec: -3 * day - 2100,
+    }),
+    makeUsage({
+      id: "use-12",
+      task_id: "t-core-dto",
+      agent_id: "agent-antigravity",
+      provider: "antigravity",
+      transport: "antigravity_conversation",
+      model: "gemini-4-neon",
+      phase: "executing",
+      input_tokens: 1850,
+      cache_read_tokens: 27400,
+      cache_write_tokens: 800,
+      output_tokens: 2210,
+      thinking_tokens: 710,
+      ttft_ms: 450,
+      streaming_ms: 9200,
+      duration_ms: 11300,
+      tool_calls_count: 3,
+      tool_exec_ms: 1650,
+      offsetSec: -4 * day - 5400,
+    }),
+    makeUsage({
+      id: "use-13",
+      task_id: "t-server-api",
+      agent_id: "agent-codex-app",
+      provider: "claude",
+      transport: "mcp_streamable_http",
+      model: "claude-sonnet-4",
+      phase: "mcp_reported",
+      input_tokens: 1700,
+      cache_read_tokens: 44600,
+      cache_write_tokens: 2600,
+      output_tokens: 2190,
+      thinking_tokens: 610,
+      ttft_ms: 710,
+      streaming_ms: 10900,
+      duration_ms: 13600,
+      tool_calls_count: 4,
+      tool_exec_ms: 1990,
+      offsetSec: -5 * day - 3600,
+    }),
+    makeUsage({
+      id: "use-14",
+      task_id: "t-sqlite-store",
+      agent_id: "agent-codex-app",
+      provider: "codex",
+      transport: "codex_app_server",
+      model: "codex/gpt-6.2-sol",
+      phase: "executing",
+      input_tokens: 3200,
+      cache_read_tokens: 22100,
+      cache_write_tokens: 1500,
+      output_tokens: 2560,
+      thinking_tokens: 820,
+      ttft_ms: 560,
+      streaming_ms: 10400,
+      duration_ms: 13200,
+      tool_calls_count: 4,
+      tool_exec_ms: 2240,
+      offsetSec: -6 * day - 1800,
+    }),
+    // Older 30d history (Day -8 to Day -24)
+    makeUsage({
+      id: "use-15",
+      task_id: "t-runtime-adapters",
+      agent_id: "agent-antigravity",
+      provider: "antigravity",
+      transport: "antigravity_conversation",
+      model: "gemini-4-neon",
+      phase: "executing",
+      input_tokens: 4600,
+      cache_read_tokens: 24200,
+      cache_write_tokens: 2400,
+      output_tokens: 3180,
+      thinking_tokens: 1120,
+      ttft_ms: 510,
+      streaming_ms: 12100,
+      duration_ms: 15100,
+      tool_calls_count: 5,
+      tool_exec_ms: 2490,
+      offsetSec: -8 * day - 4200,
+    }),
+    makeUsage({
+      id: "use-16",
+      task_id: "t-mcp-tools",
+      agent_id: "agent-codex-app",
+      provider: "codex",
+      transport: "codex_api",
+      model: "codex/gpt-6.2-sol",
+      phase: "executing",
+      input_tokens: 3900,
+      cache_read_tokens: 19600,
+      cache_write_tokens: 1100,
+      output_tokens: 2340,
+      thinking_tokens: 760,
+      ttft_ms: 610,
+      streaming_ms: 9800,
+      duration_ms: 12400,
+      tool_calls_count: 3,
+      tool_exec_ms: 1990,
+      offsetSec: -10 * day - 2900,
+    }),
+    makeUsage({
+      id: "use-17",
+      task_id: "t-e2e-audit",
+      agent_id: "agent-gemini-audit",
+      provider: "gemini",
+      transport: "gemini_api",
+      model: "gemini-2.5-flash",
+      phase: "executing",
+      input_tokens: 2400,
+      cache_read_tokens: 14800,
+      cache_write_tokens: 0,
+      output_tokens: 1380,
+      thinking_tokens: 290,
+      ttft_ms: 340,
+      streaming_ms: 4600,
+      duration_ms: 5800,
+      tool_calls_count: 2,
+      tool_exec_ms: 860,
+      offsetSec: -12 * day - 5100,
+    }),
+    makeUsage({
+      id: "use-18",
+      task_id: "t-server-api",
+      agent_id: "agent-codex-app",
+      provider: "claude",
+      transport: "mcp_streamable_http",
+      model: "claude-sonnet-4",
+      phase: "mcp_reported",
+      input_tokens: 3800,
+      cache_read_tokens: 28900,
+      cache_write_tokens: 3200,
+      output_tokens: 2640,
+      thinking_tokens: 740,
+      ttft_ms: 820,
+      streaming_ms: 12800,
+      duration_ms: 16200,
+      tool_calls_count: 4,
+      tool_exec_ms: 2580,
+      offsetSec: -14 * day - 1600,
+    }),
+    makeUsage({
+      id: "use-19",
+      task_id: "t-core-dto",
+      agent_id: "agent-antigravity",
+      provider: "antigravity",
+      transport: "antigravity_cli",
+      model: "gemini-4-neon",
+      phase: "decomposing",
+      input_tokens: 6100,
+      cache_read_tokens: 11200,
+      cache_write_tokens: 3800,
+      output_tokens: 2150,
+      thinking_tokens: 890,
+      ttft_ms: 780,
+      streaming_ms: 9100,
+      duration_ms: 11400,
+      tool_calls_count: 3,
+      tool_exec_ms: 1520,
+      offsetSec: -16 * day - 3400,
+    }),
+    makeUsage({
+      id: "use-20",
+      task_id: "t-sqlite-store",
+      agent_id: "agent-codex-app",
+      provider: "codex",
+      transport: "codex_app_server",
+      model: "codex/gpt-6.2-sol",
+      phase: "executing",
+      input_tokens: 4500,
+      cache_read_tokens: 17400,
+      cache_write_tokens: 1900,
+      output_tokens: 2910,
+      thinking_tokens: 950,
+      ttft_ms: 630,
+      streaming_ms: 11900,
+      duration_ms: 14900,
+      tool_calls_count: 5,
+      tool_exec_ms: 2370,
+      offsetSec: -18 * day - 7200,
+    }),
+    makeUsage({
+      id: "use-21",
+      task_id: "t-mcp-tools",
+      agent_id: "agent-gemini-audit",
+      provider: "gemini",
+      transport: "gemini_api",
+      model: "gemini-2.5-flash",
+      phase: "executing",
+      input_tokens: 2800,
+      cache_read_tokens: 16400,
+      cache_write_tokens: 0,
+      output_tokens: 1720,
+      thinking_tokens: 410,
+      ttft_ms: 360,
+      streaming_ms: 5600,
+      duration_ms: 7100,
+      tool_calls_count: 2,
+      tool_exec_ms: 1140,
+      offsetSec: -20 * day - 4100,
+    }),
+    makeUsage({
+      id: "use-22",
+      task_id: "t-runtime-adapters",
+      agent_id: "agent-antigravity",
+      provider: "antigravity",
+      transport: "antigravity_conversation",
+      model: "gemini-4-neon",
+      phase: "executing",
+      input_tokens: 3400,
+      cache_read_tokens: 36800,
+      cache_write_tokens: 1800,
+      output_tokens: 3340,
+      thinking_tokens: 1240,
+      ttft_ms: 470,
+      streaming_ms: 13200,
+      duration_ms: 16400,
+      tool_calls_count: 5,
+      tool_exec_ms: 2730,
+      offsetSec: -22 * day - 1900,
+    }),
+  ];
 
   return {
     workspaces,
@@ -914,6 +1610,7 @@ export function createDemoSnapshot(): DemoSnapshot {
     approvals,
     auditEvents,
     connectors,
+    usageRecords,
   };
 }
 
@@ -997,86 +1694,44 @@ export function compilePlanLocally(
     }
   }
 
-  // Step 2: Unmet upstream resolution
-  const unmetEdges = edges.filter(
-    (e) =>
-      included.has(e.to_task_id) &&
-      !included.has(e.from_task_id) &&
-      (e.kind === "hard_dependency" || e.kind === "artifact_handoff") &&
-      taskMap.get(e.from_task_id)?.status !== "done"
-  );
-
-  if (unmetEdges.length > 0) {
-    if (options.unmet_upstream_strategy === "block_and_warn") {
-      for (const ue of unmetEdges) {
-        const fromTask = taskMap.get(ue.from_task_id);
-        const toTask = taskMap.get(ue.to_task_id);
-        diagnostics.push({
-          code: "UNMET_UPSTREAM_DEPENDENCY",
-          severity: "error",
-          message: `Task "${toTask?.title ?? ue.to_task_id}" requires unfinished upstream "${
-            fromTask?.title ?? ue.from_task_id
-          }" (${ue.kind}).`,
-          task_ids: [ue.from_task_id, ue.to_task_id],
-        });
-      }
-    } else if (options.unmet_upstream_strategy === "include_upstream") {
-      const revQueue = unmetEdges.map((e) => e.from_task_id);
-      const added: string[] = [];
-      let rIdx = 0;
-      while (rIdx < revQueue.length) {
-        const u = revQueue[rIdx++];
-        const ut = taskMap.get(u);
-        if (!ut || ut.status === "done" || ut.status === "cancelled") continue;
-        if (!included.has(u)) {
-          included.add(u);
-          added.push(u);
-          for (const inc of edges) {
-            if (
-              inc.to_task_id === u &&
-              (inc.kind === "hard_dependency" || inc.kind === "artifact_handoff")
-            ) {
-              revQueue.push(inc.from_task_id);
-            }
-          }
-        }
-      }
-      if (added.length > 0) {
-        diagnostics.push({
-          code: "UPSTREAM_AUTO_INCLUDED",
-          severity: "warning",
-          message: `Auto-included ${added.length} unmet upstream task(s) into the execution slice.`,
-          task_ids: added,
-        });
-      }
-    } else {
-      diagnostics.push({
-        code: "UNMET_UPSTREAM_IGNORED",
-        severity: "warning",
-        message: `Ignoring ${unmetEdges.length} unmet external upstream dependency edge(s).`,
-        task_ids: Array.from(new Set(unmetEdges.flatMap((e) => [e.from_task_id, e.to_task_id]))),
-      });
-    }
-  }
+  // Step 2: Unified Bottom-Up execution (Child -> Parent) with mandatory leaf human confirmation
+  const executionOrder = "bottom_up" as const;
 
   // Step 3: Kahn topological sort + exact cycle path extraction
   const subIds = Array.from(included).sort();
   const indeg = new Map<string, number>();
   const depth = new Map<string, number>();
   const adj = new Map<string, string[]>();
+  const childrenMap = new Map<string, Set<string>>();
 
   for (const id of subIds) {
     indeg.set(id, 0);
     depth.set(id, 0);
     adj.set(id, []);
+    childrenMap.set(id, new Set());
   }
 
   for (const e of edges) {
     if (included.has(e.from_task_id) && included.has(e.to_task_id)) {
-      adj.get(e.from_task_id)!.push(e.to_task_id);
-      indeg.set(e.to_task_id, (indeg.get(e.to_task_id) ?? 0) + 1);
+      childrenMap.get(e.from_task_id)!.add(e.to_task_id);
+      const execFrom = e.to_task_id;
+      const execTo = e.from_task_id;
+      adj.get(execFrom)!.push(execTo);
+      indeg.set(execTo, (indeg.get(execTo) ?? 0) + 1);
     }
   }
+
+  const leafTaskIds = subIds.filter((id) => (childrenMap.get(id)?.size ?? 0) === 0);
+  const leafSet = new Set(leafTaskIds);
+  const humanConfirmIds = subIds.filter((id) => {
+    const t = taskMap.get(id)!;
+    return (
+      leafSet.has(id) ||
+      t.approval_policy === "on_complete" ||
+      t.approval_policy === "always"
+    );
+  });
+  const humanConfirmSet = new Set(humanConfirmIds);
 
   const readyQueue = subIds
     .filter((id) => (indeg.get(id) ?? 0) === 0)
@@ -1226,6 +1881,9 @@ export function compilePlanLocally(
             t.isolation_mode === "git_worktree"
               ? `lokiro/w${waveIndex}/${t.id.slice(0, 8)}`
               : null,
+          is_leaf: leafSet.has(t.id),
+          requires_human_confirmation: humanConfirmSet.has(t.id),
+          created_by_type: t.created_by_type ?? "human",
         }));
         waves.push({
           wave_index: waveIndex,
@@ -1299,8 +1957,8 @@ export function compilePlanLocally(
   const context_plan: ContextPlanEntry[] = subIds.map((id) => {
     const t = taskMap.get(id)!;
     const up = edges
-      .filter((e) => e.to_task_id === id && included.has(e.from_task_id))
-      .map((e) => e.from_task_id);
+      .filter((e) => e.from_task_id === id && included.has(e.to_task_id))
+      .map((e) => e.to_task_id);
     return {
       task_id: id,
       doc_ids: t.context_doc_ids,
@@ -1312,7 +1970,6 @@ export function compilePlanLocally(
   // Deterministic pseudo-hash for demo mode
   const rawHashInput = JSON.stringify({
     entry: options.entry_task_ids,
-    strategy: options.unmet_upstream_strategy,
     subIds,
     waves: waves.map((w) => w.lanes.map((l) => l.task_id)),
   });
@@ -1328,6 +1985,9 @@ export function compilePlanLocally(
     workspace_id: workspaceId,
     entry_task_ids: options.entry_task_ids,
     included_task_ids: subIds,
+    execution_order: executionOrder,
+    leaf_task_ids: leafTaskIds,
+    human_confirm_task_ids: humanConfirmIds,
     waves,
     channels,
     visibility_matrix,

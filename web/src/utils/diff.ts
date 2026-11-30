@@ -1,3 +1,5 @@
+import { getCurrentLocale } from "../i18n";
+
 export interface DiffLine {
   kind: "context" | "added" | "removed";
   oldLine?: number;
@@ -74,17 +76,20 @@ export function computeLineDiff(before: string, after: string): DiffLine[] {
 export function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
+  const zh = getCurrentLocale() === "zh";
   const diffSec = Math.round((Date.now() - ts) / 1000);
-  if (Math.abs(diffSec) < 5) return "just now";
+  if (Math.abs(diffSec) < 5) return zh ? "刚刚" : "just now";
   if (diffSec > 0) {
-    if (diffSec < 60) return `${diffSec}s ago`;
+    if (diffSec < 60) return zh ? `${diffSec}秒前` : `${diffSec}s ago`;
     const min = Math.floor(diffSec / 60);
-    if (min < 60) return `${min}m ago`;
+    if (min < 60) return zh ? `${min}分钟前` : `${min}m ago`;
     const hr = Math.floor(min / 60);
-    if (hr < 24) return `${hr}h ago`;
-    return `${Math.floor(hr / 24)}d ago`;
+    if (hr < 24) return zh ? `${hr}小时前` : `${hr}h ago`;
+    const days = Math.floor(hr / 24);
+    return zh ? `${days}天前` : `${days}d ago`;
   }
   const aheadSec = Math.abs(diffSec);
-  if (aheadSec < 60) return `in ${aheadSec}s`;
-  return `in ${Math.floor(aheadSec / 60)}m`;
+  if (aheadSec < 60) return zh ? `${aheadSec}秒后` : `in ${aheadSec}s`;
+  const aheadMin = Math.floor(aheadSec / 60);
+  return zh ? `${aheadMin}分钟后` : `in ${aheadMin}m`;
 }

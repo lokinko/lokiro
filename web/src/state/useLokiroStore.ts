@@ -1,38 +1,70 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, lokiroApi } from "../api/client";
 import { LokiroEventStream, type WsConnectionState } from "../api/ws";
-import type {
-  AgentInfo,
-  ApprovalRequest,
-  AuditEvent,
-  CompileOptions,
-  CompiledPlan,
-  ConnectorsStatusResponse,
-  ConsoleTab,
-  ContextPatchProposal,
-  CreateContextDocRequest,
-  CreateEdgeRequest,
-  CreateTaskRequest,
-  CreateWorkspaceRequest,
-  DiscussionChannel,
-  DiscussionMessage,
-  FileLease,
-  InitConnectorsResponse,
-  MasterContextDoc,
-  MasterContextRevision,
-  PostChannelMessageRequest,
-  ResolveApprovalRequest,
-  ResolvePatchProposalRequest,
-  RunStep,
-  StartRunRequest,
-  TaskEdge,
-  TaskNode,
-  UpdateContextDocRequest,
-  UpdateTaskRequest,
-  WorkflowRun,
-  Workspace,
+import {
+  MAX_CHILDREN_PER_PARENT,
+  type AgentInfo,
+  type ApprovalAiSummary,
+  type ApprovalRequest,
+  type AuditEvent,
+  type CompileOptions,
+  type CompiledPlan,
+  type ConnectorProfile,
+  type ConnectorsStatusResponse,
+  type ConsoleTab,
+  type ContextPatchProposal,
+  type CreateConnectorProfileRequest,
+  type CreateContextDocRequest,
+  type CreateEdgeRequest,
+  type CreateSubtaskRequest,
+  type CreateTaskRequest,
+  type CreateWorkspaceRequest,
+  type DashboardSettings,
+  type DashboardSnapshot,
+  type DecomposeBatchRequest,
+  type DecomposeTaskRequest,
+  type DiscussionChannel,
+  type DiscussionMessage,
+  type FileLease,
+  type InitConnectorsRequest,
+  type InitConnectorsResponse,
+  type LlmUsageRecord,
+  type MasterContextDoc,
+  type MasterContextRevision,
+  type PostChannelMessageRequest,
+  type ResolveApprovalRequest,
+  type ResolvePatchProposalRequest,
+  type RunStep,
+  type StartRunRequest,
+  type SummarizeApprovalRequest,
+  type SummarizePendingApprovalsRequest,
+  type TaskEdge,
+  type TaskNode,
+  type UpdateConnectorProfileRequest,
+  type UpdateContextDocRequest,
+  type UpdateTaskRequest,
+  type WorkflowRun,
+  type Workspace,
+  type WorktreeMergeConflict,
 } from "../types";
 import { compilePlanLocally, createDemoSnapshot } from "./demoData";
+import {
+  aggregateDashboardLocally,
+  defaultContextWindow,
+  estimateUsageCost,
+  loadDashboardSettings,
+  saveDashboardSettings,
+} from "../utils/dashboardAggregator";
+import { deriveTaskActivities } from "./taskActivity";
+import {
+  DEFAULT_MAX_CACHED_AUDIT_EVENTS,
+  mergeWorkspaceAuditEvents,
+  WorkspaceSwitchCoordinator,
+} from "./workspaceSync";
+import { getCurrentLocale, tFor } from "../i18n";
+
+const tr = (zh: string, en: string) => tFor(getCurrentLocale(), zh, en);
+const MAX_CACHED_AUDIT_EVENTS = DEFAULT_MAX_CACHED_AUDIT_EVENTS;
 
 export type BackendMode = "connecting" | "live" | "offline-demo";
 export type ThemeMode = "dark" | "light";
@@ -56,6 +88,16 @@ function makeId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** Upsert incoming records by `id`, preserving order of existing rows and appending new ones. */
+function upsertById<T extends { id: string }>(prev: T[], incoming: readonly T[]): T[] {
+  if (incoming.length === 0) return prev;
+  const incomingById = new Map(incoming.map((item) => [item.id, item]));
+  const updated = prev.map((item) => incomingById.get(item.id) ?? item);
+  const existingIds = new Set(prev.map((item) => item.id));
+  const appended = incoming.filter((item) => !existingIds.has(item.id));
+  return appended.length > 0 ? [...updated, ...appended] : updated;
+}
+
 export function useLokiroStore() {
   const demoSeed = useMemo(() => createDemoSnapshot(), []);
 
@@ -74,6 +116,9 @@ export function useLokiroStore() {
 
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>("");
+  // Tracks which workspace has completed initial HTTP hydration so the WebSocket only opens
+  // after `auditLastSeqRef` reflects the latest hydrated audit window (never replaying from 0).
+  const [hydratedWorkspaceId, setHydratedWorkspaceId] = useState<string>("");
 
   const [tasks, setTasks] = useState<TaskNode[]>([]);
   const [edges, setEdges] = useState<TaskEdge[]>([]);
@@ -90,15 +135,59 @@ export function useLokiroStore() {
     {}
   );
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [worktreeConflicts, setWorktreeConflicts] = useState<WorktreeMergeConflict[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [connectors, setConnectors] = useState<ConnectorsStatusResponse | null>(null);
+
+  // Dashboard / Telemetry & KV-Cache observability state
+  const [demoUsageRecords, setDemoUsageRecords] = useState<LlmUsageRecord[]>([]);
+  const [liveDashboard, setLiveDashboard] = useState<DashboardSnapshot | null>(null);
+  const [dashboardLoading, setDashboardLoading] = useState(false);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [dashboardRange, setDashboardRange] = useState<"today" | "7d" | "30d" | "all">("30d");
+  const [dashboardDateFilter, setDashboardDateFilter] = useState<string | null>(null);
+  const [dashboardSettings, setDashboardSettings] = useState<DashboardSettings>(() =>
+    loadDashboardSettings()
+  );
 
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [compileModalEntryIds, setCompileModalEntryIds] = useState<string[] | null>(null);
   const [lastCompiledPlan, setLastCompiledPlan] = useState<CompiledPlan | null>(null);
+  const [decomposingTaskIds, setDecomposingTaskIds] = useState<Record<string, boolean>>({});
+  const [summarizingApprovalIds, setSummarizingApprovalIds] = useState<Record<string, boolean>>({});
+  const [summarizingAllApprovals, setSummarizingAllApprovals] = useState(false);
 
   const wsRef = useRef<LokiroEventStream | null>(null);
   const mockTimersRef = useRef<number[]>([]);
+  const wsSyncRef = useRef<WorkspaceSwitchCoordinator>(new WorkspaceSwitchCoordinator());
+  const activeRunIdRef = useRef<string | null>(activeRunId);
+  activeRunIdRef.current = activeRunId;
+  const taskMutationGenRef = useRef<number>(0);
+  const activeTabRef = useRef<ConsoleTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const wsRefreshTimerRef = useRef<number | null>(null);
+  const pendingWsRefreshRef = useRef<{
+    tasks: boolean;
+    approvals: boolean;
+    leases: boolean;
+    agents: boolean;
+    runId: string | null;
+  }>({ tasks: false, approvals: false, leases: false, agents: false, runId: null });
+  const prevWsStateRef = useRef<WsConnectionState>("offline");
+
+  const cancelPendingWsRefresh = useCallback(() => {
+    if (wsRefreshTimerRef.current !== null) {
+      window.clearTimeout(wsRefreshTimerRef.current);
+      wsRefreshTimerRef.current = null;
+    }
+    pendingWsRefreshRef.current = {
+      tasks: false,
+      approvals: false,
+      leases: false,
+      agents: false,
+      runId: null,
+    };
+  }, []);
 
   // Apply theme class to <html>
   useEffect(() => {
@@ -123,14 +212,22 @@ export function useLokiroStore() {
 
   const hydrateDemoWorkspace = useCallback(
     (reason?: string) => {
+      cancelPendingWsRefresh();
+      wsRef.current?.disconnect();
+      wsRef.current = null;
+      setHydratedWorkspaceId("");
       setBackendMode("offline-demo");
       setWsState("offline");
       setBannerError(
         reason ??
-          "Lokiro server (127.0.0.1:8787) is not running yet — interactive Demo Mode is active."
+          tr(
+            "Lokiro 后端服务尚未连接 —— 已切换为可交互的本地演示模式。",
+            "Lokiro server is not reachable yet — interactive Demo Mode is active."
+          )
       );
       setWorkspaces(demoSeed.workspaces);
       const wsId = demoSeed.workspaces[0]?.id ?? "ws-lokiro-demo";
+      wsSyncRef.current.beginSwitch(wsId);
       setActiveWorkspaceId(wsId);
       setTasks(demoSeed.tasks);
       setEdges(demoSeed.edges);
@@ -146,14 +243,85 @@ export function useLokiroStore() {
       setChannels(demoSeed.channels);
       setMessagesByChannel(demoSeed.messages);
       setApprovals(demoSeed.approvals);
+      setWorktreeConflicts([]);
       setAuditEvents(demoSeed.auditEvents);
       setConnectors(demoSeed.connectors);
+      setDemoUsageRecords(demoSeed.usageRecords);
     },
-    [demoSeed]
+    [cancelPendingWsRefresh, demoSeed]
+  );
+
+  const updateDashboardSettings = useCallback(
+    (patch: Partial<DashboardSettings>) => {
+      setDashboardSettings((prev) => {
+        const next: DashboardSettings = { ...prev, ...patch };
+        saveDashboardSettings(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const refreshDashboard = useCallback(
+    async (overrides?: {
+      range?: "today" | "7d" | "30d" | "all";
+      dateFilter?: string | null;
+      silent?: boolean;
+    }) => {
+      if (backendMode !== "live" || !activeWorkspaceId) return;
+      const reqWsId = activeWorkspaceId;
+      const reqSwitchGen = wsSyncRef.current.switchGen;
+      const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
+      const effRange = overrides?.range ?? dashboardRange;
+      const effDate =
+        overrides && "dateFilter" in overrides
+          ? overrides.dateFilter
+          : dashboardDateFilter;
+      if (!overrides?.silent) {
+        setDashboardLoading(true);
+        setDashboardError(null);
+      }
+      try {
+        const snap = await lokiroApi.getDashboard(reqWsId, {
+          range: effRange,
+          date: effDate ?? undefined,
+        });
+        if (!isCurrentWs()) return;
+        if (!snap || typeof snap !== "object" || !("kpis" in snap) || !("date_range" in snap)) {
+          throw new Error(
+            tr(
+              "看板接口返回数据格式异常，请重启后端服务。",
+              "Invalid dashboard payload returned (restart Lokiro server)."
+            )
+          );
+        }
+        setLiveDashboard(snap);
+        setDashboardError(null);
+      } catch (err) {
+        if (!isCurrentWs()) return;
+        if (!overrides?.silent || liveDashboard === null) {
+          setDashboardError(
+            err instanceof Error
+              ? err.message
+              : tr(
+                  "无法加载看板数据（请确认后端服务已更新重启）",
+                  "Failed to load dashboard data (ensure Lokiro server is restarted)"
+                )
+          );
+        }
+      } finally {
+        if (!overrides?.silent && isCurrentWs()) setDashboardLoading(false);
+      }
+    },
+    [activeWorkspaceId, backendMode, dashboardDateFilter, dashboardRange, liveDashboard]
   );
 
   const loadWorkspaceData = useCallback(
     async (wsId: string) => {
+      const token = wsSyncRef.current.beginLoad(wsId);
+      if (!token) return;
+      const { loadGen, switchGen } = token;
+      const isStale = () => !wsSyncRef.current.isLoadCurrent(wsId, loadGen, switchGen);
       try {
         const [
           taskList,
@@ -166,6 +334,7 @@ export function useLokiroStore() {
           approvalList,
           auditList,
           connectorStatus,
+          conflictList,
         ] = await Promise.all([
           lokiroApi.listTasks(wsId),
           lokiroApi.listEdges(wsId),
@@ -175,9 +344,12 @@ export function useLokiroStore() {
           lokiroApi.listLeases(wsId),
           lokiroApi.listChannels(wsId),
           lokiroApi.listApprovals(wsId),
-          lokiroApi.listAuditEvents(wsId, { after_seq: 0, limit: 300 }),
+          lokiroApi.listAuditEvents(wsId, { latest: true, limit: 300 }),
           lokiroApi.getConnectorsStatus(wsId).catch(() => null),
+          lokiroApi.listWorktreeConflicts(wsId).catch(() => []),
         ]);
+
+        if (isStale()) return;
 
         setTasks(taskList);
         setEdges(edgeList);
@@ -185,50 +357,93 @@ export function useLokiroStore() {
         setProposals(ctxRes.proposals);
         setRuns(runList);
 
+        const currentSelectedRun = activeRunIdRef.current
+          ? runList.find((r) => r.id === activeRunIdRef.current) ?? null
+          : null;
         const preferredRun =
+          currentSelectedRun ??
           runList.find((r) => r.status === "running" || r.status === "waiting_approval") ??
           runList[0] ??
           null;
+        activeRunIdRef.current = preferredRun?.id ?? null;
         setActiveRunId(preferredRun?.id ?? null);
 
+        let mergedAudit = mergeWorkspaceAuditEvents([], auditList, wsId, MAX_CACHED_AUDIT_EVENTS);
         if (preferredRun) {
-          const detail = await lokiroApi.getRunDetail(preferredRun.id).catch(() => null);
+          const [detail, runAudit] = await Promise.all([
+            lokiroApi.getRunDetail(preferredRun.id).catch(() => null),
+            lokiroApi
+              .listAuditEvents(wsId, { run_id: preferredRun.id, latest: true, limit: 300 })
+              .catch(() => []),
+          ]);
+          if (isStale()) return;
           setRunSteps(detail?.steps ?? []);
+          if (runAudit.length > 0) {
+            mergedAudit = mergeWorkspaceAuditEvents(
+              mergedAudit,
+              runAudit,
+              wsId,
+              MAX_CACHED_AUDIT_EVENTS
+            );
+          }
         } else {
           setRunSteps([]);
         }
+
+        const latestSeq =
+          mergedAudit.length > 0 ? mergedAudit[mergedAudit.length - 1].seq : 0;
+        const hydration = wsSyncRef.current.completeHydration(
+          wsId,
+          loadGen,
+          switchGen,
+          latestSeq
+        );
+        if (!hydration.applied) return;
+        wsRef.current?.updateLastSeq(hydration.afterSeq);
 
         setAgents(agentList);
         setLeases(leaseList);
         setChannels(channelList);
         setApprovals(approvalList);
-        setAuditEvents(auditList);
+        setWorktreeConflicts(conflictList);
+        setAuditEvents((prev) =>
+          mergeWorkspaceAuditEvents(prev, mergedAudit, wsId, MAX_CACHED_AUDIT_EVENTS)
+        );
         if (connectorStatus) setConnectors(connectorStatus);
+        setBackendMode("live");
+        setBannerError(null);
+        setHydratedWorkspaceId(wsId);
 
-        // Hydrate messages for initial channels
-        const msgPairs = await Promise.all(
+        // Hydrate initial channel messages in the background without blocking workspace/task readiness
+        void Promise.all(
           channelList.slice(0, 8).map(async (ch) => {
             const msgs = await lokiroApi.listChannelMessages(ch.id).catch(() => []);
             return [ch.id, msgs] as const;
           })
-        );
-        setMessagesByChannel((prev) => {
-          const next = { ...prev };
-          for (const [cid, msgs] of msgPairs) {
-            next[cid] = msgs;
-          }
-          return next;
+        ).then((msgPairs) => {
+          if (isStale()) return;
+          setMessagesByChannel(() => {
+            const next: Record<string, DiscussionMessage[]> = {};
+            for (const [cid, msgs] of msgPairs) {
+              next[cid] = msgs;
+            }
+            return next;
+          });
         });
-
-        setBackendMode("live");
-        setBannerError(null);
       } catch (err) {
+        if (isStale()) return;
         if (isServerUnreachable(err)) {
           hydrateDemoWorkspace(
-            "Unable to reach Lokiro server at /api/v1 — running in interactive Demo Mode."
+            tr(
+              "无法连接 /api/v1 上的 Lokiro 服务 —— 当前运行于本地演示模式。",
+              "Unable to reach Lokiro server at /api/v1 — running in interactive Demo Mode."
+            )
           );
         } else {
-          notify("error", err instanceof Error ? err.message : "Failed to load workspace");
+          notify(
+            "error",
+            err instanceof Error ? err.message : tr("加载工作区失败", "Failed to load workspace")
+          );
         }
       }
     },
@@ -237,6 +452,10 @@ export function useLokiroStore() {
 
   const connectOrRetry = useCallback(async () => {
     setBackendMode("connecting");
+    setHydratedWorkspaceId("");
+    cancelPendingWsRefresh();
+    wsRef.current?.disconnect();
+    wsRef.current = null;
     try {
       await lokiroApi.health();
       let wsList = await lokiroApi.listWorkspaces();
@@ -252,20 +471,27 @@ export function useLokiroStore() {
       setWorkspaces(wsList);
       const targetId =
         wsList.find((w) => w.id === activeWorkspaceId)?.id ?? wsList[0].id;
+      wsSyncRef.current.beginSwitch(targetId);
+      setAuditEvents([]);
       setActiveWorkspaceId(targetId);
       await loadWorkspaceData(targetId);
     } catch (err) {
       if (isServerUnreachable(err)) {
         hydrateDemoWorkspace(
-          "Lokiro server is offline (start `lokiro serve` on :8787). Interactive Demo Mode active."
+          tr(
+            "Lokiro 本地服务未启动（请运行 `lokiro serve --port 7420`），已进入可交互演示模式。",
+            "Lokiro server is offline (start `lokiro serve --port 7420`). Interactive Demo Mode active."
+          )
         );
       } else {
         hydrateDemoWorkspace(
-          err instanceof Error ? err.message : "Server error — switched to Demo Mode."
+          err instanceof Error
+            ? err.message
+            : tr("服务异常 —— 已切换至演示模式。", "Server error — switched to Demo Mode.")
         );
       }
     }
-  }, [activeWorkspaceId, hydrateDemoWorkspace, loadWorkspaceData]);
+  }, [activeWorkspaceId, cancelPendingWsRefresh, hydrateDemoWorkspace, loadWorkspaceData]);
 
   useEffect(() => {
     void connectOrRetry();
@@ -273,84 +499,386 @@ export function useLokiroStore() {
       for (const t of mockTimersRef.current) {
         window.clearTimeout(t);
       }
+      if (wsRefreshTimerRef.current !== null) {
+        window.clearTimeout(wsRefreshTimerRef.current);
+      }
     };
   }, []);
 
   // Incremental live WebSocket event handling
   const handleIncomingAuditEvent = useCallback(
     (ev: AuditEvent) => {
-      setAuditEvents((prev) => {
-        if (prev.some((e) => e.seq === ev.seq)) return prev;
-        const next = [...prev, ev].sort((a, b) => a.seq - b.seq);
-        return next;
-      });
+      if (!wsSyncRef.current.acceptLiveEvent(ev)) return;
 
-      if (!activeWorkspaceId || ev.workspace_id !== activeWorkspaceId) return;
+      const reqWsId = wsSyncRef.current.activeWorkspaceId;
+      const reqSwitchGen = wsSyncRef.current.switchGen;
+      setAuditEvents((prev) =>
+        mergeWorkspaceAuditEvents(prev, [ev], reqWsId, MAX_CACHED_AUDIT_EVENTS)
+      );
+
+      const isCurrentWs = () =>
+        wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
 
       const et = ev.event_type;
-      if (et.startsWith("task.") || et.startsWith("run.")) {
-        void lokiroApi.listTasks(activeWorkspaceId).then(setTasks).catch(() => {});
-        void lokiroApi.listRuns(activeWorkspaceId).then(setRuns).catch(() => {});
-        if (ev.run_id) {
+      const progressTransitioned =
+        et === "task.progress" &&
+        (ev.payload?.transitioned_to_running === true || ev.payload?.status === "running");
+      const shouldRefreshTasks =
+        et.startsWith("run.") ||
+        et === "task.created" ||
+        et === "task.subtask_created" ||
+        et === "task.updated" ||
+        et === "task.deleted" ||
+        et === "task.edge_deleted" ||
+        et === "task.claimed" ||
+        et === "task.handoff" ||
+        et === "task.released" ||
+        et === "task.failed" ||
+        et === "task.decompose_completed" ||
+        et === "task.decompose_failed" ||
+        et === "approval.requested" ||
+        et === "approval.resolved" ||
+        et === "approval.summarized" ||
+        et === "approval.continued" ||
+        progressTransitioned;
+
+      const shouldRefreshApprovals =
+        et.startsWith("approval.") ||
+        et === "worktree.merge_conflict_escalated" ||
+        et === "worktree.merge_conflict_resolved" ||
+        et === "task.updated" ||
+        et === "task.deleted" ||
+        et === "run.started" ||
+        et === "run.cancelled" ||
+        et === "run.failed";
+
+      const shouldRefreshLeases =
+        et.startsWith("lease.") ||
+        et === "task.claimed" ||
+        et === "task.handoff" ||
+        et === "task.released" ||
+        et === "task.failed" ||
+        et === "task.updated" ||
+        et === "task.deleted" ||
+        et === "run.step_recovered" ||
+        et === "run.started" ||
+        et === "run.cancelled" ||
+        et === "run.failed" ||
+        et === "run.completed";
+
+      const shouldRefreshAgents =
+        et.startsWith("agent.") ||
+        et === "task.claimed" ||
+        et === "task.handoff" ||
+        et === "task.released" ||
+        et === "task.failed" ||
+        et === "task.updated" ||
+        et === "task.deleted" ||
+        et === "run.step_recovered" ||
+        et === "run.started" ||
+        et === "run.cancelled" ||
+        et === "run.failed" ||
+        et === "run.completed";
+
+      if (shouldRefreshTasks || shouldRefreshApprovals || shouldRefreshLeases || shouldRefreshAgents) {
+        const batch = pendingWsRefreshRef.current;
+        if (shouldRefreshTasks) {
+          batch.tasks = true;
+          const viewedRunId = activeRunIdRef.current;
+          const targetRunId =
+            viewedRunId && (!ev.run_id || ev.run_id === viewedRunId)
+              ? viewedRunId
+              : !viewedRunId && ev.run_id
+              ? ev.run_id
+              : null;
+          if (targetRunId) batch.runId = targetRunId;
+        }
+        if (shouldRefreshApprovals) batch.approvals = true;
+        if (shouldRefreshLeases) batch.leases = true;
+        if (shouldRefreshAgents) batch.agents = true;
+
+        if (wsRefreshTimerRef.current === null) {
+          wsRefreshTimerRef.current = window.setTimeout(() => {
+            wsRefreshTimerRef.current = null;
+            if (!isCurrentWs()) return;
+            const snap = { ...pendingWsRefreshRef.current };
+            pendingWsRefreshRef.current = {
+              tasks: false,
+              approvals: false,
+              leases: false,
+              agents: false,
+              runId: null,
+            };
+            if (snap.tasks) {
+              const reqGen = taskMutationGenRef.current;
+              void lokiroApi
+                .listTasks(reqWsId)
+                .then((rows) => {
+                  if (isCurrentWs() && taskMutationGenRef.current === reqGen) {
+                    setTasks(rows);
+                  }
+                })
+                .catch(() => {});
+              void lokiroApi
+                .listEdges(reqWsId)
+                .then((rows) => {
+                  if (isCurrentWs() && taskMutationGenRef.current === reqGen) {
+                    setEdges(rows);
+                  }
+                })
+                .catch(() => {});
+              void lokiroApi
+                .listRuns(reqWsId)
+                .then((rows) => {
+                  if (isCurrentWs()) setRuns(rows);
+                })
+                .catch(() => {});
+              if (snap.runId) {
+                void lokiroApi
+                  .getRunDetail(snap.runId)
+                  .then((d) => {
+                    if (
+                      isCurrentWs() &&
+                      (!activeRunIdRef.current || activeRunIdRef.current === d.run.id)
+                    ) {
+                      setRunSteps(d.steps);
+                    }
+                  })
+                  .catch(() => {});
+              }
+            }
+            if (snap.approvals) {
+              void lokiroApi
+                .listApprovals(reqWsId)
+                .then((rows) => {
+                  if (isCurrentWs()) setApprovals(rows);
+                })
+                .catch(() => {});
+            }
+            if (snap.leases) {
+              void lokiroApi
+                .listLeases(reqWsId)
+                .then((rows) => {
+                  if (isCurrentWs()) setLeases(rows);
+                })
+                .catch(() => {});
+            }
+            if (snap.agents) {
+              void lokiroApi
+                .listAgents(reqWsId)
+                .then((rows) => {
+                  if (isCurrentWs()) setAgents(rows);
+                })
+                .catch(() => {});
+            }
+          }, 150);
+        }
+      }
+      if (et.startsWith("worktree.")) {
+        void lokiroApi
+          .listWorktreeConflicts(reqWsId)
+          .then((rows) => {
+            if (isCurrentWs()) setWorktreeConflicts(rows);
+          })
+          .catch(() => {});
+        if (et.startsWith("worktree.merge_conflict")) {
           void lokiroApi
-            .getRunDetail(ev.run_id)
-            .then((d) => setRunSteps(d.steps))
+            .listChannels(reqWsId)
+            .then((rows) => {
+              if (isCurrentWs()) setChannels(rows);
+            })
             .catch(() => {});
         }
       }
-      if (et.startsWith("approval.")) {
-        void lokiroApi.listApprovals(activeWorkspaceId).then(setApprovals).catch(() => {});
-      }
       if (et.startsWith("context.")) {
         void lokiroApi
-          .getContext(activeWorkspaceId)
+          .getContext(reqWsId)
           .then((ctx) => {
+            if (!isCurrentWs()) return;
             setDocs(ctx.docs);
             setProposals(ctx.proposals);
           })
           .catch(() => {});
       }
-      if (et.startsWith("lease.")) {
-        void lokiroApi.listLeases(activeWorkspaceId).then(setLeases).catch(() => {});
-      }
-      if (et.startsWith("agent.")) {
-        void lokiroApi.listAgents(activeWorkspaceId).then(setAgents).catch(() => {});
+      if (et.startsWith("connector_profile.")) {
+        void lokiroApi
+          .getConnectorsStatus(reqWsId)
+          .then((status) => {
+            if (isCurrentWs()) setConnectors(status);
+          })
+          .catch(() => {});
       }
       if (et === "discussion.message_posted") {
-        void lokiroApi.listChannels(activeWorkspaceId).then(setChannels).catch(() => {});
+        void lokiroApi
+          .listChannels(reqWsId)
+          .then((rows) => {
+            if (isCurrentWs()) setChannels(rows);
+          })
+          .catch(() => {});
         const chId = ev.payload?.channel_id as string | undefined;
         if (chId) {
           void lokiroApi
             .listChannelMessages(chId)
-            .then((msgs) => setMessagesByChannel((prev) => ({ ...prev, [chId]: msgs })))
+            .then((msgs) => {
+              if (isCurrentWs()) setMessagesByChannel((prev) => ({ ...prev, [chId]: msgs }));
+            })
             .catch(() => {});
         }
       }
+      if (
+        activeTabRef.current === "dashboard" &&
+        (et === "telemetry.usage_recorded" ||
+          et === "run.completed" ||
+          et === "task.handoff" ||
+          et === "task.completed")
+      ) {
+        void lokiroApi
+          .getDashboard(reqWsId, {
+            range: dashboardRange,
+            date: dashboardDateFilter ?? undefined,
+          })
+          .then((snap) => {
+            if (
+              isCurrentWs() &&
+              snap &&
+              typeof snap === "object" &&
+              "kpis" in snap &&
+              "date_range" in snap
+            ) {
+              setLiveDashboard(snap);
+              setDashboardError(null);
+            }
+          })
+          .catch(() => {});
+      }
     },
-    [activeWorkspaceId]
+    [activeWorkspaceId, dashboardDateFilter, dashboardRange]
   );
 
-  // Manage live WebSocket lifecycle
+  const handleIncomingAuditEventRef = useRef(handleIncomingAuditEvent);
+  handleIncomingAuditEventRef.current = handleIncomingAuditEvent;
+
+  // Fetch dashboard when live workspace / range / filter / active tab changes
   useEffect(() => {
-    if (backendMode !== "live" || !activeWorkspaceId) {
+    if (backendMode !== "live" || !activeWorkspaceId) return;
+    if (activeTab !== "dashboard" && liveDashboard !== null) return;
+    void refreshDashboard();
+  }, [
+    backendMode,
+    activeWorkspaceId,
+    activeTab,
+    dashboardRange,
+    dashboardDateFilter,
+    refreshDashboard,
+  ]);
+
+  // 10s auto-refresh while on Dashboard tab in live mode
+  useEffect(() => {
+    if (
+      backendMode !== "live" ||
+      !activeWorkspaceId ||
+      activeTab !== "dashboard" ||
+      !dashboardSettings.autoRefresh
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshDashboard({ silent: true });
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [
+    backendMode,
+    activeWorkspaceId,
+    activeTab,
+    dashboardSettings.autoRefresh,
+    refreshDashboard,
+  ]);
+
+  // Manage live WebSocket lifecycle — only connect once initial hydration for `activeWorkspaceId`
+  // finishes so `after_seq` starts at the latest hydrated audit seq instead of replaying from 0.
+  useEffect(() => {
+    if (
+      backendMode !== "live" ||
+      !activeWorkspaceId ||
+      hydratedWorkspaceId !== activeWorkspaceId
+    ) {
       wsRef.current?.disconnect();
       wsRef.current = null;
       return;
     }
 
-    const lastSeq = auditEvents.length > 0 ? auditEvents[auditEvents.length - 1].seq : 0;
-    const stream = new LokiroEventStream(activeWorkspaceId, lastSeq, {
-      onEvent: handleIncomingAuditEvent,
-      onStatusChange: setWsState,
+    const reqWsId = activeWorkspaceId;
+    const reqSwitchGen = wsSyncRef.current.switchGen;
+    const isCurrentWs = () =>
+      wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
+
+    const lastSeq = wsSyncRef.current.lastSeq;
+    const stream = new LokiroEventStream(reqWsId, lastSeq, {
+      onEvent: (ev) => handleIncomingAuditEventRef.current(ev),
+      onStatusChange: (nextState) => {
+        const prevState = prevWsStateRef.current;
+        prevWsStateRef.current = nextState;
+        setWsState(nextState);
+        if (nextState === "connected" && prevState === "reconnecting" && isCurrentWs()) {
+          void lokiroApi
+            .listTasks(reqWsId)
+            .then((rows) => {
+              if (isCurrentWs()) setTasks(rows);
+            })
+            .catch(() => {});
+          void lokiroApi
+            .listEdges(reqWsId)
+            .then((rows) => {
+              if (isCurrentWs()) setEdges(rows);
+            })
+            .catch(() => {});
+          void lokiroApi
+            .listRuns(reqWsId)
+            .then((rows) => {
+              if (isCurrentWs()) setRuns(rows);
+            })
+            .catch(() => {});
+          void lokiroApi
+            .listApprovals(reqWsId)
+            .then((rows) => {
+              if (isCurrentWs()) setApprovals(rows);
+            })
+            .catch(() => {});
+          void lokiroApi
+            .listAgents(reqWsId)
+            .then((rows) => {
+              if (isCurrentWs()) setAgents(rows);
+            })
+            .catch(() => {});
+          void lokiroApi
+            .listLeases(reqWsId)
+            .then((rows) => {
+              if (isCurrentWs()) setLeases(rows);
+            })
+            .catch(() => {});
+          const viewedRunId = activeRunIdRef.current;
+          if (viewedRunId) {
+            void lokiroApi
+              .getRunDetail(viewedRunId)
+              .then((d) => {
+                if (isCurrentWs() && activeRunIdRef.current === d.run.id) {
+                  setRunSteps(d.steps);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      },
     });
     wsRef.current = stream;
     stream.connect();
 
     return () => {
+      cancelPendingWsRefresh();
       stream.disconnect();
       wsRef.current = null;
     };
-  }, [backendMode, activeWorkspaceId]);
+  }, [backendMode, activeWorkspaceId, hydratedWorkspaceId, cancelPendingWsRefresh]);
 
   const appendLocalAudit = useCallback(
     (
@@ -373,22 +901,56 @@ export function useLokiroStore() {
           payload,
           created_at: new Date().toISOString(),
         };
-        return [...prev, ev];
+        const next = [...prev, ev];
+        return next.length > MAX_CACHED_AUDIT_EVENTS
+          ? next.slice(next.length - MAX_CACHED_AUDIT_EVENTS)
+          : next;
       });
     },
     [activeWorkspaceId, activeRunId]
   );
 
   // Workspace actions
+  const beginWorkspaceSwitch = useCallback(
+    (wsId: string) => {
+      cancelPendingWsRefresh();
+      wsRef.current?.disconnect();
+      wsRef.current = null;
+      wsSyncRef.current.beginSwitch(wsId);
+      activeRunIdRef.current = null;
+      setHydratedWorkspaceId("");
+      setActiveWorkspaceId(wsId);
+      setTasks([]);
+      setEdges([]);
+      setDocs([]);
+      setRevisionsByDoc({});
+      setProposals([]);
+      setRuns([]);
+      setActiveRunId(null);
+      setRunSteps([]);
+      setAgents([]);
+      setLeases([]);
+      setChannels([]);
+      setMessagesByChannel({});
+      setApprovals([]);
+      setAuditEvents([]);
+      setSelectedTaskId(null);
+      setLastCompiledPlan(null);
+      setDecomposingTaskIds({});
+      setLiveDashboard(null);
+      setDashboardError(null);
+    },
+    [cancelPendingWsRefresh]
+  );
+
   const selectWorkspace = useCallback(
     async (wsId: string) => {
-      setActiveWorkspaceId(wsId);
-      setSelectedTaskId(null);
+      beginWorkspaceSwitch(wsId);
       if (backendMode === "live") {
         await loadWorkspaceData(wsId);
       }
     },
-    [backendMode, loadWorkspaceData]
+    [backendMode, beginWorkspaceSwitch, loadWorkspaceData]
   );
 
   const createWorkspace = useCallback(
@@ -396,9 +958,9 @@ export function useLokiroStore() {
       if (backendMode === "live") {
         const ws = await lokiroApi.createWorkspace(req);
         setWorkspaces((prev) => [...prev, ws]);
-        setActiveWorkspaceId(ws.id);
+        beginWorkspaceSwitch(ws.id);
         await loadWorkspaceData(ws.id);
-        notify("success", `Workspace "${ws.name}" created.`);
+        notify("success", tr(`已创建工作区 "${ws.name}"。`, `Workspace "${ws.name}" created.`));
         return ws;
       }
       const nowIso = new Date().toISOString();
@@ -412,11 +974,11 @@ export function useLokiroStore() {
         updated_at: nowIso,
       };
       setWorkspaces((prev) => [...prev, ws]);
-      setActiveWorkspaceId(ws.id);
-      notify("success", `Demo workspace "${ws.name}" created.`);
+      beginWorkspaceSwitch(ws.id);
+      notify("success", tr(`已创建演示工作区 "${ws.name}"。`, `Demo workspace "${ws.name}" created.`));
       return ws;
     },
-    [backendMode, loadWorkspaceData, notify]
+    [backendMode, beginWorkspaceSwitch, loadWorkspaceData, notify]
   );
 
   // Task & Edge actions
@@ -424,8 +986,9 @@ export function useLokiroStore() {
     async (req: CreateTaskRequest) => {
       if (backendMode === "live") {
         const created = await lokiroApi.createTask(activeWorkspaceId, req);
-        setTasks((prev) => [...prev, created]);
-        notify("success", `Task "${created.title}" created.`);
+        taskMutationGenRef.current += 1;
+        setTasks((prev) => upsertById(prev, [created]));
+        notify("success", tr(`已创建任务 "${created.title}"。`, `Task "${created.title}" created.`));
         return created;
       }
       const nowIso = new Date().toISOString();
@@ -436,7 +999,7 @@ export function useLokiroStore() {
         description: req.description ?? "",
         status: req.status ?? "backlog",
         priority: req.priority ?? 5,
-        isolation_mode: req.isolation_mode ?? "shared_lock",
+        isolation_mode: req.isolation_mode ?? "git_worktree",
         approval_policy: req.approval_policy ?? "none",
         discovery_policy: req.discovery_policy ?? {
           mode: "up_down_only",
@@ -450,6 +1013,9 @@ export function useLokiroStore() {
         context_doc_ids: req.context_doc_ids ?? [],
         assigned_agent_id: null,
         preferred_provider: req.preferred_provider ?? null,
+        created_by_type: req.created_by_type ?? "human",
+        created_by_id: req.created_by_id ?? "human_director",
+        parent_task_id: req.parent_task_id ?? null,
         kanban_column: req.kanban_column ?? (req.status ?? "backlog"),
         position_x: req.position_x ?? 180 + (tasks.length % 4) * 260,
         position_y: req.position_y ?? 120 + Math.floor(tasks.length / 4) * 160,
@@ -464,10 +1030,252 @@ export function useLokiroStore() {
         title: created.title,
         status: created.status,
       });
-      notify("success", `Task "${created.title}" created.`);
+      notify("success", tr(`已创建任务 "${created.title}"。`, `Task "${created.title}" created.`));
       return created;
     },
     [activeWorkspaceId, appendLocalAudit, backendMode, notify, tasks.length]
+  );
+
+  const createSubtask = useCallback(
+    async (parentTaskId: string, req: CreateSubtaskRequest) => {
+      if (backendMode === "live") {
+        const res = await lokiroApi.createSubtask(parentTaskId, req);
+        taskMutationGenRef.current += 1;
+        setTasks((prev) => upsertById(prev, [res.task]));
+        setEdges((prev) => upsertById(prev, [res.edge]));
+        notify(
+          "success",
+          tr(
+            `已添加子任务 "${res.task.title}" (${MAX_CHILDREN_PER_PARENT - res.remaining_child_slots}/${MAX_CHILDREN_PER_PARENT})。`,
+            `Child case "${res.task.title}" added (${MAX_CHILDREN_PER_PARENT - res.remaining_child_slots}/${MAX_CHILDREN_PER_PARENT}).`
+          )
+        );
+        return res;
+      }
+
+      const parent = tasks.find((t) => t.id === parentTaskId);
+      if (!parent) {
+        throw new ApiError(`Parent task ${parentTaskId} not found`, 404);
+      }
+      const authorType = req.created_by_type ?? "human";
+      if (authorType === "agent" && (parent.created_by_type ?? "human") !== "human") {
+        throw new ApiError(
+          "Agents can only create child nodes one layer beneath human-created tasks.",
+          403,
+          "POLICY_VIOLATION"
+        );
+      }
+      const childIds = new Set<string>([
+        ...tasks.filter((t) => t.parent_task_id === parentTaskId && t.status !== "cancelled").map((t) => t.id),
+        ...edges
+          .filter((e) => e.from_task_id === parentTaskId && tasks.some((t) => t.id === e.to_task_id && t.status !== "cancelled"))
+          .map((e) => e.to_task_id),
+      ]);
+      if (childIds.size >= MAX_CHILDREN_PER_PARENT) {
+        throw new ApiError(
+          `Parent task already has ${MAX_CHILDREN_PER_PARENT} child nodes.`,
+          403,
+          "POLICY_VIOLATION"
+        );
+      }
+      const nowIso = new Date().toISOString();
+      const child: TaskNode = {
+        id: makeId("task"),
+        workspace_id: activeWorkspaceId,
+        title: req.title,
+        description: req.description ?? "",
+        status: "ready",
+        priority: req.priority ?? parent.priority,
+        isolation_mode:
+          req.isolation_mode ??
+          (parent.isolation_mode === "read_only" ? "read_only" : "git_worktree"),
+        approval_policy: req.approval_policy ?? "on_complete",
+        discovery_policy: parent.discovery_policy,
+        write_scope: req.write_scope ?? [],
+        read_scope: req.read_scope ?? [],
+        context_doc_ids: parent.context_doc_ids,
+        assigned_agent_id: null,
+        preferred_provider: req.preferred_provider ?? parent.preferred_provider ?? null,
+        created_by_type: authorType,
+        created_by_id: req.created_by_id ?? (authorType === "agent" ? "agent_worker" : "human_director"),
+        parent_task_id: parent.id,
+        kanban_column: "ready",
+        position_x: parent.position_x + (childIds.size - 1) * 260,
+        position_y: parent.position_y + 180,
+        version: 1,
+        metadata: req.metadata ?? {},
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      const edge: TaskEdge = {
+        id: makeId("edge"),
+        workspace_id: activeWorkspaceId,
+        from_task_id: parent.id,
+        to_task_id: child.id,
+        kind: req.edge_kind ?? "hard_dependency",
+        condition: null,
+        created_at: nowIso,
+      };
+      setTasks((prev) => [...prev, child]);
+      setEdges((prev) => [...prev, edge]);
+      const remaining = Math.max(0, MAX_CHILDREN_PER_PARENT - (childIds.size + 1));
+      notify("success", tr(`已创建演示子任务 "${child.title}"。`, `Demo child case "${child.title}" created.`));
+      return {
+        task: child,
+        edge,
+        remaining_child_slots: remaining,
+        max_children_per_parent: MAX_CHILDREN_PER_PARENT,
+      };
+    },
+    [activeWorkspaceId, backendMode, edges, notify, tasks]
+  );
+
+  const decomposeTask = useCallback(
+    async (taskId: string, req: DecomposeTaskRequest = {}) => {
+      setDecomposingTaskIds((prev) => ({ ...prev, [taskId]: true }));
+      try {
+        if (backendMode === "live") {
+          const res = await lokiroApi.decomposeTask(taskId, req);
+          taskMutationGenRef.current += 1;
+          setTasks((prev) => upsertById(prev, res.created_tasks));
+          setEdges((prev) => upsertById(prev, res.created_edges));
+          notify(
+            "success",
+            res.summary ||
+              tr(
+                `已自动拆解创建 ${res.created_tasks.length} 个子任务。`,
+                `Created ${res.created_tasks.length} child case(s).`
+              )
+          );
+          return res;
+        }
+        const parent = tasks.find((t) => t.id === taskId);
+        if (!parent) {
+          throw new ApiError(`Task ${taskId} not found`, 404);
+        }
+        appendLocalAudit(
+          "task.decompose_dispatched",
+          "system",
+          {
+            provider: parent.preferred_provider ?? "mock",
+            model: parent.metadata?.model ?? "mock-planner",
+          },
+          { task_id: taskId }
+        );
+        const res1 = await createSubtask(taskId, {
+          title: `${parent.title} — Case 1`,
+          description: "Demo top-down decomposed leaf optimization case.",
+          created_by_type: "agent",
+          created_by_id: "demo-planner",
+          isolation_mode: "git_worktree",
+          approval_policy: "on_complete",
+          write_scope: parent.write_scope,
+        });
+        const summary = `Demo decomposed 1 child case under "${parent.title}".`;
+        appendLocalAudit(
+          "task.decompose_completed",
+          "agent:demo-planner",
+          {
+            provider: parent.preferred_provider ?? "mock",
+            model: parent.metadata?.model ?? "mock-planner",
+            created_count: 1,
+            summary,
+          },
+          { task_id: taskId }
+        );
+        return {
+          parent_task_id: taskId,
+          created_tasks: [res1.task],
+          created_edges: [res1.edge],
+          remaining_child_slots: res1.remaining_child_slots,
+          summary,
+        };
+      } finally {
+        setDecomposingTaskIds((prev) => {
+          const next = { ...prev };
+          delete next[taskId];
+          return next;
+        });
+      }
+    },
+    [appendLocalAudit, backendMode, createSubtask, notify, tasks]
+  );
+
+  const decomposeTasksBatch = useCallback(
+    async (
+      taskIds: string[],
+      req: Omit<DecomposeBatchRequest, "task_ids"> = {}
+    ) => {
+      const uniqueIds = Array.from(
+        new Set(taskIds.map((id) => id.trim()).filter(Boolean))
+      );
+      if (uniqueIds.length === 0) return null;
+      setDecomposingTaskIds((prev) => {
+        const next = { ...prev };
+        for (const id of uniqueIds) next[id] = true;
+        return next;
+      });
+      try {
+        if (backendMode === "live") {
+          const res = await lokiroApi.decomposeTasksBatch(activeWorkspaceId, {
+            ...req,
+            task_ids: uniqueIds,
+          });
+          await loadWorkspaceData(activeWorkspaceId);
+          notify(
+            res.failed > 0 ? "info" : "success",
+            res.failed > 0
+              ? tr(
+                  `并行拆解完成：${res.succeeded}/${res.total_requested} 成功，${res.failed} 失败。`,
+                  `Parallel decompose finished: ${res.succeeded}/${res.total_requested} succeeded, ${res.failed} failed.`
+                )
+              : tr(
+                  `已并行拆解 ${res.succeeded} 个任务。`,
+                  `Decomposed ${res.succeeded} task(s) in parallel.`
+                )
+          );
+          return res;
+        }
+        const results = await Promise.all(
+          uniqueIds.map(async (id) => {
+            try {
+              const outcome = await decomposeTask(id, req);
+              return { task_id: id, ok: true, outcome };
+            } catch (err) {
+              return {
+                task_id: id,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          })
+        );
+        const succeeded = results.filter((r) => r.ok).length;
+        const failed = results.length - succeeded;
+        return {
+          workspace_id: activeWorkspaceId,
+          total_requested: results.length,
+          succeeded,
+          failed,
+          results,
+        };
+      } catch (err) {
+        notify(
+          "error",
+          err instanceof Error
+            ? err.message
+            : tr("并行拆解失败", "Parallel decompose failed")
+        );
+        throw err;
+      } finally {
+        setDecomposingTaskIds((prev) => {
+          const next = { ...prev };
+          for (const id of uniqueIds) delete next[id];
+          return next;
+        });
+      }
+    },
+    [activeWorkspaceId, backendMode, decomposeTask, loadWorkspaceData, notify]
   );
 
   const updateTask = useCallback(
@@ -475,84 +1283,164 @@ export function useLokiroStore() {
       if (backendMode === "live") {
         try {
           const updated = await lokiroApi.updateTask(taskId, patch);
+          taskMutationGenRef.current += 1;
           setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
           return updated;
         } catch (err) {
           if (err instanceof ApiError && err.status === 409) {
-            notify("error", "Optimistic lock conflict: task was modified concurrently. Refreshing.");
+            notify(
+              "error",
+              tr(
+                "乐观锁冲突：任务已被并发修改，正在刷新。",
+                "Optimistic lock conflict: task was modified concurrently. Refreshing."
+              )
+            );
             await loadWorkspaceData(activeWorkspaceId);
           } else {
-            notify("error", err instanceof Error ? err.message : "Failed to update task");
+            notify(
+              "error",
+              err instanceof Error ? err.message : tr("更新任务失败", "Failed to update task")
+            );
           }
           throw err;
         }
       }
 
-      let result: TaskNode | null = null;
-      setTasks((prev) =>
-        prev.map((t) => {
-          if (t.id !== taskId) return t;
-          if (t.version !== patch.expected_version) {
-            throw new ApiError("Version conflict on task", 409);
-          }
-          result = {
-            ...t,
-            title: patch.title ?? t.title,
-            description: patch.description ?? t.description,
-            status: patch.status ?? t.status,
-            priority: patch.priority ?? t.priority,
-            isolation_mode: patch.isolation_mode ?? t.isolation_mode,
-            approval_policy: patch.approval_policy ?? t.approval_policy,
-            discovery_policy: patch.discovery_policy ?? t.discovery_policy,
-            write_scope: patch.write_scope ?? t.write_scope,
-            read_scope: patch.read_scope ?? t.read_scope,
-            context_doc_ids: patch.context_doc_ids ?? t.context_doc_ids,
-            assigned_agent_id:
-              patch.assigned_agent_id !== undefined ? patch.assigned_agent_id : t.assigned_agent_id,
-            preferred_provider:
-              patch.preferred_provider !== undefined
-                ? patch.preferred_provider
-                : t.preferred_provider,
-            kanban_column: patch.kanban_column ?? patch.status ?? t.kanban_column,
-            position_x: patch.position_x ?? t.position_x,
-            position_y: patch.position_y ?? t.position_y,
-            metadata: patch.metadata ?? t.metadata,
-            version: t.version + 1,
-            updated_at: new Date().toISOString(),
-          };
-          return result;
-        })
-      );
-      if (result && (patch.status || patch.title)) {
+      const currentTask = tasks.find((t) => t.id === taskId);
+      if (!currentTask) {
+        throw new ApiError(`Task ${taskId} not found`, 404);
+      }
+      if (
+        patch.expected_version !== undefined &&
+        currentTask.version !== patch.expected_version
+      ) {
+        throw new ApiError("Version conflict on task", 409);
+      }
+      const nextStatus = patch.status ?? currentTask.status;
+      const clearAssignment =
+        patch.assigned_agent_id === undefined &&
+        nextStatus !== currentTask.status &&
+        (nextStatus === "backlog" ||
+          nextStatus === "ready" ||
+          nextStatus === "blocked" ||
+          nextStatus === "cancelled");
+      const result: TaskNode = {
+        ...currentTask,
+        title: patch.title ?? currentTask.title,
+        description: patch.description ?? currentTask.description,
+        status: nextStatus,
+        priority: patch.priority ?? currentTask.priority,
+        isolation_mode: patch.isolation_mode ?? currentTask.isolation_mode,
+        approval_policy: patch.approval_policy ?? currentTask.approval_policy,
+        discovery_policy: patch.discovery_policy ?? currentTask.discovery_policy,
+        write_scope: patch.write_scope ?? currentTask.write_scope,
+        read_scope: patch.read_scope ?? currentTask.read_scope,
+        context_doc_ids: patch.context_doc_ids ?? currentTask.context_doc_ids,
+        assigned_agent_id:
+          patch.assigned_agent_id !== undefined
+            ? patch.assigned_agent_id
+            : clearAssignment
+            ? null
+            : currentTask.assigned_agent_id,
+        preferred_provider:
+          patch.preferred_provider !== undefined
+            ? patch.preferred_provider
+            : currentTask.preferred_provider,
+        kanban_column: patch.kanban_column ?? patch.status ?? currentTask.kanban_column,
+        position_x: patch.position_x ?? currentTask.position_x,
+        position_y: patch.position_y ?? currentTask.position_y,
+        metadata: patch.metadata ?? currentTask.metadata,
+        version: currentTask.version + 1,
+        updated_at: new Date().toISOString(),
+      };
+      setTasks((prev) => prev.map((t) => (t.id === taskId ? result : t)));
+      if (nextStatus !== currentTask.status) {
+        setRunSteps((prev) =>
+          prev.map((s) =>
+            s.task_id === taskId
+              ? {
+                  ...s,
+                  status: nextStatus,
+                  agent_id: clearAssignment ? null : s.agent_id,
+                }
+              : s
+          )
+        );
+        if (nextStatus !== "claimed" && nextStatus !== "running") {
+          setLeases((prev) => prev.filter((l) => l.task_id !== taskId));
+          setAgents((prev) =>
+            prev.map((a) =>
+              a.current_task_id === taskId ? { ...a, status: "idle", current_task_id: null } : a
+            )
+          );
+        }
+        if (nextStatus !== "in_review") {
+          setApprovals((prev) =>
+            prev.map((a) =>
+              a.task_id === taskId && a.kind === "task_completion" && a.status === "pending"
+                ? { ...a, status: "expired", decided_by: "system", decided_at: result.updated_at }
+                : a
+            )
+          );
+        }
+      }
+      if (patch.status || patch.title) {
         appendLocalAudit(
           "task.updated",
           "human_director",
-          { title: (result as TaskNode).title, status: (result as TaskNode).status },
+          {
+            title: result.title,
+            status: result.status,
+            previous_status: currentTask.status,
+            version: result.version,
+          },
           { task_id: taskId }
         );
       }
-      return result!;
+      return result;
     },
-    [activeWorkspaceId, appendLocalAudit, backendMode, loadWorkspaceData, notify]
+    [activeWorkspaceId, appendLocalAudit, backendMode, loadWorkspaceData, notify, tasks]
   );
 
   const deleteTask = useCallback(
     async (taskId: string) => {
       if (backendMode === "live") {
         await lokiroApi.deleteTask(taskId);
+        taskMutationGenRef.current += 1;
       }
-      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+      setTasks((prev) =>
+        prev
+          .filter((t) => t.id !== taskId)
+          .map((t) => (t.parent_task_id === taskId ? { ...t, parent_task_id: null } : t))
+      );
       setEdges((prev) => prev.filter((e) => e.from_task_id !== taskId && e.to_task_id !== taskId));
+      setRunSteps((prev) => prev.filter((s) => s.task_id !== taskId));
+      setLeases((prev) => prev.filter((l) => l.task_id !== taskId));
+      setAgents((prev) =>
+        prev.map((a) =>
+          a.current_task_id === taskId ? { ...a, status: "idle", current_task_id: null } : a
+        )
+      );
+      setApprovals((prev) =>
+        prev.map((a) =>
+          a.task_id === taskId && a.status === "pending"
+            ? { ...a, status: "expired", decided_by: "human_director", decided_at: new Date().toISOString() }
+            : a
+        )
+      );
+      if (backendMode !== "live") {
+        appendLocalAudit("task.deleted", "human_director", { task_id: taskId }, { task_id: taskId });
+      }
       if (selectedTaskId === taskId) setSelectedTaskId(null);
-      notify("info", "Task deleted.");
+      notify("info", tr("已删除任务。", "Task deleted."));
     },
-    [backendMode, notify, selectedTaskId]
+    [appendLocalAudit, backendMode, notify, selectedTaskId]
   );
 
   const createEdge = useCallback(
     async (req: CreateEdgeRequest) => {
       if (req.from_task_id === req.to_task_id) {
-        notify("error", "Cannot connect a task to itself.");
+        notify("error", tr("不能将任务连接到自身。", "Cannot connect a task to itself."));
         return null;
       }
       const duplicate = edges.some(
@@ -562,12 +1450,13 @@ export function useLokiroStore() {
           e.kind === req.kind
       );
       if (duplicate) {
-        notify("info", "Edge already exists between these tasks.");
+        notify("info", tr("这两个任务之间已存在相同的依赖连线。", "Edge already exists between these tasks."));
         return null;
       }
       if (backendMode === "live") {
         const edge = await lokiroApi.createEdge(activeWorkspaceId, req);
-        setEdges((prev) => [...prev, edge]);
+        taskMutationGenRef.current += 1;
+        setEdges((prev) => upsertById(prev, [edge]));
         return edge;
       }
       const edge: TaskEdge = {
@@ -587,12 +1476,31 @@ export function useLokiroStore() {
 
   const deleteEdge = useCallback(
     async (edgeId: string) => {
+      const targetEdge = edges.find((e) => e.id === edgeId);
       if (backendMode === "live") {
         await lokiroApi.deleteEdge(edgeId);
+        taskMutationGenRef.current += 1;
       }
-      setEdges((prev) => prev.filter((e) => e.id !== edgeId));
+      const nextEdges = edges.filter((e) => e.id !== edgeId);
+      setEdges(nextEdges);
+      if (targetEdge) {
+        const stillLinked = nextEdges.some(
+          (e) =>
+            e.from_task_id === targetEdge.from_task_id &&
+            e.to_task_id === targetEdge.to_task_id
+        );
+        if (!stillLinked) {
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === targetEdge.to_task_id && t.parent_task_id === targetEdge.from_task_id
+                ? { ...t, parent_task_id: null }
+                : t
+            )
+          );
+        }
+      }
     },
-    [backendMode]
+    [backendMode, edges]
   );
 
   // Compiler & Workflow Runs
@@ -621,18 +1529,39 @@ export function useLokiroStore() {
         setRunSteps(steps);
         setCompileModalEntryIds(null);
         setActiveTab("waves");
-        notify("success", `Workflow run ${run.id.slice(0, 10)} started.`);
+        notify(
+          "success",
+          tr(`工作流运行 ${run.id.slice(0, 10)} 已启动。`, `Workflow run ${run.id.slice(0, 10)} started.`)
+        );
         await loadWorkspaceData(activeWorkspaceId);
         return run;
       }
 
       // Offline Demo Run + Optional Mock Agent Simulation
-      const plan = compilePlanLocally(activeWorkspaceId, tasks, edges, docs, {
+      let effectiveTasks = tasks;
+      let plan = compilePlanLocally(activeWorkspaceId, effectiveTasks, edges, docs, {
         entry_task_ids: req.entry_task_ids,
-        unmet_upstream_strategy: req.unmet_upstream_strategy,
         max_parallel_per_wave: req.max_parallel_per_wave,
         include_pinned_context: req.include_pinned_context ?? true,
       });
+      if (req.reset_done_tasks && !plan.has_errors) {
+        const inc = new Set(plan.included_task_ids);
+        effectiveTasks = tasks.map((task) =>
+          inc.has(task.id) &&
+          (task.status === "done" ||
+            task.status === "failed" ||
+            task.status === "in_review" ||
+            task.status === "blocked")
+            ? { ...task, status: "ready", kanban_column: "ready", assigned_agent_id: null }
+            : task
+        );
+        setTasks(effectiveTasks);
+        plan = compilePlanLocally(activeWorkspaceId, effectiveTasks, edges, docs, {
+          entry_task_ids: req.entry_task_ids,
+          max_parallel_per_wave: req.max_parallel_per_wave,
+          include_pinned_context: req.include_pinned_context ?? true,
+        });
+      }
 
       const runId = makeId("run");
       const nowIso = new Date().toISOString();
@@ -656,12 +1585,31 @@ export function useLokiroStore() {
           wave_index: w.wave_index,
           lane_index: lane.lane_index,
           agent_id: req.dispatch_mock_agents ? "agent-mock-1" : lane.assigned_agent_id ?? null,
-          status: w.wave_index === 0 ? "ready" : "backlog",
+          status: w.wave_index === 0 ? "ready" : "blocked",
           worktree_path:
             lane.isolation_mode === "git_worktree"
               ? `.lokiro/worktrees/${runId}/${lane.task_id}`
               : null,
         }))
+      );
+
+      const wave0Ids = new Set(
+        (plan.waves[0]?.lanes ?? []).map((lane) => lane.task_id)
+      );
+      const laterWaveIds = new Set(
+        plan.waves.slice(1).flatMap((w) => w.lanes.map((lane) => lane.task_id))
+      );
+      setTasks((prev) =>
+        prev.map((t) => {
+          if (t.status === "done" || t.status === "cancelled") return t;
+          if (wave0Ids.has(t.id)) {
+            return { ...t, status: "ready", kanban_column: "ready", assigned_agent_id: null };
+          }
+          if (laterWaveIds.has(t.id)) {
+            return { ...t, status: "blocked", kanban_column: "blocked", assigned_agent_id: null };
+          }
+          return t;
+        })
       );
 
       setRuns((prev) => [newRun, ...prev]);
@@ -677,7 +1625,13 @@ export function useLokiroStore() {
       );
 
       if (req.dispatch_mock_agents) {
-        notify("info", "Demo run started — dispatching simulated Mock Agents across waves...");
+        notify(
+          "info",
+          tr(
+            "演示运行已启动 —— 正在各波次间调度模拟 Agent...",
+            "Demo run started — dispatching simulated Mock Agents across waves..."
+          )
+        );
         // Ensure a mock agent appears in Agents view
         setAgents((prev) =>
           prev.some((a) => a.provider === "mock")
@@ -713,10 +1667,22 @@ export function useLokiroStore() {
               { run_id: runId }
             );
             for (const lane of wave.lanes) {
+              const laneTask = effectiveTasks.find((t) => t.id === lane.task_id);
+              const laneModel =
+                laneTask?.metadata?.model ?? req.default_model ?? "mock-wave-runner";
+              const laneProvider =
+                laneTask?.preferred_provider ?? req.default_provider ?? "mock";
               setRunSteps((prev) =>
                 prev.map((s) =>
                   s.run_id === runId && s.task_id === lane.task_id
-                    ? { ...s, status: "running", agent_id: "agent-mock-1", started_at: new Date().toISOString() }
+                    ? {
+                        ...s,
+                        status: "running",
+                        agent_id: "agent-mock-1",
+                        provider: laneProvider,
+                        model: laneModel,
+                        started_at: new Date().toISOString(),
+                      }
                     : s
                 )
               );
@@ -730,7 +1696,13 @@ export function useLokiroStore() {
               appendLocalAudit(
                 "run.step_started",
                 "agent:agent-mock-1",
-                { wave_index: wave.wave_index, lane_index: lane.lane_index },
+                {
+                  wave_index: wave.wave_index,
+                  lane_index: lane.lane_index,
+                  provider: laneProvider,
+                  requested_model: laneModel,
+                  model: laneModel,
+                },
                 { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" }
               );
             }
@@ -741,13 +1713,21 @@ export function useLokiroStore() {
 
           const waveDoneTimer = window.setTimeout(() => {
             for (const lane of wave.lanes) {
+              const laneTask = effectiveTasks.find((t) => t.id === lane.task_id);
+              const laneModel =
+                laneTask?.metadata?.model ?? req.default_model ?? "mock-wave-runner";
+              const laneProvider =
+                laneTask?.preferred_provider ?? req.default_provider ?? "mock";
               setRunSteps((prev) =>
                 prev.map((s) =>
                   s.run_id === runId && s.task_id === lane.task_id
                     ? {
                         ...s,
                         status: "done",
-                        diff_summary: `${lane.write_scope[0] ?? "src/**"} | 42 +++`,
+                        provider: laneProvider,
+                        effective_model: laneModel,
+                        actual_model: laneModel,
+                        diff_summary: `${lane.write_scope[0] ?? "workspace"} | 42 +++`,
                         handoff_summary: `Mock agent completed Wave ${wave.wave_index} Lane ${lane.lane_index}.`,
                         finished_at: new Date().toISOString(),
                       }
@@ -766,10 +1746,57 @@ export function useLokiroStore() {
                   wave_index: wave.wave_index,
                   lane_index: lane.lane_index,
                   task_status: "done",
+                  provider: laneProvider,
+                  actual_model: laneModel,
+                  effective_model: laneModel,
                   handoff_summary: `Completed Wave ${wave.wave_index} Lane ${lane.lane_index}`,
                 },
                 { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" }
               );
+              // Record synthetic usage telemetry for the simulated step so Demo Dashboard stays live
+              const synthIn = 1800 + ((wave.wave_index + lane.lane_index) % 4) * 420;
+              const synthCacheRead = 11200 + wave.wave_index * 3600 + lane.lane_index * 1100;
+              const synthCacheWrite = wave.wave_index === 0 ? 1200 : 400;
+              const synthOut = 1350 + lane.lane_index * 260;
+              const synthCost = estimateUsageCost(
+                laneModel,
+                synthIn,
+                synthCacheRead,
+                synthCacheWrite,
+                synthOut
+              );
+              setDemoUsageRecords((prev) => [
+                {
+                  id: makeId("use"),
+                  workspace_id: activeWorkspaceId,
+                  run_id: runId,
+                  task_id: lane.task_id,
+                  step_id: null,
+                  agent_id: "agent-mock-1",
+                  provider: laneProvider,
+                  transport: "in_process",
+                  model: laneModel,
+                  phase: "executing",
+                  input_tokens: synthIn,
+                  cache_read_tokens: synthCacheRead,
+                  cache_write_tokens: synthCacheWrite,
+                  output_tokens: synthOut,
+                  thinking_tokens: Math.round(synthOut * 0.25),
+                  context_window: defaultContextWindow(laneModel),
+                  context_used_tokens: synthIn + synthCacheRead + synthCacheWrite + synthOut,
+                  ttft_ms: 480 + lane.lane_index * 65,
+                  streaming_ms: 6800,
+                  duration_ms: 8400,
+                  tool_calls_count: 3,
+                  tool_exec_ms: 1120,
+                  cost_usd: synthCost.costUsd,
+                  cache_savings_usd: synthCost.savingsUsd,
+                  estimated: true,
+                  metadata: {},
+                  created_at: new Date().toISOString(),
+                },
+                ...prev,
+              ]);
             }
             if (wIdx === plan.waves.length - 1) {
               setRuns((prev) =>
@@ -780,7 +1807,7 @@ export function useLokiroStore() {
                 )
               );
               appendLocalAudit("run.completed", "system", { plan_hash: plan.plan_hash }, { run_id: runId });
-              notify("success", "Mock agent wave execution completed.");
+              notify("success", tr("模拟 Agent 波次执行已完成。", "Mock agent wave execution completed."));
             }
           }, delay);
           mockTimersRef.current.push(waveDoneTimer);
@@ -811,25 +1838,177 @@ export function useLokiroStore() {
         resume: "running",
         cancel: "cancelled",
       } as const;
+      if (action === "pause" || action === "cancel") {
+        for (const t of mockTimersRef.current) {
+          window.clearTimeout(t);
+        }
+        mockTimersRef.current = [];
+      }
       setRuns((prev) =>
         prev.map((r) => (r.id === runId ? { ...r, status: statusMap[action] } : r))
       );
+      if (action === "cancel") {
+        const nowIso = new Date().toISOString();
+        const affectedTaskIds = new Set<string>(
+          runSteps
+            .filter(
+              (s) =>
+                s.run_id === runId &&
+                s.status !== "done" &&
+                s.status !== "failed" &&
+                s.status !== "cancelled"
+            )
+            .map((s) => s.task_id)
+        );
+        setRunSteps((prev) =>
+          prev.map((s) =>
+            s.run_id === runId &&
+            s.status !== "done" &&
+            s.status !== "failed" &&
+            s.status !== "cancelled"
+              ? { ...s, status: "cancelled", finished_at: nowIso }
+              : s
+          )
+        );
+        setLeases((prev) =>
+          prev.filter((l) => l.run_id !== runId && !affectedTaskIds.has(l.task_id))
+        );
+        setApprovals((prev) =>
+          prev.map((a) =>
+            a.run_id === runId && a.status === "pending"
+              ? { ...a, status: "expired", decided_by: "human_director", decided_at: nowIso }
+              : a
+          )
+        );
+        if (affectedTaskIds.size > 0) {
+          setAgents((prev) =>
+            prev.map((a) =>
+              a.current_task_id && affectedTaskIds.has(a.current_task_id)
+                ? { ...a, status: "idle", current_task_id: null }
+                : a
+            )
+          );
+          setTasks((prev) =>
+            prev.map((t) =>
+              affectedTaskIds.has(t.id) &&
+              (t.status === "claimed" ||
+                t.status === "running" ||
+                t.status === "in_review" ||
+                t.status === "blocked")
+                ? { ...t, status: "ready", kanban_column: "ready", assigned_agent_id: null }
+                : t
+            )
+          );
+        }
+      }
       appendLocalAudit(`run.${action === "cancel" ? "cancelled" : `${action}d`}`, "human_director", {}, { run_id: runId });
     },
-    [appendLocalAudit, backendMode]
+    [appendLocalAudit, backendMode, runSteps]
+  );
+
+  const recoverRun = useCallback(
+    async (runId: string) => {
+      if (backendMode !== "live") {
+        notify("info", tr("演示模式无需故障恢复。", "Demo mode does not require recovery."));
+        return null;
+      }
+      const reqWsId = activeWorkspaceId;
+      const reqSwitchGen = wsSyncRef.current.switchGen;
+      const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
+      const report = await lokiroApi.recoverRun(runId);
+      if (reqWsId && isCurrentWs()) {
+        const [
+          nextRuns,
+          nextTasks,
+          nextEdges,
+          nextApprovals,
+          nextLeases,
+          nextAgents,
+          detail,
+          nextAudit,
+        ] = await Promise.all([
+          lokiroApi.listRuns(reqWsId).catch(() => null),
+          lokiroApi.listTasks(reqWsId).catch(() => null),
+          lokiroApi.listEdges(reqWsId).catch(() => null),
+          lokiroApi.listApprovals(reqWsId).catch(() => null),
+          lokiroApi.listLeases(reqWsId).catch(() => null),
+          lokiroApi.listAgents(reqWsId).catch(() => null),
+          lokiroApi.getRunDetail(runId).catch(() => null),
+          lokiroApi
+            .listAuditEvents(reqWsId, { latest: true, limit: 500 })
+            .catch(() => null),
+        ]);
+        if (!isCurrentWs()) return report;
+        if (nextRuns) setRuns(nextRuns);
+        if (nextTasks) setTasks(nextTasks);
+        if (nextEdges) setEdges(nextEdges);
+        if (nextApprovals) setApprovals(nextApprovals);
+        if (nextLeases) setLeases(nextLeases);
+        if (nextAgents) setAgents(nextAgents);
+        if (detail && (!activeRunIdRef.current || activeRunIdRef.current === detail.run.id)) {
+          setRunSteps(detail.steps);
+        }
+        if (nextAudit) {
+          const latestSeq =
+            nextAudit.length > 0 ? nextAudit[nextAudit.length - 1].seq : wsSyncRef.current.lastSeq;
+          if (latestSeq > wsSyncRef.current.lastSeq) {
+            wsSyncRef.current.lastSeq = latestSeq;
+            wsRef.current?.updateLastSeq(latestSeq);
+          }
+          setAuditEvents((prev) =>
+            mergeWorkspaceAuditEvents(prev, nextAudit, reqWsId, MAX_CACHED_AUDIT_EVENTS)
+          );
+        }
+      }
+      const totalActions =
+        (report.finalized_decomposes ?? 0) +
+        (report.reattached_decomposes ?? 0) +
+        (report.retried_decomposes ?? 0) +
+        (report.reattached_steps ?? 0) +
+        (report.reset_steps ?? 0) +
+        (report.completed_empty_runs ?? 0) +
+        (report.expired_approvals ?? 0);
+      notify(
+        "success",
+        totalActions > 0
+          ? tr(`已恢复运行状态（处理 ${totalActions} 项中断任务）。`, `Recovered run (${totalActions} item(s) handled).`)
+          : tr("已触发故障检查，未发现中断项。", "Recovery check finished; no interrupted items found.")
+      );
+      return report;
+    },
+    [activeWorkspaceId, backendMode, notify]
   );
 
   const selectRun = useCallback(
     async (runId: string) => {
+      activeRunIdRef.current = runId;
       setActiveRunId(runId);
       if (backendMode === "live") {
-        const detail = await lokiroApi.getRunDetail(runId);
-        setRunSteps(detail.steps);
+        const reqWsId = activeWorkspaceId;
+        const reqSwitchGen = wsSyncRef.current.switchGen;
+        const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
+        const [detail, runAudit] = await Promise.all([
+          lokiroApi.getRunDetail(runId),
+          reqWsId
+            ? lokiroApi
+                .listAuditEvents(reqWsId, { run_id: runId, latest: true, limit: 300 })
+                .catch(() => [])
+            : Promise.resolve([]),
+        ]);
+        if (!isCurrentWs()) return;
+        if (activeRunIdRef.current === runId) {
+          setRunSteps(detail.steps);
+        }
+        if (runAudit.length > 0 && reqWsId) {
+          setAuditEvents((prev) =>
+            mergeWorkspaceAuditEvents(prev, runAudit, reqWsId, MAX_CACHED_AUDIT_EVENTS)
+          );
+        }
       } else {
         setRunSteps(demoSeed.runSteps[runId] ?? []);
       }
     },
-    [backendMode, demoSeed.runSteps]
+    [activeWorkspaceId, backendMode, demoSeed.runSteps]
   );
 
   // Master Context Actions
@@ -838,7 +2017,7 @@ export function useLokiroStore() {
       if (backendMode === "live") {
         const created = await lokiroApi.createContextDoc(activeWorkspaceId, req);
         setDocs((prev) => [...prev, created]);
-        notify("success", `Context doc "${created.slug}" created.`);
+        notify("success", tr(`已创建上下文文档 "${created.slug}"。`, `Context doc "${created.slug}" created.`));
         return created;
       }
       const nowIso = new Date().toISOString();
@@ -871,7 +2050,7 @@ export function useLokiroStore() {
           },
         ],
       }));
-      notify("success", `Context doc "${doc.slug}" created.`);
+      notify("success", tr(`已创建上下文文档 "${doc.slug}"。`, `Context doc "${doc.slug}" created.`));
       return doc;
     },
     [activeWorkspaceId, backendMode, notify]
@@ -887,22 +2066,40 @@ export function useLokiroStore() {
           if (revs.length > 0) {
             setRevisionsByDoc((prev) => ({ ...prev, [docId]: revs }));
           }
-          notify("success", `Saved "${updated.slug}" (v${updated.version}).`);
+          notify(
+            "success",
+            tr(`已保存 "${updated.slug}" (v${updated.version})。`, `Saved "${updated.slug}" (v${updated.version}).`)
+          );
           return updated;
         } catch (err) {
           if (err instanceof ApiError && err.status === 409) {
-            notify("error", "Optimistic version conflict: document changed since you loaded it.");
+            notify(
+              "error",
+              tr(
+                "乐观版本冲突：自加载后文档已被修改。",
+                "Optimistic version conflict: document changed since you loaded it."
+              )
+            );
           } else {
-            notify("error", err instanceof Error ? err.message : "Failed to save doc");
+            notify(
+              "error",
+              err instanceof Error ? err.message : tr("保存文档失败", "Failed to save doc")
+            );
           }
           throw err;
         }
       }
 
       const target = docs.find((d) => d.id === docId);
-      if (!target) throw new Error("Document not found");
+      if (!target) throw new Error(tr("未找到文档", "Document not found"));
       if (target.version !== req.expected_version) {
-        notify("error", `Version conflict: expected v${req.expected_version}, current is v${target.version}`);
+        notify(
+          "error",
+          tr(
+            `版本冲突：预期 v${req.expected_version}，当前为 v${target.version}`,
+            `Version conflict: expected v${req.expected_version}, current is v${target.version}`
+          )
+        );
         throw new ApiError("Optimistic version conflict", 409);
       }
 
@@ -938,7 +2135,10 @@ export function useLokiroStore() {
         doc_id: docId,
         version: updated.version,
       });
-      notify("success", `Saved "${updated.slug}" (v${updated.version}).`);
+      notify(
+        "success",
+        tr(`已保存 "${updated.slug}" (v${updated.version})。`, `Saved "${updated.slug}" (v${updated.version}).`)
+      );
       return updated;
     },
     [activeWorkspaceId, appendLocalAudit, backendMode, docs, notify]
@@ -964,12 +2164,17 @@ export function useLokiroStore() {
         const ctx = await lokiroApi.getContext(activeWorkspaceId);
         setDocs(ctx.docs);
         setProposals(ctx.proposals);
-        notify("success", `Proposal ${req.decision}.`);
+        notify(
+          "success",
+          req.decision === "approved"
+            ? tr("提案已批准并应用。", "Proposal approved.")
+            : tr("提案已拒绝。", "Proposal rejected.")
+        );
         return resolved;
       }
 
       const prop = proposals.find((p) => p.id === proposalId);
-      if (!prop) throw new Error("Proposal not found");
+      if (!prop) throw new Error(tr("未找到提案", "Proposal not found"));
       const nowIso = new Date().toISOString();
 
       if (req.decision === "approved") {
@@ -983,7 +2188,13 @@ export function useLokiroStore() {
             reviewed_at: nowIso,
           };
           setProposals((prev) => prev.map((p) => (p.id === proposalId ? superseded : p)));
-          notify("error", "Base version superseded; proposal marked Superseded.");
+          notify(
+            "error",
+            tr(
+              "基线版本已被更新，提案已标记为已过时。",
+              "Base version superseded; proposal marked Superseded."
+            )
+          );
           return superseded;
         }
         if (doc) {
@@ -1021,7 +2232,12 @@ export function useLokiroStore() {
         proposal_id: proposalId,
         decision: req.decision,
       });
-      notify("success", `Patch proposal ${req.decision}.`);
+      notify(
+        "success",
+        req.decision === "approved"
+          ? tr("补丁提案已批准并应用。", "Patch proposal approved.")
+          : tr("补丁提案已拒绝。", "Patch proposal rejected.")
+      );
       return resolved;
     },
     [activeWorkspaceId, appendLocalAudit, backendMode, docs, notify, proposals, updateContextDoc]
@@ -1082,58 +2298,237 @@ export function useLokiroStore() {
   );
 
   // Approvals
+  const summarizeApproval = useCallback(
+    async (approvalId: string, req: SummarizeApprovalRequest = {}) => {
+      setSummarizingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
+      const lang = req.language ?? getCurrentLocale();
+      try {
+        if (backendMode === "live") {
+          const res = await lokiroApi.summarizeApproval(approvalId, {
+            ...req,
+            language: lang,
+          });
+          setApprovals((prev) => prev.map((a) => (a.id === approvalId ? res.approval : a)));
+          return res.summary;
+        }
+
+        const target = approvals.find((a) => a.id === approvalId);
+        const baseText =
+          (typeof target?.payload?.handoff_summary === "string" && target.payload.handoff_summary) ||
+          target?.description ||
+          target?.title ||
+          "";
+        const demoSummary: ApprovalAiSummary = {
+          conclusion: baseText.slice(0, 180) || tr("已完成演示任务交付。", "Demo deliverable ready."),
+          highlights: [
+            target?.title ?? approvalId,
+            ...(typeof target?.payload?.diff_summary === "string" && target.payload.diff_summary
+              ? [tr("包含代码变更摘要", "Includes diff summary")]
+              : []),
+          ],
+          verification: tr("演示模式本地摘要，未检测到失败项。", "Demo local summary; no failures detected."),
+          risks: [],
+          recommendation: "approve",
+          recommendation_reason: tr("交付清晰，可批准通过。", "Deliverable looks clean and ready to approve."),
+          provider: req.provider ?? "mock",
+          model: req.model ?? "demo-summarizer",
+          generated_at: new Date().toISOString(),
+        };
+        setApprovals((prev) =>
+          prev.map((a) =>
+            a.id === approvalId
+              ? { ...a, payload: { ...(a.payload ?? {}), ai_summary: demoSummary } }
+              : a
+          )
+        );
+        return demoSummary;
+      } finally {
+        setSummarizingApprovalIds((prev) => {
+          const next = { ...prev };
+          delete next[approvalId];
+          return next;
+        });
+      }
+    },
+    [approvals, backendMode]
+  );
+
+  const summarizePendingApprovals = useCallback(
+    async (req: SummarizePendingApprovalsRequest = {}) => {
+      setSummarizingAllApprovals(true);
+      const lang = req.language ?? getCurrentLocale();
+      try {
+        if (backendMode === "live") {
+          const res = await lokiroApi.summarizePendingApprovals(activeWorkspaceId, {
+            ...req,
+            language: lang,
+          });
+          if (res.summarized.length > 0) {
+            const byId = new Map(res.summarized.map((a) => [a.id, a]));
+            setApprovals((prev) => prev.map((a) => byId.get(a.id) ?? a));
+          }
+          notify(
+            res.failed_count > 0 ? "info" : "success",
+            tr(
+              `AI 已总结 ${res.summarized.length} 项待审批（跳过 ${res.skipped_count} 项${res.failed_count > 0 ? `，失败 ${res.failed_count} 项` : ""}）。`,
+              `AI summarized ${res.summarized.length} pending item(s) (skipped ${res.skipped_count}${res.failed_count > 0 ? `, failed ${res.failed_count}` : ""}).`
+            )
+          );
+          return res;
+        }
+
+        const pendingIds = approvals.filter((a) => a.status === "pending").map((a) => a.id);
+        const summarized: ApprovalRequest[] = [];
+        for (const id of pendingIds) {
+          await summarizeApproval(id, req);
+        }
+        notify(
+          "success",
+          tr(
+            `AI 已总结 ${pendingIds.length} 项演示审批。`,
+            `AI summarized ${pendingIds.length} demo pending item(s).`
+          )
+        );
+        return {
+          workspace_id: activeWorkspaceId,
+          summarized,
+          skipped_count: 0,
+          failed_count: 0,
+        };
+      } finally {
+        setSummarizingAllApprovals(false);
+      }
+    },
+    [activeWorkspaceId, approvals, backendMode, notify, summarizeApproval]
+  );
+
   const resolveApproval = useCallback(
     async (approvalId: string, req: ResolveApprovalRequest) => {
       if (backendMode === "live") {
         const updated = await lokiroApi.resolveApproval(approvalId, req);
         setApprovals((prev) => prev.map((a) => (a.id === approvalId ? updated : a)));
         await loadWorkspaceData(activeWorkspaceId);
-        notify("success", `Approval ${req.decision}.`);
+        notify(
+          "success",
+          req.decision === "approved"
+            ? tr("审批已通过。", "Approval approved.")
+            : req.decision === "continue"
+            ? tr("已补充要求，任务正在继续推进。", "Supplement sent — task re-dispatched.")
+            : tr("审批已拒绝。", "Approval rejected.")
+        );
         return updated;
       }
       const nowIso = new Date().toISOString();
-      let resolved: ApprovalRequest | null = null;
-      setApprovals((prev) =>
-        prev.map((a) => {
-          if (a.id !== approvalId) return a;
-          resolved = {
-            ...a,
-            status: req.decision,
-            decided_by: req.decided_by ?? "human_director",
-            decision_note: req.decision_note ?? req.human_note ?? null,
-            decided_at: nowIso,
-          };
-          return resolved;
-        })
-      );
-      if (resolved && (resolved as ApprovalRequest).task_id) {
-        const tid = (resolved as ApprovalRequest).task_id!;
-        const kind = (resolved as ApprovalRequest).kind;
-        if (kind === "task_completion") {
-          setTasks((prev) =>
-            prev.map((t) =>
-              t.id === tid
+      const supplementText = req.supplement ?? req.decision_note ?? req.human_note ?? "";
+      const isContinue = req.decision === "continue";
+      const nextApprovalStatus: ApprovalRequest["status"] =
+        req.decision === "continue" ? "rejected" : req.decision;
+      const targetApp = approvals.find((a) => a.id === approvalId);
+      if (!targetApp) {
+        throw new ApiError(`Approval ${approvalId} not found`, 404);
+      }
+      const resolved: ApprovalRequest = {
+        ...targetApp,
+        status: nextApprovalStatus,
+        decided_by: req.decided_by ?? "human_director",
+        decision_note: supplementText || null,
+        decided_at: nowIso,
+        payload: isContinue
+          ? {
+              ...(targetApp.payload ?? {}),
+              resolution_action: "continue_with_supplement",
+              supplement: supplementText,
+            }
+          : targetApp.payload,
+      };
+      setApprovals((prev) => prev.map((a) => (a.id === approvalId ? resolved : a)));
+      let resolvedTaskStatus: TaskNode["status"] | undefined;
+      if (resolved.task_id && resolved.kind === "task_completion") {
+        const tid = resolved.task_id;
+        const nextTaskStatus =
+          req.decision === "approved" ? "done" : isContinue ? "ready" : "blocked";
+        resolvedTaskStatus = nextTaskStatus;
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === tid
+              ? {
+                  ...t,
+                  status: nextTaskStatus,
+                  kanban_column: nextTaskStatus,
+                  assigned_agent_id: nextTaskStatus === "done" ? t.assigned_agent_id : null,
+                }
+              : t
+          )
+        );
+        if (resolved.run_id) {
+          setRunSteps((prev) =>
+            prev.map((s) =>
+              s.run_id === resolved.run_id && s.task_id === tid
                 ? {
-                    ...t,
-                    status: req.decision === "approved" ? "done" : "blocked",
-                    kanban_column: req.decision === "approved" ? "done" : "blocked",
+                    ...s,
+                    status: nextTaskStatus,
+                    agent_id: nextTaskStatus === "done" ? s.agent_id : null,
+                    finished_at: nextTaskStatus === "done" ? nowIso : null,
                   }
-                : t
+                : s
             )
           );
+          if (isContinue || req.decision === "approved" || req.decision === "rejected") {
+            setRuns((prev) =>
+              prev.map((r) =>
+                r.id === resolved.run_id && r.status === "waiting_approval"
+                  ? { ...r, status: "running" }
+                  : r
+              )
+            );
+          }
         }
       }
-      appendLocalAudit("approval.resolved", "human_director", {
-        approval_id: approvalId,
-        status: req.decision,
-      });
-      notify("success", `Approval ${req.decision}.`);
-      return resolved!;
+      appendLocalAudit(
+        "approval.resolved",
+        "human_director",
+        {
+          approval_id: approvalId,
+          kind: resolved.kind,
+          status: nextApprovalStatus,
+          task_status: resolvedTaskStatus,
+          action: isContinue ? "continue_with_supplement" : undefined,
+        },
+        { run_id: resolved.run_id, task_id: resolved.task_id, agent_id: resolved.agent_id }
+      );
+      notify(
+        "success",
+        req.decision === "approved"
+          ? tr("审批已通过。", "Approval approved.")
+          : isContinue
+          ? tr("已补充要求，任务正在继续推进。", "Supplement sent — task re-dispatched.")
+          : tr("审批已拒绝。", "Approval rejected.")
+      );
+      return resolved;
     },
-    [activeWorkspaceId, appendLocalAudit, backendMode, loadWorkspaceData, notify]
+    [activeWorkspaceId, appendLocalAudit, approvals, backendMode, loadWorkspaceData, notify]
   );
 
   // Leases & Connectors
+  const retryWorktreeConflict = useCallback(
+    async (conflictId: string, guidance?: string) => {
+      if (backendMode !== "live") {
+        notify("info", tr("演示模式暂不支持协同冲突重试。", "Conflict retry requires live server mode."));
+        return null;
+      }
+      const res = await lokiroApi.retryWorktreeConflict(conflictId, guidance);
+      if (activeWorkspaceId) {
+        void lokiroApi
+          .listWorktreeConflicts(activeWorkspaceId)
+          .then(setWorktreeConflicts)
+          .catch(() => {});
+      }
+      notify("info", tr("已触发两方 Agent 重新协同解决冲突。", "Triggered joint two-agent conflict retry."));
+      return res;
+    },
+    [activeWorkspaceId, backendMode, notify]
+  );
+
   const releaseLease = useCallback(
     async (leaseId: string) => {
       if (backendMode === "live") {
@@ -1141,48 +2536,153 @@ export function useLokiroStore() {
       }
       setLeases((prev) => prev.filter((l) => l.id !== leaseId));
       appendLocalAudit("lease.released", "human_director", { lease_id: leaseId });
-      notify("info", "File lease force-released.");
+      notify("info", tr("已强制释放文件租约。", "File lease force-released."));
     },
     [appendLocalAudit, backendMode, notify]
   );
 
-  const initConnectors = useCallback(async (): Promise<InitConnectorsResponse> => {
-    if (backendMode === "live") {
-      const res = await lokiroApi.initConnectors(activeWorkspaceId);
-      const status = await lokiroApi.getConnectorsStatus(activeWorkspaceId).catch(() => null);
-      if (status) setConnectors(status);
-      notify("success", `Written ${res.config_path}`);
-      return res;
-    }
-    const configJson = JSON.stringify(
-      {
-        mcpServers: {
-          lokiro: {
-            serverUrl: "http://127.0.0.1:8787/mcp",
+  const initConnectors = useCallback(
+    async (payload: InitConnectorsRequest = {}): Promise<InitConnectorsResponse> => {
+      if (backendMode === "live") {
+        const res = await lokiroApi.initConnectors(activeWorkspaceId, payload);
+        const status = await lokiroApi.getConnectorsStatus(activeWorkspaceId).catch(() => null);
+        if (status) setConnectors(status);
+        if (res.written) {
+          notify("success", tr(`已写入 ${res.config_path}`, `Written ${res.config_path}`));
+        }
+        return res;
+      }
+      const alias = payload.mcp_server_name?.trim() || "lokiro";
+      const mcpUrl = payload.mcp_url?.trim() || "http://127.0.0.1:7420/mcp";
+      const configJson = JSON.stringify(
+        {
+          mcpServers: {
+            [alias]: {
+              serverUrl: mcpUrl,
+            },
           },
         },
-      },
-      null,
-      2
-    );
-    const res: InitConnectorsResponse = {
-      config_path: ".agents/mcp_config.json",
-      antigravity_config_json: configJson,
-      codex_mcp_add_command: "codex mcp add lokiro --url http://127.0.0.1:8787/mcp",
-      written: true,
-    };
-    setConnectors((prev) =>
-      prev
-        ? {
-            ...prev,
-            antigravity_configured: true,
-            antigravity_config_json: configJson,
-          }
-        : prev
-    );
-    notify("success", "Generated .agents/mcp_config.json (Demo preview).");
-    return res;
-  }, [activeWorkspaceId, backendMode, notify]);
+        null,
+        2
+      );
+      const codexLaunch = [
+        "codex",
+        ...(payload.model ? ["-m", payload.model] : []),
+        ...(payload.effort ? ["-c", `'model_reasoning_effort="${payload.effort}"'`] : []),
+      ].join(" ");
+      const res: InitConnectorsResponse = {
+        config_path: ".agents/mcp_config.json",
+        antigravity_config_json: configJson,
+        generic_mcp_config_json: configJson,
+        codex_mcp_add_command: `codex mcp add ${alias} --url ${mcpUrl}`,
+        codex_launch_command: codexLaunch,
+        agent_bootstrap_prompt: `Connect to Lokiro MCP at ${mcpUrl} (${payload.provider ?? "antigravity"}, model=${payload.model ?? "default"}, effort=${payload.effort ?? "default"})`,
+        written: payload.write ?? true,
+      };
+      if (res.written) {
+        setConnectors((prev) =>
+          prev
+            ? {
+                ...prev,
+                antigravity_configured: true,
+                antigravity_config_json: configJson,
+              }
+            : prev
+        );
+        notify(
+          "success",
+          tr(
+            "已生成 .agents/mcp_config.json（演示预览）。",
+            "Generated .agents/mcp_config.json (Demo preview)."
+          )
+        );
+      }
+      return res;
+    },
+    [activeWorkspaceId, backendMode, notify]
+  );
+
+  const createConnectorProfile = useCallback(
+    async (req: CreateConnectorProfileRequest): Promise<ConnectorProfile> => {
+      if (backendMode === "live") {
+        const created = await lokiroApi.createConnectorProfile(activeWorkspaceId, req);
+        const status = await lokiroApi.getConnectorsStatus(activeWorkspaceId).catch(() => null);
+        if (status) setConnectors(status);
+        notify("success", tr(`已保存连接器配置 "${created.name}"。`, `Saved connector profile "${created.name}".`));
+        return created;
+      }
+      const nowIso = new Date().toISOString();
+      const created: ConnectorProfile = {
+        id: makeId("prof"),
+        workspace_id: activeWorkspaceId,
+        name: req.name,
+        provider: req.provider,
+        transport: req.transport,
+        model: req.model ?? null,
+        effort: req.effort ?? null,
+        roles: req.roles ?? [],
+        mcp_server_name: req.mcp_server_name || "lokiro",
+        custom_mcp_url: req.custom_mcp_url ?? null,
+        extra_config: req.extra_config ?? {},
+        enabled: req.enabled ?? true,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      setConnectors((prev) =>
+        prev ? { ...prev, profiles: [...(prev.profiles ?? []), created] } : prev
+      );
+      notify("success", tr(`已保存演示配置 "${created.name}"。`, `Saved demo profile "${created.name}".`));
+      return created;
+    },
+    [activeWorkspaceId, backendMode, notify]
+  );
+
+  const updateConnectorProfile = useCallback(
+    async (profileId: string, patch: UpdateConnectorProfileRequest): Promise<ConnectorProfile> => {
+      if (backendMode === "live") {
+        const updated = await lokiroApi.updateConnectorProfile(profileId, patch);
+        const status = await lokiroApi.getConnectorsStatus(activeWorkspaceId).catch(() => null);
+        if (status) setConnectors(status);
+        notify("success", tr(`已更新配置 "${updated.name}"。`, `Updated profile "${updated.name}".`));
+        return updated;
+      }
+      let updatedProfile: ConnectorProfile | null = null;
+      setConnectors((prev) => {
+        if (!prev) return prev;
+        const nextProfiles = (prev.profiles ?? []).map((p) => {
+          if (p.id !== profileId) return p;
+          updatedProfile = {
+            ...p,
+            ...patch,
+            updated_at: new Date().toISOString(),
+          };
+          return updatedProfile;
+        });
+        return { ...prev, profiles: nextProfiles };
+      });
+      notify("success", tr("已更新演示连接器配置。", "Updated demo connector profile."));
+      return updatedProfile!;
+    },
+    [activeWorkspaceId, backendMode, notify]
+  );
+
+  const deleteConnectorProfile = useCallback(
+    async (profileId: string) => {
+      if (backendMode === "live") {
+        await lokiroApi.deleteConnectorProfile(profileId);
+        const status = await lokiroApi.getConnectorsStatus(activeWorkspaceId).catch(() => null);
+        if (status) setConnectors(status);
+      } else {
+        setConnectors((prev) =>
+          prev
+            ? { ...prev, profiles: (prev.profiles ?? []).filter((p) => p.id !== profileId) }
+            : prev
+        );
+      }
+      notify("info", tr("已删除连接器配置。", "Connector profile deleted."));
+    },
+    [activeWorkspaceId, backendMode, notify]
+  );
 
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? null,
@@ -1204,6 +2704,41 @@ export function useLokiroStore() {
     [proposals]
   );
 
+  const { taskActivityById, runTaskActivityByKey } = useMemo(
+    () => deriveTaskActivities(auditEvents, decomposingTaskIds, tasks, runs),
+    [auditEvents, decomposingTaskIds, runs, tasks]
+  );
+
+  const demoDashboard = useMemo(() => {
+    if (backendMode === "live") return null;
+    const wsId = activeWorkspaceId || demoSeed.workspaces[0]?.id || "ws-lokiro-demo";
+    return aggregateDashboardLocally(
+      wsId,
+      demoUsageRecords,
+      tasks,
+      runs,
+      docs,
+      auditEvents,
+      {
+        range: dashboardRange,
+        dateFilter: dashboardDateFilter,
+      }
+    );
+  }, [
+    activeWorkspaceId,
+    auditEvents,
+    backendMode,
+    dashboardDateFilter,
+    dashboardRange,
+    demoSeed.workspaces,
+    demoUsageRecords,
+    docs,
+    runs,
+    tasks,
+  ]);
+
+  const dashboard = backendMode === "live" ? liveDashboard : demoDashboard;
+
   return {
     theme,
     setTheme,
@@ -1215,6 +2750,16 @@ export function useLokiroStore() {
     notify,
     activeTab,
     setActiveTab,
+    dashboard,
+    dashboardLoading,
+    dashboardError,
+    dashboardRange,
+    setDashboardRange,
+    dashboardDateFilter,
+    setDashboardDateFilter,
+    dashboardSettings,
+    updateDashboardSettings,
+    refreshDashboard,
     workspaces,
     activeWorkspace,
     activeWorkspaceId,
@@ -1235,9 +2780,13 @@ export function useLokiroStore() {
     channels,
     messagesByChannel,
     approvals,
+    worktreeConflicts,
     pendingApprovalsCount,
     pendingProposalsCount,
     auditEvents,
+    taskActivityById,
+    runTaskActivityByKey,
+    decomposingTaskIds,
     connectors,
     selectedTaskId,
     setSelectedTaskId,
@@ -1246,6 +2795,9 @@ export function useLokiroStore() {
     lastCompiledPlan,
     connectOrRetry,
     createTask,
+    createSubtask,
+    decomposeTask,
+    decomposeTasksBatch,
     updateTask,
     deleteTask,
     createEdge,
@@ -1253,6 +2805,7 @@ export function useLokiroStore() {
     compileWorkflow,
     startWorkflowRun,
     controlRun,
+    recoverRun,
     createContextDoc,
     updateContextDoc,
     loadDocRevisions,
@@ -1260,8 +2813,16 @@ export function useLokiroStore() {
     loadChannelMessages,
     postHumanDirective,
     resolveApproval,
+    summarizeApproval,
+    summarizePendingApprovals,
+    summarizingApprovalIds,
+    summarizingAllApprovals,
+    retryWorktreeConflict,
     releaseLease,
     initConnectors,
+    createConnectorProfile,
+    updateConnectorProfile,
+    deleteConnectorProfile,
   };
 }
 
