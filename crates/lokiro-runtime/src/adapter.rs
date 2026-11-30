@@ -1,0 +1,348 @@
+//! Unified `RuntimeAdapter` trait, execution context, events, approval bridge, and local runtime probing.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
+
+use lokiro_core::{
+    AgentProvider, AgentTransport, ApprovalKind, LokiroError, LokiroResult, TaskNode,
+};
+
+/// Object-safe boxed future alias used by [`RuntimeAdapter`] and [`ApprovalCallback`].
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Human/policy decision returned for runtime-initiated approval requests.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Accept,
+    Decline,
+}
+
+impl ApprovalDecision {
+    /// Returns `"accept"` or `"decline"` as expected by Codex App-Server JSON-RPC responses.
+    pub fn as_codex_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+        }
+    }
+}
+
+/// A runtime-initiated approval prompt (e.g., Codex App-Server command/file approval).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RuntimeApprovalRequest {
+    pub request_id: String,
+    pub kind: ApprovalKind,
+    pub title: String,
+    pub description: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// Pending approval envelope delivered over an async channel to Lokiro's HITL queue / Web UI.
+#[derive(Debug)]
+pub struct PendingApprovalPrompt {
+    pub request: RuntimeApprovalRequest,
+    pub responder: oneshot::Sender<ApprovalDecision>,
+}
+
+/// Async callback invoked when a runtime requests command or file-change approval.
+pub type ApprovalCallback = Arc<
+    dyn Fn(RuntimeApprovalRequest) -> BoxFuture<'static, LokiroResult<ApprovalDecision>>
+        + Send
+        + Sync,
+>;
+
+/// Helper bridge connecting adapter approval requests to an `mpsc` + `oneshot` approval queue.
+#[derive(Clone)]
+pub struct ApprovalBridge {
+    tx: mpsc::Sender<PendingApprovalPrompt>,
+}
+
+impl ApprovalBridge {
+    /// Creates a new `(ApprovalBridge, mpsc::Receiver<PendingApprovalPrompt>)` pair.
+    pub fn channel(buffer: usize) -> (Self, mpsc::Receiver<PendingApprovalPrompt>) {
+        let (tx, rx) = mpsc::channel(buffer);
+        (Self { tx }, rx)
+    }
+
+    /// Forwards an approval request to the receiver and awaits its oneshot decision.
+    pub async fn request_approval(
+        &self,
+        request: RuntimeApprovalRequest,
+    ) -> LokiroResult<ApprovalDecision> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(PendingApprovalPrompt {
+                request,
+                responder: resp_tx,
+            })
+            .await
+            .map_err(|_| {
+                LokiroError::ApprovalRequired(
+                    "approval receiver dropped before resolving request".to_string(),
+                )
+            })?;
+
+        resp_rx.await.map_err(|_| {
+            LokiroError::ApprovalRequired(
+                "approval responder dropped without sending decision".to_string(),
+            )
+        })
+    }
+
+    /// Converts this bridge into an [`ApprovalCallback`] for [`ExecutionContext`].
+    pub fn into_callback(self) -> ApprovalCallback {
+        Arc::new(move |req| {
+            let bridge = self.clone();
+            Box::pin(async move { bridge.request_approval(req).await })
+        })
+    }
+}
+
+/// Execution context passed to any [`RuntimeAdapter`] implementation.
+#[derive(Clone)]
+pub struct ExecutionContext {
+    pub workspace_id: String,
+    pub run_id: Option<String>,
+    pub step_id: String,
+    pub agent_id: String,
+    pub task: TaskNode,
+    pub workspace_root: PathBuf,
+    pub working_dir: PathBuf,
+    pub mcp_server_url: Option<String>,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub approval_handler: Option<ApprovalCallback>,
+    pub metadata: Value,
+}
+
+impl std::fmt::Debug for ExecutionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionContext")
+            .field("workspace_id", &self.workspace_id)
+            .field("run_id", &self.run_id)
+            .field("step_id", &self.step_id)
+            .field("agent_id", &self.agent_id)
+            .field("task_id", &self.task.id)
+            .field("workspace_root", &self.workspace_root)
+            .field("working_dir", &self.working_dir)
+            .field("mcp_server_url", &self.mcp_server_url)
+            .field("model", &self.model)
+            .field("has_approval_handler", &self.approval_handler.is_some())
+            .finish()
+    }
+}
+
+/// Alias matching Spec 03 terminology.
+pub type StepExecutionContext = ExecutionContext;
+
+/// Structured events emitted in real time by a [`RuntimeAdapter`] during step execution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdapterEvent {
+    Started {
+        step_id: String,
+        provider: AgentProvider,
+        transport: AgentTransport,
+    },
+    OutputDelta {
+        step_id: String,
+        stream: String,
+        text: String,
+    },
+    Progress {
+        step_id: String,
+        percent: Option<u8>,
+        message: String,
+    },
+    ToolCall {
+        step_id: String,
+        tool_name: String,
+        arguments: Value,
+    },
+    ApprovalRequested {
+        step_id: String,
+        request: RuntimeApprovalRequest,
+    },
+    ApprovalResolved {
+        step_id: String,
+        request_id: String,
+        decision: ApprovalDecision,
+    },
+    Artifact {
+        step_id: String,
+        name: String,
+        path: Option<String>,
+        summary: String,
+    },
+    Completed {
+        step_id: String,
+        summary: String,
+        raw_output: Option<Value>,
+    },
+    Failed {
+        step_id: String,
+        error: String,
+    },
+}
+
+/// Final result returned when [`RuntimeAdapter::execute`] succeeds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExecutionOutcome {
+    pub step_id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_output: Option<Value>,
+    pub completed_at: DateTime<Utc>,
+}
+
+/// Binary probe status for a local CLI runtime (`git`, `codex`, `agy`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeBinaryStatus {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Aggregated local runtime & API key presence report (never reads OAuth tokens or secret values).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeHealth {
+    pub git: RuntimeBinaryStatus,
+    pub codex: RuntimeBinaryStatus,
+    pub agy: RuntimeBinaryStatus,
+    pub openai_api_key_present: bool,
+    pub gemini_api_key_present: bool,
+    pub checked_at: DateTime<Utc>,
+}
+
+/// Unified runtime execution contract implemented by all compliant Lokiro agent adapters.
+pub trait RuntimeAdapter: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn provider(&self) -> AgentProvider;
+    fn transport(&self) -> AgentTransport;
+
+    fn health_check(&self) -> BoxFuture<'_, LokiroResult<RuntimeHealth>>;
+
+    fn execute(
+        &self,
+        ctx: ExecutionContext,
+        events: mpsc::Sender<AdapterEvent>,
+    ) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>>;
+
+    fn cancel(&self, _step_id: &str) -> BoxFuture<'_, LokiroResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Probes `git`, `codex`, and `agy` on `PATH`, plus env presence of API keys,
+/// without reading or touching any OAuth credentials, cookies, or token files.
+pub async fn detect_local_runtimes() -> RuntimeHealth {
+    let (git, codex, agy) = tokio::join!(
+        probe_binary("git", &["--version"]),
+        probe_binary("codex", &["--version"]),
+        probe_binary("agy", &["--version"]),
+    );
+
+    let openai_api_key_present = std::env::var_os("OPENAI_API_KEY")
+        .is_some_and(|v| !v.is_empty());
+    let gemini_api_key_present = std::env::var_os("GEMINI_API_KEY")
+        .is_some_and(|v| !v.is_empty());
+
+    RuntimeHealth {
+        git,
+        codex,
+        agy,
+        openai_api_key_present,
+        gemini_api_key_present,
+        checked_at: Utc::now(),
+    }
+}
+
+/// Searches `PATH` for `binary_name` (respecting `PATHEXT` on Windows) without touching credential files.
+pub fn find_binary_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let candidates = binary_candidates(binary_name);
+
+    for dir in std::env::split_paths(&path_var) {
+        for candidate in &candidates {
+            let full = dir.join(candidate);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+async fn probe_binary(binary_name: &str, version_args: &[&str]) -> RuntimeBinaryStatus {
+    let Some(path) = find_binary_in_path(binary_name) else {
+        return RuntimeBinaryStatus {
+            available: false,
+            path: None,
+            version: None,
+        };
+    };
+
+    let version = match tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new(&path).args(version_args).output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let raw = if !stdout.is_empty() { stdout } else { stderr };
+            raw.lines().next().map(|s| s.trim().to_string())
+        }
+        _ => None,
+    };
+
+    RuntimeBinaryStatus {
+        available: true,
+        path: Some(path),
+        version,
+    }
+}
+
+fn binary_candidates(name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let pathext = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        let has_ext = Path::new(name).extension().is_some();
+        if has_ext {
+            return vec![name.to_string()];
+        }
+        let mut out = vec![name.to_string()];
+        for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+            let normalized_ext = if ext.starts_with('.') {
+                ext.to_ascii_lowercase()
+            } else {
+                format!(".{}", ext.to_ascii_lowercase())
+            };
+            out.push(format!("{name}{normalized_ext}"));
+            out.push(format!("{name}{}", normalized_ext.to_ascii_uppercase()));
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Path::new(name);
+        vec![name.to_string()]
+    }
+}

@@ -1,0 +1,554 @@
+//! Official API clients for OpenAI Responses API (`CodexApiAdapter`, Semaphore `< 16`)
+//! and Google Gemini API (`GeminiApiAdapter` via `X-Goog-Api-Key`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use futures::StreamExt;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, mpsc};
+
+use lokiro_core::{AgentProvider, AgentTransport, LokiroError, LokiroResult};
+
+use crate::adapter::{
+    AdapterEvent, BoxFuture, ExecutionContext, ExecutionOutcome, RuntimeAdapter, RuntimeHealth,
+    detect_local_runtimes,
+};
+
+/// Hard ceiling enforced by Lokiro for parallel Codex Responses API calls (`< 16`).
+pub const MAX_CODEX_API_CONCURRENCY: usize = 15;
+pub const DEFAULT_OPENAI_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
+pub const DEFAULT_CODEX_API_MODEL: &str = "gpt-4.1";
+
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+
+/// Native `reqwest` SSE client for OpenAI `POST /v1/responses`, strictly gated to `< 16` concurrent calls.
+#[derive(Debug, Clone)]
+pub struct CodexApiAdapter {
+    client: reqwest::Client,
+    endpoint_url: String,
+    default_model: String,
+    max_concurrency: usize,
+    semaphore: Arc<Semaphore>,
+}
+
+impl Default for CodexApiAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CodexApiAdapter {
+    /// Creates an adapter with the maximum allowed concurrency (`15`, strictly `< 16`).
+    pub fn new() -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            endpoint_url: DEFAULT_OPENAI_RESPONSES_URL.to_string(),
+            default_model: DEFAULT_CODEX_API_MODEL.to_string(),
+            max_concurrency: MAX_CODEX_API_CONCURRENCY,
+            semaphore: Arc::new(Semaphore::new(MAX_CODEX_API_CONCURRENCY)),
+        }
+    }
+
+    /// Creates an adapter with a custom concurrency cap, rejecting `0` or `>= 16`.
+    pub fn with_concurrency(max_concurrency: usize) -> LokiroResult<Self> {
+        if max_concurrency == 0 || max_concurrency >= 16 {
+            return Err(LokiroError::Validation(format!(
+                "CodexApiAdapter concurrency must be in 1..=15 (strictly < 16), got {max_concurrency}"
+            )));
+        }
+        Ok(Self {
+            client: reqwest::Client::new(),
+            endpoint_url: DEFAULT_OPENAI_RESPONSES_URL.to_string(),
+            default_model: DEFAULT_CODEX_API_MODEL.to_string(),
+            max_concurrency,
+            semaphore: Arc::new(Semaphore::new(max_concurrency)),
+        })
+    }
+
+    pub fn with_endpoint(mut self, endpoint_url: impl Into<String>) -> Self {
+        self.endpoint_url = endpoint_url.into();
+        self
+    }
+
+    pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
+        self.default_model = model.into();
+        self
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
+    pub fn semaphore(&self) -> &Arc<Semaphore> {
+        &self.semaphore
+    }
+
+    /// Parses one SSE event (`event:` + `data:`) from the OpenAI `/v1/responses` stream.
+    pub fn parse_sse_event(
+        step_id: &str,
+        event_name: Option<&str>,
+        data: &str,
+    ) -> Option<AdapterEvent> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return None;
+        }
+
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            return None;
+        };
+
+        let kind = val
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event_name)
+            .unwrap_or("");
+
+        match kind {
+            "response.output_text.delta" => {
+                let text = val
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                Some(AdapterEvent::OutputDelta {
+                    step_id: step_id.to_string(),
+                    stream: "assistant".to_string(),
+                    text,
+                })
+            }
+            "response.function_call_arguments.delta" => Some(AdapterEvent::Progress {
+                step_id: step_id.to_string(),
+                percent: None,
+                message: "streaming tool call arguments".to_string(),
+            }),
+            "response.completed" => {
+                let summary = extract_responses_completed_text(&val);
+                Some(AdapterEvent::Completed {
+                    step_id: step_id.to_string(),
+                    summary,
+                    raw_output: Some(val),
+                })
+            }
+            "response.failed" | "error" => {
+                let error_msg = val
+                    .get("error")
+                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .or_else(|| {
+                        val.get("response")
+                            .and_then(|r| r.get("error"))
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("OpenAI Responses API error")
+                    .to_string();
+                Some(AdapterEvent::Failed {
+                    step_id: step_id.to_string(),
+                    error: error_msg,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl RuntimeAdapter for CodexApiAdapter {
+    fn name(&self) -> &'static str {
+        "codex-api"
+    }
+
+    fn provider(&self) -> AgentProvider {
+        AgentProvider::Codex
+    }
+
+    fn transport(&self) -> AgentTransport {
+        AgentTransport::CodexApi
+    }
+
+    fn health_check(&self) -> BoxFuture<'_, LokiroResult<RuntimeHealth>> {
+        Box::pin(async { Ok(detect_local_runtimes().await) })
+    }
+
+    fn execute(
+        &self,
+        ctx: ExecutionContext,
+        events: mpsc::Sender<AdapterEvent>,
+    ) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>> {
+        Box::pin(async move {
+            let api_key = std::env::var("OPENAI_API_KEY").map_err(|_| {
+                LokiroError::Runtime(
+                    "OPENAI_API_KEY environment variable is not set for CodexApiAdapter"
+                        .to_string(),
+                )
+            })?;
+            if api_key.trim().is_empty() {
+                return Err(LokiroError::Runtime(
+                    "OPENAI_API_KEY environment variable is empty".to_string(),
+                ));
+            }
+
+            let step_id = ctx.step_id.clone();
+            let _permit = self
+                .semaphore
+                .acquire()
+                .await
+                .map_err(|_| LokiroError::Internal("CodexApiAdapter semaphore closed".into()))?;
+
+            let _ = events
+                .send(AdapterEvent::Started {
+                    step_id: step_id.clone(),
+                    provider: AgentProvider::Codex,
+                    transport: AgentTransport::CodexApi,
+                })
+                .await;
+
+            let model = ctx
+                .model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or(&self.default_model);
+
+            let body = json!({
+                "model": model,
+                "input": ctx.prompt,
+                "stream": true,
+            });
+
+            let resp = self
+                .client
+                .post(&self.endpoint_url)
+                .bearer_auth(api_key)
+                .header("Accept", "text/event-stream")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|err| {
+                    LokiroError::Runtime(format!("OpenAI Responses request failed: {err}"))
+                })?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err_body = resp.text().await.unwrap_or_default();
+                return Err(LokiroError::Runtime(format!(
+                    "OpenAI Responses API HTTP {status}: {err_body}"
+                )));
+            }
+
+            let mut stream = resp.bytes_stream();
+            let mut buffer = String::new();
+            let mut current_event: Option<String> = None;
+            let mut data_lines: Vec<String> = Vec::new();
+            let mut accumulated = String::new();
+            let mut raw_completed: Option<Value> = None;
+
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|err| {
+                    LokiroError::Runtime(format!("error reading OpenAI SSE stream: {err}"))
+                })?;
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+                while let Some(pos) = buffer.find('\n') {
+                    let mut line = buffer[..pos].to_string();
+                    buffer.drain(..=pos);
+                    if line.ends_with('\r') {
+                        line.pop();
+                    }
+
+                    if line.is_empty() {
+                        if !data_lines.is_empty() {
+                            let payload = data_lines.join("\n");
+                            if let Some(evt) = Self::parse_sse_event(
+                                &step_id,
+                                current_event.as_deref(),
+                                &payload,
+                            ) {
+                                match &evt {
+                                    AdapterEvent::OutputDelta { text, .. } => {
+                                        accumulated.push_str(text);
+                                    }
+                                    AdapterEvent::Completed {
+                                        summary,
+                                        raw_output,
+                                        ..
+                                    } => {
+                                        if accumulated.is_empty() && !summary.is_empty() {
+                                            accumulated = summary.clone();
+                                        }
+                                        raw_completed = raw_output.clone();
+                                    }
+                                    AdapterEvent::Failed { error, .. } => {
+                                        let _ = events.send(evt.clone()).await;
+                                        return Err(LokiroError::Runtime(error.clone()));
+                                    }
+                                    _ => {}
+                                }
+                                let _ = events.send(evt).await;
+                            }
+                            data_lines.clear();
+                            current_event = None;
+                        }
+                        continue;
+                    }
+
+                    if let Some(ev) = line.strip_prefix("event:") {
+                        current_event = Some(ev.trim().to_string());
+                    } else if let Some(d) = line.strip_prefix("data:") {
+                        data_lines.push(d.trim_start().to_string());
+                    }
+                }
+            }
+
+            if !data_lines.is_empty() {
+                let payload = data_lines.join("\n");
+                if let Some(evt) =
+                    Self::parse_sse_event(&step_id, current_event.as_deref(), &payload)
+                {
+                    if let AdapterEvent::OutputDelta { text, .. } = &evt {
+                        accumulated.push_str(text);
+                    }
+                    let _ = events.send(evt).await;
+                }
+            }
+
+            let summary = if accumulated.trim().is_empty() {
+                format!("Codex API completed task {}", ctx.task.id)
+            } else {
+                accumulated
+            };
+
+            Ok(ExecutionOutcome {
+                step_id,
+                summary,
+                changed_files: Vec::new(),
+                raw_output: raw_completed,
+                completed_at: Utc::now(),
+            })
+        })
+    }
+}
+
+/// Official Google Gemini REST client authenticating exclusively via `X-Goog-Api-Key`.
+#[derive(Debug, Clone)]
+pub struct GeminiApiAdapter {
+    client: reqwest::Client,
+    base_url: String,
+    default_model: String,
+    max_retries: u32,
+}
+
+impl Default for GeminiApiAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GeminiApiAdapter {
+    pub fn new() -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: DEFAULT_GEMINI_BASE_URL.to_string(),
+            default_model: DEFAULT_GEMINI_MODEL.to_string(),
+            max_retries: 2,
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
+        self.default_model = model.into();
+        self
+    }
+
+    pub fn build_endpoint_url(&self, model: &str) -> String {
+        format!("{}/models/{model}:generateContent", self.base_url)
+    }
+
+    /// Extracts concatenated candidate text from a Gemini `generateContent` JSON response.
+    pub fn extract_response_text(val: &Value) -> String {
+        let Some(candidates) = val.get("candidates").and_then(Value::as_array) else {
+            return String::new();
+        };
+        let Some(first) = candidates.first() else {
+            return String::new();
+        };
+        let Some(parts) = first
+            .get("content")
+            .and_then(|c| c.get("parts"))
+            .and_then(Value::as_array)
+        else {
+            return String::new();
+        };
+        parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+}
+
+impl RuntimeAdapter for GeminiApiAdapter {
+    fn name(&self) -> &'static str {
+        "gemini-api"
+    }
+
+    fn provider(&self) -> AgentProvider {
+        AgentProvider::Gemini
+    }
+
+    fn transport(&self) -> AgentTransport {
+        AgentTransport::GeminiApi
+    }
+
+    fn health_check(&self) -> BoxFuture<'_, LokiroResult<RuntimeHealth>> {
+        Box::pin(async { Ok(detect_local_runtimes().await) })
+    }
+
+    fn execute(
+        &self,
+        ctx: ExecutionContext,
+        events: mpsc::Sender<AdapterEvent>,
+    ) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>> {
+        Box::pin(async move {
+            let api_key = std::env::var("GEMINI_API_KEY").map_err(|_| {
+                LokiroError::Runtime(
+                    "GEMINI_API_KEY environment variable is not set for GeminiApiAdapter"
+                        .to_string(),
+                )
+            })?;
+            if api_key.trim().is_empty() {
+                return Err(LokiroError::Runtime(
+                    "GEMINI_API_KEY environment variable is empty".to_string(),
+                ));
+            }
+
+            let step_id = ctx.step_id.clone();
+            let _ = events
+                .send(AdapterEvent::Started {
+                    step_id: step_id.clone(),
+                    provider: AgentProvider::Gemini,
+                    transport: AgentTransport::GeminiApi,
+                })
+                .await;
+
+            let model = ctx
+                .model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or(&self.default_model);
+
+            let url = self.build_endpoint_url(model);
+            let body = json!({
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            { "text": ctx.prompt }
+                        ]
+                    }
+                ]
+            });
+
+            let mut attempt = 0u32;
+            let resp_json: Value = loop {
+                let resp = self
+                    .client
+                    .post(&url)
+                    .header("X-Goog-Api-Key", &api_key)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|err| {
+                        LokiroError::Runtime(format!("Gemini API request failed: {err}"))
+                    })?;
+
+                let status = resp.status();
+                if status.is_success() {
+                    break resp.json::<Value>().await.map_err(|err| {
+                        LokiroError::Runtime(format!("invalid Gemini API JSON response: {err}"))
+                    })?;
+                }
+
+                let retryable =
+                    status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE;
+                if retryable && attempt < self.max_retries {
+                    attempt += 1;
+                    let backoff_ms = 200u64 * (1u64 << attempt);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    continue;
+                }
+
+                let err_body = resp.text().await.unwrap_or_default();
+                let msg = format!("Gemini API HTTP {status}: {err_body}");
+                let _ = events
+                    .send(AdapterEvent::Failed {
+                        step_id: step_id.clone(),
+                        error: msg.clone(),
+                    })
+                    .await;
+                return Err(LokiroError::Runtime(msg));
+            };
+
+            let text = Self::extract_response_text(&resp_json);
+            if !text.is_empty() {
+                let _ = events
+                    .send(AdapterEvent::OutputDelta {
+                        step_id: step_id.clone(),
+                        stream: "assistant".to_string(),
+                        text: text.clone(),
+                    })
+                    .await;
+            }
+
+            let summary = if text.trim().is_empty() {
+                format!("Gemini API completed task {}", ctx.task.id)
+            } else {
+                text
+            };
+
+            let _ = events
+                .send(AdapterEvent::Completed {
+                    step_id: step_id.clone(),
+                    summary: summary.clone(),
+                    raw_output: Some(resp_json.clone()),
+                })
+                .await;
+
+            Ok(ExecutionOutcome {
+                step_id,
+                summary,
+                changed_files: Vec::new(),
+                raw_output: Some(resp_json),
+                completed_at: Utc::now(),
+            })
+        })
+    }
+}
+
+fn extract_responses_completed_text(val: &Value) -> String {
+    let Some(output) = val
+        .get("response")
+        .and_then(|r| r.get("output"))
+        .and_then(Value::as_array)
+    else {
+        return String::new();
+    };
+
+    let mut parts = Vec::new();
+    for item in output {
+        if let Some(content) = item.get("content").and_then(Value::as_array) {
+            for c in content {
+                if let Some(text) = c.get("text").and_then(Value::as_str) {
+                    parts.push(text);
+                }
+            }
+        }
+    }
+    parts.join("")
+}

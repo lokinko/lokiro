@@ -1,3 +1,35 @@
-//! Agent runtime adapters, file lease sweeper, and git worktree manager for Lokiro.
+//! Agent runtime adapters, file lease evaluator/manager, and Git worktree manager for Lokiro.
+
+pub mod adapter;
+pub mod antigravity;
+pub mod api_clients;
+pub mod codex_cli;
+pub mod leases;
+pub mod mock;
+pub mod worktree;
 
 pub use lokiro_core::{LokiroError, LokiroResult};
+
+pub use adapter::{
+    AdapterEvent, ApprovalBridge, ApprovalCallback, ApprovalDecision, BoxFuture, ExecutionContext,
+    ExecutionOutcome, PendingApprovalPrompt, RuntimeAdapter, RuntimeApprovalRequest,
+    RuntimeBinaryStatus, RuntimeHealth, StepExecutionContext, detect_local_runtimes,
+    find_binary_in_path,
+};
+pub use antigravity::{AntigravityCliAdapter, AntigravityConnector};
+pub use api_clients::{
+    CodexApiAdapter, DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL,
+    DEFAULT_OPENAI_RESPONSES_URL, GeminiApiAdapter, MAX_CODEX_API_CONCURRENCY,
+};
+pub use codex_cli::{
+    CodexAppServerAdapter, CodexExecAdapter, JsonRpcFrame, format_codex_approval_response,
+    parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame,
+};
+pub use leases::{
+    DEFAULT_LEASE_TTL_SECONDS, LeaseAcquireRequest, LeaseEvaluator, LeaseManager,
+    MAX_LEASE_TTL_SECONDS,
+};
+pub use mock::{
+    MockAgentAdapter, MockAgentConfig, MockFileWrite, MockRuntimeCallbacks, NoopMockCallbacks,
+};
+pub use worktree::{DEFAULT_MAX_PATCH_BYTES, DiffSummary, WorktreeInfo, WorktreeManager, short_id};
