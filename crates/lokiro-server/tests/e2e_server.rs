@@ -21,11 +21,15 @@ use lokiro_core::{
     AuditEvent, RunStatus, TaskStatus,
 };
 use lokiro_mcp::{build_streamable_http_service_with_managers, run_stdio_proxy_io};
-use lokiro_runtime::{ApprovalDecision, RuntimeApprovalRequest};
+use lokiro_runtime::{ApprovalDecision, RuntimeApprovalRequest, resolve_git_binary};
 use lokiro_server::app::build_app;
 use lokiro_server::orchestrator::{spawn_approval_bridge_relay, spawn_orchestrator};
 use lokiro_server::state::AppState;
 use lokiro_store::Store;
+
+/// Generous polling budget for Git worktree E2E tests on Windows where `git.exe` spawns can
+/// intermittently stall for 10–30s under endpoint security scanning.
+const WORKTREE_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 // =============================================================================
 // Minimal Real HTTP/1.1 & RFC 6455 WebSocket Test Client (zero extra crate deps)
@@ -115,10 +119,7 @@ async fn http_request(
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&data[..pos]).unwrap().trim();
         let size_hex = size_str.split(';').next().unwrap().trim();
         let Ok(len) = usize::from_str_radix(size_hex, 16) else {
@@ -280,7 +281,7 @@ impl Drop for TempDirGuard {
 
 fn init_git_repo(repo_dir: &Path) {
     let run_git = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = Command::new(resolve_git_binary())
             .args(args)
             .current_dir(repo_dir)
             .output()
@@ -302,6 +303,7 @@ fn init_git_repo(repo_dir: &Path) {
 
 struct TestServer {
     addr: SocketAddr,
+    state: AppState,
     _orch_handle: JoinHandle<()>,
     _srv_handle: JoinHandle<()>,
 }
@@ -323,7 +325,7 @@ async fn spawn_test_server(db_path: &Path, web_dist: Option<PathBuf>) -> TestSer
         state.lease_mgr.clone(),
     );
     let mcp_router = Router::new().nest_service("/mcp", mcp_service);
-    let app = build_app(state, Some(mcp_router), web_dist);
+    let app = build_app(state.clone(), Some(mcp_router), web_dist);
 
     let srv_handle = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -331,6 +333,7 @@ async fn spawn_test_server(db_path: &Path, web_dist: Option<PathBuf>) -> TestSer
 
     TestServer {
         addr,
+        state,
         _orch_handle: orch_handle,
         _srv_handle: srv_handle,
     }
@@ -536,14 +539,13 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
         assert_eq!(edge_res.status, 201, "{}", edge_res.text());
     }
 
-    // 5. Dry-run compile from mid-node T2
+    // 5. Dry-run compile from top-level node T2 -> (T3 || T4) -> T5 (compiled Bottom-Up)
     let compile_res = http_request(
         addr,
         "POST",
         &format!("/api/v1/workspaces/{ws_id}/compile"),
         Some(json!({
             "entry_task_ids": [t2_id],
-            "unmet_upstream_strategy": "block_and_warn",
             "include_pinned_context": true
         })),
     )
@@ -551,11 +553,14 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
     assert_eq!(compile_res.status, 200, "{}", compile_res.text());
     let plan = compile_res.json();
     assert_eq!(plan["has_errors"], false);
+    assert_eq!(plan["execution_order"], "bottom_up");
     let waves = plan["waves"].as_array().unwrap();
-    assert_eq!(waves.len(), 3, "expected 3 waves from T2 -> (T3||T4) -> T5");
+    assert_eq!(waves.len(), 3, "expected 3 Bottom-Up waves: T5 -> (T3||T4) -> T2");
     assert_eq!(waves[0]["lanes"].as_array().unwrap().len(), 1);
+    assert_eq!(waves[0]["lanes"][0]["task_id"], t5_id);
     assert_eq!(waves[1]["lanes"].as_array().unwrap().len(), 2);
     assert_eq!(waves[2]["lanes"].as_array().unwrap().len(), 1);
+    assert_eq!(waves[2]["lanes"][0]["task_id"], t2_id);
     // Verify WavePeers visibility between T3 and T4
     let vis = plan["visibility_matrix"].as_array().unwrap();
     let t3_vis = vis.iter().find(|v| v["task_id"] == t3_id).unwrap();
@@ -569,13 +574,15 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
     );
 
     // 6. Start workflow run & dispatch mock workers
+    // Stage 1 automatically decomposes unexpanded human leaf T5 into 2 Agent leaf cases,
+    // replans Bottom-Up (Wave 0 = 2 T5 leaves -> Wave 1 = T5 -> Wave 2 = T3||T4 -> Wave 3 = T2),
+    // and enforces human confirmation on Wave 0 leaves before rolling upward.
     let start_res = http_request(
         addr,
         "POST",
         &format!("/api/v1/workspaces/{ws_id}/runs"),
         Some(json!({
             "entry_task_ids": [t2_id],
-            "unmet_upstream_strategy": "block_and_warn",
             "include_pinned_context": true,
             "dispatch_mock_agents": true
         })),
@@ -587,8 +594,58 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
         .unwrap()
         .to_string();
 
-    // Wait until T3 reaches InReview and T4 reaches Done (waiting for T3 handoff approval)
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // Wait for Stage 1 auto-decomposed Wave 0 leaves (under T5) to reach in_review
+    let deadline_w0 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        let steps = detail["steps"].as_array().unwrap();
+        let w0_in_review = steps
+            .iter()
+            .filter(|s| s["wave_index"] == 0 && s["status"] == "in_review")
+            .count();
+        if steps.len() == 6 && w0_in_review == 2 {
+            let t5_step = steps.iter().find(|s| s["task_id"] == t5_id).unwrap();
+            assert_eq!(t5_step["status"], "blocked");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_w0,
+            "timed out waiting for auto-decomposed Wave 0 leaves in_review: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Approve both Wave 0 leaf human confirmation gates so Bottom-Up execution advances through T5 to (T3 || T4)
+    let leaf_approvals = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending"),
+        None,
+    )
+    .await
+    .json();
+    let leaf_pending = leaf_approvals.as_array().unwrap();
+    assert_eq!(leaf_pending.len(), 2, "expected 2 leaf confirmation approvals: {leaf_approvals}");
+    for appr in leaf_pending {
+        let aid = appr["id"].as_str().unwrap();
+        let res = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/approvals/{aid}/resolve"),
+            Some(json!({
+                "decision": "approved",
+                "decided_by": "human_director",
+                "decision_note": "Leaf case confirmed"
+            })),
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.text());
+    }
+
+    // Wait until T3 reaches InReview and T4 reaches Done (waiting for T3 handoff approval before Wave 3 T2)
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
     loop {
         let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
             .await
@@ -597,9 +654,9 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
         let t3_step = steps.iter().find(|s| s["task_id"] == t3_id).unwrap();
         let t4_step = steps.iter().find(|s| s["task_id"] == t4_id).unwrap();
         if t3_step["status"] == "in_review" && t4_step["status"] == "done" {
-            // Confirm T5 is still blocked behind Wave 1 approval barrier
-            let t5_step = steps.iter().find(|s| s["task_id"] == t5_id).unwrap();
-            assert_eq!(t5_step["status"], "blocked");
+            // Confirm T2 (top wave) is still blocked behind Wave 2 approval barrier
+            let t2_step = steps.iter().find(|s| s["task_id"] == t2_id).unwrap();
+            assert_eq!(t2_step["status"], "blocked");
             break;
         }
         assert!(
@@ -688,7 +745,7 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
     .json();
     assert_eq!(revisions.as_array().unwrap().len(), 2);
 
-    // 9. Approve T3's TaskCompletion handoff & wait for Wave 2 (T5) + Run completion
+    // 9. Approve T3's TaskCompletion handoff & wait for Wave 3 (T2) + Run completion
     let approvals = http_request(
         addr,
         "GET",
@@ -719,16 +776,16 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
     assert_eq!(approve_t3.status, 200, "{}", approve_t3.text());
     assert_eq!(approve_t3.json()["status"], "approved");
 
-    // Wait for T5 and the WorkflowRun to reach Completed
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // Wait for T2 (top wave) and the WorkflowRun to reach Completed
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
     loop {
         let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
             .await
             .json();
         if detail["run"]["status"] == "completed" {
             let steps = detail["steps"].as_array().unwrap();
-            let t5_step = steps.iter().find(|s| s["task_id"] == t5_id).unwrap();
-            assert_eq!(t5_step["status"], "done");
+            let t2_step = steps.iter().find(|s| s["task_id"] == t2_id).unwrap();
+            assert_eq!(t2_step["status"], "done");
             break;
         }
         assert!(
@@ -964,7 +1021,6 @@ async fn e2e_runtime_approval_bridge_connectors_and_static_spa() {
         &format!("/api/v1/workspaces/{ws_id}/runs"),
         Some(json!({
             "entry_task_ids": [tid],
-            "unmet_upstream_strategy": "block_and_warn",
             "dispatch_mock_agents": false
         })),
     )
@@ -991,13 +1047,44 @@ async fn e2e_runtime_approval_bridge_connectors_and_static_spa() {
     .await;
     assert_eq!(dispatched.status, 200);
 
+    // Wait for auto-decomposed Wave 0+ leaf approvals and complete bottom-up roll-up to tid
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut approved_ids = std::collections::HashSet::new();
     loop {
+        let pending_approvals = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending"),
+            None,
+        )
+        .await
+        .json();
+        for appr in pending_approvals.as_array().unwrap() {
+            let aid = appr["id"].as_str().unwrap().to_string();
+            if approved_ids.insert(aid.clone()) {
+                let res = http_request(
+                    addr,
+                    "POST",
+                    &format!("/api/v1/approvals/{aid}/resolve"),
+                    Some(json!({
+                        "decision": "approved",
+                        "decided_by": "human_director",
+                        "decision_note": "Leaf verified"
+                    })),
+                )
+                .await;
+                assert_eq!(res.status, 200, "{}", res.text());
+            }
+        }
+
         let d = http_request(addr, "GET", &format!("/api/v1/runs/{rid}"), None)
             .await
             .json();
         if d["run"]["status"] == "completed" {
-            assert_eq!(d["steps"][0]["status"], TaskStatus::Done.as_str());
+            let steps = d["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 3);
+            assert!(steps.iter().all(|s| s["status"] == TaskStatus::Done.as_str()));
+            assert_eq!(approved_ids.len(), 2, "both auto-decomposed leaves must require human approval");
             break;
         }
         assert!(Instant::now() < deadline, "timed out: {d}");
@@ -1189,7 +1276,7 @@ async fn e2e_mcp_streamable_http_and_stdio_proxy_handshake() {
         notif_resp.status
     );
 
-    // 3. tools/list -> all 17 tools
+    // 3. tools/list -> all 18 tools
     let tools_resp = mcp_http_post(
         addr,
         &json!({
@@ -1204,7 +1291,7 @@ async fn e2e_mcp_streamable_http_and_stdio_proxy_handshake() {
     assert_eq!(tools_resp.status, 200);
     let tools_json = parse_mcp_json_response(&tools_resp);
     let tools = tools_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17, "expected 17 MCP tools, got {}", tools.len());
+    assert_eq!(tools.len(), 18, "expected 18 MCP tools, got {}", tools.len());
 
     // 4. resources/list -> includes workspace master-context and task packet
     let res_resp = mcp_http_post(
@@ -1242,6 +1329,8 @@ async fn e2e_mcp_streamable_http_and_stdio_proxy_handshake() {
                     "name": "http-mcp-agent",
                     "provider": "antigravity",
                     "transport": "mcp_streamable_http",
+                    "model": "gemini-4-neon-high",
+                    "effort": "high",
                     "capabilities": ["rust"]
                 }
             }
@@ -1255,6 +1344,14 @@ async fn e2e_mcp_streamable_http_and_stdio_proxy_handshake() {
     assert_eq!(
         reg_json["result"]["structuredContent"]["agent"]["name"],
         "http-mcp-agent"
+    );
+    assert_eq!(
+        reg_json["result"]["structuredContent"]["agent"]["metadata"]["model"],
+        "gemini-4-neon-high"
+    );
+    assert_eq!(
+        reg_json["result"]["structuredContent"]["agent"]["metadata"]["effort"],
+        "high"
     );
 
     let ready_resp = mcp_http_post(
@@ -1303,4 +1400,6433 @@ async fn e2e_mcp_streamable_http_and_stdio_proxy_handshake() {
         out_lines[1]["result"]["structuredContent"]["tasks"][0]["id"],
         task_id
     );
+
+    // 7. ConnectorProfile CRUD, provider_presets, and model/effort connector init
+    let status_res = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/connectors/status"),
+        None,
+    )
+    .await;
+    assert_eq!(status_res.status, 200);
+    let presets = status_res.json()["provider_presets"].as_array().unwrap().clone();
+    assert!(presets.iter().any(|p| p["provider"] == "antigravity"));
+    assert!(presets.iter().any(|p| p["provider"] == "codex"));
+
+    let prof_create = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/connectors/profiles"),
+        Some(json!({
+            "name": "Codex Sol High",
+            "provider": "codex",
+            "transport": "mcp_streamable_http",
+            "model": "codex/gpt-6.2-sol",
+            "effort": "high",
+            "roles": ["reviewer"],
+            "mcp_server_name": "lokiro-codex"
+        })),
+    )
+    .await;
+    assert_eq!(prof_create.status, 201, "{}", prof_create.text());
+    let prof_id = prof_create.json()["id"].as_str().unwrap().to_string();
+    assert_eq!(prof_create.json()["model"], "codex/gpt-6.2-sol");
+    assert_eq!(prof_create.json()["effort"], "high");
+
+    let prof_patch = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/v1/connectors/profiles/{prof_id}"),
+        Some(json!({
+            "effort": "xhigh",
+            "model": "o3"
+        })),
+    )
+    .await;
+    assert_eq!(prof_patch.status, 200, "{}", prof_patch.text());
+    assert_eq!(prof_patch.json()["effort"], "xhigh");
+    assert_eq!(prof_patch.json()["model"], "o3");
+
+    let init_custom = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/connectors/init"),
+        Some(json!({
+            "mcp_server_name": "lokiro-codex",
+            "provider": "codex",
+            "transport": "mcp_streamable_http",
+            "model": "codex/gpt-6.2-sol",
+            "effort": "high",
+            "roles": ["reviewer"],
+            "write": false
+        })),
+    )
+    .await;
+    assert_eq!(init_custom.status, 200, "{}", init_custom.text());
+    assert!(
+        init_custom.json()["codex_launch_command"]
+            .as_str()
+            .unwrap()
+            .contains("model_reasoning_effort=\"high\"")
+    );
+    assert!(
+        init_custom.json()["agent_bootstrap_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("codex/gpt-6.2-sol")
+    );
+
+    let prof_del = http_request(
+        addr,
+        "DELETE",
+        &format!("/api/v1/connectors/profiles/{prof_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(prof_del.status, 204);
+}
+
+#[tokio::test]
+async fn e2e_wave0_to_two_wave1_antigravity_live_dispatch() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Mock Antigravity official Connect HTTP+JSON ConversationService
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+    let create_count = Arc::new(AtomicUsize::new(0));
+    let create_count_srv = Arc::clone(&create_count);
+
+    let conv_summaries: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let ls_server = tokio::spawn(async move {
+        let mut seq = 0usize;
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let create_ref = Arc::clone(&create_count_srv);
+            let summaries_ref = Arc::clone(&conv_summaries);
+            seq += 1;
+            let local_seq = seq;
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp_body = if req_text.contains("CreateConversation") {
+                    let idx = create_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let cid = format!("conv-{idx}");
+                    let summary = if req_text.contains("Top-Down planning")
+                        && req_text.contains("Existing children: 0 / 3")
+                    {
+                        format!(
+                            r#"{{"subtasks":[{{"title":"Leaf {idx}-A","description":"Bottom leaf {idx}-A","write_scope":["crates/leaf_{idx}_a/**"]}},{{"title":"Leaf {idx}-B","description":"Bottom leaf {idx}-B","write_scope":["crates/leaf_{idx}_b/**"]}}]}}"#
+                        )
+                    } else if req_text.contains("Top-Down planning") {
+                        r#"{"subtasks":[]}"#.to_string()
+                    } else {
+                        "Completed via official Antigravity ConversationService".to_string()
+                    };
+                    summaries_ref.lock().unwrap().insert(cid.clone(), summary);
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "summary": ""
+                            }
+                        }
+                    })
+                } else {
+                    let body_part = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let cid = serde_json::from_str::<Value>(body_part)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("conversationId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                        .unwrap_or_else(|| format!("conv-{local_seq}"));
+                    let summary = summaries_ref
+                        .lock()
+                        .unwrap()
+                        .get(&cid)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            "Completed via official Antigravity ConversationService".to_string()
+                        });
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "summary": summary
+                            }
+                        }
+                    })
+                };
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp_ws = TempDirGuard::new("lokiro-e2e-agy-live");
+    let db_path = temp_ws.path.join("test.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "test-csrf",
+            Some("proj-e2e".to_string()),
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "agy-live-ws",
+            "root_path": temp_ws.path.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201);
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    // Create Wave 0 root task -> Wave 1 Task A & Wave 1 Task B (disjoint write scopes)
+    let mut task_ids = Vec::new();
+    for (title, scope) in [
+        ("Main Wave 0 Task", "crates/core/**"),
+        ("Wave 1 Branch A", "crates/a/**"),
+        ("Wave 1 Branch B", "crates/b/**"),
+    ] {
+        let t = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/tasks"),
+            Some(json!({
+                "title": title,
+                "description": format!("Execute {title}"),
+                "status": "ready",
+                "isolation_mode": "shared_lock",
+                "preferred_provider": "antigravity",
+                "write_scope": [scope],
+                "metadata": { "model": "pro", "effort": "high" }
+            })),
+        )
+        .await;
+        assert_eq!(t.status, 201);
+        task_ids.push(t.json()["id"].as_str().unwrap().to_string());
+    }
+    let (t0, t1a, t1b) = (&task_ids[0], &task_ids[1], &task_ids[2]);
+
+    for down in [t1a, t1b] {
+        let e = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/edges"),
+            Some(json!({
+                "from_task_id": t0,
+                "to_task_id": down,
+                "kind": "hard_dependency"
+            })),
+        )
+        .await;
+        assert_eq!(e.status, 201);
+    }
+
+    // Start run from top-level task with dispatch_live_agents = true
+    // Stage 1: visits t0 (2 existing human children -> returns subtasks: []), expands t1a (2 leaves) & t1b (2 leaves)
+    // Stage 2: executes Bottom-Up: Wave 0 (4 leaves -> human confirm) -> Wave 1 (t1a || t1b) -> Wave 2 (t0)
+    let start = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [t0],
+            "include_pinned_context": true,
+            "dispatch_live_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(start.status, 201, "{}", start.text());
+    let run_id = start.json()["run"]["id"].as_str().unwrap().to_string();
+
+    // Wait for 4 Stage-1 Agent leaf cases to finish execution and pause at human confirmation
+    let deadline_w0 = Instant::now() + Duration::from_secs(15);
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        let steps = detail["steps"].as_array().unwrap();
+        let w0_in_review = steps
+            .iter()
+            .filter(|s| s["wave_index"] == 0 && s["status"] == "in_review")
+            .count();
+        if steps.len() == 7 && w0_in_review == 4 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_w0,
+            "timed out waiting for 4 Wave 0 live leaves in_review: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let pending_approvals = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending"),
+        None,
+    )
+    .await
+    .json();
+    let pending_arr = pending_approvals.as_array().unwrap();
+    assert_eq!(pending_arr.len(), 4, "expected 4 pending leaf confirmations: {pending_approvals}");
+    for appr in pending_arr {
+        let aid = appr["id"].as_str().unwrap();
+        let res = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/approvals/{aid}/resolve"),
+            Some(json!({
+                "decision": "approved",
+                "decided_by": "human_director",
+                "decision_note": "Live Antigravity leaf verified"
+            })),
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.text());
+    }
+
+    // Wait for Bottom-Up Wave 1 (t1a || t1b) and Wave 2 (t0) to complete
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if detail["run"]["status"] == "completed" {
+            let steps = detail["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 7);
+            assert!(steps.iter().all(|s| s["status"] == "done"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for live Antigravity run completion: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Stage 1: 3 Top-Down conversations (t0, t1a, t1b)
+    // Stage 2: 2 shared Wave-0 sibling conversations (t1a leaves + t1b leaves) + 2 Wave-1 (t1a, t1b) + 1 Wave-2 (t0) = 8
+    assert_eq!(create_count.load(Ordering::SeqCst), 8);
+
+    // Verify Wave 0 sibling leaves under t1a & t1b shared one conversation per parent
+    let timeline = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}/timeline"), None)
+        .await
+        .json();
+    let events = timeline.as_array().unwrap();
+    let mut convs_by_parent: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    let mut shared_tasks = std::collections::BTreeSet::new();
+    for ev in events {
+        if ev["event_type"] == "task.conversation_state"
+            && ev["payload"]["phase"] == "executing"
+            && ev["payload"]["shared_conversation"] == true
+        {
+            if let (Some(pid), Some(cid), Some(tid)) = (
+                ev["payload"]["shared_parent_task_id"].as_str(),
+                ev["payload"]["conversation_id"].as_str(),
+                ev["task_id"].as_str(),
+            ) {
+                convs_by_parent
+                    .entry(pid.to_string())
+                    .or_default()
+                    .insert(cid.to_string());
+                shared_tasks.insert(tid.to_string());
+            }
+        }
+    }
+    assert_eq!(
+        shared_tasks.len(),
+        4,
+        "expected all 4 Wave 0 leaves in shared sibling conversations: {timeline}"
+    );
+    assert_eq!(convs_by_parent.get(t1a).map(|s| s.len()), Some(1));
+    assert_eq!(convs_by_parent.get(t1b).map(|s| s.len()), Some(1));
+    assert_ne!(
+        convs_by_parent.get(t1a),
+        convs_by_parent.get(t1b),
+        "different parents should still use separate shared conversations"
+    );
+    // .agents/mcp_config.json was automatically written for the workspace
+    assert!(temp_ws.path.join(".agents").join("mcp_config.json").exists());
+
+    ls_server.abort();
+}
+
+#[tokio::test]
+async fn e2e_top_down_agent_subtasks_bottom_up_human_confirm() {
+    let temp_ws = TempDirGuard::new("lokiro-e2e-bu");
+    let db_path = temp_ws.path.join("test.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "Bottom-Up Workspace",
+            "root_path": temp_ws.path.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201);
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    // 1. Human creates two root optimization tasks
+    let root_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Root Latency Optimization",
+            "description": "Top-level goal planned by human",
+            "status": "ready",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none",
+            "write_scope": ["src/root.rs"]
+        })),
+    )
+    .await;
+    assert_eq!(root_res.status, 201);
+    assert_eq!(root_res.json()["created_by_type"], "human");
+    let root_id = root_res.json()["id"].as_str().unwrap().to_string();
+
+    let other_human_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Decompose Target",
+            "description": "Human root for AI mock decompose check",
+            "status": "ready"
+        })),
+    )
+    .await;
+    assert_eq!(other_human_res.status, 201);
+    let other_human_id = other_human_res.json()["id"].as_str().unwrap().to_string();
+
+    // Verify AI Top-Down mock decompose creates 2 child cases
+    let decomp_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{other_human_id}/decompose"),
+        Some(json!({
+            "max_subtasks": 2,
+            "use_mock": true,
+            "hint": "Split into latency and memory cases"
+        })),
+    )
+    .await;
+    assert_eq!(decomp_res.status, 200, "{}", decomp_res.text());
+    assert_eq!(decomp_res.json()["created_tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(decomp_res.json()["remaining_child_slots"], 1);
+
+    // 2. Agent creates 3 leaf cases under `root_id`; 4th and nested agent-under-agent return 403
+    let mut leaf_ids = Vec::new();
+    for i in 1..=3 {
+        let sub_res = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/tasks/{root_id}/subtasks"),
+            Some(json!({
+                "title": format!("Leaf Case {i}"),
+                "description": format!("Optimize case {i}"),
+                "created_by_type": "agent",
+                "created_by_id": "planner-agent-1",
+                "isolation_mode": "shared_lock",
+                "approval_policy": "none",
+                "write_scope": [format!("src/case_{i}.rs")]
+            })),
+        )
+        .await;
+        assert_eq!(sub_res.status, 201, "{}", sub_res.text());
+        assert_eq!(sub_res.json()["task"]["created_by_type"], "agent");
+        assert_eq!(sub_res.json()["remaining_child_slots"], 3 - i);
+        leaf_ids.push(sub_res.json()["task"]["id"].as_str().unwrap().to_string());
+    }
+
+    let sub_4th = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{root_id}/subtasks"),
+        Some(json!({
+            "title": "Leaf Case 4",
+            "created_by_type": "agent",
+            "created_by_id": "planner-agent-1"
+        })),
+    )
+    .await;
+    assert_eq!(sub_4th.status, 403);
+    assert_eq!(sub_4th.json()["code"], "POLICY_VIOLATION");
+
+    let sub_nested = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{}/subtasks", leaf_ids[0]),
+        Some(json!({
+            "title": "Grandchild Case",
+            "created_by_type": "agent",
+            "created_by_id": "planner-agent-1"
+        })),
+    )
+    .await;
+    assert_eq!(sub_nested.status, 403);
+    assert_eq!(sub_nested.json()["code"], "POLICY_VIOLATION");
+
+    // 3. Compile & Start unified run (Top-Down -> Bottom-Up -> Leaf Human Confirm)
+    let start_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [root_id],
+            "include_pinned_context": true,
+            "dispatch_mock_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(start_res.status, 201, "{}", start_res.text());
+    let run_id = start_res.json()["run"]["id"].as_str().unwrap().to_string();
+    let waves = start_res.json()["run"]["compiled_plan"]["waves"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(waves.len(), 2);
+    assert_eq!(waves[0]["lanes"].as_array().unwrap().len(), 3);
+    assert_eq!(waves[1]["lanes"][0]["task_id"], root_id);
+
+    // 4. Wait for Wave 0 leaves to reach `in_review` while Wave 1 root remains `blocked`
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        let steps = detail["steps"].as_array().unwrap();
+        let w0_in_review = steps
+            .iter()
+            .filter(|s| s["wave_index"] == 0 && s["status"] == "in_review")
+            .count();
+        if w0_in_review == 3 {
+            let root_step = steps.iter().find(|s| s["task_id"] == root_id).unwrap();
+            assert_eq!(root_step["status"], "blocked");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Wave 0 leaves in_review: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 5. Verify 3 pending human confirmation approvals and approve all 3
+    let approvals = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+        None,
+    )
+    .await
+    .json();
+    let pending_arr = approvals.as_array().unwrap();
+    assert_eq!(pending_arr.len(), 3, "expected 3 pending leaf confirmations");
+    for appr in pending_arr {
+        assert_eq!(appr["kind"], "task_completion");
+        let aid = appr["id"].as_str().unwrap();
+        let resolve = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/approvals/{aid}/resolve"),
+            Some(json!({
+                "approve": true,
+                "decided_by": "human_director",
+                "decision_note": "Leaf case verified by human"
+            })),
+        )
+        .await;
+        assert_eq!(resolve.status, 200, "{}", resolve.text());
+    }
+
+    // 6. Wait for Wave 1 root to automatically unlock, run, and complete the workflow
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if detail["run"]["status"] == "completed" {
+            let steps = detail["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 4);
+            assert!(steps.iter().all(|s| s["status"] == "done"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for Bottom-Up Wave 1 completion: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 7. Create a fresh unexpanded Human task (0 children) and start run directly:
+    // verify Stage 1 automatically decomposes it into 2 Agent leaves and runs Stage 2 Bottom-Up.
+    let auto_root = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Auto-Decomposed Root Goal",
+            "description": "Starts with 0 children and auto-decomposes on launch",
+            "status": "ready",
+            "isolation_mode": "read_only"
+        })),
+    )
+    .await
+    .json();
+    let auto_root_id = auto_root["id"].as_str().unwrap().to_string();
+
+    let auto_start = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [auto_root_id],
+            "include_pinned_context": true,
+            "dispatch_mock_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(auto_start.status, 201, "{}", auto_start.text());
+    let auto_run_id = auto_start.json()["run"]["id"].as_str().unwrap().to_string();
+
+    let deadline_auto = Instant::now() + Duration::from_secs(10);
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{auto_run_id}"), None)
+            .await
+            .json();
+        let steps = detail["steps"].as_array().unwrap();
+        if steps.len() == 3
+            && steps
+                .iter()
+                .filter(|s| s["wave_index"] == 0 && s["status"] == "in_review")
+                .count()
+                == 2
+        {
+            let root_step = steps.iter().find(|s| s["task_id"] == auto_root_id).unwrap();
+            assert_eq!(root_step["status"], "blocked");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_auto,
+            "timed out waiting for auto-decomposed Wave 0 leaves: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let auto_approvals = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+        None,
+    )
+    .await
+    .json();
+    for appr in auto_approvals.as_array().unwrap() {
+        let aid = appr["id"].as_str().unwrap();
+        let resolve = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/approvals/{aid}/resolve"),
+            Some(json!({
+                "approve": true,
+                "decided_by": "human_director",
+                "decision_note": "Auto-decomposed leaf verified"
+            })),
+        )
+        .await;
+        assert_eq!(resolve.status, 200, "{}", resolve.text());
+    }
+
+    let deadline_auto2 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{auto_run_id}"), None)
+            .await
+            .json();
+        if detail["run"]["status"] == "completed" {
+            let steps = detail["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 3);
+            assert!(steps.iter().all(|s| s["status"] == "done"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_auto2,
+            "timed out waiting for auto-decomposed run completion: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+fn extract_backtick_after(text: &str, marker: &str) -> Option<String> {
+    let idx = text.find(marker)?;
+    let rest = &text[idx + marker.len()..];
+    let end = rest.find('`')?;
+    Some(rest[..end].to_string())
+}
+
+#[tokio::test]
+async fn e2e_live_step_self_handoff_merges_worktree_and_preserves_fail_or_release() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let repo_guard = TempDirGuard::new("lokiro-e2e-live-exit");
+    let repo_dir = repo_guard.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let db_path = repo_guard.path.join("test.db");
+    init_git_repo(&repo_dir);
+
+    let ls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "test-csrf",
+            Some("proj-exit".to_string()),
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "live-exit-ws",
+            "root_path": repo_dir.to_string_lossy(),
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201);
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    // Helper: create a Human parent (non-leaf thanks to an already-Done child agent leaf)
+    let make_non_leaf = |title: String, iso: &'static str| {
+        let ws_id = ws_id.clone();
+        async move {
+            let parent = http_request(
+                addr,
+                "POST",
+                &format!("/api/v1/workspaces/{ws_id}/tasks"),
+                Some(json!({
+                    "title": title,
+                    "description": "Live step exit behavior test",
+                    "status": "ready",
+                    "isolation_mode": iso,
+                    "approval_policy": "none",
+                    "preferred_provider": "antigravity"
+                })),
+            )
+            .await
+            .json();
+            let pid = parent["id"].as_str().unwrap().to_string();
+
+            let child = http_request(
+                addr,
+                "POST",
+                &format!("/api/v1/tasks/{pid}/subtasks"),
+                Some(json!({
+                    "title": format!("{title} Pre-Done Leaf"),
+                    "created_by_type": "agent",
+                    "created_by_id": "test-planner",
+                    "isolation_mode": "read_only"
+                })),
+            )
+            .await
+            .json();
+            let cid = child["task"]["id"].as_str().unwrap().to_string();
+
+            let patch = http_request(
+                addr,
+                "PATCH",
+                &format!("/api/v1/tasks/{cid}"),
+                Some(json!({ "status": "done", "expected_version": 1 })),
+            )
+            .await;
+            assert_eq!(patch.status, 200, "{}", patch.text());
+            pid
+        }
+    };
+
+    let self_handoff_id = make_non_leaf("Self Handoff Parent".to_string(), "git_worktree").await;
+    let self_fail_id = make_non_leaf("Self Fail Parent".to_string(), "git_worktree").await;
+    let self_release_id = make_non_leaf("Self Release Parent".to_string(), "git_worktree").await;
+
+    let srv_store = srv.state.store.clone();
+    let ws_srv = ws_id.clone();
+    let sh_id = self_handoff_id.clone();
+    let sf_id = self_fail_id.clone();
+    let sr_id = self_release_id.clone();
+    let ls_seq = Arc::new(AtomicUsize::new(0));
+    let conv_idle_hits = Arc::new(AtomicUsize::new(0));
+    let conv_idle_hits_srv = Arc::clone(&conv_idle_hits);
+
+    let ls_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let store = srv_store.clone();
+            let ws_id = ws_srv.clone();
+            let sh_id = sh_id.clone();
+            let sf_id = sf_id.clone();
+            let sr_id = sr_id.clone();
+            let seq_ref = Arc::clone(&ls_seq);
+            let idle_ref = Arc::clone(&conv_idle_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp_body = if req_text.contains("CreateConversation") {
+                    let body_raw = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let body_json: Value = serde_json::from_str(body_raw).unwrap_or(Value::Null);
+                    let prompt_text = body_json["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or(&req_text);
+                    let run_id = extract_backtick_after(prompt_text, "(Run `").unwrap_or_default();
+                    let agent_id =
+                        extract_backtick_after(prompt_text, ", Agent `").unwrap_or_default();
+                    let workdir =
+                        extract_backtick_after(prompt_text, "Working directory: `").unwrap_or_default();
+
+                    if prompt_text.contains(&sh_id) {
+                        let out_file = std::path::Path::new(&workdir).join("src/self_handoff.rs");
+                        if let Some(p) = out_file.parent() {
+                            let _ = tokio::fs::create_dir_all(p).await;
+                        }
+                        tokio::fs::write(&out_file, "pub fn from_mcp_handoff() -> bool { true }\n")
+                            .await
+                            .unwrap();
+                        store
+                            .submit_task_handoff(
+                                &ws_id,
+                                Some(&run_id),
+                                &sh_id,
+                                &agent_id,
+                                "Self submitted via MCP",
+                                Some("src/self_handoff.rs created"),
+                                false,
+                            )
+                            .await
+                            .unwrap();
+                    } else if prompt_text.contains(&sf_id) {
+                        store
+                            .release_or_fail_task(
+                                &ws_id,
+                                Some(&run_id),
+                                &sf_id,
+                                &agent_id,
+                                true,
+                                "Explicit fail via MCP",
+                            )
+                            .await
+                            .unwrap();
+                    } else if prompt_text.contains(&sr_id) {
+                        store
+                            .release_or_fail_task(
+                                &ws_id,
+                                Some(&run_id),
+                                &sr_id,
+                                &agent_id,
+                                false,
+                                "Explicit release via MCP",
+                            )
+                            .await
+                            .unwrap();
+                    }
+
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    json!({
+                        "conversation": {
+                            "id": format!("conv-exit-{idx}"),
+                            "state": { "runState": "RUN_STATE_RUNNING", "summary": "" }
+                        }
+                    })
+                } else {
+                    idle_ref.fetch_add(1, Ordering::SeqCst);
+                    json!({
+                        "conversation": {
+                            "id": "conv-exit-poll",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "summary": "Conversation finished"
+                            }
+                        }
+                    })
+                };
+
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Case A: Agent self-submits handoff -> Done; orchestrator must commit & merge worktree to repo_dir
+    let run_a = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [self_handoff_id],
+            "dispatch_live_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run_a.status, 201, "{}", run_a.text());
+    let run_a_id = run_a.json()["run"]["id"].as_str().unwrap().to_string();
+
+    let deadline_a = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run_a_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "completed" && repo_dir.join("src/self_handoff.rs").is_file() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_a,
+            "timed out waiting for self-handoff worktree merge: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Case B: Agent self-fails via MCP -> execute_live_step must NOT overwrite status to Done
+    let hits_before_b = conv_idle_hits.load(Ordering::SeqCst);
+    let run_b = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [self_fail_id],
+            "dispatch_live_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run_b.status, 201, "{}", run_b.text());
+
+    let deadline_b = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    while conv_idle_hits.load(Ordering::SeqCst) == hits_before_b {
+        assert!(Instant::now() < deadline_b, "timed out waiting for Case B poll");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let task_b = http_request(addr, "GET", &format!("/api/v1/tasks/{self_fail_id}"), None)
+        .await
+        .json();
+    assert_eq!(
+        task_b["status"], "failed",
+        "failed task must stay failed after execute_live_step exits: {task_b}"
+    );
+
+    // Case C: Agent releases back to Ready via MCP -> execute_live_step must NOT overwrite to Done
+    let hits_before_c = conv_idle_hits.load(Ordering::SeqCst);
+    let run_c = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [self_release_id],
+            "dispatch_live_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run_c.status, 201, "{}", run_c.text());
+
+    let deadline_c = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    while conv_idle_hits.load(Ordering::SeqCst) == hits_before_c {
+        assert!(Instant::now() < deadline_c, "timed out waiting for Case C poll");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let task_c = http_request(addr, "GET", &format!("/api/v1/tasks/{self_release_id}"), None)
+        .await
+        .json();
+    assert_eq!(
+        task_c["status"], "ready",
+        "released task must remain ready after execute_live_step exits: {task_c}"
+    );
+
+    ls_server.abort();
+}
+
+#[tokio::test]
+async fn e2e_compile_dirty_repo_warning_and_reset_done_tasks_rerun() {
+    let tmp = TempDirGuard::new("lokiro-e2e-dirty-reset");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let db_path = tmp.path.join("lokiro.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "dirty-reset-ws",
+            "root_path": repo_dir.to_string_lossy(),
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201);
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    // Parent task + 2 already-done child tasks (simulating post-mock-run state)
+    let parent = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "优化 lokiro 仓库",
+            "status": "ready",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "none"
+        })),
+    )
+    .await
+    .json();
+    let parent_id = parent["id"].as_str().unwrap().to_string();
+
+    let child1 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent_id}/subtasks"),
+        Some(json!({
+            "title": "树状图分支拆解",
+            "isolation_mode": "git_worktree"
+        })),
+    )
+    .await
+    .json();
+    let child1_id = child1["task"]["id"].as_str().unwrap().to_string();
+
+    let child2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent_id}/subtasks"),
+        Some(json!({
+            "title": "加入对中文的支持",
+            "isolation_mode": "git_worktree"
+        })),
+    )
+    .await
+    .json();
+    let child2_id = child2["task"]["id"].as_str().unwrap().to_string();
+
+    // Mark both children as Done (as if a prior mock run completed them)
+    for cid in [&child1_id, &child2_id] {
+        let p = http_request(
+            addr,
+            "PATCH",
+            &format!("/api/v1/tasks/{cid}"),
+            Some(json!({ "status": "done" })),
+        )
+        .await;
+        assert_eq!(p.status, 200);
+    }
+
+    // Dirty the git working tree and verify compile surfaces DIRTY_WORKSPACE_REPO warning
+    std::fs::write(repo_dir.join("README.md"), "# Uncommitted edit\n").unwrap();
+    let compile_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/compile"),
+        Some(json!({
+            "entry_task_ids": [parent_id],
+            "include_pinned_context": true
+        })),
+    )
+    .await;
+    assert_eq!(compile_res.status, 200, "{}", compile_res.text());
+    let plan = compile_res.json();
+    let diags = plan["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d["code"] == "DIRTY_WORKSPACE_REPO"),
+        "expected DIRTY_WORKSPACE_REPO warning, got: {plan}"
+    );
+    assert!(
+        diags.iter().any(|d| d["code"] == "DONE_TASK_SATISFIED"),
+        "expected DONE_TASK_SATISFIED before reset, got: {plan}"
+    );
+
+    // Start a run with reset_done_tasks = true -> Wave 0 children must be Ready (not skipped as Done!)
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [parent_id],
+            "reset_done_tasks": true,
+            "dispatch_mock_agents": false,
+            "dispatch_live_agents": false
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let detail = run_res.json();
+    assert_eq!(detail["run"]["current_wave"], 0);
+    let steps = detail["steps"].as_array().unwrap();
+    let c1_step = steps.iter().find(|s| s["task_id"] == child1_id).unwrap();
+    let c2_step = steps.iter().find(|s| s["task_id"] == child2_id).unwrap();
+    let p_step = steps.iter().find(|s| s["task_id"] == parent_id).unwrap();
+    assert_eq!(c1_step["status"], "ready");
+    assert_eq!(c2_step["status"], "ready");
+    assert_eq!(p_step["status"], "blocked");
+}
+
+#[tokio::test]
+async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_passing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let temp_ws = TempDirGuard::new("lokiro-e2e-agy-override");
+    let db_path = temp_ws.path.join("test.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "agy-override-ctx-ws",
+            "root_path": temp_ws.path.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201, "{}", ws_res.text());
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    let doc_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/context/docs"),
+        Some(json!({
+            "slug": "shared-contract",
+            "title": "Shared Architecture Contract",
+            "content": "Contract Baseline v1",
+            "pinned": true,
+            "tags": ["contract"]
+        })),
+    )
+    .await;
+    assert_eq!(doc_res.status, 201, "{}", doc_res.text());
+    let doc_id = doc_res.json()["id"].as_str().unwrap().to_string();
+
+    // Human root task without task-level preferred_provider so run default_provider/model/effort applies.
+    let root_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Root Rollup Task",
+            "description": "Integrate Wave 0 leaf outputs",
+            "status": "ready",
+            "isolation_mode": "shared_lock",
+            "write_scope": ["crates/app/**"],
+            "discovery_policy": {
+                "mode": "workspace_wide",
+                "allowed_peer_ids": [],
+                "allowed_channels": ["global"],
+                "max_messages_per_run": 30,
+                "allow_direct_peer_messaging": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(root_res.status, 201, "{}", root_res.text());
+    let root_id = root_res.json()["id"].as_str().unwrap().to_string();
+
+    let leaf1_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{root_id}/subtasks"),
+        Some(json!({
+            "title": "Leaf 1 Storage",
+            "description": "Implement WAL module",
+            "created_by_type": "agent",
+            "created_by_id": "planner-init",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "on_complete",
+            "write_scope": ["crates/storage/**"],
+            "edge_kind": "artifact_handoff"
+        })),
+    )
+    .await;
+    assert_eq!(leaf1_res.status, 201, "{}", leaf1_res.text());
+    let leaf1_id = leaf1_res.json()["task"]["id"].as_str().unwrap().to_string();
+
+    let leaf2_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{root_id}/subtasks"),
+        Some(json!({
+            "title": "Leaf 2 API",
+            "description": "Implement API endpoints",
+            "created_by_type": "agent",
+            "created_by_id": "planner-init",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "on_complete",
+            "write_scope": ["crates/api/**"],
+            "edge_kind": "hard_dependency"
+        })),
+    )
+    .await;
+    assert_eq!(leaf2_res.status, 201, "{}", leaf2_res.text());
+    let leaf2_id = leaf2_res.json()["task"]["id"].as_str().unwrap().to_string();
+
+    // Start mock ConversationService recording every CreateConversation payload
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+    let seq = Arc::new(AtomicUsize::new(0));
+    let recorded_creates: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let conv_summaries: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let store_srv = srv.state.store.clone();
+    let ws_srv = ws_id.clone();
+    let doc_srv = doc_id.clone();
+    let l1_srv = leaf1_id.clone();
+    let l2_srv = leaf2_id.clone();
+    let root_srv = root_id.clone();
+    let seq_srv = Arc::clone(&seq);
+    let rec_srv = Arc::clone(&recorded_creates);
+    let sum_srv = Arc::clone(&conv_summaries);
+
+    let ls_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let store = store_srv.clone();
+            let ws = ws_srv.clone();
+            let doc_id = doc_srv.clone();
+            let l1 = l1_srv.clone();
+            let l2 = l2_srv.clone();
+            let root = root_srv.clone();
+            let seq_ref = Arc::clone(&seq_srv);
+            let rec_ref = Arc::clone(&rec_srv);
+            let sum_ref = Arc::clone(&sum_srv);
+
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let req_headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len = req_headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            val.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let req_text = req_headers;
+                let body_raw = &raw[header_end..(header_end + content_len).min(raw.len())];
+                let body_json: Value = serde_json::from_slice(body_raw).unwrap_or(Value::Null);
+
+                let resp_body = if req_text.contains("CreateConversation") {
+                    rec_ref.lock().unwrap().push(body_json.clone());
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let cid = format!("conv-ov-{idx}");
+                    let prompt_text = body_json["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+
+                    let current_tid = extract_backtick_after(
+                        &prompt_text,
+                        "You are executing Lokiro workflow task `",
+                    )
+                    .unwrap_or_default();
+
+                    let summary = if prompt_text.contains("Top-Down planning") {
+                        if prompt_text.contains("Existing children: 0 / 3") {
+                            r#"{"subtasks":[{"title":"Fresh Decomposed Case","description":"Subcase via Antigravity Pro","write_scope":["crates/**"]}]}"#.to_string()
+                        } else {
+                            r#"{"subtasks":[]}"#.to_string()
+                        }
+                    } else if prompt_text.contains(&format!("Task `{l1}`"))
+                        && prompt_text.contains(&format!("Task `{l2}`"))
+                    {
+                        let l1_slice = prompt_text
+                            .split(&format!("Task `{l1}`"))
+                            .nth(1)
+                            .unwrap_or(&prompt_text);
+                        let l2_slice = prompt_text
+                            .split(&format!("Task `{l2}`"))
+                            .nth(1)
+                            .unwrap_or(&prompt_text);
+                        let run_id = extract_backtick_after(l1_slice, "(Run `")
+                            .or_else(|| extract_backtick_after(&prompt_text, "(Run `"))
+                            .unwrap_or_default();
+                        let l1_agent_id = extract_backtick_after(l1_slice, ", Agent `").unwrap_or_default();
+                        let l2_agent_id = extract_backtick_after(l2_slice, ", Agent `").unwrap_or_default();
+                        let _ = store
+                            .apply_context_revision(
+                                &doc_id,
+                                1,
+                                "Contract Baseline v2 (Updated by Leaf 1)",
+                                "Leaf 1 updated shared contract",
+                                &l1_agent_id,
+                                None,
+                            )
+                            .await;
+                        if let Ok(chs) = store.list_channels(&ws, Some(&run_id)).await
+                            && let Some(ch) = chs.into_iter().find(|c| c.name == "workspace:run")
+                        {
+                            let _ = store
+                                .post_discussion_message(
+                                    &ch.id,
+                                    &l1_agent_id,
+                                    "Leaf 1 Worker",
+                                    lokiro_core::SenderType::Agent,
+                                    Some(&l1),
+                                    "Wave 0 Leaf 1 contract ready: WAL header v2",
+                                    None,
+                                )
+                                .await;
+                        }
+                        store
+                            .submit_task_handoff(
+                                &ws,
+                                Some(&run_id),
+                                &l1,
+                                &l1_agent_id,
+                                "Leaf 1 completed storage engine",
+                                Some("crates/storage/lib.rs (+45)"),
+                                true,
+                            )
+                            .await
+                            .unwrap();
+                        store
+                            .submit_task_handoff(
+                                &ws,
+                                Some(&run_id),
+                                &l2,
+                                &l2_agent_id,
+                                "Leaf 2 completed API routes",
+                                Some("crates/api/routes.rs (+30)"),
+                                true,
+                            )
+                            .await
+                            .unwrap();
+                        "Leaf 1 & Leaf 2 submitted in shared conversation".to_string()
+                    } else if current_tid == l1 {
+                        let run_id = extract_backtick_after(&prompt_text, "(Run `").unwrap_or_default();
+                        let agent_id = extract_backtick_after(&prompt_text, ", Agent `").unwrap_or_default();
+                        let _ = store
+                            .apply_context_revision(
+                                &doc_id,
+                                1,
+                                "Contract Baseline v2 (Updated by Leaf 1)",
+                                "Leaf 1 updated shared contract",
+                                &agent_id,
+                                None,
+                            )
+                            .await;
+                        if let Ok(chs) = store.list_channels(&ws, Some(&run_id)).await
+                            && let Some(ch) = chs.into_iter().find(|c| c.name == "workspace:run")
+                        {
+                            let _ = store
+                                .post_discussion_message(
+                                    &ch.id,
+                                    &agent_id,
+                                    "Leaf 1 Worker",
+                                    lokiro_core::SenderType::Agent,
+                                    Some(&l1),
+                                    "Wave 0 Leaf 1 contract ready: WAL header v2",
+                                    None,
+                                )
+                                .await;
+                        }
+                        store
+                            .submit_task_handoff(
+                                &ws,
+                                Some(&run_id),
+                                &l1,
+                                &agent_id,
+                                "Leaf 1 completed storage engine",
+                                Some("crates/storage/lib.rs (+45)"),
+                                true,
+                            )
+                            .await
+                            .unwrap();
+                        "Leaf 1 submitted".to_string()
+                    } else if current_tid == l2 {
+                        let run_id = extract_backtick_after(&prompt_text, "(Run `").unwrap_or_default();
+                        let agent_id = extract_backtick_after(&prompt_text, ", Agent `").unwrap_or_default();
+                        store
+                            .submit_task_handoff(
+                                &ws,
+                                Some(&run_id),
+                                &l2,
+                                &agent_id,
+                                "Leaf 2 completed API routes",
+                                Some("crates/api/routes.rs (+30)"),
+                                true,
+                            )
+                            .await
+                            .unwrap();
+                        "Leaf 2 submitted".to_string()
+                    } else if current_tid == root {
+                        "Root integrated Wave 0 context".to_string()
+                    } else {
+                        "Completed".to_string()
+                    };
+
+                    sum_ref.lock().unwrap().insert(cid.clone(), summary);
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "updateTime": "2026-11-30T00:00:00Z",
+                                "summary": ""
+                            }
+                        }
+                    })
+                } else {
+                    let cid = body_json
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("conv-unknown")
+                        .to_string();
+                    let summary = sum_ref
+                        .lock()
+                        .unwrap()
+                        .get(&cid)
+                        .cloned()
+                        .unwrap_or_else(|| "Completed".to_string());
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-11-30T00:00:05Z",
+                                "summary": summary
+                            }
+                        }
+                    })
+                };
+
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "test-csrf",
+            Some("proj-override".to_string()),
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    // 1. Start live run with run-level default_provider="antigravity", default_model="flash", default_effort="high"
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [root_id],
+            "include_pinned_context": true,
+            "dispatch_live_agents": true,
+            "default_provider": "antigravity",
+            "default_model": "flash",
+            "default_effort": "high"
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    // Wait for both Wave 0 leaves to reach in_review
+    let deadline_w0 = Instant::now() + Duration::from_secs(15);
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        let steps = d["steps"].as_array().unwrap();
+        let w0_in_review = steps
+            .iter()
+            .filter(|s| s["wave_index"] == 0 && s["status"] == "in_review")
+            .count();
+        if w0_in_review == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline_w0, "timed out waiting for Wave 0 in_review: {d}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Approve both Wave 0 leaves -> unlocks Wave 1 Root
+    let pending = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending"),
+        None,
+    )
+    .await
+    .json();
+    let pending_arr = pending.as_array().unwrap();
+    assert_eq!(pending_arr.len(), 2, "{pending}");
+    for appr in pending_arr {
+        let aid = appr["id"].as_str().unwrap();
+        let r = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/approvals/{aid}/resolve"),
+            Some(json!({ "decision": "approved", "decided_by": "human_director" })),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.text());
+    }
+
+    // Wait for run completion
+    let deadline_done = Instant::now() + Duration::from_secs(15);
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "completed" {
+            break;
+        }
+        assert!(Instant::now() < deadline_done, "timed out waiting for run completion: {d}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Verify CreateConversation calls for the run all received model="flash" and Root prompt got full context
+    {
+        let calls = recorded_creates.lock().unwrap();
+        assert_eq!(calls.len(), 2, "expected 2 CreateConversation calls (1 Wave 0 shared sibling batch + 1 Wave 1 Root), got {}", calls.len());
+        for c in calls.iter() {
+            assert_eq!(c["model"], "flash", "expected run-level flash override: {c}");
+        }
+        let root_call = calls
+            .iter()
+            .find(|c| {
+                c["prompt"][0]["text"]
+                    .as_str()
+                    .is_some_and(|p| p.contains(&format!("You are executing Lokiro workflow task `{root_id}`")))
+            })
+            .expect("expected Wave 1 Root execution call");
+        let root_prompt = root_call["prompt"][0]["text"].as_str().unwrap();
+        assert!(
+            root_prompt.contains("Contract Baseline v2 (Updated by Leaf 1)"),
+            "expected updated Master Context v2 in Root prompt:\n{root_prompt}"
+        );
+        assert!(
+            root_prompt.contains("Leaf 1 completed storage engine")
+                && root_prompt.contains("crates/storage/lib.rs (+45)"),
+            "expected Leaf 1 handoff & diff in Root prompt:\n{root_prompt}"
+        );
+        assert!(
+            root_prompt.contains("Leaf 2 completed API routes")
+                && root_prompt.contains("crates/api/routes.rs (+30)"),
+            "expected Leaf 2 handoff & diff in Root prompt:\n{root_prompt}"
+        );
+        assert!(
+            root_prompt.contains("Recent Visible Channel Messages")
+                && root_prompt.contains("Wave 0 Leaf 1 contract ready: WAL header v2"),
+            "expected Wave 0 discussion message in Root prompt:\n{root_prompt}"
+        );
+    }
+
+    // Check orchestrator.step_dispatched audit events recorded model="flash"
+    let timeline = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}/timeline"), None)
+        .await
+        .json();
+    let events = timeline.as_array().unwrap();
+    let dispatched: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event_type"] == "orchestrator.step_dispatched")
+        .collect();
+    assert_eq!(dispatched.len(), 3, "expected 3 dispatched steps: {timeline}");
+    for ev in dispatched {
+        assert_eq!(ev["payload"]["provider"], "antigravity");
+        assert_eq!(ev["payload"]["model"], "flash");
+        assert_eq!(ev["payload"]["effort"], "high");
+    }
+    let exec_conv_states: Vec<&Value> = events
+        .iter()
+        .filter(|e| {
+            e["event_type"] == "task.conversation_state"
+                && e["payload"]["phase"] == "executing"
+        })
+        .collect();
+    assert!(
+        !exec_conv_states.is_empty(),
+        "expected executing task.conversation_state events in run timeline: {timeline}"
+    );
+    let l1_conv = exec_conv_states
+        .iter()
+        .find(|e| e["task_id"] == leaf1_id && e["payload"]["shared_conversation"] == true)
+        .and_then(|e| e["payload"]["conversation_id"].as_str())
+        .expect("expected leaf1 shared_conversation event");
+    let l2_conv = exec_conv_states
+        .iter()
+        .find(|e| e["task_id"] == leaf2_id && e["payload"]["shared_conversation"] == true)
+        .and_then(|e| e["payload"]["conversation_id"].as_str())
+        .expect("expected leaf2 shared_conversation event");
+    assert_eq!(l1_conv, l2_conv, "expected Wave 0 sibling leaves l1 & l2 to share one conversation_id");
+
+    // 2. Test DecomposeTaskRequest provider/model override ("antigravity" / "pro")
+    let fresh_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Fresh Human Feature",
+            "description": "Needs Antigravity Pro decomposition",
+            "status": "ready"
+        })),
+    )
+    .await;
+    assert_eq!(fresh_res.status, 201);
+    let fresh_id = fresh_res.json()["id"].as_str().unwrap().to_string();
+
+    let dec_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{fresh_id}/decompose"),
+        Some(json!({
+            "provider": "antigravity",
+            "model": "pro"
+        })),
+    )
+    .await;
+    assert_eq!(dec_res.status, 200, "{}", dec_res.text());
+    let dec_json = dec_res.json();
+    assert_eq!(dec_json["created_tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(dec_json["created_tasks"][0]["title"], "Fresh Decomposed Case");
+
+    {
+        let calls = recorded_creates.lock().unwrap();
+        let last_call = calls.last().unwrap();
+        assert_eq!(last_call["model"], "pro");
+        let dec_prompt = last_call["prompt"][0]["text"].as_str().unwrap();
+        assert!(dec_prompt.contains("task_create_subtask"));
+        assert!(dec_prompt.contains("Antigravity Conversation Mode"));
+    }
+
+    // Verify decomposition emitted live conversation_state and decompose_completed events for fresh_id
+    let ws_timeline = http_request(addr, "GET", &format!("/api/v1/workspaces/{ws_id}/audit"), None)
+        .await
+        .json();
+    let fresh_events: Vec<&Value> = ws_timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["task_id"].as_str() == Some(fresh_id.as_str()))
+        .collect();
+    assert!(
+        fresh_events.iter().any(|e| e["event_type"] == "task.decompose_dispatched"),
+        "expected task.decompose_dispatched for fresh task: {ws_timeline}"
+    );
+    assert!(
+        fresh_events.iter().any(|e| {
+            e["event_type"] == "task.conversation_state"
+                && e["payload"]["phase"] == "decomposing"
+                && e["payload"]["conversation_id"].as_str().is_some()
+        }),
+        "expected decomposing task.conversation_state with conversation_id: {ws_timeline}"
+    );
+    assert!(
+        fresh_events.iter().any(|e| {
+            e["event_type"] == "task.decompose_completed"
+                && e["payload"]["created_count"] == 1
+                && e["payload"]["conversation_id"].as_str().is_some()
+        }),
+        "expected task.decompose_completed for fresh task: {ws_timeline}"
+    );
+
+    ls_server.abort();
+}
+
+#[tokio::test]
+async fn dashboard_telemetry_endpoints_aggregate_usage_and_kv_cache() {
+    let tmp = TempDirGuard::new("lokiro-e2e-dashboard");
+    let ws_dir = tmp.path.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let db_path = tmp.path.join("lokiro.db");
+    let store = Store::connect_path(&db_path).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (state, cmd_rx) = AppState::with_port(store.clone(), addr.port());
+    let _orch = spawn_orchestrator(state.clone(), cmd_rx);
+    let app = build_app(state, None, None);
+    let _srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Create workspace, pinned context doc, and 2 tasks
+    let ws = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "telemetry-ws",
+            "root_path": ws_dir.to_string_lossy()
+        })),
+    )
+    .await
+    .json();
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+
+    let doc_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/context/docs"),
+        Some(json!({
+            "slug": "arch-rules",
+            "title": "Architecture Rules",
+            "content": "Keep KV-cache prefix stable across workflow steps.",
+            "pinned": true
+        })),
+    )
+    .await;
+    assert_eq!(doc_res.status, 201);
+
+    let t1 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({ "title": "Implement Backend Telemetry", "status": "done" })),
+    )
+    .await
+    .json();
+    let t1_id = t1["id"].as_str().unwrap().to_string();
+
+    let t2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({ "title": "Verify KV-Cache Metrics", "status": "running" })),
+    )
+    .await
+    .json();
+    let t2_id = t2["id"].as_str().unwrap().to_string();
+
+    // POST 2 LLM usage records
+    let rec1 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/telemetry/usage"),
+        Some(json!({
+            "task_id": t1_id,
+            "provider": "codex",
+            "transport": "codex_api",
+            "model": "codex/gpt-6.2-sol",
+            "phase": "executing",
+            "input_tokens": 4000,
+            "cache_read_tokens": 16000,
+            "cache_write_tokens": 1000,
+            "output_tokens": 1200,
+            "thinking_tokens": 300,
+            "duration_ms": 4200,
+            "ttft_ms": 600,
+            "tool_calls_count": 3,
+            "tool_exec_ms": 800
+        })),
+    )
+    .await;
+    assert_eq!(rec1.status, 201, "{}", rec1.text());
+    let rec1_json = rec1.json();
+    assert!(rec1_json["cost_usd"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(rec1_json["cache_savings_usd"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(rec1_json["context_window"].as_u64().unwrap_or(0) > 0);
+
+    let rec2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/telemetry/usage"),
+        Some(json!({
+            "task_id": t2_id,
+            "provider": "gemini",
+            "transport": "gemini_api",
+            "model": "gemini-2.5-flash",
+            "phase": "executing",
+            "input_tokens": 2000,
+            "cache_read_tokens": 8000,
+            "cache_write_tokens": 0,
+            "output_tokens": 800,
+            "thinking_tokens": 0,
+            "duration_ms": 2100,
+            "ttft_ms": 350,
+            "tool_calls_count": 1,
+            "tool_exec_ms": 250
+        })),
+    )
+    .await;
+    assert_eq!(rec2.status, 201, "{}", rec2.text());
+
+    // GET telemetry list
+    let list_res = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/telemetry/usage"),
+        None,
+    )
+    .await;
+    assert_eq!(list_res.status, 200);
+    let list_arr = list_res.json();
+    assert_eq!(list_arr.as_array().unwrap().len(), 2);
+
+    // GET dashboard snapshot (30d)
+    let dash_res = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/dashboard?range=30d"),
+        None,
+    )
+    .await;
+    assert_eq!(dash_res.status, 200, "{}", dash_res.text());
+    let dash = dash_res.json();
+
+    assert_eq!(dash["kpis"]["total_calls"], 2);
+    assert_eq!(dash["kpis"]["cache_read_tokens"], 24000);
+    assert_eq!(dash["kpis"]["uncached_input_tokens"], 6000);
+    assert_eq!(dash["kpis"]["cache_write_tokens"], 1000);
+    assert_eq!(dash["kpis"]["output_tokens"], 2000);
+    // 24000 / (6000 + 24000 + 1000) * 100 = 77.419... -> 77.42
+    let hit_pct = dash["kpis"]["cache_hit_pct"].as_f64().unwrap();
+    assert!((hit_pct - 77.42).abs() < 0.05, "unexpected hit_pct: {hit_pct}");
+    assert!(dash["kpis"]["total_cost_usd"].as_f64().unwrap() > 0.0);
+    assert!(dash["kpis"]["cache_savings_usd"].as_f64().unwrap() > 0.0);
+    assert!(dash["kpis"]["pinned_docs_tokens"].as_u64().unwrap() > 0);
+
+    assert_eq!(dash["daily_series"].as_array().unwrap().len(), 30);
+    assert_eq!(dash["activity_heatmap"].as_array().unwrap().len(), 84);
+    assert_eq!(dash["model_usage"].as_array().unwrap().len(), 2);
+    assert_eq!(dash["provider_usage"].as_array().unwrap().len(), 2);
+    assert!(dash["sessions"].as_array().unwrap().len() >= 2);
+
+    // GET dashboard filtered by provider=codex
+    let filtered = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/dashboard?range=30d&provider=codex"),
+        None,
+    )
+    .await;
+    assert_eq!(filtered.status, 200);
+    let filtered_json = filtered.json();
+    assert_eq!(filtered_json["kpis"]["total_calls"], 1);
+    assert_eq!(filtered_json["kpis"]["cache_read_tokens"], 16000);
+}
+
+#[tokio::test]
+async fn dashboard_syncs_antigravity_transcript_at_task_level() {
+    let tmp = TempDirGuard::new("lokiro-e2e-transcript");
+    let ws_dir = tmp.path.join("workspace");
+    let brain_dir = tmp.path.join("brain");
+    let conv_id = "conv-telemetry-sync-test";
+    let conv_logs = brain_dir
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::create_dir_all(&conv_logs).unwrap();
+
+    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+    let transcript = [
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": now_rfc3339,
+            "content": "Execute task"
+        })
+        .to_string(),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": now_rfc3339,
+            "model": "gemini-4-hydrogen-tiered-xhigh",
+            "input_tokens": 10000,
+            "cache_read_tokens": 30000,
+            "output_tokens": 1200,
+            "thinking": "Reasoning text for test",
+            "tool_calls": [
+                { "name": "read_file" },
+                { "name": "run_command" }
+            ]
+        })
+        .to_string(),
+        json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": now_rfc3339,
+            "model": "gemini-4-hydrogen-tiered-xhigh",
+            "input_tokens": 2000,
+            "cache_read_tokens": 48000,
+            "output_tokens": 800,
+            "tool_calls": [
+                { "name": "read_file" }
+            ]
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    std::fs::write(conv_logs.join("transcript.jsonl"), transcript).unwrap();
+
+    // Point ANTIGRAVITY_BRAIN_DIR at the temp brain dir for this test
+    let prev_env = std::env::var_os("ANTIGRAVITY_BRAIN_DIR");
+    unsafe {
+        std::env::set_var("ANTIGRAVITY_BRAIN_DIR", &brain_dir);
+    }
+
+    let db_path = tmp.path.join("lokiro.db");
+    let store = Store::connect_path(&db_path).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (state, cmd_rx) = AppState::with_port(store.clone(), addr.port());
+    let _orch = spawn_orchestrator(state.clone(), cmd_rx);
+    let app = build_app(state, None, None);
+    let _srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let ws = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "agy-transcript-ws",
+            "root_path": ws_dir.to_string_lossy()
+        })),
+    )
+    .await
+    .json();
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+
+    let task = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({ "title": "Leaf Antigravity Task", "status": "in_review" })),
+    )
+    .await
+    .json();
+    let task_id = task["id"].as_str().unwrap().to_string();
+
+    store
+        .append_audit_event(
+            &ws_id,
+            Some("run-agy-sync"),
+            Some(&task_id),
+            Some("agent-agy-1"),
+            "task.conversation_state",
+            "system",
+            json!({
+                "conversation_id": conv_id,
+                "provider": "antigravity",
+                "model": "pro",
+                "phase": "executing",
+                "run_state": "RUN_STATE_IDLE"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Call dashboard twice to assert idempotent upsert (still 2 turns, grouped under 1 task)
+    let _ = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/dashboard?range=30d"),
+        None,
+    )
+    .await;
+    let dash_res = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/dashboard?range=30d"),
+        None,
+    )
+    .await;
+    assert_eq!(dash_res.status, 200, "{}", dash_res.text());
+    let dash = dash_res.json();
+
+    assert_eq!(dash["kpis"]["total_calls"], 2);
+    assert_eq!(dash["kpis"]["uncached_input_tokens"], 12000);
+    assert_eq!(dash["kpis"]["cache_read_tokens"], 78000);
+    assert_eq!(dash["kpis"]["output_tokens"], 2000);
+    assert_eq!(dash["kpis"]["total_tokens"], 92000);
+    let hit_pct = dash["kpis"]["cache_hit_pct"].as_f64().unwrap();
+    // 78000 / 90000 = 86.67%
+    assert!((hit_pct - 86.67).abs() < 0.05, "unexpected hit_pct: {hit_pct}");
+
+    assert_eq!(dash["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(dash["sessions"][0]["kind"], "task");
+    assert_eq!(dash["sessions"][0]["title"], "Leaf Antigravity Task");
+    assert_eq!(dash["sessions"][0]["status"], "in_review");
+    assert_eq!(dash["sessions"][0]["calls"], 2);
+    assert_eq!(dash["tool_calls_rank"][0]["name"], "read_file");
+    assert_eq!(dash["tool_calls_rank"][0]["count"], 2);
+
+    unsafe {
+        match prev_env {
+            Some(v) => std::env::set_var("ANTIGRAVITY_BRAIN_DIR", v),
+            None => std::env::remove_var("ANTIGRAVITY_BRAIN_DIR"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn e2e_parallel_decompose_and_pipelined_execution() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_http_body(sock: &mut tokio::net::TcpStream) -> (String, Value) {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                break;
+            }
+        }
+        let Some(body_start) = header_end else {
+            return (String::new(), Value::Null);
+        };
+        let headers = String::from_utf8_lossy(&raw[..body_start]).to_string();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < body_start + content_len {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let body_json =
+            serde_json::from_slice(&raw[body_start..body_start + content_len]).unwrap_or(Value::Null);
+        (headers, body_json)
+    }
+
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+
+    let seq_counter = Arc::new(AtomicUsize::new(0));
+    let active_decomposes = Arc::new(AtomicUsize::new(0));
+    let peak_decomposes = Arc::new(AtomicUsize::new(0));
+    let slow_decompose_finished_at = Arc::new(Mutex::new(None::<Instant>));
+    let fast_leaf_exec_started_at = Arc::new(Mutex::new(None::<Instant>));
+    let slow_conv_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let conv_summaries = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
+
+    let seq_srv = Arc::clone(&seq_counter);
+    let active_srv = Arc::clone(&active_decomposes);
+    let peak_srv = Arc::clone(&peak_decomposes);
+    let slow_done_srv = Arc::clone(&slow_decompose_finished_at);
+    let fast_exec_srv = Arc::clone(&fast_leaf_exec_started_at);
+    let slow_cids_srv = Arc::clone(&slow_conv_ids);
+    let summaries_srv = Arc::clone(&conv_summaries);
+
+    let ls_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let seq_ref = Arc::clone(&seq_srv);
+            let active_ref = Arc::clone(&active_srv);
+            let peak_ref = Arc::clone(&peak_srv);
+            let slow_done_ref = Arc::clone(&slow_done_srv);
+            let fast_exec_ref = Arc::clone(&fast_exec_srv);
+            let slow_cids_ref = Arc::clone(&slow_cids_srv);
+            let sum_ref = Arc::clone(&summaries_srv);
+
+            tokio::spawn(async move {
+                let (headers, body_json) = read_http_body(&mut sock).await;
+                if headers.is_empty() {
+                    return;
+                }
+                let resp_body = if headers.contains("CreateConversation") {
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let cid = format!("conv-par-{idx}");
+                    let prompt_text = body_json["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+
+                    let summary = if prompt_text.contains("Top-Down planning")
+                        && prompt_text.contains("Existing children: 0 / 3")
+                    {
+                        if prompt_text.contains("Slow Branch") {
+                            let cur = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_ref.fetch_max(cur, Ordering::SeqCst);
+                            slow_cids_ref.lock().unwrap().insert(cid.clone());
+                            tokio::time::sleep(Duration::from_millis(650)).await;
+                            active_ref.fetch_sub(1, Ordering::SeqCst);
+                            r#"{"subtasks":[{"title":"Slow Leaf 1","description":"Execute slow leaf","write_scope":["crates/slow/one/**"]}]}"#.to_string()
+                        } else if prompt_text.contains("Fast Branch") {
+                            let cur = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_ref.fetch_max(cur, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            active_ref.fetch_sub(1, Ordering::SeqCst);
+                            r#"{"subtasks":[{"title":"Fast Leaf 1","description":"Execute fast leaf","write_scope":["crates/fast/one/**"]}]}"#.to_string()
+                        } else {
+                            r#"{"subtasks":[]}"#.to_string()
+                        }
+                    } else if prompt_text.contains("Top-Down planning") {
+                        r#"{"subtasks":[]}"#.to_string()
+                    } else {
+                        if prompt_text.contains("Fast Leaf 1") {
+                            let mut slot = fast_exec_ref.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(Instant::now());
+                            }
+                        }
+                        "Executed cleanly".to_string()
+                    };
+
+                    sum_ref.lock().unwrap().insert(cid.clone(), summary);
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "summary": ""
+                            }
+                        }
+                    })
+                } else {
+                    let cid = body_json
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if slow_cids_ref.lock().unwrap().contains(&cid) {
+                        let mut slot = slow_done_ref.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(Instant::now());
+                        }
+                    }
+                    let summary = sum_ref
+                        .lock()
+                        .unwrap()
+                        .get(&cid)
+                        .cloned()
+                        .unwrap_or_else(|| "Executed cleanly".to_string());
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "summary": summary
+                            }
+                        }
+                    })
+                };
+
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp_ws = TempDirGuard::new("lokiro-e2e-par");
+    let db_path = temp_ws.path.join("test.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "csrf-par",
+            Some("proj-par".to_string()),
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "par-ws",
+            "root_path": temp_ws.path.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201);
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    let prof = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/connectors/profiles"),
+        Some(json!({
+            "name": "antigravity-par",
+            "provider": "antigravity",
+            "transport": "antigravity_conversation",
+            "model": "pro",
+            "effort": "high",
+            "roles": ["planner", "worker"],
+            "mcp_server_name": "lokiro",
+            "extra_config": {
+                "ls_endpoint": format!("http://{ls_addr}"),
+                "csrf_token": "csrf-par",
+                "poll_interval_ms": 10
+            },
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(prof.status, 201, "{}", prof.text());
+
+    let mut tids = Vec::new();
+    for (title, scope) in [
+        ("Root Integration", "crates/root/**"),
+        ("Fast Branch", "crates/fast/**"),
+        ("Slow Branch", "crates/slow/**"),
+    ] {
+        let t = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/tasks"),
+            Some(json!({
+                "title": title,
+                "description": format!("Work on {title}"),
+                "status": "ready",
+                "isolation_mode": "shared_lock",
+                "preferred_provider": "antigravity",
+                "write_scope": [scope]
+            })),
+        )
+        .await;
+        assert_eq!(t.status, 201);
+        tids.push(t.json()["id"].as_str().unwrap().to_string());
+    }
+    let (root_id, fast_id, slow_id) = (&tids[0], &tids[1], &tids[2]);
+    for down in [fast_id, slow_id] {
+        let e = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/edges"),
+            Some(json!({
+                "from_task_id": root_id,
+                "to_task_id": down,
+                "kind": "hard_dependency"
+            })),
+        )
+        .await;
+        assert_eq!(e.status, 201);
+    }
+
+    let start = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [root_id],
+            "include_pinned_context": true,
+            "dispatch_live_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(start.status, 201, "{}", start.text());
+    let run_id = start.json()["run"]["id"].as_str().unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let pending = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(arr) = pending.as_array() {
+            for appr in arr {
+                if let Some(aid) = appr["id"].as_str() {
+                    let _ = http_request(
+                        addr,
+                        "POST",
+                        &format!("/api/v1/approvals/{aid}/resolve"),
+                        Some(json!({
+                            "decision": "approved",
+                            "decided_by": "human_director",
+                            "decision_note": "Approved in pipelined test"
+                        })),
+                    )
+                    .await;
+                }
+            }
+        }
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if detail["run"]["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pipelined run completion: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+
+    assert!(
+        peak_decomposes.load(Ordering::SeqCst) >= 2,
+        "expected >= 2 concurrent in-flight decompositions, peak was {}",
+        peak_decomposes.load(Ordering::SeqCst)
+    );
+    let fast_exec = fast_leaf_exec_started_at
+        .lock()
+        .unwrap()
+        .expect("expected Fast Leaf 1 execution timestamp");
+    let slow_done = slow_decompose_finished_at
+        .lock()
+        .unwrap()
+        .expect("expected Slow Branch decompose completion timestamp");
+    assert!(
+        fast_exec < slow_done,
+        "expected Fast Leaf 1 execution ({fast_exec:?}) to begin before Slow Branch finished decomposing ({slow_done:?})"
+    );
+
+    ls_server.abort();
+}
+
+#[tokio::test]
+async fn e2e_context_inheritance_and_batch_parallel_decompose() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_http_body(sock: &mut tokio::net::TcpStream) -> (String, Value) {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                break;
+            }
+        }
+        let Some(body_start) = header_end else {
+            return (String::new(), Value::Null);
+        };
+        let headers = String::from_utf8_lossy(&raw[..body_start]).to_string();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < body_start + content_len {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let body_json =
+            serde_json::from_slice(&raw[body_start..body_start + content_len]).unwrap_or(Value::Null);
+        (headers, body_json)
+    }
+
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+
+    let seq_counter = Arc::new(AtomicUsize::new(0));
+    let recorded_creates = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let conv_summaries = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
+
+    let seq_srv = Arc::clone(&seq_counter);
+    let rec_srv = Arc::clone(&recorded_creates);
+    let summaries_srv = Arc::clone(&conv_summaries);
+
+    let ls_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let seq_ref = Arc::clone(&seq_srv);
+            let rec_ref = Arc::clone(&rec_srv);
+            let sum_ref = Arc::clone(&summaries_srv);
+
+            tokio::spawn(async move {
+                let (headers, body_json) = read_http_body(&mut sock).await;
+                if headers.is_empty() {
+                    return;
+                }
+                let resp_body = if headers.contains("CreateConversation") {
+                    rec_ref.lock().unwrap().push(body_json.clone());
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let cid = format!("conv-inh-{idx}");
+                    let prompt_text = body_json["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+
+                    let summary = if prompt_text.contains("Top-Down planning")
+                        && prompt_text.contains("Existing children: 0 / 3")
+                    {
+                        if prompt_text.contains("Branch A") {
+                            r#"{"subtasks":[{"title":"Auth Handler","description":"Implement JWT verifier","write_scope":["crates/a/handler.rs"]},{"title":"Auth Tests","description":"Add JWT unit tests","write_scope":["crates/a/tests.rs"]}]}"#.to_string()
+                        } else if prompt_text.contains("Branch B") {
+                            r#"{"subtasks":[{"title":"Billing Engine","description":"Compute usage invoice","write_scope":["crates/b/engine.rs"]},{"title":"Billing Tests","description":"Verify billing math","write_scope":["crates/b/tests.rs"]}]}"#.to_string()
+                        } else {
+                            r#"{"subtasks":[]}"#.to_string()
+                        }
+                    } else if prompt_text.contains("Top-Down planning") {
+                        r#"{"subtasks":[]}"#.to_string()
+                    } else {
+                        "Executed cleanly".to_string()
+                    };
+
+                    sum_ref.lock().unwrap().insert(cid.clone(), summary);
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "summary": ""
+                            }
+                        }
+                    })
+                } else {
+                    let cid = body_json
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let summary = sum_ref
+                        .lock()
+                        .unwrap()
+                        .get(&cid)
+                        .cloned()
+                        .unwrap_or_else(|| "Executed cleanly".to_string());
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "summary": summary
+                            }
+                        }
+                    })
+                };
+
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let temp_ws = TempDirGuard::new("lokiro-e2e-inh");
+    let db_path = temp_ws.path.join("test.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "csrf-inh",
+            Some("proj-inh".to_string()),
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "inh-ws",
+            "root_path": temp_ws.path.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201);
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    let prof = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/connectors/profiles"),
+        Some(json!({
+            "name": "antigravity-inh",
+            "provider": "antigravity",
+            "transport": "antigravity_conversation",
+            "model": "pro",
+            "effort": "high",
+            "roles": ["planner", "worker"],
+            "mcp_server_name": "lokiro",
+            "extra_config": {
+                "ls_endpoint": format!("http://{ls_addr}"),
+                "csrf_token": "csrf-inh",
+                "poll_interval_ms": 10
+            },
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(prof.status, 201, "{}", prof.text());
+
+    let doc_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/context/docs"),
+        Some(json!({
+            "slug": "arch-spec",
+            "title": "Architecture Spec",
+            "content": "Always share token validation across services.",
+            "pinned": true
+        })),
+    )
+    .await;
+    assert_eq!(doc_res.status, 201, "{}", doc_res.text());
+
+    let mut tids = Vec::new();
+    for (title, scope) in [
+        ("Build Service", "crates/root/**"),
+        ("Branch A", "crates/a/**"),
+        ("Branch B", "crates/b/**"),
+    ] {
+        let t = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/tasks"),
+            Some(json!({
+                "title": title,
+                "description": format!("Implement {title}"),
+                "status": "ready",
+                "isolation_mode": "shared_lock",
+                "preferred_provider": "antigravity",
+                "write_scope": [scope]
+            })),
+        )
+        .await;
+        assert_eq!(t.status, 201);
+        tids.push(t.json()["id"].as_str().unwrap().to_string());
+    }
+    let (root_id, branch_a, branch_b) = (&tids[0], &tids[1], &tids[2]);
+    for down in [branch_a, branch_b] {
+        let e = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/edges"),
+            Some(json!({
+                "from_task_id": root_id,
+                "to_task_id": down,
+                "kind": "hard_dependency"
+            })),
+        )
+        .await;
+        assert_eq!(e.status, 201);
+    }
+
+    // Batch parallel decompose branch_a & branch_b
+    let batch_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks/decompose-batch"),
+        Some(json!({
+            "task_ids": [branch_a, branch_b],
+            "use_mock": false
+        })),
+    )
+    .await;
+    assert_eq!(batch_res.status, 200, "{}", batch_res.text());
+    let batch_json = batch_res.json();
+    assert_eq!(batch_json["total_requested"], 2);
+    assert_eq!(batch_json["succeeded"], 2);
+    assert_eq!(batch_json["failed"], 0);
+
+    let all_tasks = http_request(addr, "GET", &format!("/api/v1/workspaces/{ws_id}/tasks"), None)
+        .await
+        .json();
+    let tasks_arr = all_tasks.as_array().unwrap();
+    let parent_a = tasks_arr.iter().find(|t| t["id"] == *branch_a).unwrap();
+    let parent_shared_cid = parent_a["metadata"]["shared_conversation_id"]
+        .as_str()
+        .expect("expected parent_a shared_conversation_id after decompose");
+    assert!(!parent_shared_cid.is_empty());
+
+    let child_a1 = tasks_arr
+        .iter()
+        .find(|t| t["title"] == "Auth Handler")
+        .expect("expected Auth Handler subtask");
+    let child_a2 = tasks_arr
+        .iter()
+        .find(|t| t["title"] == "Auth Tests")
+        .expect("expected Auth Tests subtask");
+    let child_a1_id = child_a1["id"].as_str().unwrap().to_string();
+    let child_a2_id = child_a2["id"].as_str().unwrap().to_string();
+
+    assert!(
+        child_a1["metadata"]["decomposition_summary"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected inherited decomposition_summary on child_a1: {child_a1}"
+    );
+    assert_eq!(child_a1["metadata"]["shared_conversation_id"], parent_shared_cid);
+    assert_eq!(child_a1["metadata"]["inherited_parent_title"], "Branch A");
+    assert_eq!(child_a1["metadata"]["shared_context_group"], *branch_a);
+
+    // Verify MCP context_get_packet assembly includes ancestor chain, siblings, and shared conversation metadata
+    let packet = lokiro_mcp::resources::assemble_context_packet(
+        &srv.state.store,
+        &ws_id,
+        &child_a1_id,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(packet.ancestor_chain.len(), 2);
+    assert_eq!(packet.ancestor_chain[0].task_id, *root_id);
+    assert_eq!(packet.ancestor_chain[1].task_id, *branch_a);
+    assert!(
+        packet
+            .sibling_tasks
+            .iter()
+            .any(|s| s.task_id == child_a2_id),
+        "expected sibling child_a2 in ContextPacket: {packet:?}"
+    );
+    assert_eq!(
+        packet.shared_conversation_id.as_deref(),
+        Some(parent_shared_cid)
+    );
+    assert_eq!(
+        packet.shared_context_group.as_deref(),
+        Some(branch_a.as_str())
+    );
+
+    // Clear recorded creates from decomposition, then start live run and inspect cache-friendly prompt prefix ordering
+    recorded_creates.lock().unwrap().clear();
+    let start = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [root_id],
+            "include_pinned_context": true,
+            "dispatch_live_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(start.status, 201, "{}", start.text());
+    let run_id = start.json()["run"]["id"].as_str().unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let pending = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(arr) = pending.as_array() {
+            for appr in arr {
+                if let Some(aid) = appr["id"].as_str() {
+                    let _ = http_request(
+                        addr,
+                        "POST",
+                        &format!("/api/v1/approvals/{aid}/resolve"),
+                        Some(json!({
+                            "decision": "approved",
+                            "decided_by": "human_director",
+                            "decision_note": "Approved in context inheritance test"
+                        })),
+                    )
+                    .await;
+                }
+            }
+        }
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if detail["run"]["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for inheritance test run completion: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+
+    let calls = recorded_creates.lock().unwrap();
+    let shared_exec_prompt = calls
+        .iter()
+        .filter_map(|c| c["prompt"][0]["text"].as_str())
+        .find(|p| {
+            !p.contains("Top-Down planning")
+                && p.contains("Auth Handler")
+                && p.contains("Auth Tests")
+        })
+        .expect("expected shared execution prompt containing Branch A sibling subtasks");
+
+    let pos_master = shared_exec_prompt
+        .find("Architecture Spec")
+        .expect("missing Master Context doc");
+    let pos_ancestor = shared_exec_prompt
+        .find("Ancestor & Parent Context")
+        .expect("missing Ancestor & Parent Context");
+    let pos_sibling_plan = shared_exec_prompt
+        .find("Shared Sibling Plan")
+        .expect("missing Shared Sibling Plan");
+    let pos_subtask = shared_exec_prompt
+        .find("### Sibling Subtask")
+        .expect("missing task-specific sibling section");
+    assert!(
+        pos_master < pos_ancestor && pos_ancestor < pos_sibling_plan && pos_sibling_plan < pos_subtask,
+        "expected stable KV-cache prefix order (Master -> Ancestor -> SiblingPlan -> TaskDelta):\n{shared_exec_prompt}"
+    );
+
+    ls_server.abort();
+}
+
+#[tokio::test]
+async fn e2e_provider_presets_minimal_effort_and_model_telemetry_alignment() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let tmp = TempDirGuard::new("lokiro-e2e-model-telemetry");
+    let ws_dir = tmp.path.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    // Mock Antigravity ConversationService tracking requests, simulating concrete fallback
+    // (`gemini-4-neon-high` -> `pro`), runtime resolved model (`gemini-4-neon-resolved`),
+    // Minimal effort (`flash_lite`), and GetConversation error (`gemini-4-hydrogen-high`).
+    let mock_ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_ls_addr = mock_ls_listener.local_addr().unwrap();
+    let create_models: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let create_models_srv = Arc::clone(&create_models);
+    let conv_state_map: Arc<StdMutex<HashMap<String, String>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
+    let conv_state_map_srv = Arc::clone(&conv_state_map);
+    let conv_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let mock_ls_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = mock_ls_listener.accept().await else {
+                break;
+            };
+            let create_models_ref = Arc::clone(&create_models_srv);
+            let conv_map_ref = Arc::clone(&conv_state_map_srv);
+            let seq_ref = Arc::clone(&conv_seq);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers_str = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && raw.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(hend) = header_end else {
+                    return;
+                };
+                let req_head = String::from_utf8_lossy(&raw[..hend]).to_string();
+                let body_bytes = &raw[hend..raw.len().min(hend + content_len)];
+                let body_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+
+                let (status_line, resp_json): (&str, Value) =
+                    if req_head.contains("CreateConversation") {
+                        let req_model = body_json["model"].as_str().unwrap_or("").to_string();
+                        create_models_ref.lock().unwrap().push(req_model.clone());
+                        if req_model == "gemini-4-neon-high" {
+                            (
+                                "HTTP/1.1 400 Bad Request",
+                                json!({
+                                    "code": "invalid_argument",
+                                    "message": "unsupported concrete model gemini-4-neon-high"
+                                }),
+                            )
+                        } else {
+                            let idx = seq_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            let cid = format!("conv-tel-{idx}");
+                            let prompt_text = body_json["prompt"][0]["text"].as_str().unwrap_or("");
+                            let mode = if req_model == "pro"
+                                && prompt_text.contains("Neon Fallback Task")
+                            {
+                                "neon-resolved".to_string()
+                            } else if req_model == "gemini-4-hydrogen-high" {
+                                "fail-poll".to_string()
+                            } else if prompt_text.contains("MinimalEffortGoal") {
+                                "decompose-minimal".to_string()
+                            } else {
+                                "normal".to_string()
+                            };
+                            conv_map_ref.lock().unwrap().insert(cid.clone(), mode);
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "conversation": {
+                                        "id": cid
+                                    }
+                                }),
+                            )
+                        }
+                    } else if req_head.contains("GetConversation") {
+                        let cid = body_json["conversationId"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let mode = conv_map_ref
+                            .lock()
+                            .unwrap()
+                            .get(&cid)
+                            .cloned()
+                            .unwrap_or_else(|| "normal".to_string());
+                        if mode == "fail-poll" {
+                            (
+                                "HTTP/1.1 500 Internal Server Error",
+                                json!({
+                                    "code": "internal",
+                                    "message": "simulated GetConversation failure"
+                                }),
+                            )
+                        } else if mode == "neon-resolved" {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "conversation": {
+                                        "id": cid,
+                                        "model": "gemini-4-neon-resolved",
+                                        "state": {
+                                            "runState": "RUN_STATE_IDLE",
+                                            "summary": "Executed Neon task via pro fallback -> gemini-4-neon-resolved"
+                                        }
+                                    }
+                                }),
+                            )
+                        } else if mode == "decompose-minimal" {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "conversation": {
+                                        "id": cid,
+                                        "state": {
+                                            "runState": "RUN_STATE_IDLE",
+                                            "summary": r#"{"subtasks":[{"title":"Minimal Subcase","description":"Fast leaf","write_scope":["crates/lokiro-server/**"]}]}"#
+                                        }
+                                    }
+                                }),
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "conversation": {
+                                        "id": cid,
+                                        "state": {
+                                            "runState": "RUN_STATE_IDLE",
+                                            "summary": "Executed standard Antigravity step"
+                                        }
+                                    }
+                                }),
+                            )
+                        }
+                    } else {
+                        ("HTTP/1.1 404 Not Found", json!({ "error": "unknown method" }))
+                    };
+
+                let body_str = resp_json.to_string();
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db_path = tmp.path.join("lokiro.db");
+    let store = Store::connect_path(&db_path).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (state, cmd_rx) = AppState::with_port(store.clone(), addr.port());
+    *state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{mock_ls_addr}"),
+            "test-csrf-token",
+            None,
+        )
+        .with_poll_interval(Duration::from_millis(10)),
+    );
+    let _orch = spawn_orchestrator(state.clone(), cmd_rx);
+    let app = build_app(state.clone(), None, None);
+    let _srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. Verify /api/v1/connectors/status ProviderModelPreset alignment with lokiro-runtime
+    let status_res = http_request(addr, "GET", "/api/v1/connectors/status", None).await;
+    assert_eq!(status_res.status, 200, "{}", status_res.text());
+    let presets = status_res.json()["provider_presets"]
+        .as_array()
+        .unwrap()
+        .clone();
+
+    let agy_preset = presets
+        .iter()
+        .find(|p| p["provider"] == "antigravity")
+        .expect("antigravity preset missing");
+    let expected_ids: Vec<Value> = lokiro_runtime::antigravity_preset_model_ids()
+        .into_iter()
+        .map(Value::from)
+        .collect();
+    assert_eq!(agy_preset["models"].as_array().unwrap(), &expected_ids);
+
+    let agy_options = agy_preset["model_options"]
+        .as_array()
+        .expect("model_options missing on antigravity preset");
+    let runtime_presets = lokiro_runtime::antigravity_model_presets();
+    assert_eq!(agy_options.len(), runtime_presets.len());
+    for (opt, rp) in agy_options.iter().zip(runtime_presets.iter()) {
+        assert_eq!(opt["id"], rp.id);
+        assert_eq!(opt["label"], rp.display_name);
+        assert_eq!(opt["mapped_tier"], rp.tier.as_str());
+        assert_eq!(opt["tier"], rp.tier.as_str());
+        assert!(
+            opt["description"]
+                .as_str()
+                .is_some_and(|d| !d.trim().is_empty()),
+            "expected non-empty description for {}: {opt}",
+            rp.id
+        );
+    }
+
+    let agy_efforts = agy_preset["efforts"].as_array().unwrap();
+    assert!(
+        agy_efforts.iter().any(|e| e == "minimal"),
+        "Antigravity efforts must include 'minimal': {agy_preset}"
+    );
+    assert_eq!(agy_preset["effort_tier_map"]["minimal"], "flash_lite");
+    for effort in lokiro_runtime::ANTIGRAVITY_SUPPORTED_EFFORTS {
+        assert_eq!(
+            agy_preset["effort_tier_map"][effort.as_str()],
+            lokiro_runtime::antigravity_tier_for_effort(Some(*effort)).as_str()
+        );
+    }
+
+    for prov in ["codex", "gemini", "claude"] {
+        let p = presets
+            .iter()
+            .find(|p| p["provider"] == prov)
+            .unwrap_or_else(|| panic!("missing preset for {prov}"));
+        let models = p["models"].as_array().unwrap();
+        let opts = p["model_options"].as_array().unwrap();
+        assert_eq!(opts.len(), models.len(), "provider {prov} models vs model_options");
+        for opt in opts {
+            assert!(opt.get("id").and_then(Value::as_str).is_some());
+            assert!(opt.get("label").and_then(Value::as_str).is_some());
+            assert!(opt.get("mapped_tier").is_some());
+            assert!(opt.get("description").and_then(Value::as_str).is_some());
+        }
+    }
+
+    // 2. Create workspace & open WebSocket subscriber
+    let ws_created = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "telemetry-alignment-ws",
+            "root_path": ws_dir.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await
+    .json();
+    let ws_id = ws_created["id"].as_str().unwrap().to_string();
+
+    let mut ws = TestWsClient::connect(
+        addr,
+        &format!("/ws/events?workspace_id={ws_id}&after_seq=0"),
+    )
+    .await;
+
+    // 3. Decompose with NO explicit model and effort="minimal" -> resolves to requested/effective "flash_lite"
+    let min_goal = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "MinimalEffortGoal",
+            "description": "Use minimal reasoning effort tier mapping",
+            "status": "ready",
+            "preferred_provider": "antigravity",
+            "metadata": { "effort": "minimal" }
+        })),
+    )
+    .await
+    .json();
+    let min_goal_id = min_goal["id"].as_str().unwrap().to_string();
+
+    let dec_min = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{min_goal_id}/decompose"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(dec_min.status, 200, "{}", dec_min.text());
+
+    let ws_audit_min = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/audit?limit=200"),
+        None,
+    )
+    .await
+    .json();
+    let min_events: Vec<&Value> = ws_audit_min
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["task_id"] == min_goal_id)
+        .collect();
+    for evt_type in [
+        "task.decompose_dispatched",
+        "task.conversation_state",
+        "task.decompose_completed",
+    ] {
+        let ev = min_events
+            .iter()
+            .find(|e| e["event_type"] == evt_type)
+            .unwrap_or_else(|| panic!("missing {evt_type} for minimal decompose: {ws_audit_min}"));
+        assert!(ev["payload"]["configured_model"].is_null());
+        assert_eq!(ev["payload"]["requested_model"], "flash_lite");
+        assert_eq!(ev["payload"]["effective_model"], "flash_lite");
+        assert_eq!(ev["payload"]["model"], "flash_lite");
+        assert_eq!(ev["payload"]["fallback_tier"], "flash_lite");
+        assert_eq!(ev["payload"]["fallback_used"], false);
+        assert_eq!(ev["payload"]["effort"], "minimal");
+    }
+
+    // 4. Execute live Parent -> Leaf hierarchy covering concrete fallback (`gemini-4-neon-high` -> `pro` -> `gemini-4-neon-resolved`)
+    //    on the non-leaf Parent (which emits BOTH `task.handoff` and `run.step_completed`)
+    //    and preset alias normalization (`gemini-2.5-flash` -> `flash`, default effort `medium`) on Leaf.
+    let neon_task = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Neon Fallback Task",
+            "description": "Concrete model fallback and runtime model override",
+            "status": "ready",
+            "approval_policy": "none",
+            "write_scope": ["crates/neon/**"],
+            "preferred_provider": "antigravity",
+            "metadata": { "model": "gemini-4-neon-high", "effort": "high" }
+        })),
+    )
+    .await
+    .json();
+    let neon_id = neon_task["id"].as_str().unwrap().to_string();
+
+    let flash_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Alias Flash Task",
+            "description": "Maps concrete alias gemini-2.5-flash to flash tier",
+            "status": "ready",
+            "created_by_type": "agent",
+            "created_by_id": "agent-seed",
+            "approval_policy": "on_complete",
+            "write_scope": ["crates/flash/**"],
+            "preferred_provider": "antigravity",
+            "metadata": { "model": "gemini-2.5-flash" }
+        })),
+    )
+    .await;
+    assert_eq!(flash_res.status, 201, "{}", flash_res.text());
+    let flash_id = flash_res.json()["id"].as_str().unwrap().to_string();
+
+    let edge_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/edges"),
+        Some(json!({
+            "from_task_id": neon_id,
+            "to_task_id": flash_id,
+            "kind": "hard_dependency"
+        })),
+    )
+    .await;
+    assert_eq!(edge_res.status, 201, "{}", edge_res.text());
+
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [neon_id],
+            "include_pinned_context": false,
+            "dispatch_live_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    let deadline_done = Instant::now() + Duration::from_secs(15);
+    loop {
+        let pending = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(arr) = pending.as_array() {
+            for ap in arr {
+                let ap_id = ap["id"].as_str().unwrap();
+                let r = http_request(
+                    addr,
+                    "POST",
+                    &format!("/api/v1/approvals/{ap_id}/resolve"),
+                    Some(json!({ "decision": "approved", "decided_by": "human_director" })),
+                )
+                .await;
+                assert_eq!(r.status, 200, "{}", r.text());
+            }
+        }
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "completed" {
+            break;
+        }
+        assert!(Instant::now() < deadline_done, "timed out waiting for run completion: {d}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify AgentInfo.metadata via /api/v1/agents
+    let agents = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/agents?workspace_id={ws_id}"),
+        None,
+    )
+    .await
+    .json();
+    let agents_arr = agents.as_array().unwrap();
+    let neon_agent = agents_arr
+        .iter()
+        .find(|a| a["metadata"]["requested_model"] == "gemini-4-neon-high")
+        .unwrap_or_else(|| panic!("expected Neon worker AgentInfo with telemetry metadata: {agents}"));
+    assert_eq!(neon_agent["metadata"]["configured_model"], "gemini-4-neon-high");
+    assert_eq!(neon_agent["metadata"]["requested_model"], "gemini-4-neon-high");
+    assert_eq!(neon_agent["metadata"]["effective_model"], "gemini-4-neon-resolved");
+    assert_eq!(neon_agent["metadata"]["resolved_model"], "gemini-4-neon-resolved");
+    assert_eq!(neon_agent["metadata"]["model"], "gemini-4-neon-resolved");
+    assert_eq!(neon_agent["metadata"]["fallback_tier"], "pro");
+    assert_eq!(neon_agent["metadata"]["fallback_used"], true);
+    assert_eq!(neon_agent["metadata"]["effort"], "high");
+    assert!(neon_agent["metadata"]["conversation_id"].as_str().is_some());
+
+    let flash_agent = agents_arr
+        .iter()
+        .find(|a| a["metadata"]["configured_model"] == "gemini-2.5-flash")
+        .unwrap_or_else(|| panic!("expected Flash alias worker AgentInfo: {agents}"));
+    assert_eq!(flash_agent["metadata"]["requested_model"], "flash");
+    assert_eq!(flash_agent["metadata"]["effective_model"], "flash");
+    assert_eq!(flash_agent["metadata"]["model"], "flash");
+    assert_eq!(flash_agent["metadata"]["fallback_tier"], "flash");
+    assert_eq!(flash_agent["metadata"]["fallback_used"], false);
+    assert_eq!(flash_agent["metadata"]["effort"], "medium");
+
+    // Verify /api/v1/runs/{run_id}/timeline & /api/v1/workspaces/{ws_id}/audit
+    let timeline = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/runs/{run_id}/timeline?limit=200"),
+        None,
+    )
+    .await
+    .json();
+    let timeline_arr = timeline.as_array().unwrap();
+    let neon_events: Vec<&Value> = timeline_arr
+        .iter()
+        .filter(|e| e["task_id"] == neon_id)
+        .collect();
+
+    let disp_ev = neon_events
+        .iter()
+        .find(|e| e["event_type"] == "orchestrator.step_dispatched")
+        .expect("missing orchestrator.step_dispatched for Neon task");
+    assert_eq!(disp_ev["payload"]["configured_model"], "gemini-4-neon-high");
+    assert_eq!(disp_ev["payload"]["requested_model"], "gemini-4-neon-high");
+    assert_eq!(disp_ev["payload"]["effective_model"], "gemini-4-neon-high");
+    assert_eq!(disp_ev["payload"]["model"], "gemini-4-neon-high");
+    assert_eq!(disp_ev["payload"]["fallback_tier"], "pro");
+    assert_eq!(disp_ev["payload"]["fallback_used"], false);
+
+    let conv_ev = neon_events
+        .iter()
+        .rev()
+        .find(|e| e["event_type"] == "task.conversation_state")
+        .expect("missing task.conversation_state for Neon task");
+    assert_eq!(conv_ev["payload"]["requested_model"], "gemini-4-neon-high");
+    assert_eq!(conv_ev["payload"]["effective_model"], "gemini-4-neon-resolved");
+    assert_eq!(conv_ev["payload"]["resolved_model"], "gemini-4-neon-resolved");
+    assert_eq!(conv_ev["payload"]["fallback_used"], true);
+    assert_eq!(conv_ev["payload"]["model"], "gemini-4-neon-resolved");
+
+    for completed_ev_type in ["run.step_completed", "task.handoff"] {
+        let ev = neon_events
+            .iter()
+            .find(|e| e["event_type"] == completed_ev_type)
+            .unwrap_or_else(|| panic!("missing {completed_ev_type} for Neon task: {timeline}"));
+        assert_eq!(ev["payload"]["configured_model"], "gemini-4-neon-high");
+        assert_eq!(ev["payload"]["requested_model"], "gemini-4-neon-high");
+        assert_eq!(ev["payload"]["effective_model"], "gemini-4-neon-resolved");
+        assert_eq!(ev["payload"]["resolved_model"], "gemini-4-neon-resolved");
+        assert_eq!(ev["payload"]["model"], "gemini-4-neon-resolved");
+        assert_eq!(ev["payload"]["fallback_tier"], "pro");
+        assert_eq!(ev["payload"]["fallback_used"], true);
+        assert_eq!(ev["payload"]["effort"], "high");
+    }
+
+    let flash_handoff = timeline_arr
+        .iter()
+        .find(|e| e["task_id"] == flash_id && e["event_type"] == "task.handoff")
+        .unwrap_or_else(|| panic!("missing task.handoff for Flash leaf task: {timeline}"));
+    assert_eq!(flash_handoff["payload"]["configured_model"], "gemini-2.5-flash");
+    assert_eq!(flash_handoff["payload"]["requested_model"], "flash");
+    assert_eq!(flash_handoff["payload"]["effective_model"], "flash");
+    assert_eq!(flash_handoff["payload"]["effort"], "medium");
+
+    // Verify CreateConversation actually received flash_lite, gemini-4-neon-high -> pro retry, and flash
+    {
+        let created_list = create_models.lock().unwrap();
+        assert!(created_list.contains(&"flash_lite".to_string()));
+        assert!(created_list.contains(&"gemini-4-neon-high".to_string()));
+        assert!(created_list.contains(&"pro".to_string()));
+        assert!(created_list.contains(&"flash".to_string()));
+    }
+
+    // 5. Verify failed decomposition emits complete telemetry in task.decompose_failed
+    let fail_goal = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Failing Decompose Task",
+            "description": "Triggers GetConversation 500 error",
+            "status": "ready",
+            "preferred_provider": "antigravity",
+            "metadata": { "model": "gemini-4-hydrogen-high", "effort": "xhigh" }
+        })),
+    )
+    .await
+    .json();
+    let fail_goal_id = fail_goal["id"].as_str().unwrap().to_string();
+
+    let dec_fail = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{fail_goal_id}/decompose"),
+        Some(json!({})),
+    )
+    .await;
+    assert_ne!(dec_fail.status, 200, "expected failing decompose status");
+
+    let ws_audit_final = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/audit?limit=500"),
+        None,
+    )
+    .await
+    .json();
+    let fail_ev = ws_audit_final
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["task_id"] == fail_goal_id && e["event_type"] == "task.decompose_failed")
+        .unwrap_or_else(|| panic!("expected task.decompose_failed event: {ws_audit_final}"));
+    assert_eq!(fail_ev["payload"]["configured_model"], "gemini-4-hydrogen-high");
+    assert_eq!(fail_ev["payload"]["requested_model"], "gemini-4-hydrogen-high");
+    assert_eq!(fail_ev["payload"]["effective_model"], "gemini-4-hydrogen-high");
+    assert_eq!(fail_ev["payload"]["fallback_tier"], "pro");
+    assert_eq!(fail_ev["payload"]["effort"], "xhigh");
+    assert!(fail_ev["payload"]["conversation_id"].as_str().is_some());
+
+    // 6. Verify WebSocket /ws/events live stream also delivered enriched task.handoff & run.step_completed
+    let mut ws_frames = Vec::new();
+    while let Some(frame) = ws.next_text_frame(Duration::from_millis(300)).await {
+        let ev: AuditEvent = serde_json::from_str(&frame).expect("valid AuditEvent JSON over WS");
+        ws_frames.push(ev);
+    }
+    for evt_type in ["task.handoff", "run.step_completed"] {
+        let ws_neon = ws_frames
+            .iter()
+            .find(|e| e.task_id.as_deref() == Some(neon_id.as_str()) && e.event_type == evt_type)
+            .unwrap_or_else(|| panic!("WS missed enriched {evt_type} for Neon task"));
+        assert_eq!(ws_neon.payload["requested_model"], "gemini-4-neon-high");
+        assert_eq!(ws_neon.payload["effective_model"], "gemini-4-neon-resolved");
+        assert_eq!(ws_neon.payload["fallback_used"], true);
+    }
+
+    mock_ls_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_approval_ai_summary_and_continue_with_supplement() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDirGuard::new("lokiro-e2e-app-sup");
+    let repo_dir = tmp.path.clone();
+    init_git_repo(&repo_dir);
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "approval-sup-ws",
+            "root_path": repo_dir.to_string_lossy(),
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201, "{}", ws_res.text());
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    let task_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Implement Feature With Review",
+            "description": "Write implementation and tests in isolated worktree",
+            "status": "ready",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "preferred_provider": "antigravity"
+        })),
+    )
+    .await;
+    assert_eq!(task_res.status, 201, "{}", task_res.text());
+    let task_id = task_res.json()["id"].as_str().unwrap().to_string();
+
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+    let seq = Arc::new(AtomicUsize::new(0));
+    let recorded_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let conv_summaries: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let seq_srv = Arc::clone(&seq);
+    let rec_srv = Arc::clone(&recorded_prompts);
+    let sum_srv = Arc::clone(&conv_summaries);
+
+    let ls_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let seq_ref = Arc::clone(&seq_srv);
+            let rec_ref = Arc::clone(&rec_srv);
+            let sum_ref = Arc::clone(&sum_srv);
+
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let req_headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len = req_headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            val.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let req_text = req_headers;
+                let body_raw = &raw[header_end..(header_end + content_len).min(raw.len())];
+                let body_json: Value = serde_json::from_slice(body_raw).unwrap_or(Value::Null);
+
+                let resp_body = if req_text.contains("CreateConversation") {
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let cid = format!("conv-sup-{idx}");
+                    let prompt_text = body_json["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    rec_ref.lock().unwrap().push(prompt_text.clone());
+
+                    let summary = if prompt_text.contains("You are reviewing a Lokiro Human-in-the-Loop approval item") {
+                        json!({
+                            "conclusion": "Pass 1 wrote pass1.txt; edge-case tests still missing.",
+                            "highlights": ["Created pass1.txt in task worktree"],
+                            "verification": "No automated edge-case tests yet",
+                            "risks": ["Missing edge-case test coverage"],
+                            "recommendation": "continue",
+                            "recommendation_reason": "Ask agent to add edge-case tests"
+                        })
+                        .to_string()
+                    } else if prompt_text.contains("Human Director Revision Feedback") {
+                        let workdir = extract_backtick_after(&prompt_text, "Working directory: `")
+                            .expect("workdir in pass 2 prompt");
+                        assert!(
+                            Path::new(&workdir).join("pass1.txt").exists(),
+                            "expected pass 2 worktree '{workdir}' to preserve pass1.txt"
+                        );
+                        std::fs::write(Path::new(&workdir).join("pass2.txt"), "edge tests v2\n")
+                            .unwrap();
+                        "Added edge-case tests in pass2.txt".to_string()
+                    } else if prompt_text.contains("Top-Down planning") {
+                        r#"{"subtasks":[]}"#.to_string()
+                    } else {
+                        let workdir = extract_backtick_after(&prompt_text, "Working directory: `")
+                            .expect("workdir in pass 1 prompt");
+                        std::fs::write(Path::new(&workdir).join("pass1.txt"), "feature v1\n")
+                            .unwrap();
+                        "Implemented feature v1 in pass1.txt".to_string()
+                    };
+
+                    sum_ref.lock().unwrap().insert(cid.clone(), summary);
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "updateTime": "2026-11-30T00:00:00Z",
+                                "summary": "Initial prompt echo"
+                            }
+                        }
+                    })
+                } else {
+                    let cid = body_json["conversationId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let summary = sum_ref
+                        .lock()
+                        .unwrap()
+                        .get(&cid)
+                        .cloned()
+                        .unwrap_or_default();
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-11-30T00:00:05Z",
+                                "summary": summary
+                            }
+                        }
+                    })
+                };
+
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "csrf-sup",
+            None,
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    // 1. Start live run -> pass 1 executes in worktree -> enters in_review with pending approval
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [task_id],
+            "dispatch_live_agents": true,
+            "default_provider": "antigravity",
+            "default_model": "flash"
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    let wait_pending_approval = || async {
+        let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
+        loop {
+            let list = http_request(
+                addr,
+                "GET",
+                &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+                None,
+            )
+            .await
+            .json();
+            let arr = list.as_array().unwrap();
+            if let Some(app) = arr.first() {
+                return app.clone();
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for pending approval");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+
+    let app1 = wait_pending_approval().await;
+    let app1_id = app1["id"].as_str().unwrap().to_string();
+
+    // 2. Call AI summarize endpoint
+    let sum_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app1_id}/summarize"),
+        Some(json!({ "provider": "antigravity", "model": "flash", "language": "en" })),
+    )
+    .await;
+    assert_eq!(sum_res.status, 200, "{}", sum_res.text());
+    let sum_json = sum_res.json();
+    assert_eq!(
+        sum_json["summary"]["conclusion"],
+        "Pass 1 wrote pass1.txt; edge-case tests still missing."
+    );
+    assert_eq!(sum_json["summary"]["recommendation"], "continue");
+    assert_eq!(
+        sum_json["approval"]["payload"]["ai_summary"]["conclusion"],
+        "Pass 1 wrote pass1.txt; edge-case tests still missing."
+    );
+
+    // Verify summarize-pending skips already-summarized item when force=false
+    let batch_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/approvals/summarize-pending"),
+        Some(json!({ "force": false })),
+    )
+    .await;
+    assert_eq!(batch_res.status, 200, "{}", batch_res.text());
+    assert_eq!(batch_res.json()["skipped_count"], 1);
+    assert_eq!(batch_res.json()["summarized"].as_array().unwrap().len(), 0);
+
+    // 3. Resolve with decision="continue" & supplement -> triggers pass 2 reusing existing worktree
+    let cont_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app1_id}/resolve"),
+        Some(json!({
+            "decision": "continue",
+            "supplement": "Please also add edge-case tests",
+            "auto_redispatch": true
+        })),
+    )
+    .await;
+    assert_eq!(cont_res.status, 200, "{}", cont_res.text());
+    assert_eq!(
+        cont_res.json()["payload"]["resolution_action"],
+        "continue_with_supplement"
+    );
+
+    // Wait for new pending approval from pass 2 (guaranteed distinct ID from app1_id)
+    let deadline_p2 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let app2_id = loop {
+        let list = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(found) = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"].as_str() != Some(app1_id.as_str()))
+        {
+            break found["id"].as_str().unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline_p2, "timed out waiting for pass 2 pending approval");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    {
+        let prompts = recorded_prompts.lock().unwrap();
+        let pass2_prompt = prompts
+            .iter()
+            .find(|p| p.contains("Human Director Revision Feedback"))
+            .expect("expected pass 2 prompt with revision feedback");
+        assert!(pass2_prompt.contains("Please also add edge-case tests"));
+    }
+
+    // 4. Approve pass 2 -> completes run & merges both pass1.txt and pass2.txt into target repo!
+    let approve2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app2_id}/resolve"),
+        Some(json!({ "decision": "approved", "decided_by": "human_director" })),
+    )
+    .await;
+    assert_eq!(approve2.status, 200, "{}", approve2.text());
+
+    let deadline_done = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "completed" {
+            break;
+        }
+        assert!(Instant::now() < deadline_done, "timed out waiting for completed run: {d}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    if !(repo_dir.join("pass1.txt").exists() && repo_dir.join("pass2.txt").exists()) {
+        let evs = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/audit?limit=100"),
+            None,
+        )
+        .await
+        .json();
+        panic!(
+            "expected merged repo to contain both pass1.txt and pass2.txt (p1={}, p2={}); audit={evs}",
+            repo_dir.join("pass1.txt").exists(),
+            repo_dir.join("pass2.txt").exists(),
+        );
+    }
+
+    ls_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_waiting_approval_cancel_cascade_and_manual_progress_sync() {
+    let tmp = TempDirGuard::new("lokiro-e2e-state-sync");
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "state-sync-ws",
+            "root_path": tmp.path.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create parent + agent-authored leaf child (so Stage 1 decompose skips creating extra leaves)
+    let parent_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Parent Integration",
+            "status": "ready",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none",
+            "write_scope": ["src/parent.rs"]
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let child_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent_id}/subtasks"),
+        Some(json!({
+            "title": "Leaf Case",
+            "created_by_type": "agent",
+            "created_by_id": "planner-1",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "on_complete",
+            "write_scope": ["src/leaf.rs"]
+        })),
+    )
+    .await
+    .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Start mock run -> leaf enters in_review, run transitions to waiting_approval
+    let run1_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [parent_id],
+            "dispatch_mock_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run1_res.status, 201, "{}", run1_res.text());
+    let run1_id = run1_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run1_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "waiting_approval" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for run1 waiting_approval: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 2. Cancel run1 while waiting_approval -> expires approvals, cancels steps, resets leaf to ready!
+    let cancel_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/runs/{run1_id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(cancel_res.status, 200, "{}", cancel_res.text());
+    assert_eq!(cancel_res.json()["status"], "cancelled");
+
+    // Resuming cancelled run must be rejected with 409 Conflict
+    let resume_err = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/runs/{run1_id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(resume_err.status, 409, "{}", resume_err.text());
+
+    let pending_apps = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(pending_apps.as_array().unwrap().len(), 0);
+
+    let leaf_after_cancel = http_request(addr, "GET", &format!("/api/v1/tasks/{child_id}"), None)
+        .await
+        .json();
+    assert_eq!(leaf_after_cancel["status"], "ready");
+    assert_eq!(leaf_after_cancel["kanban_column"], "ready");
+    assert!(leaf_after_cancel["assigned_agent_id"].is_null());
+
+    // 3. Start run2 (with mock workers) -> wait for leaf waiting_approval ->
+    //    manually PATCH leaf to "done" -> expires approval, unlocks Wave 1 parent, mock completes run2!
+    let run2_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [parent_id],
+            "dispatch_mock_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run2_res.status, 201, "{}", run2_res.text());
+    let run2_id = run2_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    let deadline_w = Instant::now() + Duration::from_secs(10);
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run2_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "waiting_approval" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_w,
+            "timed out waiting for run2 waiting_approval: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let leaf_cur = http_request(addr, "GET", &format!("/api/v1/tasks/{child_id}"), None)
+        .await
+        .json();
+    let patch_res = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/v1/tasks/{child_id}"),
+        Some(json!({
+            "status": "done",
+            "expected_version": leaf_cur["version"].as_i64().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(patch_res.status, 200, "{}", patch_res.text());
+    assert_eq!(patch_res.json()["kanban_column"], "done");
+
+    let deadline_done = Instant::now() + Duration::from_secs(10);
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run2_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_done,
+            "timed out waiting for run2 completion after manual leaf done: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let parent_done = http_request(addr, "GET", &format!("/api/v1/tasks/{parent_id}"), None)
+        .await
+        .json();
+    assert_eq!(parent_done["status"], "done");
+    assert_eq!(parent_done["kanban_column"], "done");
+}
+
+// =============================================================================
+// Crash / Restart Durability & Recovery E2E Tests
+// =============================================================================
+
+#[tokio::test]
+async fn restart_recovers_interrupted_decomposition_reattaches_conversation_and_dispatches_children()
+{
+    use chrono::Utc;
+    use lokiro_core::{CompileOptions, DiscoveryPolicy, IsolationMode, TaskAuthorType, TaskNode, Workspace, compile_workflow};
+    use lokiro_store::{RunDispatchMode, RunRuntimeState, RuntimeJob, RuntimeJobKind, RuntimeJobStatus};
+
+    let tmp = TempDirGuard::new("lokiro-recover-decomp");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let mock_ls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_ls_addr = mock_ls.local_addr().unwrap();
+    let decomp_polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let decomp_polls_srv = std::sync::Arc::clone(&decomp_polls);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = mock_ls.accept().await else {
+                break;
+            };
+            let polls_c = std::sync::Arc::clone(&decomp_polls_srv);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let first_line = headers.lines().next().unwrap_or("").to_string();
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            val.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&raw[header_end..header_end + content_len])
+                        .unwrap_or_default();
+
+                let resp_json = if first_line.contains("CreateConversation") {
+                    json!({
+                        "conversation": {
+                            "id": format!("conv-leaf-{}", Uuid::new_v4()),
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "summary": "Executed recovered leaf task",
+                                "model": "gemini-3.5-flash"
+                            }
+                        }
+                    })
+                } else {
+                    let cid = body["conversationId"].as_str().unwrap_or("");
+                    if cid == "conv-dec-1" {
+                        let p = polls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if p == 0 {
+                            json!({
+                                "conversation": {
+                                    "id": "conv-dec-1",
+                                    "state": {
+                                        "runState": "RUN_STATE_RUNNING",
+                                        "model": "gemini-3.5-pro"
+                                    }
+                                }
+                            })
+                        } else {
+                            let subtasks_json = json!({
+                                "subtasks": [
+                                    { "title": "Child A", "description": "Do A", "write_scope": ["a/**"] },
+                                    { "title": "Child B", "description": "Do B", "write_scope": ["b/**"] }
+                                ]
+                            })
+                            .to_string();
+                            json!({
+                                "conversation": {
+                                    "id": "conv-dec-1",
+                                    "state": {
+                                        "runState": "RUN_STATE_IDLE",
+                                        "summary": subtasks_json,
+                                        "model": "gemini-3.5-pro"
+                                    }
+                                }
+                            })
+                        }
+                    } else {
+                        json!({
+                            "conversation": {
+                                "id": cid,
+                                "state": {
+                                    "runState": "RUN_STATE_IDLE",
+                                    "summary": "Executed leaf"
+                                }
+                            }
+                        })
+                    }
+                };
+                let body_str = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db_path = tmp.path.join("lokiro.db");
+    let ws_id = "ws-rec-dec";
+    let parent_id = "parent-dec-1";
+    let run_id;
+
+    // Persist interrupted run state + active Decompose RuntimeJob before simulated server restart.
+    {
+        let store = Store::connect_path(&db_path).await.unwrap();
+        let now = Utc::now();
+        store
+            .create_workspace(Workspace {
+                id: ws_id.to_string(),
+                name: "Recover Decomp".to_string(),
+                root_path: repo_dir.to_string_lossy().to_string(),
+                description: None,
+                default_isolation: IsolationMode::SharedLock,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let parent = store
+            .create_task(TaskNode {
+                id: parent_id.to_string(),
+                workspace_id: ws_id.to_string(),
+                title: "Parent Goal".to_string(),
+                description: "Decompose cleanly".to_string(),
+                status: TaskStatus::Ready,
+                priority: 10,
+                isolation_mode: IsolationMode::SharedLock,
+                approval_policy: lokiro_core::ApprovalPolicy::None,
+                discovery_policy: DiscoveryPolicy::default(),
+                write_scope: vec!["src/**".to_string()],
+                read_scope: Vec::new(),
+                context_doc_ids: Vec::new(),
+                assigned_agent_id: None,
+                preferred_provider: Some(AgentProvider::Antigravity),
+                created_by_type: TaskAuthorType::Human,
+                created_by_id: "human_director".to_string(),
+                parent_task_id: None,
+                kanban_column: "ready".to_string(),
+                position_x: 0.0,
+                position_y: 0.0,
+                version: 1,
+                metadata: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let plan = compile_workflow(
+            std::slice::from_ref(&parent),
+            &[],
+            &[parent_id.to_string()],
+            &CompileOptions {
+                entry_task_ids: vec![parent_id.to_string()],
+                max_parallel_per_wave: None,
+                include_pinned_context: true,
+            },
+        )
+        .unwrap();
+        let (run, _, _) = store
+            .start_run(ws_id, plan, "human_director")
+            .await
+            .unwrap();
+        run_id = run.id.clone();
+
+        store
+            .upsert_run_runtime_state(RunRuntimeState {
+                run_id: run_id.clone(),
+                workspace_id: ws_id.to_string(),
+                dispatch_mode: RunDispatchMode::Live,
+                decomposing: true,
+                override_provider: None,
+                override_model: None,
+                override_effort: None,
+                recovery_attempts: 0,
+                last_error: None,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        store
+            .create_runtime_job(RuntimeJob {
+                id: "job-dec-1".to_string(),
+                workspace_id: ws_id.to_string(),
+                run_id: Some(run_id.clone()),
+                task_id: parent_id.to_string(),
+                job_kind: RuntimeJobKind::Decompose,
+                status: RuntimeJobStatus::Running,
+                provider: Some(AgentProvider::Antigravity),
+                transport: Some(AgentTransport::AntigravityConversation),
+                agent_id: Some("planner-antigravity-parent".to_string()),
+                conversation_id: Some("conv-dec-1".to_string()),
+                model: Some("gemini-3.5-pro".to_string()),
+                effort: None,
+                attempt_count: 1,
+                last_error: None,
+                payload_json: json!({ "target_count": 3 }),
+                started_at: now,
+                updated_at: now,
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        store.pool().close().await;
+    }
+
+    // Boot fresh server pointing at same DB and wait for automatic startup recovery!
+    let store = Store::connect_path(&db_path).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (state, cmd_rx) = AppState::with_port(store, addr.port());
+    *state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{mock_ls_addr}"),
+            "test-csrf-token",
+            None,
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+    let _orch = spawn_orchestrator(state.clone(), cmd_rx);
+    let app = build_app(state, None, None);
+    let _srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let evs = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/audit?run_id={run_id}&limit=100"),
+            None,
+        )
+        .await
+        .json();
+        let arr = evs.as_array().cloned().unwrap_or_default();
+        let saw_dec_completed = arr.iter().any(|e| {
+            e["event_type"] == "task.decompose_completed" && e["payload"]["recovered"] == true
+        });
+        let saw_run_decomp_done = arr.iter().any(|e| e["event_type"] == "run.decomposing_completed");
+        let tasks = http_request(addr, "GET", &format!("/api/v1/workspaces/{ws_id}/tasks"), None)
+            .await
+            .json();
+        let child_count = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["parent_task_id"] == parent_id)
+            .count();
+
+        if saw_dec_completed && saw_run_decomp_done && child_count == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for decompose recovery; events={arr:?}, tasks={tasks:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Also verify run compiled child waves and progressed past decomposing!
+    let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+        .await
+        .json();
+    let waves = detail["run"]["compiled_plan"]["waves"].as_array().unwrap();
+    assert!(
+        waves.len() >= 2,
+        "expected leaf wave + parent wave after recovery replan: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn restart_preserves_pending_worktree_merge_across_approval() {
+    use chrono::Utc;
+    use lokiro_core::{
+        ApprovalPolicy, CompileOptions, DiscoveryPolicy, IsolationMode, TaskAuthorType, TaskNode,
+        Workspace, compile_workflow,
+    };
+    use lokiro_runtime::WorktreeManager;
+    use lokiro_store::{PendingWorktreeMergeRecord, RunDispatchMode, RunRuntimeState};
+
+    let tmp = TempDirGuard::new("lokiro-recover-wt");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let wt_mgr = WorktreeManager::new();
+    let head_out = Command::new(resolve_git_binary())
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(head_out.status.success());
+    let base_branch = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let db_path = tmp.path.join("lokiro.db");
+    let ws_id = "ws-rec-wt";
+    let task_id = "task-wt-1";
+
+    {
+        let store = Store::connect_path(&db_path).await.unwrap();
+        let now = Utc::now();
+        store
+            .create_workspace(Workspace {
+                id: ws_id.to_string(),
+                name: "Recover Worktree".to_string(),
+                root_path: repo_dir.to_string_lossy().to_string(),
+                description: None,
+                default_isolation: IsolationMode::GitWorktree,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        store
+            .register_agent(AgentInfo {
+                id: "ag-wt-1".to_string(),
+                workspace_id: ws_id.to_string(),
+                name: "Worker".to_string(),
+                provider: AgentProvider::Mock,
+                transport: AgentTransport::InProcess,
+                status: AgentStatus::Idle,
+                capabilities: Vec::new(),
+                current_task_id: None,
+                last_heartbeat_at: now,
+                metadata: json!({}),
+                registered_at: now,
+            })
+            .await
+            .unwrap();
+        let task = store
+            .create_task(TaskNode {
+                id: task_id.to_string(),
+                workspace_id: ws_id.to_string(),
+                title: "WT Task".to_string(),
+                description: "Worktree merge test".to_string(),
+                status: TaskStatus::Ready,
+                priority: 10,
+                isolation_mode: IsolationMode::GitWorktree,
+                approval_policy: ApprovalPolicy::OnComplete,
+                discovery_policy: DiscoveryPolicy::default(),
+                write_scope: vec!["recovered_merge.txt".to_string()],
+                read_scope: Vec::new(),
+                context_doc_ids: Vec::new(),
+                assigned_agent_id: None,
+                preferred_provider: Some(AgentProvider::Mock),
+                created_by_type: TaskAuthorType::Human,
+                created_by_id: "human_director".to_string(),
+                parent_task_id: None,
+                kanban_column: "ready".to_string(),
+                position_x: 0.0,
+                position_y: 0.0,
+                version: 1,
+                metadata: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let plan = compile_workflow(
+            std::slice::from_ref(&task),
+            &[],
+            &[task_id.to_string()],
+            &CompileOptions {
+                entry_task_ids: vec![task_id.to_string()],
+                max_parallel_per_wave: None,
+                include_pinned_context: true,
+            },
+        )
+        .unwrap();
+        let (run, _, _) = store
+            .start_run(ws_id, plan, "human_director")
+            .await
+            .unwrap();
+        let wt_info = wt_mgr
+            .create_worktree(&repo_dir, &run.id, task_id, Some(&base_branch))
+            .await
+            .unwrap();
+        std::fs::write(wt_info.worktree_path.join("recovered_merge.txt"), "merged ok\n").unwrap();
+        let add_out = Command::new(resolve_git_binary())
+            .args(["add", "-A"])
+            .current_dir(&wt_info.worktree_path)
+            .output()
+            .unwrap();
+        assert!(add_out.status.success());
+        let commit_out = Command::new(resolve_git_binary())
+            .args(["commit", "-m", "feat: commit inside worktree"])
+            .current_dir(&wt_info.worktree_path)
+            .output()
+            .unwrap();
+        assert!(commit_out.status.success());
+
+        store
+            .upsert_run_runtime_state(RunRuntimeState {
+                run_id: run.id.clone(),
+                workspace_id: ws_id.to_string(),
+                dispatch_mode: RunDispatchMode::Live,
+                decomposing: false,
+                override_provider: None,
+                override_model: None,
+                override_effort: None,
+                recovery_attempts: 0,
+                last_error: None,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        store
+            .claim_task_atomic(ws_id, Some(&run.id), task_id, "ag-wt-1", Some(120))
+            .await
+            .unwrap();
+        store
+            .submit_task_handoff(
+                ws_id,
+                Some(&run.id),
+                task_id,
+                "ag-wt-1",
+                "Ready for merge",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_pending_worktree_merge(PendingWorktreeMergeRecord {
+                run_id: run.id.clone(),
+                task_id: task_id.to_string(),
+                repo_root: wt_info.repo_root.to_string_lossy().to_string(),
+                worktree_path: wt_info.worktree_path.to_string_lossy().to_string(),
+                branch: wt_info.branch.clone(),
+                target_branch: base_branch.clone(),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let apps = store
+            .list_approvals(ws_id, Some(ApprovalStatus::Pending))
+            .await
+            .unwrap();
+        assert!(!apps.is_empty());
+        store.pool().close().await;
+    }
+
+    // Restart fresh server & resolve pending approval -> persisted pending_worktree_merge must execute!
+    let srv = spawn_test_server(&db_path, None).await;
+    let apps = http_request(
+        srv.addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+        None,
+    )
+    .await
+    .json();
+    let real_app_id = apps[0]["id"].as_str().unwrap().to_string();
+
+    let res = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/v1/approvals/{real_app_id}/resolve"),
+        Some(json!({ "approve": true, "reviewer_id": "human_director" })),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text());
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if repo_dir.join("recovered_merge.txt").exists() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let evs = http_request(
+                srv.addr,
+                "GET",
+                &format!("/api/v1/workspaces/{ws_id}/audit?limit=50"),
+                None,
+            )
+            .await
+            .json();
+            let pending = srv
+                .state
+                .store
+                .take_pending_worktree_merge(
+                    res.json()["run_id"].as_str().unwrap_or(""),
+                    task_id,
+                )
+                .await;
+            panic!(
+                "timed out waiting for recovered worktree merge; pending_row={pending:?}, audit={evs}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("recovered_merge.txt")).unwrap(),
+        "merged ok\n"
+    );
+}
+
+#[tokio::test]
+async fn restart_recovers_interrupted_step_and_respects_retry_cap() {
+    use chrono::Utc;
+    use lokiro_core::{
+        ApprovalPolicy, CompileOptions, DiscoveryPolicy, IsolationMode, TaskAuthorType, TaskNode,
+        Workspace, compile_workflow,
+    };
+    use lokiro_store::{RunDispatchMode, RunRuntimeState, RuntimeJob, RuntimeJobKind, RuntimeJobStatus};
+
+    let tmp = TempDirGuard::new("lokiro-recover-step-cap");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let db_path = tmp.path.join("lokiro.db");
+    let srv = spawn_test_server(&db_path, None).await;
+
+    let ws_id = "ws-rec-cap";
+    let task_id = "task-cap-1";
+    let now = Utc::now();
+    srv.state
+        .store
+        .create_workspace(Workspace {
+            id: ws_id.to_string(),
+            name: "Recover Step Cap".to_string(),
+            root_path: repo_dir.to_string_lossy().to_string(),
+            description: None,
+            default_isolation: IsolationMode::SharedLock,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    srv.state
+        .store
+        .register_agent(AgentInfo {
+            id: "ag-cap-1".to_string(),
+            workspace_id: ws_id.to_string(),
+            name: "MCP Worker".to_string(),
+            provider: AgentProvider::Claude,
+            transport: AgentTransport::McpStreamableHttp,
+            status: AgentStatus::Idle,
+            capabilities: Vec::new(),
+            current_task_id: None,
+            last_heartbeat_at: now,
+            metadata: json!({}),
+            registered_at: now,
+        })
+        .await
+        .unwrap();
+    let task = srv
+        .state
+        .store
+        .create_task(TaskNode {
+            id: task_id.to_string(),
+            workspace_id: ws_id.to_string(),
+            title: "Interrupted Step".to_string(),
+            description: "Should reset once then fail on cap".to_string(),
+            status: TaskStatus::Ready,
+            priority: 10,
+            isolation_mode: IsolationMode::SharedLock,
+            approval_policy: ApprovalPolicy::None,
+            discovery_policy: DiscoveryPolicy::default(),
+            write_scope: vec!["src/**".to_string()],
+            read_scope: Vec::new(),
+            context_doc_ids: Vec::new(),
+            assigned_agent_id: None,
+            preferred_provider: Some(AgentProvider::Claude),
+            created_by_type: TaskAuthorType::Human,
+            created_by_id: "human_director".to_string(),
+            parent_task_id: None,
+            kanban_column: "ready".to_string(),
+            position_x: 0.0,
+            position_y: 0.0,
+            version: 1,
+            metadata: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    let plan = compile_workflow(
+        std::slice::from_ref(&task),
+        &[],
+        &[task_id.to_string()],
+        &CompileOptions {
+            entry_task_ids: vec![task_id.to_string()],
+            max_parallel_per_wave: None,
+            include_pinned_context: true,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = srv
+        .state
+        .store
+        .start_run(ws_id, plan, "human_director")
+        .await
+        .unwrap();
+    srv.state
+        .store
+        .upsert_run_runtime_state(RunRuntimeState {
+            run_id: run.id.clone(),
+            workspace_id: ws_id.to_string(),
+            dispatch_mode: RunDispatchMode::None,
+            decomposing: false,
+            override_provider: None,
+            override_model: None,
+            override_effort: None,
+            recovery_attempts: 0,
+            last_error: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Attempt 1 interrupted -> recover resets step cleanly to Ready.
+    srv.state
+        .store
+        .claim_task_atomic(ws_id, Some(&run.id), task_id, "ag-cap-1", Some(60))
+        .await
+        .unwrap();
+    srv.state
+        .store
+        .create_runtime_job(RuntimeJob {
+            id: "job-step-1".to_string(),
+            workspace_id: ws_id.to_string(),
+            run_id: Some(run.id.clone()),
+            task_id: task_id.to_string(),
+            job_kind: RuntimeJobKind::Step,
+            status: RuntimeJobStatus::Running,
+            provider: Some(AgentProvider::Claude),
+            transport: Some(AgentTransport::McpStreamableHttp),
+            agent_id: Some("ag-cap-1".to_string()),
+            conversation_id: None,
+            model: None,
+            effort: None,
+            attempt_count: 1,
+            last_error: None,
+            payload_json: json!({}),
+            started_at: now,
+            updated_at: now,
+            finished_at: None,
+        })
+        .await
+        .unwrap();
+
+    let rec1 = http_request(srv.addr, "POST", &format!("/api/v1/runs/{}/recover", run.id), None).await;
+    assert_eq!(rec1.status, 200, "{}", rec1.text());
+    assert_eq!(rec1.json()["reset_steps"], 1);
+    assert_eq!(
+        srv.state.store.get_task(task_id).await.unwrap().status,
+        TaskStatus::Ready
+    );
+
+    // Attempt 2 interrupted (reaches MAX_RECOVERY_ATTEMPTS = 2) -> recover fails task cleanly.
+    srv.state
+        .store
+        .claim_task_atomic(ws_id, Some(&run.id), task_id, "ag-cap-1", Some(60))
+        .await
+        .unwrap();
+    srv.state
+        .store
+        .create_runtime_job(RuntimeJob {
+            id: "job-step-2".to_string(),
+            workspace_id: ws_id.to_string(),
+            run_id: Some(run.id.clone()),
+            task_id: task_id.to_string(),
+            job_kind: RuntimeJobKind::Step,
+            status: RuntimeJobStatus::Running,
+            provider: Some(AgentProvider::Claude),
+            transport: Some(AgentTransport::McpStreamableHttp),
+            agent_id: Some("ag-cap-1".to_string()),
+            conversation_id: None,
+            model: None,
+            effort: None,
+            attempt_count: 2,
+            last_error: None,
+            payload_json: json!({}),
+            started_at: Utc::now(),
+            updated_at: Utc::now(),
+            finished_at: None,
+        })
+        .await
+        .unwrap();
+
+    let rec2 = http_request(srv.addr, "POST", &format!("/api/v1/runs/{}/recover", run.id), None).await;
+    assert_eq!(rec2.status, 200, "{}", rec2.text());
+    assert_eq!(
+        srv.state.store.get_task(task_id).await.unwrap().status,
+        TaskStatus::Failed
+    );
+    let evs = srv
+        .state
+        .store
+        .list_timeline(ws_id, Some(&run.id), None, None, Some(100))
+        .await
+        .unwrap();
+    assert!(evs.iter().any(|e| e.event_type == "run.step_recovered"));
+}
+
+#[tokio::test]
+async fn e2e_multi_leaf_waiting_approval_manual_ready_redispatches_and_delete_advances() {
+    let tmp = TempDirGuard::new("lokiro-e2e-multi-wa");
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "multi-wa-ws",
+            "root_path": tmp.path.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let parent_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Parent Rollup",
+            "status": "ready",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none",
+            "write_scope": ["src/parent.rs"]
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let leaf1_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent_id}/subtasks"),
+        Some(json!({
+            "title": "Leaf 1",
+            "created_by_type": "agent",
+            "created_by_id": "planner-1",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "on_complete",
+            "write_scope": ["src/leaf1.rs"]
+        })),
+    )
+    .await
+    .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let leaf2_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent_id}/subtasks"),
+        Some(json!({
+            "title": "Leaf 2",
+            "created_by_type": "agent",
+            "created_by_id": "planner-1",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "on_complete",
+            "write_scope": ["src/leaf2.rs"]
+        })),
+    )
+    .await
+    .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [parent_id],
+            "dispatch_mock_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    // 1. Wait until both leaves enter in_review and run enters waiting_approval
+    let deadline1 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "waiting_approval" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline1,
+            "timed out waiting for initial waiting_approval: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let pending_before = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(pending_before.as_array().unwrap().len(), 2);
+    let leaf1_app_id = pending_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["task_id"] == leaf1_id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Manually PATCH Leaf 1 -> ready while Leaf 2 stays in_review.
+    //    Run MUST exit waiting_approval -> running, expire old Leaf 1 approval, and
+    //    automatically re-dispatch Leaf 1 back into in_review with a NEW pending approval!
+    let leaf1_cur = http_request(addr, "GET", &format!("/api/v1/tasks/{leaf1_id}"), None)
+        .await
+        .json();
+    let patch_res = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/v1/tasks/{leaf1_id}"),
+        Some(json!({
+            "status": "ready",
+            "expected_version": leaf1_cur["version"]
+        })),
+    )
+    .await;
+    assert_eq!(patch_res.status, 200, "{}", patch_res.text());
+
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    let new_leaf1_app_id: String = loop {
+        let pending = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(found) = pending
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["task_id"] == leaf1_id && a["id"] != leaf1_app_id)
+        {
+            break found["id"].as_str().unwrap().to_string();
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for Leaf 1 auto re-dispatch after manual Ready: {pending}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // 3. Delete Leaf 2 while in_review -> expires Leaf 2's pending approval!
+    let del_res = http_request(addr, "DELETE", &format!("/api/v1/tasks/{leaf2_id}"), None).await;
+    assert_eq!(del_res.status, 204, "{}", del_res.text());
+
+    let pending_after_del = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(pending_after_del.as_array().unwrap().len(), 1);
+    assert_eq!(pending_after_del[0]["id"], new_leaf1_app_id);
+
+    // 4. Approve Leaf 1 -> advances to Wave 1 parent and completes run!
+    let approve_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{new_leaf1_app_id}/resolve"),
+        Some(json!({ "decision": "approved", "decision_note": "LGTM" })),
+    )
+    .await;
+    assert_eq!(approve_res.status, 200, "{}", approve_res.text());
+
+    let deadline3 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline3,
+            "timed out waiting for run completion after delete + approve: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn lease_mgr_stays_in_sync_across_http_and_mcp_mutations() {
+    use chrono::Utc;
+    use lokiro_mcp::server::LokiroMcpServer;
+    use lokiro_mcp::tools::{LeaseAcquireRequestParams, LeaseAcquireResponse};
+    use rmcp::handler::server::wrapper::Parameters;
+
+    let store = Store::in_memory().await.unwrap();
+    let (state, _cmd_rx) = AppState::new(store.clone());
+    let mcp = LokiroMcpServer::new(
+        store.clone(),
+        state.worktree_mgr.clone(),
+        state.lease_mgr.clone(),
+    );
+
+    let app = build_app(state.clone(), None, None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "lease-sync-ws",
+            "root_path": "/tmp/lease-sync-ws",
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_task = |title: &str, scope: &str| {
+        let ws = ws_id.clone();
+        let title = title.to_string();
+        let scope = scope.to_string();
+        async move {
+            http_request(
+                addr,
+                "POST",
+                &format!("/api/v1/workspaces/{ws}/tasks"),
+                Some(json!({
+                    "title": title,
+                    "status": "ready",
+                    "isolation_mode": "shared_lock",
+                    "write_scope": [scope]
+                })),
+            )
+            .await
+            .json()
+        }
+    };
+
+    let t1 = create_task("T1", "src/t1.rs").await;
+    let t2 = create_task("T2", "src/t2.rs").await;
+    let t3 = create_task("T3", "src/t3.rs").await;
+    let t4 = create_task("T4", "src/t4.rs").await;
+    let t_reacq = create_task("T-Reacquire", "src/**").await;
+    let t1_id = t1["id"].as_str().unwrap().to_string();
+    let t2_id = t2["id"].as_str().unwrap().to_string();
+    let t3_id = t3["id"].as_str().unwrap().to_string();
+    let t4_id = t4["id"].as_str().unwrap().to_string();
+    let t_reacq_id = t_reacq["id"].as_str().unwrap().to_string();
+
+    for aid in ["ag-1", "ag-2", "ag-3", "ag-4", "ag-5"] {
+        store
+            .register_agent(lokiro_core::AgentInfo {
+                id: aid.to_string(),
+                workspace_id: ws_id.clone(),
+                name: aid.to_string(),
+                provider: lokiro_core::AgentProvider::Mock,
+                transport: lokiro_core::AgentTransport::McpStreamableHttp,
+                status: lokiro_core::AgentStatus::Idle,
+                capabilities: vec!["code".to_string()],
+                current_task_id: None,
+                last_heartbeat_at: Utc::now(),
+                metadata: json!({}),
+                registered_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let acquire_mcp = |task_id: &str, agent_id: &str, glob: &str, run_id: Option<String>| {
+        let mcp = mcp.clone();
+        let ws = ws_id.clone();
+        let task_id = task_id.to_string();
+        let agent_id = agent_id.to_string();
+        let glob = glob.to_string();
+        async move {
+            let res = mcp
+                .lease_acquire(Parameters(LeaseAcquireRequestParams {
+                    workspace_id: ws,
+                    run_id,
+                    task_id,
+                    agent_id,
+                    glob_pattern: glob,
+                    exclusive: Some(true),
+                    ttl_seconds: Some(300),
+                }))
+                .await
+                .expect("lease_acquire should succeed");
+            let text = res.content[0].as_text().unwrap().text.clone();
+            let parsed: LeaseAcquireResponse = serde_json::from_str(&text).unwrap();
+            parsed.lease
+        }
+    };
+
+    // 1. Acquire leases via MCP and verify state.lease_mgr holds exact SQLite IDs.
+    let l1 = acquire_mcp(&t1_id, "ag-1", "src/t1.rs", None).await;
+    let l2 = acquire_mcp(&t2_id, "ag-2", "src/t2.rs", None).await;
+    let l3 = acquire_mcp(&t3_id, "ag-3", "src/t3.rs", None).await;
+    let mem_ids: Vec<String> = state
+        .lease_mgr
+        .active_leases(&ws_id, Utc::now())
+        .unwrap()
+        .into_iter()
+        .map(|l| l.id)
+        .collect();
+    assert!(mem_ids.contains(&l1.id));
+    assert!(mem_ids.contains(&l2.id));
+    assert!(mem_ids.contains(&l3.id));
+
+    // 2. HTTP DELETE /api/v1/leases/{id} clears state.lease_mgr immediately.
+    let del_lease = http_request(addr, "DELETE", &format!("/api/v1/leases/{}", l1.id), None).await;
+    assert_eq!(del_lease.status, 204);
+    assert!(
+        !state
+            .lease_mgr
+            .active_leases(&ws_id, Utc::now())
+            .unwrap()
+            .iter()
+            .any(|l| l.id == l1.id),
+        "DELETE /api/v1/leases must clear in-memory LeaseManager"
+    );
+
+    // 3. HTTP PATCH /api/v1/tasks/{id} moving t2 to Done clears state.lease_mgr immediately.
+    let patch_t2 = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/v1/tasks/{t2_id}"),
+        Some(json!({ "status": "done", "expected_version": t2["version"] })),
+    )
+    .await;
+    assert_eq!(patch_t2.status, 200);
+    assert!(
+        !state
+            .lease_mgr
+            .active_leases(&ws_id, Utc::now())
+            .unwrap()
+            .iter()
+            .any(|l| l.task_id == t2_id),
+        "PATCH task -> Done must clear in-memory LeaseManager"
+    );
+
+    // 4. HTTP DELETE /api/v1/tasks/{id} clears state.lease_mgr immediately.
+    let del_t3 = http_request(addr, "DELETE", &format!("/api/v1/tasks/{t3_id}"), None).await;
+    assert_eq!(del_t3.status, 204);
+    assert!(
+        !state
+            .lease_mgr
+            .active_leases(&ws_id, Utc::now())
+            .unwrap()
+            .iter()
+            .any(|l| l.task_id == t3_id),
+        "DELETE task must clear in-memory LeaseManager"
+    );
+
+    // 5. Start run on t4, acquire lease (with run_id = None), then cancel run -> lease cleared in both SQLite & LeaseManager.
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [t4_id],
+            "dispatch_mock_agents": false,
+            "dispatch_live_agents": false
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
+    let l4 = acquire_mcp(&t4_id, "ag-4", "src/t4.rs", None).await;
+    assert!(
+        state
+            .lease_mgr
+            .active_leases(&ws_id, Utc::now())
+            .unwrap()
+            .iter()
+            .any(|l| l.id == l4.id)
+    );
+
+    let cancel_res = http_request(addr, "POST", &format!("/api/v1/runs/{run_id}/cancel"), None).await;
+    assert_eq!(cancel_res.status, 200);
+    assert!(
+        state
+            .lease_mgr
+            .active_leases(&ws_id, Utc::now())
+            .unwrap()
+            .is_empty(),
+        "POST /api/v1/runs/{{id}}/cancel must clear all run/step leases from LeaseManager"
+    );
+
+    // 6. Verify another agent can immediately acquire an overlapping exclusive lease covering all freed globs!
+    let reacquired = acquire_mcp(&t_reacq_id, "ag-5", "src/**", None).await;
+    assert_eq!(reacquired.task_id, t_reacq_id);
+    assert_eq!(
+        state.lease_mgr.active_leases(&ws_id, Utc::now()).unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn ws_events_recovers_from_broadcast_lag_and_latest_audit_api() {
+    let store = Store::in_memory().await.unwrap();
+    let (state, _cmd_rx) = AppState::new(store.clone());
+
+    let app = build_app(state.clone(), None, None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "ws-lag-test",
+            "root_path": "/tmp/ws-lag-test",
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed initial event so WS connects with an established after_seq.
+    let seed_ev = store
+        .append_audit_event(&ws_id, None, None, None, "task.progress", "bot", json!({ "idx": 0 }))
+        .await
+        .unwrap();
+
+    let mut ws = TestWsClient::connect(
+        addr,
+        &format!("/ws/events?workspace_id={ws_id}&after_seq={}", seed_ev.seq),
+    )
+    .await;
+
+    // Burst 320 events (> 256 AUDIT_BROADCAST_CAPACITY) without reading from the socket so
+    // the server's broadcast::Receiver hits RecvError::Lagged and must catch up from SQLite.
+    let mut expected_seqs = Vec::with_capacity(320);
+    for i in 1..=320 {
+        let ev = store
+            .append_audit_event(
+                &ws_id,
+                None,
+                None,
+                None,
+                "task.progress",
+                "bot",
+                json!({ "idx": i }),
+            )
+            .await
+            .unwrap();
+        expected_seqs.push(ev.seq);
+    }
+
+    // Read all 320 events from the WebSocket — zero events may be permanently dropped!
+    let mut received_seqs = Vec::with_capacity(320);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while received_seqs.len() < 320 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out after receiving {}/320 events (last={:?})",
+            received_seqs.len(),
+            received_seqs.last()
+        );
+        if let Some(txt) = ws.next_text_frame(remaining.min(Duration::from_secs(2))).await
+            && let Ok(ev) = serde_json::from_str::<Value>(&txt)
+            && let Some(seq) = ev["seq"].as_i64()
+        {
+            received_seqs.push(seq);
+        }
+    }
+    assert_eq!(received_seqs, expected_seqs, "WS lag recovery must deliver every missed event in order");
+
+    // Verify HTTP GET /api/v1/workspaces/{id}/audit?latest=true&limit=25 returns the tail window.
+    let latest_res = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/audit?latest=true&limit=25"),
+        None,
+    )
+    .await;
+    assert_eq!(latest_res.status, 200);
+    let latest_arr = latest_res.json();
+    let arr = latest_arr.as_array().unwrap();
+    assert_eq!(arr.len(), 25);
+    assert_eq!(arr.first().unwrap()["payload"]["idx"], 296);
+    assert_eq!(arr.last().unwrap()["payload"]["idx"], 320);
+    assert_eq!(arr.last().unwrap()["seq"].as_i64().unwrap(), *expected_seqs.last().unwrap());
+}
+
+#[tokio::test]
+async fn ws_events_global_stream_and_multibatch_catchup_pagination() {
+    let store = Store::in_memory().await.unwrap();
+    let (state, _cmd_rx) = AppState::new(store.clone());
+
+    let app = build_app(state.clone(), None, None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_a = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "ws-global-a",
+            "root_path": "/tmp/ws-global-a",
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ws_b = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "ws-global-b",
+            "root_path": "/tmp/ws-global-b",
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let seed = store
+        .append_audit_event(&ws_a, None, None, None, "task.progress", "bot", json!({ "idx": 0 }))
+        .await
+        .unwrap();
+
+    // Connect WITHOUT workspace_id to exercise `list_timeline_all` + >500 multi-batch pagination.
+    let mut ws = TestWsClient::connect(addr, &format!("/ws/events?after_seq={}", seed.seq)).await;
+
+    // Emit 560 events alternating across ws_a and ws_b (> 256 broadcast cap AND > 500 catchup batch size).
+    let mut expected_seqs = Vec::with_capacity(560);
+    for i in 1..=560 {
+        let ws_target = if i % 2 == 0 { &ws_b } else { &ws_a };
+        let ev = store
+            .append_audit_event(
+                ws_target,
+                None,
+                None,
+                None,
+                "task.progress",
+                "bot",
+                json!({ "idx": i }),
+            )
+            .await
+            .unwrap();
+        expected_seqs.push(ev.seq);
+    }
+
+    let mut received_seqs = Vec::with_capacity(560);
+    let mut saw_ws_a = false;
+    let mut saw_ws_b = false;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while received_seqs.len() < 560 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out after receiving {}/560 global WS events (last={:?})",
+            received_seqs.len(),
+            received_seqs.last()
+        );
+        if let Some(txt) = ws.next_text_frame(remaining.min(Duration::from_secs(2))).await
+            && let Ok(ev) = serde_json::from_str::<Value>(&txt)
+            && let Some(seq) = ev["seq"].as_i64()
+        {
+            if ev["workspace_id"].as_str() == Some(ws_a.as_str()) {
+                saw_ws_a = true;
+            }
+            if ev["workspace_id"].as_str() == Some(ws_b.as_str()) {
+                saw_ws_b = true;
+            }
+            received_seqs.push(seq);
+        }
+    }
+    assert!(saw_ws_a && saw_ws_b, "global WS stream must deliver events from all workspaces");
+    assert_eq!(
+        received_seqs, expected_seqs,
+        "global WS lag recovery must paginate across >500 events with zero drops or duplicates"
+    );
+}
+
+#[tokio::test]
+async fn e2e_decompose_upgrades_shared_lock_parent_and_enforces_git_worktree_subtasks() {
+    let tmp = TempDirGuard::new("lokiro-e2e-wt-decompose");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    // Default workspace isolation is now git_worktree when omitted
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "wt-decompose-ws",
+            "root_path": repo_dir.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201, "{}", ws_res.text());
+    let ws_json = ws_res.json();
+    assert_eq!(ws_json["default_isolation"], "git_worktree");
+    let ws_id = ws_json["id"].as_str().unwrap().to_string();
+
+    // Even if parent starts explicitly as shared_lock, top-down decomposition on a Git repo upgrades
+    // parent and creates all subtasks with git_worktree isolation.
+    let parent_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "SharedLock Parent",
+            "description": "Should upgrade to git_worktree during decompose",
+            "status": "ready",
+            "isolation_mode": "shared_lock"
+        })),
+    )
+    .await;
+    assert_eq!(parent_res.status, 201, "{}", parent_res.text());
+    let parent_id = parent_res.json()["id"].as_str().unwrap().to_string();
+
+    let dec_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent_id}/decompose"),
+        Some(json!({
+            "max_subtasks": 2,
+            "use_mock": true
+        })),
+    )
+    .await;
+    assert_eq!(dec_res.status, 200, "{}", dec_res.text());
+    let dec_json = dec_res.json();
+    let created = dec_json["created_tasks"].as_array().unwrap();
+    assert_eq!(created.len(), 2);
+    for child in created {
+        assert_eq!(child["isolation_mode"], "git_worktree");
+    }
+
+    let refreshed_parent = http_request(addr, "GET", &format!("/api/v1/tasks/{parent_id}"), None)
+        .await
+        .json();
+    assert_eq!(refreshed_parent["isolation_mode"], "git_worktree");
+}
+
+#[tokio::test]
+async fn e2e_mock_worktree_conflict_joint_two_agent_resolution_and_merge() {
+    let tmp = TempDirGuard::new("lokiro-e2e-joint-mock");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    std::fs::write(repo_dir.join("shared.txt"), "base line\n").unwrap();
+    let add_out = Command::new(resolve_git_binary())
+        .args(["add", "-A"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(add_out.status.success());
+    let commit_out = Command::new(resolve_git_binary())
+        .args(["commit", "-m", "add shared.txt"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(commit_out.status.success());
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "joint-mock-ws",
+            "root_path": repo_dir.to_string_lossy(),
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create a human root and two agent leaf subtasks that both modify shared.txt in isolated git worktrees
+    let root_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Root Goal",
+            "status": "ready",
+            "isolation_mode": "git_worktree"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t_a_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{root_id}/subtasks"),
+        Some(json!({
+            "title": "Task A",
+            "description": "Edit shared.txt in worktree A",
+            "created_by_type": "agent",
+            "created_by_id": "planner",
+            "priority": 100,
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "write_scope": ["shared.txt"],
+            "metadata": {
+                "mock_write_file": {
+                    "relative_path": "shared.txt",
+                    "content": "base line\nline from task A\n"
+                }
+            }
+        })),
+    )
+    .await
+    .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t_b_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{root_id}/subtasks"),
+        Some(json!({
+            "title": "Task B",
+            "description": "Edit shared.txt in worktree B",
+            "created_by_type": "agent",
+            "created_by_id": "planner",
+            "priority": 50,
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "write_scope": ["shared.txt"],
+            "metadata": {
+                "mock_write_file": {
+                    "relative_path": "shared.txt",
+                    "content": "base line\nline from task B\n"
+                }
+            }
+        })),
+    )
+    .await
+    .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [root_id],
+            "dispatch_mock_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    // Wait for first TaskCompletion approval, approve it, wait for its merge, then approve the second
+    let deadline_1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let app_1 = loop {
+        let list = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(first) = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "task_completion")
+        {
+            break first.clone();
+        }
+        assert!(Instant::now() < deadline_1, "timed out waiting for first pending approval");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    let app_1_id = app_1["id"].as_str().unwrap().to_string();
+    let first_task_id = app_1["task_id"].as_str().unwrap().to_string();
+    let second_task_id = if first_task_id == t_a_id {
+        t_b_id.clone()
+    } else {
+        t_a_id.clone()
+    };
+    let expected_first_marker = if first_task_id == t_a_id {
+        "line from task A"
+    } else {
+        "line from task B"
+    };
+
+    let res_1 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_1_id}/resolve"),
+        Some(json!({ "approve": true, "decided_by": "human_director" })),
+    )
+    .await;
+    assert_eq!(res_1.status, 200, "{}", res_1.text());
+
+    let deadline_merge_1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+        if content.contains(expected_first_marker) {
+            break;
+        }
+        assert!(Instant::now() < deadline_merge_1, "timed out waiting for first task merge: {content}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let deadline_2 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let app_2_id = loop {
+        let list = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(second) = list.as_array().unwrap().iter().find(|a| {
+            a["kind"] == "task_completion" && a["task_id"].as_str() == Some(second_task_id.as_str())
+        }) {
+            break second["id"].as_str().unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline_2, "timed out waiting for second pending approval");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    // Approve second task -> hits real conflict with first task -> orchestrator runs two-party joint resolution!
+    let res_2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_2_id}/resolve"),
+        Some(json!({ "approve": true, "decided_by": "human_director" })),
+    )
+    .await;
+    assert_eq!(res_2.status, 200, "{}", res_2.text());
+
+    // Wait for run completion and conflict record status == "resolved"
+    let deadline_done = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        let conflicts = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/worktree-conflicts?run_id={run_id}"),
+            None,
+        )
+        .await
+        .json();
+        if detail["run"]["status"] == "completed"
+            && conflicts
+                .as_array()
+                .is_some_and(|c| !c.is_empty() && c[0]["status"] == "resolved")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_done,
+            "timed out waiting for joint conflict resolution & run completion: run={detail}, conflicts={conflicts}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Verify merged file contains BOTH changes and zero conflict markers
+    let final_text = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+    assert!(final_text.contains("line from task A"), "missing A: {final_text}");
+    assert!(final_text.contains("line from task B"), "missing B: {final_text}");
+    assert!(!final_text.contains("<<<<<<<"), "found leftover conflict markers: {final_text}");
+
+    // Verify conflict record, channel messages, and audit events
+    let conflicts = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/worktree-conflicts?run_id={run_id}"),
+        None,
+    )
+    .await
+    .json();
+    let rec = &conflicts.as_array().unwrap()[0];
+    assert_eq!(rec["status"], "resolved");
+    assert_eq!(rec["incoming_task_id"], second_task_id);
+    assert_eq!(rec["counterparty_task_id"], first_task_id);
+    assert_eq!(rec["conflicted_files"], json!(["shared.txt"]));
+    assert!(rec["resolved_merge_sha"].as_str().is_some());
+    let channel_id = rec["conflict_channel_id"].as_str().unwrap();
+
+    let msgs = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/channels/{channel_id}/messages"),
+        None,
+    )
+    .await
+    .json();
+    let msg_arr = msgs.as_array().unwrap();
+    assert!(
+        msg_arr.iter().any(|m| m["task_id"].as_str() == Some(t_a_id.as_str())),
+        "expected counterparty Task A agent messages in conflict channel: {msg_arr:?}"
+    );
+    assert!(
+        msg_arr.iter().any(|m| m["task_id"].as_str() == Some(t_b_id.as_str())),
+        "expected incoming Task B agent messages in conflict channel: {msg_arr:?}"
+    );
+
+    let timeline = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}/timeline"), None)
+        .await
+        .json();
+    let events = timeline.as_array().unwrap();
+    assert!(events.iter().any(|e| e["event_type"] == "worktree.merge_conflict"));
+    assert!(events.iter().any(|e| e["event_type"] == "worktree.conflict_party_responded"));
+    assert!(events.iter().any(|e| e["event_type"] == "worktree.merge_conflict_resolved"));
+}
+
+#[tokio::test]
+async fn e2e_unresolvable_conflict_escalates_and_succeeds_on_retry() {
+    let tmp = TempDirGuard::new("lokiro-e2e-conflict-escalate");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    std::fs::write(repo_dir.join("shared.txt"), "base\n").unwrap();
+    Command::new(resolve_git_binary())
+        .args(["add", "-A"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    Command::new(resolve_git_binary())
+        .args(["commit", "-m", "add shared.txt"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "escalate-ws",
+            "root_path": repo_dir.to_string_lossy(),
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let root_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Root Escalation Goal",
+            "status": "ready",
+            "isolation_mode": "git_worktree"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t_a_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{root_id}/subtasks"),
+        Some(json!({
+            "title": "First Task",
+            "created_by_type": "agent",
+            "created_by_id": "planner",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "write_scope": ["shared.txt"],
+            "metadata": {
+                "mock_conflict_fail": true,
+                "mock_write_file": { "relative_path": "shared.txt", "content": "base\nfirst\n" }
+            }
+        })),
+    )
+    .await
+    .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t_b_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{root_id}/subtasks"),
+        Some(json!({
+            "title": "Second Task Failing Conflict",
+            "created_by_type": "agent",
+            "created_by_id": "planner",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "write_scope": ["shared.txt"],
+            "metadata": {
+                "mock_conflict_fail": true,
+                "mock_write_file": { "relative_path": "shared.txt", "content": "base\nsecond\n" }
+            }
+        })),
+    )
+    .await
+    .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let run_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [root_id],
+            "dispatch_mock_agents": true
+        })),
+    )
+    .await
+    .json()["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let deadline_1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let app_1 = loop {
+        let list = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(first) = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "task_completion")
+        {
+            break first.clone();
+        }
+        assert!(Instant::now() < deadline_1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    let app_1_id = app_1["id"].as_str().unwrap().to_string();
+    let first_task_id = app_1["task_id"].as_str().unwrap().to_string();
+    let second_task_id = if first_task_id == t_a_id {
+        t_b_id.clone()
+    } else {
+        t_a_id.clone()
+    };
+    let expected_first_marker = if first_task_id == t_a_id { "first" } else { "second" };
+
+    http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_1_id}/resolve"),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+
+    let deadline_m1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+        if content.contains(expected_first_marker) {
+            break;
+        }
+        assert!(Instant::now() < deadline_m1, "timed out waiting for first merge: {content}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let deadline_2 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let app_2_id = loop {
+        let list = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(second) = list.as_array().unwrap().iter().find(|a| {
+            a["kind"] == "task_completion" && a["task_id"].as_str() == Some(second_task_id.as_str())
+        }) {
+            break second["id"].as_str().unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline_2);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_2_id}/resolve"),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+
+    // Wait for escalation approval (kind=file_conflict_override) & conflict status=escalated
+    let deadline_esc = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let (override_app_id, conflict_id, wt_path) = loop {
+        let apps = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        let conflicts = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/worktree-conflicts?run_id={run_id}"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(ov) = apps
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "file_conflict_override")
+            && let Some(c) = conflicts.as_array().unwrap().first()
+            && c["status"] == "escalated"
+        {
+            break (
+                ov["id"].as_str().unwrap().to_string(),
+                c["id"].as_str().unwrap().to_string(),
+                c["worktree_path"].as_str().unwrap().to_string(),
+            );
+        }
+        assert!(Instant::now() < deadline_esc, "timed out waiting for escalation");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    // Repo root stays clean and worktree is preserved
+    assert!(srv.state.worktree_mgr.list_dirty_paths(&repo_dir).await.is_empty());
+    assert!(Path::new(&wt_path).exists());
+
+    // Clear mock_conflict_fail on the incoming conflicting task, then approve FileConflictOverride -> triggers retry and completes!
+    let task_in = srv.state.store.get_task(&second_task_id).await.unwrap();
+    srv.state
+        .store
+        .update_task(
+            &second_task_id,
+            lokiro_store::TaskUpdatePatch {
+                metadata: Some(json!({})),
+                expected_version: Some(task_in.version),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let ov_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{override_app_id}/resolve"),
+        Some(json!({
+            "approve": true,
+            "decision_note": "Merge both changes keeping first and second"
+        })),
+    )
+    .await;
+    assert_eq!(ov_res.status, 200, "{}", ov_res.text());
+
+    let deadline_retry = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let conflicts = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/worktree-conflicts?run_id={run_id}"),
+            None,
+        )
+        .await
+        .json();
+        let rec = conflicts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_str() == Some(conflict_id.as_str()))
+            .unwrap();
+        if rec["status"] == "resolved" {
+            break;
+        }
+        assert!(Instant::now() < deadline_retry, "timed out waiting for retry resolution: {rec}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let final_text = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+    assert!(final_text.contains("first") && final_text.contains("second"), "got: {final_text}");
+    assert!(!final_text.contains("<<<<<<<"));
+}
+
+#[tokio::test]
+async fn e2e_live_joint_two_agent_conflict_resolution_via_antigravity_stub() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDirGuard::new("lokiro-e2e-joint-live");
+    let repo_dir = tmp.path.clone();
+    init_git_repo(&repo_dir);
+    std::fs::write(repo_dir.join("shared.txt"), "header\n").unwrap();
+    Command::new(resolve_git_binary())
+        .args(["add", "-A"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    Command::new(resolve_git_binary())
+        .args(["commit", "-m", "add shared.txt"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "joint-live-ws",
+            "root_path": repo_dir.to_string_lossy(),
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+    let seq = Arc::new(AtomicUsize::new(0));
+    let conv_summaries: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let phases_seen: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let seq_srv = Arc::clone(&seq);
+    let sum_srv = Arc::clone(&conv_summaries);
+    let phases_srv = Arc::clone(&phases_seen);
+
+    let ls_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let seq_ref = Arc::clone(&seq_srv);
+            let sum_ref = Arc::clone(&sum_srv);
+            let phases_ref = Arc::clone(&phases_srv);
+
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else { return; };
+                    if n == 0 { return; }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let req_headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len = req_headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            val.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = sock.read(&mut chunk).await else { return; };
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let body_raw = &raw[header_end..(header_end + content_len).min(raw.len())];
+                let body_json: Value = serde_json::from_slice(body_raw).unwrap_or(Value::Null);
+
+                let resp_body = if req_headers.contains("CreateConversation") {
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let cid = format!("conv-live-conf-{idx}");
+                    let prompt_text = body_json["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+
+                    let summary = if prompt_text.contains("Counterparty Agent")
+                        && prompt_text.contains("Read-Only Advisory")
+                    {
+                        phases_ref.lock().unwrap().push("cp_proposal".to_string());
+                        "Counterparty Proposal: Keep 'live A' intact.".to_string()
+                    } else if prompt_text.contains("Incoming Agent")
+                        && prompt_text.contains("Your worktree")
+                    {
+                        phases_ref.lock().unwrap().push("in_resolve".to_string());
+                        // Extract worktree path from "Your worktree `<path>`"
+                        if let Some(start) = prompt_text.find("Your worktree `") {
+                            let rest = &prompt_text[start + "Your worktree `".len()..];
+                            if let Some(end) = rest.find('`') {
+                                let wt = PathBuf::from(&rest[..end]);
+                                std::fs::write(
+                                    wt.join("shared.txt"),
+                                    "header\nlive A\nlive B\n",
+                                )
+                                .unwrap();
+                            }
+                        }
+                        "Resolved shared.txt preserving both live A and live B.".to_string()
+                    } else if prompt_text.contains("Counterparty Agent")
+                        && prompt_text.contains("Proposed Resolution Diff")
+                    {
+                        phases_ref.lock().unwrap().push("cp_signoff".to_string());
+                        r#"{"approved": true, "feedback": "Both live A and live B preserved cleanly."}"#
+                            .to_string()
+                    } else {
+                        "Generic summary".to_string()
+                    };
+
+                    sum_ref.lock().unwrap().insert(cid.clone(), summary);
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "updateTime": "2026-11-30T00:00:00Z",
+                                "summary": ""
+                            }
+                        }
+                    })
+                } else {
+                    let cid = body_json["conversationId"].as_str().unwrap_or("unknown");
+                    let summary = sum_ref
+                        .lock()
+                        .unwrap()
+                        .get(cid)
+                        .cloned()
+                        .unwrap_or_else(|| "Idle".to_string());
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-11-30T00:00:05Z",
+                                "summary": summary
+                            }
+                        }
+                    })
+                };
+
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "csrf-live-conf",
+            None,
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    for aid in ["live-ag-a", "live-ag-b"] {
+        srv.state
+            .store
+            .register_agent(AgentInfo {
+                id: aid.to_string(),
+                workspace_id: ws_id.clone(),
+                name: aid.to_string(),
+                provider: AgentProvider::Antigravity,
+                transport: AgentTransport::AntigravityConversation,
+                status: AgentStatus::Idle,
+                capabilities: vec![],
+                current_task_id: None,
+                last_heartbeat_at: chrono::Utc::now(),
+                metadata: json!({}),
+                registered_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    // Create Task A (already merged) & Task B (incoming worktree with conflicting edit), then trigger resolve via FileConflictOverride / merge
+    let t_a = srv
+        .state
+        .store
+        .create_task(lokiro_core::TaskNode {
+            id: "task-a-live".to_string(),
+            workspace_id: ws_id.clone(),
+            title: "Live Task A".to_string(),
+            description: "First merged live task".to_string(),
+            status: TaskStatus::Done,
+            priority: 10,
+            isolation_mode: lokiro_core::IsolationMode::GitWorktree,
+            approval_policy: lokiro_core::ApprovalPolicy::OnComplete,
+            discovery_policy: lokiro_core::DiscoveryPolicy::default(),
+            write_scope: vec!["shared.txt".to_string()],
+            read_scope: vec![],
+            context_doc_ids: vec![],
+            assigned_agent_id: Some("live-ag-a".to_string()),
+            preferred_provider: Some(AgentProvider::Antigravity),
+            created_by_type: lokiro_core::TaskAuthorType::Human,
+            created_by_id: "human_director".to_string(),
+            parent_task_id: None,
+            kanban_column: "done".to_string(),
+            position_x: 0.0,
+            position_y: 0.0,
+            version: 1,
+            metadata: json!({}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let t_b = srv
+        .state
+        .store
+        .create_task(lokiro_core::TaskNode {
+            id: "task-b-live".to_string(),
+            workspace_id: ws_id.clone(),
+            title: "Live Task B".to_string(),
+            description: "Conflicting live task".to_string(),
+            status: TaskStatus::InReview,
+            priority: 10,
+            isolation_mode: lokiro_core::IsolationMode::GitWorktree,
+            approval_policy: lokiro_core::ApprovalPolicy::OnComplete,
+            discovery_policy: lokiro_core::DiscoveryPolicy::default(),
+            write_scope: vec!["shared.txt".to_string()],
+            read_scope: vec![],
+            context_doc_ids: vec![],
+            assigned_agent_id: Some("live-ag-b".to_string()),
+            preferred_provider: Some(AgentProvider::Antigravity),
+            created_by_type: lokiro_core::TaskAuthorType::Human,
+            created_by_id: "human_director".to_string(),
+            parent_task_id: None,
+            kanban_column: "in_review".to_string(),
+            position_x: 0.0,
+            position_y: 0.0,
+            version: 1,
+            metadata: json!({}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let plan = lokiro_core::compile_workflow(
+        &[t_a.clone(), t_b.clone()],
+        &[],
+        &[t_a.id.clone(), t_b.id.clone()],
+        &lokiro_core::CompileOptions {
+            entry_task_ids: vec![t_a.id.clone(), t_b.id.clone()],
+            max_parallel_per_wave: None,
+            include_pinned_context: true,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = srv
+        .state
+        .store
+        .start_run(&ws_id, plan, "human_director")
+        .await
+        .unwrap();
+
+    let base_branch = String::from_utf8_lossy(
+        &Command::new(resolve_git_binary())
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Commit Task A directly to base branch and emit worktree.merged attribution event
+    let wt_a = srv
+        .state
+        .worktree_mgr
+        .create_worktree(&repo_dir, &run.id, &t_a.id, Some(&base_branch))
+        .await
+        .unwrap();
+    let wt_b = srv
+        .state
+        .worktree_mgr
+        .create_worktree(&repo_dir, &run.id, &t_b.id, Some(&base_branch))
+        .await
+        .unwrap();
+
+    std::fs::write(wt_a.worktree_path.join("shared.txt"), "header\nlive A\n").unwrap();
+    srv.state
+        .worktree_mgr
+        .commit_worktree_changes(&wt_a.worktree_path, "feat: live A")
+        .await
+        .unwrap();
+    let merge_a_sha = srv
+        .state
+        .worktree_mgr
+        .merge_worktree_to_base(&repo_dir, &wt_a.branch, &base_branch)
+        .await
+        .unwrap();
+    srv.state
+        .worktree_mgr
+        .cleanup_worktree(&repo_dir, &wt_a.worktree_path, Some(&wt_a.branch))
+        .await
+        .unwrap();
+    srv.state
+        .store
+        .append_audit_event(
+            &ws_id,
+            Some(&run.id),
+            Some(&t_a.id),
+            Some("live-ag-a"),
+            "worktree.merged",
+            "system",
+            json!({
+                "branch": wt_a.branch,
+                "target_branch": base_branch,
+                "merge_sha": merge_a_sha,
+                "agent_id": "live-ag-a",
+                "changed_files": ["shared.txt"],
+            }),
+        )
+        .await
+        .unwrap();
+
+    std::fs::write(wt_b.worktree_path.join("shared.txt"), "header\nlive B\n").unwrap();
+    srv.state
+        .worktree_mgr
+        .commit_worktree_changes(&wt_b.worktree_path, "feat: live B")
+        .await
+        .unwrap();
+
+    srv.state
+        .store
+        .upsert_pending_worktree_merge(lokiro_store::PendingWorktreeMergeRecord {
+            run_id: run.id.clone(),
+            task_id: t_b.id.clone(),
+            repo_root: repo_dir.to_string_lossy().to_string(),
+            worktree_path: wt_b.worktree_path.to_string_lossy().to_string(),
+            branch: wt_b.branch.clone(),
+            target_branch: base_branch.clone(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    let app_b = srv
+        .state
+        .store
+        .create_approval(lokiro_core::ApprovalRequest {
+            id: Uuid::new_v4().to_string(),
+            workspace_id: ws_id.clone(),
+            run_id: Some(run.id.clone()),
+            task_id: Some(t_b.id.clone()),
+            agent_id: Some("live-ag-b".to_string()),
+            kind: ApprovalKind::TaskCompletion,
+            title: "Approve Live Task B".to_string(),
+            description: "Triggers live joint conflict resolution".to_string(),
+            payload: json!({}),
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decision_note: None,
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+        })
+        .await
+        .unwrap();
+
+    let res_b = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{}/resolve", app_b.id),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(res_b.status, 200, "{}", res_b.text());
+
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let conflicts = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/worktree-conflicts?run_id={}", run.id),
+            None,
+        )
+        .await
+        .json();
+        if conflicts
+            .as_array()
+            .is_some_and(|c| !c.is_empty() && c[0]["status"] == "resolved")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for live conflict resolution: {conflicts}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let seen = phases_seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            "cp_proposal".to_string(),
+            "in_resolve".to_string(),
+            "cp_signoff".to_string()
+        ]
+    );
+    let final_text = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+    assert!(final_text.contains("live A") && final_text.contains("live B"), "got: {final_text}");
+    assert!(!final_text.contains("<<<<<<<"));
+
+    ls_handle.abort();
 }

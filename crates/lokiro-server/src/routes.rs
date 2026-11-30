@@ -1,6 +1,6 @@
 //! Axum REST API handlers (`/health`, `/api/v1/*`) matching Spec 04 and `web/src/api/client.ts`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -14,17 +14,28 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use lokiro_core::{
-    AgentInfo, AgentProvider, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent,
-    CompileOptions, CompiledPlan, ContextPatchProposal, DiscoveryPolicy, DiscussionChannel,
-    DiscussionMessage, EdgeKind, FileLease, IsolationMode, LokiroError, MasterContextDoc,
-    MasterContextRevision, PatchStatus, RunStatus, RunStep, SenderType, TaskEdge, TaskNode,
-    TaskStatus, UnmetUpstreamStrategy, WorkflowRun, Workspace, compile_workflow_with_docs,
+    AgentInfo, AgentProvider, AgentTransport, ApprovalPolicy, ApprovalRequest, ApprovalStatus,
+    AuditEvent, CompileOptions, CompiledPlan, CompilerDiagnostic, ConnectorProfile,
+    ContextPatchProposal, DashboardQueryOptions, DashboardSnapshot, DiagnosticSeverity,
+    DiscoveryPolicy, DiscussionChannel, DiscussionMessage, EdgeKind, FileLease, IsolationMode,
+    LlmUsageRecord, LokiroError, MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision,
+    PatchStatus, ReasoningEffort, RunStatus, RunStep, SenderType, TaskAuthorType, TaskEdge,
+    TaskNode, TaskStatus, WorkflowRun, Workspace, build_dashboard_snapshot,
+    compile_workflow_with_docs,
 };
-use lokiro_runtime::{AntigravityConnector, detect_local_runtimes};
-use lokiro_store::TaskUpdatePatch;
+use lokiro_runtime::{
+    ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityConnector, AntigravityModelPreset,
+    DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL, DEFAULT_CODEX_API_MODEL,
+    DEFAULT_GEMINI_MODEL, antigravity_model_presets, antigravity_preset_model_ids,
+    antigravity_tier_for_effort, detect_local_runtimes,
+};
+use lokiro_store::{
+    ConnectorProfilePatch, RunDispatchMode, RunRuntimeState, TaskUpdatePatch,
+    WorktreeMergeConflictRecord,
+};
 
 use crate::orchestrator;
-use crate::state::{AppState, OrchestratorCommand};
+use crate::state::{AppState, OrchestratorCommand, OrchestratorModelOverride};
 
 /// Registers all `/health` and `/api/v1/*` routes.
 pub fn router() -> Router<AppState> {
@@ -62,6 +73,18 @@ pub fn router() -> Router<AppState> {
             get(get_task).patch(update_task).delete(delete_task),
         )
         .route(
+            "/api/v1/tasks/{parent_task_id}/subtasks",
+            post(create_subtask),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/decompose",
+            post(decompose_task),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tasks/decompose-batch",
+            post(decompose_tasks_batch),
+        )
+        .route(
             "/api/v1/workspaces/{id}/edges",
             get(list_edges).post(create_edge),
         )
@@ -77,8 +100,19 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/runs/{run_id}/resume", post(resume_run))
         .route("/api/v1/runs/{run_id}/cancel", post(cancel_run))
         .route("/api/v1/runs/{run_id}/dispatch-mock", post(dispatch_mock_run))
+        .route("/api/v1/runs/{run_id}/dispatch-live", post(dispatch_live_run))
+        .route("/api/v1/runs/{run_id}/recover", post(recover_run))
         .route("/api/v1/runs/{run_id}/timeline", get(get_run_timeline))
         .route("/api/v1/runs/{run_id}/channels", get(get_run_channels))
+        // Worktree Merge Conflicts
+        .route(
+            "/api/v1/workspaces/{id}/worktree-conflicts",
+            get(list_worktree_conflicts),
+        )
+        .route(
+            "/api/v1/worktree-conflicts/{conflict_id}/retry",
+            post(retry_worktree_conflict),
+        )
         // Bounded Discussions
         .route("/api/v1/workspaces/{id}/channels", get(list_workspace_channels))
         .route(
@@ -87,10 +121,22 @@ pub fn router() -> Router<AppState> {
         )
         // Approvals
         .route("/api/v1/workspaces/{id}/approvals", get(list_workspace_approvals))
+        .route(
+            "/api/v1/workspaces/{id}/approvals/summarize-pending",
+            post(summarize_pending_approvals),
+        )
         .route("/api/v1/approvals", get(list_all_approvals))
         .route(
             "/api/v1/approvals/{approval_id}/resolve",
             post(resolve_approval),
+        )
+        .route(
+            "/api/v1/approvals/{approval_id}/summarize",
+            post(summarize_approval),
+        )
+        .route(
+            "/api/v1/approvals/{approval_id}/summary",
+            post(submit_approval_summary),
         )
         // Agents & Leases
         .route("/api/v1/workspaces/{id}/agents", get(list_workspace_agents))
@@ -107,10 +153,24 @@ pub fn router() -> Router<AppState> {
             "/api/v1/workspaces/{id}/connectors/init",
             post(init_workspace_connectors),
         )
+        .route(
+            "/api/v1/workspaces/{id}/connectors/profiles",
+            get(list_workspace_connector_profiles).post(create_workspace_connector_profile),
+        )
+        .route(
+            "/api/v1/connectors/profiles/{profile_id}",
+            axum::routing::patch(update_connector_profile).delete(delete_connector_profile),
+        )
         .route("/api/v1/connectors/status", get(get_global_connectors_status))
         .route("/api/v1/connectors/generate", post(generate_connectors))
         // Audit Replay
         .route("/api/v1/workspaces/{id}/audit", get(list_workspace_audit))
+        // Telemetry & Dashboard
+        .route("/api/v1/workspaces/{id}/dashboard", get(get_workspace_dashboard))
+        .route(
+            "/api/v1/workspaces/{id}/telemetry/usage",
+            get(list_workspace_telemetry_usage).post(record_workspace_telemetry_usage),
+        )
 }
 
 // =============================================================================
@@ -216,7 +276,7 @@ async fn create_workspace(
         name: req.name.trim().to_string(),
         root_path: req.root_path.trim().to_string(),
         description: req.description,
-        default_isolation: req.default_isolation.unwrap_or_default(),
+        default_isolation: req.default_isolation.unwrap_or(IsolationMode::GitWorktree),
         created_at: now,
         updated_at: now,
     };
@@ -450,6 +510,8 @@ async fn resolve_context_proposal(
             .send(OrchestratorCommand::ApprovalResolved {
                 approval_id: app.id,
                 approved: approve,
+                continue_with_supplement: false,
+                auto_redispatch: false,
             })
             .await;
         return Ok(Json(state.store.get_context_proposal(&proposal_id).await?));
@@ -507,6 +569,9 @@ struct CreateTaskRequest {
     position_x: Option<f64>,
     position_y: Option<f64>,
     metadata: Option<Value>,
+    created_by_type: Option<TaskAuthorType>,
+    created_by_id: Option<String>,
+    parent_task_id: Option<String>,
 }
 
 async fn create_task(
@@ -519,6 +584,14 @@ async fn create_task(
         return Err(LokiroError::Validation("task title must not be empty".into()).into());
     }
     let status = req.status.unwrap_or(TaskStatus::Backlog);
+    let created_by_type = req.created_by_type.unwrap_or(TaskAuthorType::Human);
+    let created_by_id = req.created_by_id.unwrap_or_else(|| {
+        if created_by_type == TaskAuthorType::Human {
+            "human_director".to_string()
+        } else {
+            "agent_worker".to_string()
+        }
+    });
     let now = Utc::now();
     let task = TaskNode {
         id: Uuid::new_v4().to_string(),
@@ -535,6 +608,9 @@ async fn create_task(
         context_doc_ids: req.context_doc_ids,
         assigned_agent_id: req.assigned_agent_id,
         preferred_provider: req.preferred_provider,
+        created_by_type,
+        created_by_id,
+        parent_task_id: req.parent_task_id,
         kanban_column: req
             .kanban_column
             .unwrap_or_else(|| status.as_str().to_string()),
@@ -547,6 +623,170 @@ async fn create_task(
     };
     let created = state.store.create_task(task).await?;
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSubtaskRequest {
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    created_by_type: Option<TaskAuthorType>,
+    #[serde(default)]
+    created_by_id: Option<String>,
+    priority: Option<i32>,
+    isolation_mode: Option<IsolationMode>,
+    approval_policy: Option<ApprovalPolicy>,
+    #[serde(default)]
+    write_scope: Vec<String>,
+    #[serde(default)]
+    read_scope: Vec<String>,
+    preferred_provider: Option<AgentProvider>,
+    edge_kind: Option<EdgeKind>,
+    metadata: Option<Value>,
+}
+
+async fn create_subtask(
+    State(state): State<AppState>,
+    AxumPath(parent_task_id): AxumPath<String>,
+    Json(req): Json<CreateSubtaskRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let parent = state.store.get_task(&parent_task_id).await?;
+    let created_by_type = req.created_by_type.unwrap_or(TaskAuthorType::Human);
+    let created_by_id = req.created_by_id.unwrap_or_else(|| {
+        if created_by_type == TaskAuthorType::Human {
+            "human_director".to_string()
+        } else {
+            "agent_worker".to_string()
+        }
+    });
+    let res = state
+        .store
+        .create_subtask(lokiro_store::CreateSubtaskInput {
+            workspace_id: parent.workspace_id,
+            parent_task_id,
+            title: req.title,
+            description: req.description,
+            created_by_type,
+            created_by_id,
+            priority: req.priority,
+            isolation_mode: req.isolation_mode,
+            approval_policy: req.approval_policy,
+            write_scope: req.write_scope,
+            read_scope: req.read_scope,
+            preferred_provider: req.preferred_provider,
+            edge_kind: req.edge_kind,
+            metadata: req.metadata,
+        })
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "task": res.task,
+            "edge": res.edge,
+            "remaining_child_slots": res.remaining_child_slots,
+            "max_children_per_parent": MAX_CHILDREN_PER_PARENT,
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct DecomposeTaskRequest {
+    max_subtasks: Option<usize>,
+    hint: Option<String>,
+    #[serde(default)]
+    use_mock: bool,
+    #[serde(default)]
+    provider: Option<AgentProvider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<ReasoningEffort>,
+}
+
+async fn decompose_task(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+    Json(req): Json<DecomposeTaskRequest>,
+) -> ApiResult<Json<orchestrator::DecomposeTaskOutcome>> {
+    let parent = state.store.get_task(&task_id).await?;
+    let clean_model = req
+        .model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let override_cfg =
+        if req.provider.is_some() || clean_model.is_some() || req.effort.is_some() {
+            Some(OrchestratorModelOverride {
+                provider: req.provider,
+                model: clean_model,
+                effort: req.effort,
+            })
+        } else {
+            None
+        };
+    let outcome = orchestrator::decompose_task_top_down(
+        &state,
+        &parent.workspace_id,
+        &task_id,
+        req.max_subtasks,
+        req.hint.as_deref(),
+        req.use_mock,
+        override_cfg.as_ref(),
+    )
+    .await?;
+    Ok(Json(outcome))
+}
+
+#[derive(Debug, Deserialize)]
+struct DecomposeBatchRequest {
+    task_ids: Vec<String>,
+    max_subtasks: Option<usize>,
+    hint: Option<String>,
+    #[serde(default)]
+    use_mock: bool,
+    #[serde(default)]
+    provider: Option<AgentProvider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<ReasoningEffort>,
+    max_parallel: Option<usize>,
+}
+
+async fn decompose_tasks_batch(
+    State(state): State<AppState>,
+    AxumPath(workspace_id): AxumPath<String>,
+    Json(req): Json<DecomposeBatchRequest>,
+) -> ApiResult<Json<orchestrator::BatchDecomposeOutcome>> {
+    if req.task_ids.is_empty() {
+        return Err(LokiroError::Validation("task_ids must not be empty".into()).into());
+    }
+    let clean_model = req
+        .model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let override_cfg =
+        if req.provider.is_some() || clean_model.is_some() || req.effort.is_some() {
+            Some(OrchestratorModelOverride {
+                provider: req.provider,
+                model: clean_model,
+                effort: req.effort,
+            })
+        } else {
+            None
+        };
+    let outcome = orchestrator::decompose_tasks_batch(
+        &state,
+        &workspace_id,
+        &req.task_ids,
+        req.max_subtasks,
+        req.hint.as_deref(),
+        req.use_mock,
+        override_cfg.as_ref(),
+        req.max_parallel,
+    )
+    .await?;
+    Ok(Json(outcome))
 }
 
 async fn get_task(
@@ -603,14 +843,30 @@ async fn update_task(
         metadata: req.metadata,
         expected_version: req.expected_version,
     };
-    Ok(Json(state.store.update_task(&task_id, patch).await?))
+    let status_requested = patch.status.is_some();
+    let updated = state.store.update_task(&task_id, patch).await?;
+    if status_requested && !matches!(updated.status, TaskStatus::Claimed | TaskStatus::Running) {
+        let _ = state.lease_mgr.release_for_task(&updated.id);
+        state.reconcile_workspace_leases(&updated.workspace_id).await;
+    }
+    Ok(Json(updated))
 }
 
 async fn delete_task(
     State(state): State<AppState>,
     AxumPath(task_id): AxumPath<String>,
 ) -> ApiResult<StatusCode> {
+    let workspace_id = state
+        .store
+        .get_task(&task_id)
+        .await
+        .ok()
+        .map(|t| t.workspace_id);
     state.store.delete_task(&task_id).await?;
+    let _ = state.lease_mgr.release_for_task(&task_id);
+    if let Some(ws_id) = workspace_id {
+        state.reconcile_workspace_leases(&ws_id).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -677,7 +933,7 @@ async fn compile_workspace(
     AxumPath(id): AxumPath<String>,
     Json(options): Json<CompileOptions>,
 ) -> ApiResult<Json<CompiledPlan>> {
-    let _ = state.store.get_workspace(&id).await?;
+    let ws = state.store.get_workspace(&id).await?;
     let tasks = state.store.list_tasks(&id, None).await?;
     let edges = state.store.list_edges(&id).await?;
     let docs = if options.include_pinned_context {
@@ -692,7 +948,34 @@ async fn compile_workspace(
             .collect()
     };
 
-    let plan = compile_workflow_with_docs(&tasks, &edges, &docs, &options.entry_task_ids, &options)?;
+    let mut plan =
+        compile_workflow_with_docs(&tasks, &edges, &docs, &options.entry_task_ids, &options)?;
+
+    let worktree_task_ids: Vec<String> = plan
+        .waves
+        .iter()
+        .flat_map(|w| w.lanes.iter())
+        .filter(|l| l.isolation_mode == IsolationMode::GitWorktree)
+        .map(|l| l.task_id.clone())
+        .collect();
+    if !worktree_task_ids.is_empty() {
+        let dirty = state
+            .worktree_mgr
+            .list_dirty_paths(Path::new(&ws.root_path))
+            .await;
+        if !dirty.is_empty() {
+            plan.diagnostics.push(CompilerDiagnostic {
+                code: "DIRTY_WORKSPACE_REPO".to_string(),
+                severity: DiagnosticSeverity::Warning,
+                message: format!(
+                    "Workspace Git repository has {} uncommitted/untracked path(s); git_worktree lanes branch from HEAD and will not include uncommitted edits (merge back may conflict).",
+                    dirty.len()
+                ),
+                task_ids: worktree_task_ids,
+            });
+        }
+    }
+
     let _ = state
         .store
         .append_audit_event(
@@ -715,14 +998,24 @@ async fn compile_workspace(
 #[derive(Debug, Deserialize)]
 struct StartRunRequest {
     entry_task_ids: Vec<String>,
-    #[serde(default)]
-    unmet_upstream_strategy: UnmetUpstreamStrategy,
     max_parallel_per_wave: Option<usize>,
     #[serde(default = "default_true")]
     include_pinned_context: bool,
     triggered_by: Option<String>,
     #[serde(default)]
     dispatch_mock_agents: bool,
+    #[serde(default)]
+    dispatch_live_agents: bool,
+    /// When true, resets already-completed/failed/blocked tasks in the entry subgraph to Ready
+    /// before compiling and starting the run so every node in the subgraph executes fresh.
+    #[serde(default)]
+    reset_done_tasks: bool,
+    #[serde(default)]
+    default_provider: Option<AgentProvider>,
+    #[serde(default)]
+    default_model: Option<String>,
+    #[serde(default)]
+    default_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Serialize)]
@@ -737,7 +1030,7 @@ async fn start_run(
     Json(req): Json<StartRunRequest>,
 ) -> ApiResult<(StatusCode, Json<WorkflowRunDetail>)> {
     let _ = state.store.get_workspace(&id).await?;
-    let tasks = state.store.list_tasks(&id, None).await?;
+    let mut tasks = state.store.list_tasks(&id, None).await?;
     let edges = state.store.list_edges(&id).await?;
     let docs = if req.include_pinned_context {
         state.store.list_context_docs(&id).await?
@@ -753,19 +1046,83 @@ async fn start_run(
 
     let options = CompileOptions {
         entry_task_ids: req.entry_task_ids.clone(),
-        unmet_upstream_strategy: req.unmet_upstream_strategy,
         max_parallel_per_wave: req.max_parallel_per_wave,
         include_pinned_context: req.include_pinned_context,
     };
-    let plan = compile_workflow_with_docs(&tasks, &edges, &docs, &req.entry_task_ids, &options)?;
+    let mut plan = compile_workflow_with_docs(&tasks, &edges, &docs, &req.entry_task_ids, &options)?;
+
+    if req.reset_done_tasks && !plan.has_errors {
+        let mut reset_any = false;
+        for tid in &plan.included_task_ids {
+            if let Some(t) = tasks.iter().find(|t| &t.id == tid)
+                && matches!(
+                    t.status,
+                    TaskStatus::Done | TaskStatus::Failed | TaskStatus::InReview | TaskStatus::Blocked
+                )
+            {
+                let _ = state
+                    .store
+                    .update_task(
+                        tid,
+                        TaskUpdatePatch {
+                            status: Some(TaskStatus::Ready),
+                            assigned_agent_id: Some(None),
+                            kanban_column: Some("ready".to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                reset_any = true;
+            }
+        }
+        if reset_any {
+            tasks = state.store.list_tasks(&id, None).await?;
+            plan = compile_workflow_with_docs(&tasks, &edges, &docs, &req.entry_task_ids, &options)?;
+        }
+    }
 
     let triggered_by = req.triggered_by.as_deref().unwrap_or("human_director");
     let (run, steps, _) = state.store.start_run(&id, plan, triggered_by).await?;
+    state.reconcile_workspace_leases(&id).await;
+
+    let clean_model = req
+        .default_model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let dispatch_mode = if req.dispatch_mock_agents {
+        RunDispatchMode::Mock
+    } else if req.dispatch_live_agents {
+        RunDispatchMode::Live
+    } else {
+        RunDispatchMode::None
+    };
+    state
+        .store
+        .upsert_run_runtime_state(RunRuntimeState {
+            run_id: run.id.clone(),
+            workspace_id: id.clone(),
+            dispatch_mode,
+            decomposing: false,
+            override_provider: req.default_provider,
+            override_model: clean_model,
+            override_effort: req.default_effort,
+            recovery_attempts: 0,
+            last_error: None,
+            updated_at: Utc::now(),
+        })
+        .await?;
 
     if req.dispatch_mock_agents {
         let _ = state
             .orchestrator_tx
             .send(OrchestratorCommand::DispatchMock {
+                run_id: run.id.clone(),
+            })
+            .await;
+    } else if req.dispatch_live_agents {
+        let _ = state
+            .orchestrator_tx
+            .send(OrchestratorCommand::DispatchLive {
                 run_id: run.id.clone(),
             })
             .await;
@@ -827,6 +1184,8 @@ async fn cancel_run(
         .store
         .update_run_status(&run_id, RunStatus::Cancelled, "human_director")
         .await?;
+    let _ = state.lease_mgr.release_for_run(&run_id);
+    state.reconcile_workspace_leases(&run.workspace_id).await;
     let _ = state
         .orchestrator_tx
         .send(OrchestratorCommand::RunCancelled {
@@ -846,12 +1205,34 @@ async fn dispatch_mock_run(
     Ok(Json(WorkflowRunDetail { run, steps }))
 }
 
+async fn dispatch_live_run(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> ApiResult<Json<WorkflowRunDetail>> {
+    orchestrator::dispatch_live_workers(&state, &run_id).await?;
+    let run = state.store.get_run(&run_id).await?;
+    let steps = state.store.list_run_steps(&run_id).await?;
+    Ok(Json(WorkflowRunDetail { run, steps }))
+}
+
+async fn recover_run(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> ApiResult<Json<orchestrator::RecoveryReport>> {
+    let report = orchestrator::recover_run(&state, &run_id).await?;
+    if let Ok(run) = state.store.get_run(&run_id).await {
+        state.reconcile_workspace_leases(&run.workspace_id).await;
+    }
+    Ok(Json(report))
+}
+
 #[derive(Debug, Deserialize)]
 struct AuditQuery {
     run_id: Option<String>,
     after_seq: Option<i64>,
     limit: Option<usize>,
     event_type: Option<String>,
+    latest: Option<bool>,
 }
 
 async fn get_run_timeline(
@@ -860,16 +1241,30 @@ async fn get_run_timeline(
     Query(q): Query<AuditQuery>,
 ) -> ApiResult<Json<Vec<AuditEvent>>> {
     let run = state.store.get_run(&run_id).await?;
-    let events = state
-        .store
-        .list_timeline(
-            &run.workspace_id,
-            Some(&run_id),
-            q.after_seq,
-            q.event_type.as_deref(),
-            q.limit,
-        )
-        .await?;
+    let mut events = if q.latest.unwrap_or(false) {
+        state
+            .store
+            .list_latest_timeline(
+                &run.workspace_id,
+                Some(&run_id),
+                q.after_seq,
+                q.event_type.as_deref(),
+                q.limit,
+            )
+            .await?
+    } else {
+        state
+            .store
+            .list_timeline(
+                &run.workspace_id,
+                Some(&run_id),
+                q.after_seq,
+                q.event_type.as_deref(),
+                q.limit,
+            )
+            .await?
+    };
+    orchestrator::enrich_audit_events(&state.store, &run.workspace_id, &mut events).await;
     Ok(Json(events))
 }
 
@@ -884,6 +1279,50 @@ async fn get_run_channels(
             .list_channels(&run.workspace_id, Some(&run_id))
             .await?,
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct WorktreeConflictQuery {
+    run_id: Option<String>,
+}
+
+async fn list_worktree_conflicts(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WorktreeConflictQuery>,
+) -> ApiResult<Json<Vec<WorktreeMergeConflictRecord>>> {
+    let _ = state.store.get_workspace(&id).await?;
+    Ok(Json(
+        state
+            .store
+            .list_worktree_merge_conflicts(&id, q.run_id.as_deref())
+            .await?,
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RetryWorktreeConflictRequest {
+    guidance: Option<String>,
+}
+
+async fn retry_worktree_conflict(
+    State(state): State<AppState>,
+    AxumPath(conflict_id): AxumPath<String>,
+    body: Option<Json<RetryWorktreeConflictRequest>>,
+) -> ApiResult<Json<WorktreeMergeConflictRecord>> {
+    let rec = state.store.get_worktree_merge_conflict(&conflict_id).await?;
+    let guidance = body
+        .and_then(|Json(r)| r.guidance)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let _ = state
+        .orchestrator_tx
+        .send(OrchestratorCommand::RetryConflictResolution {
+            conflict_id: conflict_id.clone(),
+            human_guidance: guidance,
+        })
+        .await;
+    Ok(Json(rec))
 }
 
 // =============================================================================
@@ -1014,7 +1453,7 @@ async fn list_all_approvals(
     for ws in workspaces {
         out.extend(state.store.list_approvals(&ws.id, q.status).await?);
     }
-    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     Ok(Json(out))
 }
 
@@ -1025,6 +1464,44 @@ struct ResolveApprovalRequest {
     decided_by: Option<String>,
     decision_note: Option<String>,
     human_note: Option<String>,
+    supplement: Option<String>,
+    auto_redispatch: Option<bool>,
+}
+
+enum ApprovalResolutionKind {
+    Approved,
+    Rejected,
+    ContinueWithSupplement,
+}
+
+fn parse_approval_resolution(
+    decision: Option<&str>,
+    approve: Option<bool>,
+) -> ApiResult<ApprovalResolutionKind> {
+    if let Some(d) = decision
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    {
+        return match d.as_str() {
+            "approved" | "approve" | "accept" => Ok(ApprovalResolutionKind::Approved),
+            "rejected" | "reject" | "decline" => Ok(ApprovalResolutionKind::Rejected),
+            "continue"
+            | "supplement"
+            | "revise"
+            | "request_changes"
+            | "continue_with_supplement" => Ok(ApprovalResolutionKind::ContinueWithSupplement),
+            other => Err(LokiroError::Validation(format!(
+                "invalid decision '{other}', expected approved, rejected, or continue"
+            ))
+            .into()),
+        };
+    }
+    match approve {
+        Some(true) => Ok(ApprovalResolutionKind::Approved),
+        Some(false) => Ok(ApprovalResolutionKind::Rejected),
+        None => Err(LokiroError::Validation("missing decision or approve field".into()).into()),
+    }
 }
 
 async fn resolve_approval(
@@ -1032,26 +1509,238 @@ async fn resolve_approval(
     AxumPath(approval_id): AxumPath<String>,
     Json(req): Json<ResolveApprovalRequest>,
 ) -> ApiResult<Json<ApprovalRequest>> {
-    let approve = parse_decision(req.decision.as_deref(), req.approve)?;
+    let resolution = parse_approval_resolution(req.decision.as_deref(), req.approve)?;
     let decided_by = req.decided_by.as_deref().unwrap_or("human_director");
-    let note = req.decision_note.as_deref().or(req.human_note.as_deref());
+    let note = req
+        .supplement
+        .as_deref()
+        .or(req.decision_note.as_deref())
+        .or(req.human_note.as_deref());
 
-    let updated = state
+    match resolution {
+        ApprovalResolutionKind::ContinueWithSupplement => {
+            let supplement = note
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    LokiroError::Validation(
+                        "supplement text is required when continuing an approval".into(),
+                    )
+                })?;
+            let updated = state
+                .store
+                .continue_approval_with_supplement(&approval_id, decided_by, supplement)
+                .await?;
+            state.reconcile_workspace_leases(&updated.workspace_id).await;
+            state.relay_runtime_approval(&approval_id, false).await;
+            let _ = state
+                .orchestrator_tx
+                .send(OrchestratorCommand::ApprovalResolved {
+                    approval_id,
+                    approved: false,
+                    continue_with_supplement: true,
+                    auto_redispatch: req.auto_redispatch.unwrap_or(true),
+                })
+                .await;
+            Ok(Json(updated))
+        }
+        ApprovalResolutionKind::Approved | ApprovalResolutionKind::Rejected => {
+            let approve = matches!(resolution, ApprovalResolutionKind::Approved);
+            let updated = state
+                .store
+                .resolve_approval_with_options(&approval_id, approve, decided_by, note, false)
+                .await?;
+            state.reconcile_workspace_leases(&updated.workspace_id).await;
+
+            // Immediately wake any waiting runtime adapter oneshot channel and notify orchestrator
+            // so any deferred Git worktree merge finishes BEFORE unlocking the next wave.
+            state.relay_runtime_approval(&approval_id, approve).await;
+            let _ = state
+                .orchestrator_tx
+                .send(OrchestratorCommand::ApprovalResolved {
+                    approval_id,
+                    approved: approve,
+                    continue_with_supplement: false,
+                    auto_redispatch: false,
+                })
+                .await;
+
+            Ok(Json(updated))
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SummarizeApprovalRequest {
+    #[serde(default)]
+    provider: Option<AgentProvider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    use_mock: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SummarizeApprovalResponse {
+    approval: ApprovalRequest,
+    summary: orchestrator::ApprovalAiSummary,
+}
+
+async fn summarize_approval(
+    State(state): State<AppState>,
+    AxumPath(approval_id): AxumPath<String>,
+    Json(req): Json<SummarizeApprovalRequest>,
+) -> ApiResult<Json<SummarizeApprovalResponse>> {
+    let clean_model = req
+        .model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let override_cfg =
+        if req.provider.is_some() || clean_model.is_some() || req.effort.is_some() {
+            Some(OrchestratorModelOverride {
+                provider: req.provider,
+                model: clean_model,
+                effort: req.effort,
+            })
+        } else {
+            None
+        };
+    let (approval, summary) = orchestrator::summarize_approval_with_model(
+        &state,
+        &approval_id,
+        override_cfg.as_ref(),
+        req.language.as_deref(),
+        req.use_mock,
+    )
+    .await?;
+    Ok(Json(SummarizeApprovalResponse { approval, summary }))
+}
+
+async fn submit_approval_summary(
+    State(state): State<AppState>,
+    AxumPath(approval_id): AxumPath<String>,
+    Json(req): Json<orchestrator::SubmitApprovalSummaryInput>,
+) -> ApiResult<Json<SummarizeApprovalResponse>> {
+    let (approval, summary) =
+        orchestrator::submit_approval_summary(&state, &approval_id, req).await?;
+    Ok(Json(SummarizeApprovalResponse { approval, summary }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SummarizePendingApprovalsRequest {
+    #[serde(default)]
+    provider: Option<AgentProvider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    use_mock: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SummarizePendingApprovalsResponse {
+    workspace_id: String,
+    summarized: Vec<ApprovalRequest>,
+    skipped_count: usize,
+    failed_count: usize,
+}
+
+async fn summarize_pending_approvals(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SummarizePendingApprovalsRequest>,
+) -> ApiResult<Json<SummarizePendingApprovalsResponse>> {
+    let _ = state.store.get_workspace(&id).await?;
+    let pending = state
         .store
-        .resolve_approval(&approval_id, approve, decided_by, note)
+        .list_approvals(&id, Some(ApprovalStatus::Pending))
         .await?;
 
-    // Immediately wake any waiting runtime adapter oneshot channel and notify orchestrator.
-    state.relay_runtime_approval(&approval_id, approve).await;
-    let _ = state
-        .orchestrator_tx
-        .send(OrchestratorCommand::ApprovalResolved {
-            approval_id,
-            approved: approve,
-        })
-        .await;
+    let clean_model = req
+        .model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let override_cfg =
+        if req.provider.is_some() || clean_model.is_some() || req.effort.is_some() {
+            Some(OrchestratorModelOverride {
+                provider: req.provider,
+                model: clean_model,
+                effort: req.effort,
+            })
+        } else {
+            None
+        };
 
-    Ok(Json(updated))
+    let mut to_summarize = Vec::new();
+    let mut skipped_count = 0usize;
+    for app in pending {
+        let has_summary = app
+            .payload
+            .get("ai_summary")
+            .and_then(|v| v.get("conclusion"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !req.force && has_summary {
+            skipped_count += 1;
+        } else {
+            to_summarize.push(app.id);
+        }
+    }
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+    let mut join_set = tokio::task::JoinSet::new();
+    for app_id in to_summarize {
+        let st = state.clone();
+        let ov = override_cfg.clone();
+        let lang = req.language.clone();
+        let use_mock = req.use_mock;
+        let permit = sem.clone().acquire_owned().await.map_err(|_| {
+            LokiroError::Runtime("approval summarizer semaphore closed".to_string())
+        })?;
+        join_set.spawn(async move {
+            let _permit = permit;
+            orchestrator::summarize_approval_with_model(
+                &st,
+                &app_id,
+                ov.as_ref(),
+                lang.as_deref(),
+                use_mock,
+            )
+            .await
+        });
+    }
+
+    let mut summarized = Vec::new();
+    let mut failed_count = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok((updated, _summary))) => summarized.push(updated),
+            Ok(Err(err)) => {
+                failed_count += 1;
+                tracing::warn!(error = %err, "summarize_pending_approvals item failed");
+            }
+            Err(err) => {
+                failed_count += 1;
+                tracing::warn!(error = %err, "summarize_pending_approvals join failed");
+            }
+        }
+    }
+
+    Ok(Json(SummarizePendingApprovalsResponse {
+        workspace_id: id,
+        summarized,
+        skipped_count,
+        failed_count,
+    }))
 }
 
 // =============================================================================
@@ -1117,6 +1806,7 @@ async fn release_lease(
         .store
         .release_lease(&lease_id, "human_director")
         .await?;
+    let _ = state.lease_mgr.release_by_id(&lease_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1133,6 +1823,38 @@ struct RuntimeToolHealth {
     detail: Option<String>,
 }
 
+/// Structured model preset option serialized on [`ProviderModelPreset::model_options`].
+#[derive(Debug, Serialize)]
+struct ProviderModelOption {
+    id: &'static str,
+    label: &'static str,
+    mapped_tier: Option<&'static str>,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maps_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProviderModelPreset {
+    provider: AgentProvider,
+    label: &'static str,
+    default_transport: AgentTransport,
+    supported_transports: Vec<AgentTransport>,
+    models: Vec<&'static str>,
+    model_options: Vec<ProviderModelOption>,
+    efforts: Vec<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort_tier_map: Option<BTreeMap<&'static str, &'static str>>,
+    default_model: &'static str,
+    default_effort: Option<ReasoningEffort>,
+}
+
 #[derive(Debug, Serialize)]
 struct ConnectorsStatusResponse {
     mcp_http_url: String,
@@ -1142,6 +1864,8 @@ struct ConnectorsStatusResponse {
     codex_mcp_add_command: String,
     runtimes: Vec<RuntimeToolHealth>,
     env_keys: HashMap<String, bool>,
+    profiles: Vec<ConnectorProfile>,
+    provider_presets: Vec<ProviderModelPreset>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1155,8 +1879,9 @@ async fn get_workspace_connectors_status(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<ConnectorsStatusResponse>> {
     let ws = state.store.get_workspace(&id).await?;
+    let profiles = state.store.list_connector_profiles(&id).await?;
     Ok(Json(
-        build_connectors_status(Path::new(&ws.root_path), state.http_port).await,
+        build_connectors_status(Path::new(&ws.root_path), state.http_port, profiles).await,
     ))
 }
 
@@ -1164,19 +1889,322 @@ async fn get_global_connectors_status(
     State(state): State<AppState>,
     Query(q): Query<ConnectorsStatusQuery>,
 ) -> ApiResult<Json<ConnectorsStatusResponse>> {
-    let root = if let Some(ws_id) = q.workspace_id {
-        PathBuf::from(state.store.get_workspace(&ws_id).await?.root_path)
+    let (root, profiles) = if let Some(ws_id) = q.workspace_id {
+        let ws = state.store.get_workspace(&ws_id).await?;
+        let profs = state.store.list_connector_profiles(&ws_id).await?;
+        (PathBuf::from(ws.root_path), profs)
     } else if let Some(path) = q.workspace_path {
-        PathBuf::from(path)
+        (PathBuf::from(path), Vec::new())
     } else if let Some(first) = state.store.list_workspaces().await?.into_iter().next() {
-        PathBuf::from(first.root_path)
+        let profs = state.store.list_connector_profiles(&first.id).await?;
+        (PathBuf::from(first.root_path), profs)
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        (
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            Vec::new(),
+        )
     };
-    Ok(Json(build_connectors_status(&root, state.http_port).await))
+    Ok(Json(
+        build_connectors_status(&root, state.http_port, profiles).await,
+    ))
 }
 
-async fn build_connectors_status(root_path: &Path, port: u16) -> ConnectorsStatusResponse {
+/// Converts a unified `lokiro-runtime` [`AntigravityModelPreset`] into a [`ProviderModelOption`].
+fn build_antigravity_model_option(
+    preset: &AntigravityModelPreset,
+    _all_presets: &[AntigravityModelPreset],
+) -> ProviderModelOption {
+    let tier_str = preset.tier.as_str();
+    let (kind, maps_to, description) = if preset.is_abstract_tier {
+        let target_text = match tier_str {
+            "pro" => "gemini-4-hydrogen-tiered-xhigh (server pro tier)",
+            "flash" => "gemini-4-hydrogen-tiered-high (server flash tier)",
+            "flash_lite" => "gemini-3.5-flash-lite (Gemini 3.5 Flash Lite)",
+            _ => tier_str,
+        };
+        (
+            "tier",
+            Some(target_text.to_string()),
+            format!(
+                "{} (default effort: {}); server-managed '{}' tier routes to {target_text}",
+                preset.display_name,
+                preset.default_effort.as_str(),
+                tier_str
+            ),
+        )
+    } else if preset.map_to_tier_on_create {
+        (
+            "model",
+            Some(format!("{tier_str} (Conversation) / {} (CLI)", preset.id)),
+            format!(
+                "{} (default effort: {}); ConversationService maps to '{}' tier and CLI uses '{}'",
+                preset.display_name,
+                preset.default_effort.as_str(),
+                tier_str,
+                preset.id
+            ),
+        )
+    } else {
+        let fallback_chain = if tier_str == "pro" && preset.id != "gemini-4-neon-high" {
+            "gemini-4-neon-high -> pro".to_string()
+        } else {
+            tier_str.to_string()
+        };
+        (
+            "model",
+            Some(format!("{} (fallback -> {fallback_chain})", preset.id)),
+            format!(
+                "{} (default effort: {}); sends concrete model ID '{}' directly and falls back to {fallback_chain} only if rejected",
+                preset.display_name,
+                preset.default_effort.as_str(),
+                preset.id,
+            ),
+        )
+    };
+
+    ProviderModelOption {
+        id: preset.id,
+        label: preset.display_name,
+        mapped_tier: Some(tier_str),
+        description,
+        tier: Some(tier_str),
+        kind: Some(kind),
+        maps_to,
+        default_effort: Some(preset.default_effort),
+    }
+}
+
+/// Builds a [`ProviderModelOption`] for non-Antigravity provider presets.
+fn static_model_option(
+    id: &'static str,
+    label: &'static str,
+    mapped_tier: Option<&'static str>,
+    description: &str,
+    default_effort: Option<ReasoningEffort>,
+) -> ProviderModelOption {
+    ProviderModelOption {
+        id,
+        label,
+        mapped_tier,
+        description: description.to_string(),
+        tier: mapped_tier,
+        kind: Some("model"),
+        maps_to: None,
+        default_effort,
+    }
+}
+
+impl ProviderModelPreset {
+    fn with_models_from_options(mut self) -> Self {
+        self.models = self.model_options.iter().map(|opt| opt.id).collect();
+        self
+    }
+}
+
+fn default_provider_presets() -> Vec<ProviderModelPreset> {
+    let agy_presets = antigravity_model_presets();
+    let agy_options: Vec<ProviderModelOption> = agy_presets
+        .iter()
+        .map(|preset| build_antigravity_model_option(preset, agy_presets))
+        .collect();
+    let agy_effort_tier_map: BTreeMap<&'static str, &'static str> = ANTIGRAVITY_SUPPORTED_EFFORTS
+        .iter()
+        .map(|effort| {
+            (
+                effort.as_str(),
+                antigravity_tier_for_effort(Some(*effort)).as_str(),
+            )
+        })
+        .collect();
+
+    vec![
+        ProviderModelPreset {
+            provider: AgentProvider::Antigravity,
+            label: "Antigravity (Subscription / CLI)",
+            default_transport: AgentTransport::AntigravityConversation,
+            supported_transports: vec![
+                AgentTransport::AntigravityConversation,
+                AgentTransport::McpStreamableHttp,
+                AgentTransport::McpStdio,
+                AgentTransport::AntigravityCli,
+            ],
+            models: antigravity_preset_model_ids(),
+            model_options: agy_options,
+            efforts: ANTIGRAVITY_SUPPORTED_EFFORTS.to_vec(),
+            effort_tier_map: Some(agy_effort_tier_map),
+            default_model: DEFAULT_ANTIGRAVITY_MODEL,
+            default_effort: Some(DEFAULT_ANTIGRAVITY_EFFORT),
+        },
+        ProviderModelPreset {
+            provider: AgentProvider::Codex,
+            label: "Codex (Subscription CLI / App-Server / API)",
+            default_transport: AgentTransport::McpStreamableHttp,
+            supported_transports: vec![
+                AgentTransport::McpStreamableHttp,
+                AgentTransport::McpStdio,
+                AgentTransport::CodexAppServer,
+                AgentTransport::CodexExec,
+                AgentTransport::CodexApi,
+            ],
+            models: Vec::new(),
+            model_options: vec![
+                static_model_option(
+                    "codex/gpt-6.2-sol",
+                    "Codex GPT-6.2 Sol",
+                    None,
+                    "Default Codex flagship coding model",
+                    Some(ReasoningEffort::High),
+                ),
+                static_model_option(
+                    "gpt-6.1-sol",
+                    "GPT-6.1 Sol",
+                    None,
+                    "Previous Codex 6.1 Sol model",
+                    Some(ReasoningEffort::High),
+                ),
+                static_model_option(
+                    "gpt-5-codex",
+                    "GPT-5 Codex",
+                    None,
+                    "GPT-5 Codex software engineering model",
+                    Some(ReasoningEffort::High),
+                ),
+                static_model_option(
+                    "o3",
+                    "OpenAI o3",
+                    None,
+                    "Deep reasoning OpenAI o3 model",
+                    Some(ReasoningEffort::High),
+                ),
+                static_model_option(
+                    DEFAULT_CODEX_API_MODEL,
+                    "GPT-4.1 (Codex API Default)",
+                    None,
+                    "Default model when using direct Codex API (`codex_api`) transport",
+                    Some(ReasoningEffort::Medium),
+                ),
+            ],
+            efforts: vec![
+                ReasoningEffort::Minimal,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+                ReasoningEffort::Max,
+            ],
+            effort_tier_map: None,
+            default_model: "codex/gpt-6.2-sol",
+            default_effort: Some(ReasoningEffort::High),
+        }
+        .with_models_from_options(),
+        ProviderModelPreset {
+            provider: AgentProvider::Gemini,
+            label: "Gemini API",
+            default_transport: AgentTransport::GeminiApi,
+            supported_transports: vec![
+                AgentTransport::GeminiApi,
+                AgentTransport::McpStreamableHttp,
+            ],
+            models: Vec::new(),
+            model_options: vec![
+                static_model_option(
+                    "gemini-2.5-pro",
+                    "Gemini 2.5 Pro",
+                    Some("pro"),
+                    "Flagship Gemini 2.5 Pro model for complex reasoning and coding",
+                    Some(ReasoningEffort::High),
+                ),
+                static_model_option(
+                    DEFAULT_GEMINI_MODEL,
+                    "Gemini 2.5 Flash",
+                    Some("flash"),
+                    "Fast balanced Gemini 2.5 Flash model (default Gemini API model)",
+                    Some(ReasoningEffort::Medium),
+                ),
+                static_model_option(
+                    "gemini-2.5-flash-lite",
+                    "Gemini 2.5 Flash-Lite",
+                    Some("flash_lite"),
+                    "Lightweight ultra-fast Gemini 2.5 Flash-Lite model",
+                    Some(ReasoningEffort::Minimal),
+                ),
+            ],
+            efforts: vec![
+                ReasoningEffort::Minimal,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Max,
+            ],
+            effort_tier_map: None,
+            default_model: DEFAULT_GEMINI_MODEL,
+            default_effort: Some(ReasoningEffort::Medium),
+        }
+        .with_models_from_options(),
+        ProviderModelPreset {
+            provider: AgentProvider::Claude,
+            label: "Claude / External MCP",
+            default_transport: AgentTransport::McpStreamableHttp,
+            supported_transports: vec![AgentTransport::McpStreamableHttp, AgentTransport::McpStdio],
+            models: Vec::new(),
+            model_options: vec![
+                static_model_option(
+                    "claude-sonnet-4",
+                    "Claude Sonnet 4",
+                    None,
+                    "Balanced Claude Sonnet 4 model (default)",
+                    Some(ReasoningEffort::High),
+                ),
+                static_model_option(
+                    "claude-opus-4",
+                    "Claude Opus 4",
+                    None,
+                    "High-capability Claude Opus 4 model",
+                    Some(ReasoningEffort::High),
+                ),
+            ],
+            efforts: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Max,
+            ],
+            effort_tier_map: None,
+            default_model: "claude-sonnet-4",
+            default_effort: Some(ReasoningEffort::High),
+        }
+        .with_models_from_options(),
+        ProviderModelPreset {
+            provider: AgentProvider::Custom,
+            label: "Custom MCP Client",
+            default_transport: AgentTransport::McpStreamableHttp,
+            supported_transports: vec![
+                AgentTransport::McpStreamableHttp,
+                AgentTransport::McpStdio,
+                AgentTransport::InProcess,
+            ],
+            models: vec![],
+            model_options: vec![],
+            efforts: vec![
+                ReasoningEffort::Minimal,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+                ReasoningEffort::Max,
+            ],
+            effort_tier_map: None,
+            default_model: "",
+            default_effort: None,
+        },
+    ]
+}
+
+async fn build_connectors_status(
+    root_path: &Path,
+    port: u16,
+    profiles: Vec<ConnectorProfile>,
+) -> ConnectorsStatusResponse {
     let health = detect_local_runtimes().await;
     let config_path = root_path.join(".agents").join("mcp_config.json");
     let config_exists_text = tokio::fs::read_to_string(&config_path).await.ok();
@@ -1217,11 +2245,136 @@ async fn build_connectors_status(root_path: &Path, port: u16) -> ConnectorsStatu
                 available: health.agy.available,
                 version: health.agy.version,
                 path: health.agy.path.map(|p| p.to_string_lossy().into_owned()),
-                detail: Some("Antigravity CLI / IDE MCP Connector".to_string()),
+                detail: Some("Antigravity CLI (`agy`)".to_string()),
+            },
+            RuntimeToolHealth {
+                name: "antigravity-conversation",
+                available: health.antigravity_conversation.available,
+                version: health.antigravity_conversation.version,
+                path: None,
+                detail: Some("Official Antigravity ConversationService (Active Session Env)".to_string()),
             },
         ],
         env_keys,
+        profiles,
+        provider_presets: default_provider_presets(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateConnectorProfileRequest {
+    name: String,
+    provider: AgentProvider,
+    transport: AgentTransport,
+    model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    roles: Vec<String>,
+    mcp_server_name: Option<String>,
+    custom_mcp_url: Option<String>,
+    #[serde(default)]
+    extra_config: Value,
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateConnectorProfileRequest {
+    name: Option<String>,
+    provider: Option<AgentProvider>,
+    transport: Option<AgentTransport>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    effort: Option<Option<ReasoningEffort>>,
+    roles: Option<Vec<String>>,
+    mcp_server_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    custom_mcp_url: Option<Option<String>>,
+    extra_config: Option<Value>,
+    enabled: Option<bool>,
+}
+
+async fn list_workspace_connector_profiles(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Vec<ConnectorProfile>>> {
+    let _ = state.store.get_workspace(&id).await?;
+    Ok(Json(state.store.list_connector_profiles(&id).await?))
+}
+
+async fn create_workspace_connector_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateConnectorProfileRequest>,
+) -> ApiResult<(StatusCode, Json<ConnectorProfile>)> {
+    let _ = state.store.get_workspace(&id).await?;
+    let now = Utc::now();
+    let profile = ConnectorProfile {
+        id: Uuid::new_v4().to_string(),
+        workspace_id: id,
+        name: req.name.trim().to_string(),
+        provider: req.provider,
+        transport: req.transport,
+        model: req
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty()),
+        effort: req.effort,
+        roles: req.roles,
+        mcp_server_name: req
+            .mcp_server_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "lokiro".to_string()),
+        custom_mcp_url: req
+            .custom_mcp_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty()),
+        extra_config: if req.extra_config.is_null() {
+            Value::Object(Default::default())
+        } else {
+            req.extra_config
+        },
+        enabled: req.enabled.unwrap_or(true),
+        created_at: now,
+        updated_at: now,
+    };
+    let created = state.store.create_connector_profile(profile).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_connector_profile(
+    State(state): State<AppState>,
+    AxumPath(profile_id): AxumPath<String>,
+    Json(req): Json<UpdateConnectorProfileRequest>,
+) -> ApiResult<Json<ConnectorProfile>> {
+    let updated = state
+        .store
+        .update_connector_profile(
+            &profile_id,
+            ConnectorProfilePatch {
+                name: req.name,
+                provider: req.provider,
+                transport: req.transport,
+                model: req.model,
+                effort: req.effort,
+                roles: req.roles,
+                mcp_server_name: req.mcp_server_name,
+                custom_mcp_url: req.custom_mcp_url,
+                extra_config: req.extra_config,
+                enabled: req.enabled,
+            },
+        )
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn delete_connector_profile(
+    State(state): State<AppState>,
+    AxumPath(profile_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    state.store.delete_connector_profile(&profile_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1230,6 +2383,14 @@ struct InitConnectorsRequest {
     workspace_path: Option<String>,
     port: Option<u16>,
     mcp_url: Option<String>,
+    mcp_server_name: Option<String>,
+    provider: Option<AgentProvider>,
+    transport: Option<AgentTransport>,
+    model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    roles: Vec<String>,
+    agent_name: Option<String>,
     #[allow(dead_code)]
     include_stdio: Option<bool>,
     write: Option<bool>,
@@ -1239,7 +2400,10 @@ struct InitConnectorsRequest {
 struct InitConnectorsResponse {
     config_path: String,
     antigravity_config_json: String,
+    generic_mcp_config_json: String,
     codex_mcp_add_command: String,
+    codex_launch_command: String,
+    agent_bootstrap_prompt: String,
     written: bool,
 }
 
@@ -1249,10 +2413,13 @@ async fn init_workspace_connectors(
     body: Option<Json<InitConnectorsRequest>>,
 ) -> ApiResult<Json<InitConnectorsResponse>> {
     let ws = state.store.get_workspace(&id).await?;
-    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let mut req = body.map(|Json(b)| b).unwrap_or_default();
+    if req.workspace_id.is_none() {
+        req.workspace_id = Some(id);
+    }
     let port = resolve_port(req.port, req.mcp_url.as_deref(), state.http_port);
     let write = req.write.unwrap_or(true);
-    execute_connectors_init(Path::new(&ws.root_path), port, write).await
+    execute_connectors_init(&ws.id, Path::new(&ws.root_path), port, write, &req).await
 }
 
 async fn generate_connectors(
@@ -1260,26 +2427,56 @@ async fn generate_connectors(
     body: Option<Json<InitConnectorsRequest>>,
 ) -> ApiResult<Json<InitConnectorsResponse>> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    let root = if let Some(ws_id) = req.workspace_id {
-        PathBuf::from(state.store.get_workspace(&ws_id).await?.root_path)
-    } else if let Some(path) = req.workspace_path {
-        PathBuf::from(path)
+    let (ws_id, root) = if let Some(ws_id) = req.workspace_id.as_deref() {
+        let ws = state.store.get_workspace(ws_id).await?;
+        (ws.id, PathBuf::from(ws.root_path))
+    } else if let Some(path) = req.workspace_path.as_deref() {
+        ("default".to_string(), PathBuf::from(path))
     } else if let Some(first) = state.store.list_workspaces().await?.into_iter().next() {
-        PathBuf::from(first.root_path)
+        (first.id, PathBuf::from(first.root_path))
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        (
+            "default".to_string(),
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        )
     };
     let port = resolve_port(req.port, req.mcp_url.as_deref(), state.http_port);
     let write = req.write.unwrap_or(true);
-    execute_connectors_init(&root, port, write).await
+    execute_connectors_init(&ws_id, &root, port, write, &req).await
 }
 
 async fn execute_connectors_init(
+    workspace_id: &str,
     root: &Path,
     port: u16,
     write: bool,
+    req: &InitConnectorsRequest,
 ) -> ApiResult<Json<InitConnectorsResponse>> {
-    let (config_path, config_json, written) = if write {
+    let alias = req
+        .mcp_server_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lokiro");
+    let custom_url = req
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let effective_url = custom_url
+        .map(ToString::to_string)
+        .unwrap_or_else(|| AntigravityConnector::mcp_url(port));
+    let model = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    let provider = req.provider.unwrap_or(AgentProvider::Antigravity);
+    let transport = req.transport.unwrap_or(AgentTransport::McpStreamableHttp);
+    let agent_name = req
+        .agent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(alias);
+
+    let (config_path, config_json, written) = if write && alias == "lokiro" && custom_url.is_none() {
         let written_path = AntigravityConnector::write_mcp_config(root, port).await?;
         let content = tokio::fs::read_to_string(&written_path)
             .await
@@ -1290,15 +2487,59 @@ async fn execute_connectors_init(
         (written_path, content, true)
     } else {
         let path = root.join(".agents").join("mcp_config.json");
-        let content = serde_json::to_string_pretty(&AntigravityConnector::render_mcp_config(port))
-            .unwrap_or_default();
-        (path, content, false)
+        let rendered = AntigravityConnector::render_mcp_config_with_options(
+            port,
+            alias,
+            custom_url,
+            model,
+            req.effort,
+        );
+        let content = serde_json::to_string_pretty(&rendered).unwrap_or_default();
+        if write {
+            if let Some(parent) = path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            tokio::fs::write(&path, format!("{content}\n"))
+                .await
+                .map_err(|e| LokiroError::Runtime(format!("failed to write {}: {e}", path.display())))?;
+            (path, content, true)
+        } else {
+            (path, content, false)
+        }
     };
+
+    let generic_mcp_config_json = serde_json::to_string_pretty(
+        &AntigravityConnector::render_mcp_config_with_options(
+            port,
+            alias,
+            custom_url,
+            model,
+            req.effort,
+        ),
+    )
+    .unwrap_or_default();
+
+    let codex_mcp_add_command =
+        AntigravityConnector::codex_mcp_add_command_for(port, alias, custom_url);
+    let codex_launch_command = AntigravityConnector::codex_launch_command(model, req.effort, None);
+    let agent_bootstrap_prompt = AntigravityConnector::render_agent_bootstrap_prompt(
+        workspace_id,
+        agent_name,
+        provider,
+        transport,
+        model,
+        req.effort,
+        &req.roles,
+        &effective_url,
+    );
 
     Ok(Json(InitConnectorsResponse {
         config_path: config_path.to_string_lossy().into_owned(),
         antigravity_config_json: config_json,
-        codex_mcp_add_command: AntigravityConnector::codex_mcp_add_command(port),
+        generic_mcp_config_json,
+        codex_mcp_add_command,
+        codex_launch_command,
+        agent_bootstrap_prompt,
         written,
     }))
 }
@@ -1327,7 +2568,18 @@ async fn list_workspace_audit(
     Query(q): Query<AuditQuery>,
 ) -> ApiResult<Json<Vec<AuditEvent>>> {
     let _ = state.store.get_workspace(&id).await?;
-    Ok(Json(
+    let mut events = if q.latest.unwrap_or(false) {
+        state
+            .store
+            .list_latest_timeline(
+                &id,
+                q.run_id.as_deref(),
+                q.after_seq,
+                q.event_type.as_deref(),
+                q.limit,
+            )
+            .await?
+    } else {
         state
             .store
             .list_timeline(
@@ -1337,8 +2589,10 @@ async fn list_workspace_audit(
                 q.event_type.as_deref(),
                 q.limit,
             )
-            .await?,
-    ))
+            .await?
+    };
+    orchestrator::enrich_audit_events(&state.store, &id, &mut events).await;
+    Ok(Json(events))
 }
 
 fn parse_decision(decision: Option<&str>, approve: Option<bool>) -> ApiResult<bool> {
@@ -1354,4 +2608,168 @@ fn parse_decision(decision: Option<&str>, approve: Option<bool>) -> ApiResult<bo
         .into()),
         None => Err(LokiroError::Validation("missing 'decision' field".into()).into()),
     }
+}
+
+// =============================================================================
+// Telemetry & Dashboard
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+struct DashboardQuery {
+    range: Option<String>,
+    date: Option<String>,
+    provider: Option<AgentProvider>,
+    run_id: Option<String>,
+}
+
+async fn get_workspace_dashboard(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<DashboardQuery>,
+) -> ApiResult<Json<DashboardSnapshot>> {
+    let _ = state.store.get_workspace(&id).await?;
+    let tasks = state.store.list_tasks(&id, None).await?;
+    let runs = state.store.list_runs(&id).await?;
+    let docs = state.store.list_context_docs(&id).await?;
+    let mut audit_events = state
+        .store
+        .list_latest_timeline(&id, q.run_id.as_deref(), Some(0), None, Some(2000))
+        .await?;
+    orchestrator::enrich_audit_events(&state.store, &id, &mut audit_events).await;
+
+    // Pull exact per-turn telemetry from any Antigravity conversation transcripts linked to this workspace.
+    crate::telemetry_sync::sync_workspace_antigravity_telemetry(&state.store, &id, &audit_events)
+        .await;
+
+    let records = state
+        .store
+        .list_llm_usage(&id, q.run_id.as_deref(), None, Some(10_000))
+        .await?;
+
+    let snapshot = build_dashboard_snapshot(
+        &id,
+        &records,
+        &tasks,
+        &runs,
+        &docs,
+        &audit_events,
+        &DashboardQueryOptions {
+            range: q.range.unwrap_or_else(|| "30d".to_string()),
+            date_filter: q.date,
+            provider_filter: q.provider,
+            run_id_filter: q.run_id,
+            now: None,
+        },
+    );
+
+    Ok(Json(snapshot))
+}
+
+#[derive(Debug, Deserialize)]
+struct TelemetryUsageQuery {
+    run_id: Option<String>,
+    task_id: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_workspace_telemetry_usage(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<TelemetryUsageQuery>,
+) -> ApiResult<Json<Vec<LlmUsageRecord>>> {
+    let _ = state.store.get_workspace(&id).await?;
+    if let Ok(mut audit_events) = state
+        .store
+        .list_latest_timeline(&id, q.run_id.as_deref(), Some(0), None, Some(2000))
+        .await
+    {
+        orchestrator::enrich_audit_events(&state.store, &id, &mut audit_events).await;
+        crate::telemetry_sync::sync_workspace_antigravity_telemetry(&state.store, &id, &audit_events)
+            .await;
+    }
+    let rows = state
+        .store
+        .list_llm_usage(&id, q.run_id.as_deref(), q.task_id.as_deref(), q.limit)
+        .await?;
+    Ok(Json(rows))
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordTelemetryUsageRequest {
+    run_id: Option<String>,
+    task_id: Option<String>,
+    step_id: Option<String>,
+    agent_id: Option<String>,
+    provider: Option<AgentProvider>,
+    transport: Option<AgentTransport>,
+    model: String,
+    phase: Option<String>,
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    cache_read_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    thinking_tokens: u64,
+    context_window: Option<u64>,
+    context_used_tokens: Option<u64>,
+    ttft_ms: Option<u64>,
+    streaming_ms: Option<u64>,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default)]
+    tool_calls_count: u64,
+    #[serde(default)]
+    tool_exec_ms: u64,
+    cost_usd: Option<f64>,
+    cache_savings_usd: Option<f64>,
+    #[serde(default)]
+    estimated: bool,
+    metadata: Option<Value>,
+    created_at: Option<DateTime<Utc>>,
+}
+
+async fn record_workspace_telemetry_usage(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RecordTelemetryUsageRequest>,
+) -> ApiResult<(StatusCode, Json<LlmUsageRecord>)> {
+    let _ = state.store.get_workspace(&id).await?;
+    if req.model.trim().is_empty() {
+        return Err(LokiroError::Validation("telemetry 'model' must not be empty".into()).into());
+    }
+    let record = LlmUsageRecord {
+        id: Uuid::new_v4().to_string(),
+        workspace_id: id,
+        run_id: req.run_id,
+        task_id: req.task_id,
+        step_id: req.step_id,
+        agent_id: req.agent_id,
+        provider: req.provider.unwrap_or(AgentProvider::Custom),
+        transport: req.transport.unwrap_or(AgentTransport::McpStreamableHttp),
+        model: req.model.trim().to_string(),
+        phase: req.phase.unwrap_or_else(|| "executing".to_string()),
+        input_tokens: req.input_tokens,
+        cache_read_tokens: req.cache_read_tokens,
+        cache_write_tokens: req.cache_write_tokens,
+        output_tokens: req.output_tokens,
+        thinking_tokens: req.thinking_tokens,
+        context_window: req.context_window,
+        context_used_tokens: req.context_used_tokens,
+        ttft_ms: req.ttft_ms,
+        streaming_ms: req.streaming_ms,
+        duration_ms: req.duration_ms,
+        tool_calls_count: req.tool_calls_count,
+        tool_exec_ms: req.tool_exec_ms,
+        cost_usd: req.cost_usd,
+        cache_savings_usd: req.cache_savings_usd,
+        estimated: req.estimated,
+        metadata: req.metadata.unwrap_or_else(|| json!({})),
+        created_at: req.created_at.unwrap_or_else(Utc::now),
+    };
+    let saved = state.store.record_llm_usage(record).await?;
+    Ok((StatusCode::CREATED, Json(saved)))
 }

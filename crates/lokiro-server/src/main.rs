@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::Router;
 use clap::Parser;
@@ -19,8 +20,15 @@ use lokiro_server::cli::{Cli, Commands};
 use lokiro_server::orchestrator::spawn_orchestrator;
 use lokiro_server::state::AppState;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn configured_serve_worker_threads() -> usize {
+    std::env::var("LOKIRO_WORKER_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 16))
+        .unwrap_or(2)
+}
+
+fn main() -> anyhow::Result<()> {
     // Write logs to stderr so `lokiro mcp-stdio` never pollutes JSON-RPC on stdout.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -36,9 +44,38 @@ async fn main() -> anyhow::Result<()> {
             host,
             db,
             web_dir,
-        } => run_serve(host, port, db, web_dir).await,
-        Commands::McpStdio { hub, db } => run_mcp_stdio(hub, db).await,
-        Commands::InitConnectors { workspace, port } => run_init_connectors(workspace, port).await,
+        } => {
+            let workers = configured_serve_worker_threads();
+            let rt = if workers <= 1 {
+                tokio::runtime::Builder::new_current_thread()
+                    .max_blocking_threads(6)
+                    .thread_keep_alive(Duration::from_secs(15))
+                    .thread_stack_size(512 * 1024)
+                    .enable_all()
+                    .build()?
+            } else {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(workers)
+                    .max_blocking_threads(6)
+                    .thread_keep_alive(Duration::from_secs(15))
+                    .thread_stack_size(512 * 1024)
+                    .enable_all()
+                    .build()?
+            };
+            rt.block_on(run_serve(host, port, db, web_dir))
+        }
+        Commands::McpStdio { hub, db } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(run_mcp_stdio(hub, db))
+        }
+        Commands::InitConnectors { workspace, port } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(run_init_connectors(workspace, port))
+        }
     }
 }
 

@@ -5,4 +5,5 @@ pub mod cli;
 pub mod orchestrator;
 pub mod routes;
 pub mod state;
+pub mod telemetry_sync;
 pub mod ws;
