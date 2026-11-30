@@ -2,8 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use tokio::process::Command;
-
 use lokiro_core::{LokiroError, LokiroResult};
 
 /// Default maximum patch size captured by [`WorktreeManager::capture_diff_summary`] (64 KiB).
@@ -282,20 +280,15 @@ impl WorktreeManager {
         }
 
         let merge_msg = format!("Merge lokiro worktree branch {branch}");
-        let merge_res = Command::new("git")
-            .args(["merge", "--no-ff", branch, "-m", &merge_msg])
-            .current_dir(&clean_root)
-            .output()
-            .await
-            .map_err(|err| LokiroError::Runtime(format!("failed to spawn git merge: {err}")))?;
+        let merge_res = exec_git(
+            &clean_root,
+            &["merge", "--no-ff", branch, "-m", &merge_msg],
+        )
+        .await?;
 
         if !merge_res.status.success() {
             // Abort dirty merge state cleanly before returning conflict error.
-            let _ = Command::new("git")
-                .args(["merge", "--abort"])
-                .current_dir(&clean_root)
-                .output()
-                .await;
+            let _ = exec_git(&clean_root, &["merge", "--abort"]).await;
             let stderr = String::from_utf8_lossy(&merge_res.stderr);
             let stdout = String::from_utf8_lossy(&merge_res.stdout);
             return Err(LokiroError::Conflict(format!(
@@ -303,8 +296,17 @@ impl WorktreeManager {
             )));
         }
 
-        let rev_out = run_git(&clean_root, &["rev-parse", "HEAD"]).await?;
-        Ok(String::from_utf8_lossy(&rev_out.stdout).trim().to_string())
+        for _ in 0..2 {
+            let rev_out = run_git(&clean_root, &["rev-parse", "--verify", "HEAD"]).await?;
+            let sha = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+            if !sha.is_empty() {
+                return Ok(sha);
+            }
+        }
+
+        Err(LokiroError::Runtime(format!(
+            "git rev-parse --verify HEAD returned empty SHA after merging '{branch}' into '{target_branch}'"
+        )))
     }
 
     /// Removes the worktree directory (safely on Windows and Unix) and optionally deletes `branch`.
@@ -318,14 +320,8 @@ impl WorktreeManager {
         let clean_wt = strip_windows_verbatim_prefix(worktree_path);
         let wt_str = path_for_git(&clean_wt)?;
 
-        let remove_res = Command::new("git")
-            .args(["worktree", "remove", "--force", &wt_str])
-            .current_dir(&clean_root)
-            .output()
-            .await
-            .map_err(|err| {
-                LokiroError::Runtime(format!("failed to spawn git worktree remove: {err}"))
-            })?;
+        let remove_res =
+            exec_git(&clean_root, &["worktree", "remove", "--force", &wt_str]).await?;
 
         if !remove_res.status.success() && clean_wt.exists() {
             // Windows can occasionally fail `git worktree remove` on nested directories or
@@ -421,15 +417,24 @@ fn path_for_git(path: &Path) -> LokiroResult<String> {
         .ok_or_else(|| LokiroError::Runtime(format!("non-UTF-8 path: {}", path.display())))
 }
 
+async fn exec_git(cwd: &Path, args: &[&str]) -> LokiroResult<std::process::Output> {
+    let cwd_owned = cwd.to_path_buf();
+    let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let args_desc = args_owned.join(" ");
+
+    tokio::task::spawn_blocking(move || {
+        std::process::Command::new("git")
+            .args(&args_owned)
+            .current_dir(&cwd_owned)
+            .output()
+    })
+    .await
+    .map_err(|err| LokiroError::Runtime(format!("git task join failed for {args_desc}: {err}")))?
+    .map_err(|err| LokiroError::Runtime(format!("failed to execute git {args_desc}: {err}")))
+}
+
 async fn run_git(cwd: &Path, args: &[&str]) -> LokiroResult<std::process::Output> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .await
-        .map_err(|err| {
-            LokiroError::Runtime(format!("failed to execute git {}: {err}", args.join(" ")))
-        })?;
+    let output = exec_git(cwd, args).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -447,10 +452,7 @@ async fn run_git(cwd: &Path, args: &[&str]) -> LokiroResult<std::process::Output
 }
 
 async fn git_succeeds(cwd: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
+    exec_git(cwd, args)
         .await
         .map(|out| out.status.success())
         .unwrap_or(false)
