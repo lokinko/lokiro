@@ -1,0 +1,8 @@
+/target
+node_modules
+web/dist
+.lokiro
+*.db
+*.db-wal
+*.db-shm
+.env
