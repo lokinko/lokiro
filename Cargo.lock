@@ -1484,7 +1484,6 @@ dependencies = [
 name = "lokiro-store"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "lokiro-core",
  "serde",

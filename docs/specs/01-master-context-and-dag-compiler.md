@@ -67,7 +67,9 @@ Agents **never** overwrite Master Context documents directly.
 
 Lokiro allows a Human Director to click **"Compile & Run from Here"** on **any node** in the Kanban/DAG graph—not just root nodes.
 
-### 2.1 Compiler Inputs & Outputs (`model.rs`)
+### 2.1 Compiler Inputs & Outputs (`compiler.rs` & `model.rs`)
+
+Entrypoints: `compile_workflow(tasks, edges, pinned_doc_ids, options)` and `compile_workflow_with_docs(tasks, edges, docs, options)`.
 
 ```rust
 pub struct CompileOptions {

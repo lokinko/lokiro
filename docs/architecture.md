@@ -84,7 +84,7 @@ sequenceDiagram
 
     Human->>Server: POST /api/v1/workspaces/{id}/compile (entry_task_id, strategy)
     Server->>Store: Load tasks, edges, context docs
-    Server->>Compiler: compile_from_node(snapshot, options)
+    Server->>Compiler: compile_workflow_with_docs(tasks, edges, docs, options)
     Compiler-->>Server: CompiledPlan (waves, lanes, visibility, diagnostics, plan_hash)
     Server-->>Human: Return preview plan & diagnostics
 
@@ -150,7 +150,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **`lokiro-core`** | Pure domain DTOs & enums (`model.rs`), DAG-to-Wave Workflow Compiler (`compiler.rs`), Bounded Discovery compiler, Context Packet builder (`context.rs`), `LokiroError`. | `serde`, `serde_json`, `globset`, `sha2`, `chrono`, `uuid`, `thiserror`, `schemars` | Database pools, filesystem I/O, network clients, Tokio tasks, Axum/rmcp types. |
 | **`lokiro-store`** | SQLite schema migrations, `Store` repository, `claim_task_atomic`, optimistic `base_version` locking, TTL lease sweeper queries, append-only `audit_events`, broadcast event bus. | `lokiro-core`, `sqlx`, `tokio`, `serde_json`, `chrono`, `uuid`, `tracing` | HTTP handlers, MCP tool routing, external CLI spawning. |
-| **`lokiro-runtime`** | `AgentAdapter` trait, `FileLeaseManager`, `GitWorktreeManager` (`.lokiro/worktrees/`), compliant adapters (`CodexAppServerAdapter`, `CodexExecAdapter`, `AntigravityConnector`, `AntigravityCliAdapter`, `CodexApiAdapter`, `GeminiApiAdapter`, `MockAgentAdapter`). | `lokiro-core`, `lokiro-store`, `tokio`, `reqwest`, `globset`, `serde_json`, `tracing` | Axum routes, WebSocket state, SQL DDL strings. |
+| **`lokiro-runtime`** | `RuntimeAdapter` trait (`ExecutionContext`/`StepExecutionContext`, `ExecutionOutcome`), `LeaseManager`, `WorktreeManager` (`.lokiro/worktrees/`), compliant adapters (`CodexAppServerAdapter`, `CodexExecAdapter`, `AntigravityConnector`, `AntigravityCliAdapter`, `CodexApiAdapter`, `GeminiApiAdapter`, `MockAgentAdapter`). | `lokiro-core`, `tokio`, `reqwest`, `globset`, `serde_json`, `chrono`, `uuid`, `futures` | Axum routes, WebSocket state, SQL DDL strings. |
 | **`lokiro-mcp`** | Official `rmcp` server (`LokiroMcpServer`), 17 `#[tool]` handlers, 3 MCP Resource handlers (`lokiro://...`), Streamable HTTP service factory & stdio server/HTTP proxy (`proxy.rs`). | `lokiro-core`, `lokiro-store`, `lokiro-runtime`, `rmcp`, `schemars`, `serde`, `serde_json`, `tokio`, `anyhow` | Direct CLI spawning, React asset serving, REST `/api/v1` routes. |
 | **`lokiro-server`** | Binary entrypoint (`lokiro`), `clap` CLI (`serve`, `mcp-stdio`, `init-connectors`), Axum router (`/api/v1/*`, `/ws/events`, `/mcp`, static `web/dist`), workflow orchestrator & background sweepers. | All 4 internal crates + `axum`, `tower-http`, `clap`, `anyhow`, `tracing-subscriber` | Business logic that belongs in `lokiro-core` or raw SQL that belongs in `lokiro-store`. |
 

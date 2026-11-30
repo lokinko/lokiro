@@ -1,6 +1,6 @@
 # Spec 03: Runtime Anti-Conflict & Compliant Agent Adapters
 
-**Crate Owner**: `crates/lokiro-runtime` (`leases.rs`, `worktree.rs`, `adapter.rs`, `adapters/*.rs`)
+**Crate Owner**: `crates/lokiro-runtime` (`leases.rs`, `worktree.rs`, `adapter.rs`, `codex_cli.rs`, `antigravity.rs`, `api_clients.rs`, `mock.rs`)
 
 ---
 
@@ -18,7 +18,7 @@ Lokiro prevents concurrent agents from corrupting shared files through two compl
    - All `glob_pattern` values are normalized (`\` → `/`, leading `./` stripped).
    - Patterns containing `..` segments or absolute roots outside the workspace are rejected with `LokiroError::PolicyViolation`.
 2. **Scope Containment Check**:
-   - Before acquiring a lease for `task_id`, `FileLeaseManager` verifies that the requested `glob_pattern` falls within the task's declared `write_scope` (unless `exclusive == false` and within `read_scope`).
+   - Before acquiring a lease for `task_id`, `LeaseManager` (via `LeaseEvaluator::validate_task_lease_scope`) verifies that the requested `glob_pattern` falls within the task's declared `write_scope` (unless `exclusive == false` and within `read_scope`).
 3. **Overlap Detection**:
    - Uses `lokiro-core::compiler::scopes_overlap` (`globset` + structural prefix matching) against all active leases (`released_at IS NULL AND expires_at > now`) in the same `workspace_id`.
    - An `exclusive = true` lease conflicts with any other task's `exclusive = true` or `exclusive = false` lease on overlapping globs (returning `LokiroError::LeaseDenied`).
@@ -30,7 +30,7 @@ Lokiro prevents concurrent agents from corrupting shared files through two compl
 
 ### 1.2 Git Worktree Isolation (`worktree.rs`)
 
-For `IsolationMode::GitWorktree`, `GitWorktreeManager` isolates all filesystem edits:
+For `IsolationMode::GitWorktree`, `WorktreeManager` isolates all filesystem edits:
 
 1. **Provisioning**:
    - Path: `<workspace_root>/.lokiro/worktrees/<run_id>/<task_id>`
@@ -48,29 +48,33 @@ For `IsolationMode::GitWorktree`, `GitWorktreeManager` isolates all filesystem e
 
 ---
 
-## 2. `AgentAdapter` Trait Contract (`adapter.rs`)
+## 2. `RuntimeAdapter` Trait Contract (`adapter.rs`)
 
 ```rust
-#[async_trait]
-pub trait AgentAdapter: Send + Sync {
+pub trait RuntimeAdapter: Send + Sync {
+    fn name(&self) -> &'static str;
     fn provider(&self) -> AgentProvider;
     fn transport(&self) -> AgentTransport;
 
-    async fn execute_step(
-        &self,
-        ctx: StepExecutionContext,
-        events: mpsc::Sender<AdapterEvent>,
-    ) -> Result<StepExecutionResult, LokiroError>;
+    fn health_check(&self) -> BoxFuture<'_, LokiroResult<RuntimeHealth>>;
 
-    async fn cancel(&self, step_id: Uuid) -> Result<(), LokiroError>;
+    fn execute(
+        &self,
+        ctx: ExecutionContext,
+        events: mpsc::Sender<AdapterEvent>,
+    ) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>>;
+
+    fn cancel(&self, _step_id: &str) -> BoxFuture<'_, LokiroResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 ```
 
-`StepExecutionContext` supplies:
+`ExecutionContext` (aliased as `StepExecutionContext`) supplies:
 - `workspace_root: PathBuf`, `working_dir: PathBuf` (worktree path for `GitWorktree`, else workspace root)
-- `run_id: Uuid`, `step_id: Uuid`, `task: TaskNode`, `context_packet: ContextPacket`
-- `mcp_server_url: String` (so CLI agents can call Lokiro MCP tools during execution)
-- `approval_bridge: ApprovalBridge` (async channel to block on Lokiro HITL approvals)
+- `workspace_id: String`, `run_id: Option<String>`, `step_id: String`, `agent_id: String`, `task: TaskNode`, `prompt: String`, `model: Option<String>`
+- `mcp_server_url: Option<String>` (so CLI agents can call Lokiro MCP tools during execution)
+- `approval_handler: Option<ApprovalCallback>` (bridged via `ApprovalBridge` to block on Lokiro HITL approvals)
 
 ---
 
