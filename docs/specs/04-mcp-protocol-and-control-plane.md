@@ -1,0 +1,125 @@
+# Spec 04: MCP Protocol (`rmcp`) & Control Plane Contracts
+
+**Crate Owners**: `crates/lokiro-mcp` (`server.rs`, `tools.rs`, `resources.rs`) & `crates/lokiro-server` (`routes.rs`, `ws.rs`, `cli.rs`)
+
+---
+
+## 1. Official `rmcp` MCP Server Architecture
+
+Lokiro embeds an official Rust **`rmcp 3.12`** server (`#[tool_router]` + `ServerHandler`) that exposes the exact same tool and resource surface over two transports:
+
+1. **Streamable HTTP (`/mcp`)**: Mounted directly onto the Axum router in `lokiro-server` via `rmcp`'s `StreamableHttpService` (session-aware HTTP + SSE notifications).
+2. **Stdio Bridge (`lokiro mcp-stdio`)**: Runs an `rmcp` `stdio` transport process that either connects directly to the workspace SQLite store (when invoked locally) or forwards JSON-RPC requests to a running `lokiro serve` instance (`--server-url http://127.0.0.1:8787`).
+
+---
+
+## 2. MCP Tools Specification (`17 Tools`)
+
+All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schemars 1.x`) via `rmcp::handler::server::wrapper::Parameters<T>`. All responses return structured JSON (`CallToolResult::success(Content::json(...))`) or structured `McpError`.
+
+### 2.1 Agent Lifecycle & Bounded Discovery (`3 Tools`)
+
+| Tool | Request Parameters | Response Schema |
+| :--- | :--- | :--- |
+| **`agent_register`** | `{ workspace_id: String, name: String, provider: AgentProvider, transport: AgentTransport, capabilities: Vec<String>, metadata?: Value }` | `{ agent: AgentInfo, server_time: DateTime }` |
+| **`agent_heartbeat`** | `{ agent_id: String, status?: AgentStatus, extend_lease_ids?: Vec<String> }` | `{ agent_id: String, acknowledged_at: DateTime, extended_leases: Vec<String> }` |
+| **`peer_discover`** | `{ workspace_id: String, agent_id: String, run_id?: String, task_id?: String }` | `{ discovery_mode: DiscoveryMode, visible_peers: Vec<PeerSummary>, channels: Vec<CompiledChannelSpec> }` |
+
+> `peer_discover` strictly enforces the compiled `VisibilityEntry` for `(run_id, task_id)`. If `DiscoveryMode::Isolated`, `visible_peers` is `[]`.
+
+### 2.2 Master Context Governance (`3 Tools`)
+
+| Tool | Request Parameters | Response Schema |
+| :--- | :--- | :--- |
+| **`context_get_packet`** | `{ workspace_id: String, task_id: String, run_id?: String, token_budget?: usize }` | `ContextPacket` (pinned docs, scoped docs, upstream handoffs, active leases, visible channels, `packet_sha256`) |
+| **`context_read_doc`** | `{ workspace_id: String, doc_id?: String, slug?: String, version?: i64 }` | `MasterContextDoc` (or historical `MasterContextRevision` content when `version` is specified) |
+| **`context_propose_patch`** | `{ workspace_id: String, doc_id: String, task_id?: String, agent_id: String, base_version: i64, proposed_content: String, diff_summary: String, rationale: String }` | `{ proposal: ContextPatchProposal, approval: ApprovalRequest }` |
+
+### 2.3 Task Execution & DAG Handoff (`6 Tools`)
+
+| Tool | Request Parameters | Response Schema |
+| :--- | :--- | :--- |
+| **`task_list_ready`** | `{ workspace_id: String, run_id?: String, preferred_provider?: AgentProvider, limit?: usize }` | `{ tasks: Vec<TaskNode> }` |
+| **`task_claim`** | `{ workspace_id: String, task_id: String, agent_id: String, run_id?: String }` | `{ claimed: true, task: TaskNode, run_step?: RunStep, context_packet: ContextPacket }` |
+| **`task_claim_next`** | `{ workspace_id: String, agent_id: String, run_id?: String, preferred_provider?: AgentProvider }` | `{ claimed: bool, task?: TaskNode, run_step?: RunStep, context_packet?: ContextPacket }` |
+| **`task_report_progress`** | `{ workspace_id: String, task_id: String, agent_id: String, run_id?: String, percent?: u8, message: String }` | `{ recorded: true, audit_seq: i64 }` |
+| **`task_submit_handoff`** | `{ workspace_id: String, task_id: String, agent_id: String, run_id?: String, handoff_summary: String, diff_summary?: String, requires_approval?: bool }` | `{ task_status: TaskStatus, unlocked_downstream_task_ids: Vec<String>, approval_id?: String }` |
+| **`task_release_or_fail`** | `{ workspace_id: String, task_id: String, agent_id: String, run_id?: String, outcome: "release" \| "fail", reason: String }` | `{ task_status: TaskStatus, released_lease_ids: Vec<String> }` |
+
+### 2.4 Bounded Discussion (`2 Tools`)
+
+| Tool | Request Parameters | Response Schema |
+| :--- | :--- | :--- |
+| **`discussion_post`** | `{ workspace_id: String, channel_id: String, agent_id: String, task_id?: String, content: String, reply_to_id?: String }` | `{ message: DiscussionMessage, remaining_budget: u32 }` (returns `LokiroError::PolicyViolation` if agent exhausted `message_budget`) |
+| **`discussion_read`** | `{ workspace_id: String, channel_id: String, agent_id: String, since?: DateTime, limit?: usize }` | `{ channel: DiscussionChannel, messages: Vec<DiscussionMessage>, human_directives_count: usize }` |
+
+### 2.5 Human-in-the-Loop & File Leases (`3 Tools`)
+
+| Tool | Request Parameters | Response Schema |
+| :--- | :--- | :--- |
+| **`human_request_approval`** | `{ workspace_id: String, agent_id: String, run_id?: String, task_id?: String, kind: ApprovalKind, title: String, description: String, payload: Value }` | `{ approval: ApprovalRequest }` |
+| **`lease_acquire`** | `{ workspace_id: String, task_id: String, agent_id: String, run_id?: String, glob_pattern: String, exclusive?: bool, ttl_seconds?: u64 }` | `{ lease: FileLease }` (or `LokiroError::LeaseDenied` detailing conflicting holder) |
+| **`lease_release`** | `{ workspace_id: String, lease_id: String, agent_id: String }` | `{ released: true, released_at: DateTime }` |
+
+---
+
+## 3. MCP Resources Specification (`3 Resources`)
+
+| Resource URI Template | MIME Type | Contents |
+| :--- | :--- | :--- |
+| **`lokiro://workspaces/{id}/master-context`** | `application/json` | Index of all `MasterContextDoc` records (`id`, `slug`, `title`, `version`, `pinned`, `tags`) plus full content of `pinned == true` docs. |
+| **`lokiro://runs/{id}/plan`** | `application/json` | Immutable `CompiledPlan` JSON (`plan_hash`, `waves`, `channels`, `visibility_matrix`, `context_plan`, `diagnostics`) and live `RunStep` statuses. |
+| **`lokiro://tasks/{task_id}/packet`** | `application/json` | Live `ContextPacket` rendered for `task_id` (pinned + scoped docs, upstream handoffs, active file leases, visible channels). |
+
+---
+
+## 4. Axum REST API (`/api/v1/*`) & WebSocket (`/ws/events`)
+
+### 4.1 REST Endpoints
+
+| Group | Method & Path | Purpose |
+| :--- | :--- | :--- |
+| **Health** | `GET /health` | Liveness + SQLite WAL connectivity check |
+| **Workspaces** | `GET /api/v1/workspaces`<br>`POST /api/v1/workspaces`<br>`GET /api/v1/workspaces/{id}` | List, register/open, or inspect workspaces |
+| **Master Context** | `GET /api/v1/workspaces/{id}/context`<br>`POST /api/v1/workspaces/{id}/context/docs`<br>`GET /api/v1/context/docs/{doc_id}`<br>`PUT /api/v1/context/docs/{doc_id}`<br>`GET /api/v1/context/docs/{doc_id}/revisions`<br>`GET /api/v1/workspaces/{id}/context/proposals`<br>`POST /api/v1/context/proposals/{proposal_id}/resolve` | Manage Master Context docs, view revision history, inspect & approve/reject agent patch proposals |
+| **Kanban & DAG** | `GET /api/v1/workspaces/{id}/tasks`<br>`POST /api/v1/workspaces/{id}/tasks`<br>`PATCH /api/v1/tasks/{task_id}`<br>`DELETE /api/v1/tasks/{task_id}`<br>`GET /api/v1/workspaces/{id}/edges`<br>`POST /api/v1/workspaces/{id}/edges`<br>`DELETE /api/v1/edges/{edge_id}` | CRUD for `TaskNode` and `TaskEdge` (`HardDependency`, `SoftContext`, `ArtifactHandoff`), including `position_x`/`position_y`, `kanban_column`, and `expected_version` optimistic checks |
+| **Compiler & Runs** | `POST /api/v1/workspaces/{id}/compile`<br>`POST /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/runs/{run_id}`<br>`POST /api/v1/runs/{run_id}/pause`<br>`POST /api/v1/runs/{run_id}/resume`<br>`POST /api/v1/runs/{run_id}/cancel` | Dry-run compile from arbitrary `entry_task_ids` + `UnmetUpstreamStrategy`, start/control `WorkflowRun` execution |
+| **Agents & Leases** | `GET /api/v1/workspaces/{id}/agents`<br>`GET /api/v1/workspaces/{id}/leases`<br>`DELETE /api/v1/leases/{lease_id}` | Live agent registry, heartbeat status, active leases, admin force-release |
+| **Discussions** | `GET /api/v1/workspaces/{id}/channels`<br>`GET /api/v1/channels/{channel_id}/messages`<br>`POST /api/v1/channels/{channel_id}/messages` | Read bounded channels and post `[HUMAN DIRECTOR]` interjections |
+| **Approvals** | `GET /api/v1/workspaces/{id}/approvals`<br>`POST /api/v1/approvals/{approval_id}/resolve` | Unified HITL queue resolution (`Approved` \| `Rejected`) |
+| **Connectors** | `GET /api/v1/workspaces/{id}/connectors/status`<br>`POST /api/v1/workspaces/{id}/connectors/init` | Check installed CLIs (`codex`, `agy`), `.agents/mcp_config.json`, API key env presence, and initialize connectors |
+| **Audit Replay** | `GET /api/v1/workspaces/{id}/audit` | Query ordered `AuditEvent` records (`?run_id=...&after_seq=...&limit=...&event_type=...`) |
+
+### 4.2 WebSocket Event Envelope (`/ws/events`)
+
+Query parameters: `?workspace_id=<id>&after_seq=<i64>`
+
+Matches `lokiro_core::AuditEvent`:
+```json
+{
+  "seq": 142,
+  "id": "0193a8f1-...",
+  "workspace_id": "0193a8e0-...",
+  "run_id": "0193a8e9-...",
+  "task_id": "0193a8ea-...",
+  "agent_id": "codex-app-1",
+  "event_type": "run.step_completed",
+  "actor": "agent:codex-app-1",
+  "payload": {
+    "wave_index": 0,
+    "lane_index": 1,
+    "diff_summary": "crates/lokiro-core/src/compiler.rs | 120 +++"
+  },
+  "created_at": "2026-11-30T03:00:00Z"
+}
+```
+
+Standard `event_type` taxonomy:
+- `context.doc_updated`, `context.patch_proposed`, `context.patch_resolved`
+- `task.created`, `task.updated`, `task.claimed`, `task.progress`, `task.handoff`, `task.failed`
+- `run.compiled`, `run.started`, `run.wave_started`, `run.step_started`, `run.step_completed`, `run.paused`, `run.resumed`, `run.completed`, `run.failed`, `run.cancelled`
+- `lease.acquired`, `lease.released`, `lease.expired`
+- `worktree.created`, `worktree.merged`, `worktree.removed`
+- `discussion.message_posted`
+- `approval.requested`, `approval.resolved`
+- `agent.registered`, `agent.heartbeat`, `agent.offline`

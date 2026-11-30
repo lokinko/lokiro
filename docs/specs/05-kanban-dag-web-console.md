@@ -1,0 +1,122 @@
+# Spec 05: Kanban + DAG Web Console
+
+**Directory Owner**: `web/` (`React 19` + `TypeScript` + `Vite` + `Tailwind CSS` + `@xyflow/react` + `lucide-react`)
+
+---
+
+## 1. Frontend Architecture & Layout
+
+The Lokiro Web Console is a single-page application served statically by `lokiro-server` (from `web/dist`) or run in hot-reload dev mode via Vite proxying `/api`, `/ws`, and `/mcp` to `127.0.0.1:8787`.
+
+### 1.1 Module Structure (`web/src/`)
+
+- `api/client.ts`: Typed REST client for `/api/v1/*` and WebSocket subscriber for `/ws/events` with automatic `after_seq` reconnection.
+- `state/useWorkspaceStore.ts`: Reactive workspace state store hydrated from initial REST fetches and incrementally patched by incoming `AuditEvent` frames (`seq`-ordered deduplication).
+- `components/BoardAndDag/`:
+  - `KanbanView.tsx`: Columnar board (`Backlog`, `Ready`, `Claimed`, `Running`, `Blocked`, `InReview`, `Done`, `Failed`) with optimistic `version` checks.
+  - `DagCanvas.tsx`: `@xyflow/react` interactive graph with custom `TaskNodeCard`, edge style differentiation (`HardDependency` solid, `SoftContext` dashed, `ArtifactHandoff` teal), and right-click / toolbar **"Compile & Run from Here"**.
+  - `CompileRunModal.tsx`: Dry-run compiler preview showing `UnmetUpstreamStrategy` selector, exact cycle path highlighting, conflict alerts, and `plan_hash`.
+  - `WaveTimeline.tsx`: Horizontal Wave swimmer lanes showing parallel lanes vs serial barriers (`is_serial_barrier`).
+- `components/Context/MasterContextView.tsx`: Document explorer, pinned badges, revision history, and side-by-side `ContextPatchProposal` diff editor.
+- `components/Discussion/DiscussionDrawer.tsx`: Bounded channels list, message budget meter (`used / message_budget`), and `[HUMAN DIRECTOR]` priority composer.
+- `components/Approvals/ApprovalsQueue.tsx`: Unified HITL queue for `ContextPatch`, `TaskExecution`, `TaskCompletion`, `CommandExecution`, `FileConflictOverride`, and `Custom`.
+- `components/Connectors/ConnectorsWizard.tsx`: Environment detector and one-click `.agents/mcp_config.json` + Codex CLI setup wizard.
+- `components/Replay/AuditReplayBar.tsx`: Deterministic timeline scrubber over `audit_events`.
+
+---
+
+## 2. Kanban / DAG Dual View & "Compile & Run from Here"
+
+```
++-----------------------------------------------------------------------------------+
+| Lokiro  [Workspace: lokiro]   [Kanban | DAG | Waves]  [Context] [Approvals (2)]   |
+|         [Connectors] [Replay Mode: OFF]                       WS: Connected (#142)|
++-----------------------------------------------------------------------------------+
+|                                                  |                                |
+|  Interactive @xyflow/react DAG Canvas            |  Task & Wave Inspector         |
+|                                                  |                                |
+|   [T1: Core DTOs] ─HardDependency─▶ [T2: Store]  |  Selected: T2 (SharedLock)     |
+|         │                              │         |  write_scope: crates/store/**  |
+|    SoftContext                  ArtifactHandoff  |  [▶ Compile & Run from Here]   |
+|         ▼                              ▼         |                                |
+|   [T3: Specs]               [T4: MCP Tools]      |  Active Leases: crates/store/* |
+|                                                  |  Channels: wave:0 (3/20 msgs)  |
++-----------------------------------------------------------------------------------+
+```
+
+### 2.1 Dual Synchronization
+
+- Kanban and DAG share the exact same normalized `tasks` and `task_edges` state.
+- Dragging a card across Kanban columns sends `PATCH /api/v1/tasks/{task_id}` with `expected_version`, updating `status` and `kanban_column`.
+- Connecting two node handles in `@xyflow/react` creates a `TaskEdge` via `POST /api/v1/workspaces/{id}/edges` with an edge-kind picker (`HardDependency`, `SoftContext`, `ArtifactHandoff`), and dragging nodes persists `position_x`/`position_y`.
+
+### 2.2 "Compile & Run from Here" Workflow
+
+1. User selects any node (or multi-selects entry nodes) and clicks **Compile & Run from Here**.
+2. UI invokes `POST /api/v1/workspaces/{id}/compile` with `{ entry_task_ids, unmet_upstream_strategy: "block_and_warn" }`.
+3. **Compile Preview Modal** renders:
+   - **Diagnostics Banner**:
+     - `Error` (`DAG_CYCLE_DETECTED`): Highlights the exact cycle nodes & edges in red on the `@xyflow/react` canvas; **Launch Run** button stays disabled.
+     - `Error` (`UNMET_UPSTREAM_DEPENDENCY`): Shows missing upstream nodes and offers one-click switches to `IncludeUpstream` or `IgnoreUpstream`, immediately re-running `/compile`.
+     - `Warning` / `Info` (`SERIAL_BARRIER_INSERTED`, `WORKTREE_MERGE_OVERLAP`, `EMPTY_WRITE_SCOPE_WILDCARD`): Displayed with impacted task links.
+   - **Plan Fingerprint**: Displays `plan_hash` (`sha256:...`).
+4. Clicking **Launch Run** calls `POST /api/v1/workspaces/{id}/runs` and transitions the view to live Wave execution.
+
+---
+
+## 3. Wave Visualization (Parallel Lanes & Serial Barriers)
+
+The **Waves** view renders `CompiledPlan.waves` as vertical columns/swimlanes:
+- **Parallel Lanes**: Multiple `WaveLane` cards stacked vertically inside the same `ExecutionWave` with green/blue concurrency connectors (`IsolationMode::GitWorktree` or disjoint `SharedLock`).
+- **Serial Barriers**: When the compiler splits conflicting `SharedLock` tasks, a prominent amber **Serial Barrier** divider (`is_serial_barrier: true`) appears between Wave `k` and Wave `k+1`, showing `barrier_reason` and the colliding `write_scope` glob pattern.
+- Each lane card shows live `RunStep.status` (`TaskStatus`), assigned `AgentInfo` badge (`Antigravity`, `Codex`, `Gemini`, `Claude`, `Custom`, `Mock`), active `FileLease` pills, or `.lokiro/worktrees/<run>/<task>` branch indicator (`worktree_branch`).
+
+---
+
+## 4. Master Context Diff Editor
+
+- Left rail lists all `MasterContextDoc` items with **Pinned** (`pinned: true` badge), `version`, and `tags`.
+- **Direct Edit**: Human Directors can edit markdown directly (`PUT /api/v1/context/docs/{doc_id}` with `expected_version`), immediately recording a `MasterContextRevision`.
+- **Proposal Diff Queue**: Pending `ContextPatchProposal` items display:
+  - Target doc, proposing agent (`proposer_agent_id`), `base_version` vs current `version` (highlighting `Superseded` patches).
+  - Side-by-side or unified line diff between `base_version` content and `proposed_content`, plus `diff_summary` and `rationale`.
+  - **Approve & Apply** / **Reject** actions calling `POST /api/v1/context/proposals/{proposal_id}/resolve`.
+
+---
+
+## 5. Bounded Discussion & `[HUMAN DIRECTOR]` Interjection
+
+- Lists active `DiscussionChannel` entries generated by `CompiledPlan.channels` (`task:<id>`, `wave:<idx>`, `handoff:<u>-><v>`).
+- Displays each channel's participant chips (`participant_task_ids`) and budget gauge (`agent_messages_sent / message_budget`).
+- Human messages sent from the composer are tagged `sender_type: "human_director"` and rendered with a distinct **`[HUMAN DIRECTOR]`** gold badge; they bypass agent message budgets so the human can always steer or unblock agents.
+
+---
+
+## 6. Approvals Queue
+
+Centralized HITL inbox aggregating all `ApprovalStatus::Pending` requests from `/api/v1/workspaces/{id}/approvals`:
+- **`CommandExecution`** (forwarded live from `codex app-server` `item/commandExecution/requestApproval`): Shows exact shell command, working directory, and task context; **Approve** / **Reject** unblocks the waiting Codex turn immediately.
+- **`ContextPatch`**: Links directly to the Master Context diff view.
+- **`TaskExecution` / `TaskCompletion`**: Shows `RunStep.diff_summary` and `handoff_summary` (including `.lokiro/worktrees/<run>/<task>` patch) before advancing or merging.
+- **`FileConflictOverride` & `Custom`**: Allows reviewing scope exceptions or agent escalations.
+
+---
+
+## 7. Connectors Setup Wizard
+
+- Calls `GET /api/v1/workspaces/{id}/connectors/status` to display readiness checks:
+  - Local `lokiro-server` MCP HTTP URL (`http://127.0.0.1:8787/mcp`)
+  - `.agents/mcp_config.json` status (Antigravity)
+  - `codex` CLI detection & `codex mcp add` registration snippet
+  - `agy` CLI detection
+  - Environment status (`OPENAI_API_KEY` set/unset, `GEMINI_API_KEY` set/unset — **never** displays secret values)
+- One-click **Initialize Workspace Connectors** button invokes `POST /api/v1/workspaces/{id}/connectors/init` to generate/update `.agents/mcp_config.json` and copyable `codex mcp add` commands.
+
+---
+
+## 8. Audit Timeline Replay Scrubber
+
+- Accessible from the bottom replay bar on any run or workspace.
+- Fetches ordered events via `GET /api/v1/workspaces/{id}/audit?run_id=<id>&after_seq=0`.
+- Controls: **Play / Pause** (1x, 2x, 4x), **Step Back (`seq - 1`)**, **Step Forward (`seq + 1`)**, **Scrub Slider**, and **Exit Replay (Return to Live)**.
+- Replays pure state reductions in the client (`reduceAuditEvents(initialState, events[0..cursor])`) so the Kanban board, DAG node colors, Wave lanes, active file leases, and discussion feed visually rewind and step through exact historical execution without mutating server state.
