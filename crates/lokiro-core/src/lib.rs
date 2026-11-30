@@ -1,5 +1,19 @@
-//! Core domain models, DAG compiler primitives, and error types for Lokiro.
+//! Core domain models, Master Context slicing, DAG-to-Wave compiler, and policy engine for Lokiro.
 
+pub mod compiler;
+pub mod context;
 pub mod model;
+pub mod policy;
 
+pub use compiler::{
+    compile_workflow, compile_workflow_with_docs, normalize_scope_pattern, scopes_overlap,
+};
+pub use context::{
+    ContextPacket, DEFAULT_CONTEXT_TOKEN_BUDGET, UpstreamHandoffSlice, build_context_packet,
+    estimate_tokens, score_doc_relevance, select_relevant_doc_ids,
+};
 pub use model::*;
+pub use policy::{
+    allowed_channels, allowed_peers, can_access_channel, can_direct_message, can_discover,
+    can_post_message, remaining_budget, visibility_entry,
+};

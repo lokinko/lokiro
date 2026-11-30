@@ -50,7 +50,7 @@ pub struct MasterContextRevision {
 }
 
 /// Lifecycle status of a proposed Master Context patch.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum PatchStatus {
     Pending,
@@ -85,7 +85,7 @@ pub struct ContextPatchProposal {
 }
 
 /// Execution lifecycle state of a task node in Kanban / DAG views.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Backlog,
@@ -100,7 +100,7 @@ pub enum TaskStatus {
 }
 
 /// Semantic relationship between two task nodes in the workspace DAG.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeKind {
     HardDependency,
@@ -109,7 +109,7 @@ pub enum EdgeKind {
 }
 
 /// Filesystem isolation strategy enforced when executing a task.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationMode {
     #[default]
@@ -119,7 +119,7 @@ pub enum IsolationMode {
 }
 
 /// Human-in-the-loop approval policy attached to a task.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalPolicy {
     #[default]
@@ -131,7 +131,7 @@ pub enum ApprovalPolicy {
 }
 
 /// Bounded peer discovery visibility scope for an executing task.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveryMode {
     Isolated,
@@ -602,3 +602,170 @@ pub enum LokiroError {
 
 /// Convenience result alias using [`LokiroError`].
 pub type LokiroResult<T> = Result<T, LokiroError>;
+
+macro_rules! impl_snake_enum_conv {
+    ($ty:ty, $( $variant:ident => $str:literal ),+ $(,)?) => {
+        impl $ty {
+            /// Returns the canonical `snake_case` string representation of this enum variant.
+            pub const fn as_str(&self) -> &'static str {
+                match self {
+                    $( Self::$variant => $str, )+
+                }
+            }
+        }
+
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for $ty {
+            type Err = LokiroError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $( $str => Ok(Self::$variant), )+
+                    _ => Err(LokiroError::Validation(format!(
+                        "invalid {} value: '{s}'",
+                        stringify!($ty)
+                    ))),
+                }
+            }
+        }
+    };
+}
+
+impl_snake_enum_conv!(
+    PatchStatus,
+    Pending => "pending",
+    Approved => "approved",
+    Rejected => "rejected",
+    Applied => "applied",
+    Superseded => "superseded",
+);
+
+impl_snake_enum_conv!(
+    TaskStatus,
+    Backlog => "backlog",
+    Ready => "ready",
+    Claimed => "claimed",
+    Running => "running",
+    Blocked => "blocked",
+    InReview => "in_review",
+    Done => "done",
+    Failed => "failed",
+    Cancelled => "cancelled",
+);
+
+impl_snake_enum_conv!(
+    EdgeKind,
+    HardDependency => "hard_dependency",
+    SoftContext => "soft_context",
+    ArtifactHandoff => "artifact_handoff",
+);
+
+impl_snake_enum_conv!(
+    IsolationMode,
+    SharedLock => "shared_lock",
+    GitWorktree => "git_worktree",
+    ReadOnly => "read_only",
+);
+
+impl_snake_enum_conv!(
+    ApprovalPolicy,
+    None => "none",
+    BeforeExecute => "before_execute",
+    OnContextWrite => "on_context_write",
+    OnComplete => "on_complete",
+    Always => "always",
+);
+
+impl_snake_enum_conv!(
+    DiscoveryMode,
+    Isolated => "isolated",
+    UpDownOnly => "up_down_only",
+    SameWave => "same_wave",
+    ChannelScoped => "channel_scoped",
+    WorkspaceWide => "workspace_wide",
+);
+
+impl_snake_enum_conv!(
+    UnmetUpstreamStrategy,
+    BlockAndWarn => "block_and_warn",
+    IncludeUpstream => "include_upstream",
+    IgnoreUpstream => "ignore_upstream",
+);
+
+impl_snake_enum_conv!(
+    DiagnosticSeverity,
+    Info => "info",
+    Warning => "warning",
+    Error => "error",
+);
+
+impl_snake_enum_conv!(
+    RunStatus,
+    Pending => "pending",
+    Running => "running",
+    Paused => "paused",
+    WaitingApproval => "waiting_approval",
+    Completed => "completed",
+    Failed => "failed",
+    Cancelled => "cancelled",
+);
+
+impl_snake_enum_conv!(
+    AgentProvider,
+    Antigravity => "antigravity",
+    Codex => "codex",
+    Gemini => "gemini",
+    Claude => "claude",
+    Custom => "custom",
+    Mock => "mock",
+);
+
+impl_snake_enum_conv!(
+    AgentTransport,
+    McpStreamableHttp => "mcp_streamable_http",
+    McpStdio => "mcp_stdio",
+    CodexAppServer => "codex_app_server",
+    CodexExec => "codex_exec",
+    CodexApi => "codex_api",
+    GeminiApi => "gemini_api",
+    AntigravityCli => "antigravity_cli",
+    InProcess => "in_process",
+);
+
+impl_snake_enum_conv!(
+    AgentStatus,
+    Idle => "idle",
+    Busy => "busy",
+    Offline => "offline",
+    Error => "error",
+);
+
+impl_snake_enum_conv!(
+    SenderType,
+    Agent => "agent",
+    HumanDirector => "human_director",
+    System => "system",
+);
+
+impl_snake_enum_conv!(
+    ApprovalKind,
+    ContextPatch => "context_patch",
+    TaskExecution => "task_execution",
+    TaskCompletion => "task_completion",
+    CommandExecution => "command_execution",
+    FileConflictOverride => "file_conflict_override",
+    Custom => "custom",
+);
+
+impl_snake_enum_conv!(
+    ApprovalStatus,
+    Pending => "pending",
+    Approved => "approved",
+    Rejected => "rejected",
+    Expired => "expired",
+);
