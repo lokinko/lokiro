@@ -1,0 +1,132 @@
+{
+  "workspace": {
+    "name": "lokiro-diamond-demo",
+    "description": "5-node diamond workflow demonstrating wave compilation, Git worktree isolation, bounded peer discovery, and HITL handoff approval.",
+    "default_isolation": "shared_lock"
+  },
+  "master_context": [
+    {
+      "slug": "architecture-charter",
+      "title": "Architecture Charter",
+      "pinned": true,
+      "tags": ["architecture", "contracts"],
+      "content": "# Architecture Charter\n\n- Keep shared DTOs immutable across waves.\n- Parallel implementation lanes must use GitWorktree isolation when editing separate modules."
+    },
+    {
+      "slug": "api-guidelines",
+      "title": "API Guidelines",
+      "pinned": false,
+      "tags": ["api", "server"],
+      "content": "# API Guidelines\n\n- Expose REST endpoints under /api/v1/* and live AuditEvent frames over /ws/events."
+    }
+  ],
+  "tasks": [
+    {
+      "key": "T1",
+      "title": "T1: Seed Architecture Spec",
+      "description": "Establish baseline contracts and repository layout.",
+      "status": "done",
+      "isolation_mode": "read_only",
+      "approval_policy": "none",
+      "discovery_policy": {
+        "mode": "up_down_only",
+        "allowed_peer_ids": [],
+        "allowed_channels": [],
+        "max_messages_per_run": 10,
+        "allow_direct_peer_messaging": false
+      },
+      "write_scope": [],
+      "read_scope": ["docs/**"],
+      "kanban_column": "done",
+      "position_x": 80,
+      "position_y": 200
+    },
+    {
+      "key": "T2",
+      "title": "T2: Design Interface Contract",
+      "description": "Prepare shared interface contract before parallel fan-out.",
+      "status": "ready",
+      "isolation_mode": "shared_lock",
+      "approval_policy": "none",
+      "discovery_policy": {
+        "mode": "up_down_only",
+        "allowed_peer_ids": [],
+        "allowed_channels": [],
+        "max_messages_per_run": 10,
+        "allow_direct_peer_messaging": false
+      },
+      "write_scope": ["specs/**"],
+      "read_scope": ["docs/**"],
+      "kanban_column": "ready",
+      "position_x": 340,
+      "position_y": 200
+    },
+    {
+      "key": "T3",
+      "title": "T3: Implement Backend Lane",
+      "description": "Implement server module in an isolated Git worktree with handoff approval gate.",
+      "status": "backlog",
+      "isolation_mode": "git_worktree",
+      "approval_policy": "on_complete",
+      "discovery_policy": {
+        "mode": "same_wave",
+        "allowed_peer_ids": [],
+        "allowed_channels": [],
+        "max_messages_per_run": 10,
+        "allow_direct_peer_messaging": false
+      },
+      "write_scope": ["crates/server/**"],
+      "read_scope": ["specs/**"],
+      "kanban_column": "backlog",
+      "position_x": 620,
+      "position_y": 100
+    },
+    {
+      "key": "T4",
+      "title": "T4: Implement Client Lane",
+      "description": "Implement client adapter in a parallel Git worktree lane.",
+      "status": "backlog",
+      "isolation_mode": "git_worktree",
+      "approval_policy": "none",
+      "discovery_policy": {
+        "mode": "same_wave",
+        "allowed_peer_ids": [],
+        "allowed_channels": [],
+        "max_messages_per_run": 10,
+        "allow_direct_peer_messaging": false
+      },
+      "write_scope": ["crates/client/**"],
+      "read_scope": ["specs/**"],
+      "kanban_column": "backlog",
+      "position_x": 620,
+      "position_y": 300
+    },
+    {
+      "key": "T5",
+      "title": "T5: Verify Integration & Sign-off",
+      "description": "Verify merged parallel worktree deliverables and finalize run.",
+      "status": "backlog",
+      "isolation_mode": "read_only",
+      "approval_policy": "none",
+      "discovery_policy": {
+        "mode": "up_down_only",
+        "allowed_peer_ids": [],
+        "allowed_channels": [],
+        "max_messages_per_run": 10,
+        "allow_direct_peer_messaging": false
+      },
+      "write_scope": [],
+      "read_scope": ["crates/**"],
+      "kanban_column": "backlog",
+      "position_x": 900,
+      "position_y": 200
+    }
+  ],
+  "edges": [
+    { "from": "T1", "to": "T2", "kind": "hard_dependency" },
+    { "from": "T2", "to": "T3", "kind": "artifact_handoff" },
+    { "from": "T2", "to": "T4", "kind": "artifact_handoff" },
+    { "from": "T3", "to": "T5", "kind": "hard_dependency" },
+    { "from": "T4", "to": "T5", "kind": "hard_dependency" }
+  ]
+}
