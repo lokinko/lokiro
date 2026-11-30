@@ -1,4 +1,4 @@
-//! Official `rmcp` MCP server, 17-tool/3-resource router, and HTTP/stdio transports for Lokiro.
+//! Official `rmcp` MCP server, 18-tool/3-resource router, and HTTP/stdio transports for Lokiro.
 
 pub mod proxy;
 pub mod resources;

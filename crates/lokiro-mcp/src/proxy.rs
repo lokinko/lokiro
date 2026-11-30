@@ -224,10 +224,7 @@ fn parse_http_response(raw: &[u8]) -> anyhow::Result<HttpResponse> {
 
 fn decode_chunked_body(mut input: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
-    loop {
-        let Some(crlf_pos) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(crlf_pos) = input.windows(2).position(|w| w == b"\r\n") {
         let size_line = std::str::from_utf8(&input[..crlf_pos])?.trim();
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)

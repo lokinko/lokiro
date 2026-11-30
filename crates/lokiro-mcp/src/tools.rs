@@ -1,4 +1,4 @@
-//! All 17 Lokiro MCP tools implemented via `rmcp`'s `#[tool_router]` and `#[tool]`.
+//! All 18 Lokiro MCP tools implemented via `rmcp`'s `#[tool_router]` and `#[tool]`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -18,10 +18,12 @@ use lokiro_core::policy::{allowed_peers, can_access_channel, can_discover, visib
 use lokiro_core::{
     AgentInfo, AgentProvider, AgentStatus, AgentTransport, ApprovalKind, ApprovalRequest,
     ApprovalStatus, CompiledChannelSpec, ContextPatchProposal, DiscoveryMode, DiscussionChannel,
-    DiscussionMessage, FileLease, IsolationMode, LokiroError, RunStatus, RunStep, SenderType,
+    DiscussionMessage, EdgeKind, FileLease, IsolationMode, LlmUsageRecord, LlmUsageStats,
+    LokiroError, ReasoningEffort, RunStatus, RunStep, SenderType, TaskAuthorType, TaskEdge,
     TaskNode, TaskStatus,
 };
-use lokiro_runtime::{DEFAULT_LEASE_TTL_SECONDS, LeaseAcquireRequest, LeaseEvaluator};
+use lokiro_runtime::{DEFAULT_LEASE_TTL_SECONDS, LeaseEvaluator};
+use lokiro_store::CreateSubtaskInput;
 
 use crate::resources::assemble_context_packet;
 use crate::server::{LokiroMcpServer, map_lokiro_err, ok_json};
@@ -36,6 +38,10 @@ pub struct AgentRegisterRequest {
     pub name: String,
     pub provider: AgentProvider,
     pub transport: AgentTransport,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -221,6 +227,8 @@ pub struct TaskReportProgressRequest {
     #[serde(default)]
     pub percent: Option<u8>,
     pub message: String,
+    #[serde(default)]
+    pub usage: Option<LlmUsageStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -241,6 +249,8 @@ pub struct TaskSubmitHandoffRequest {
     pub diff_summary: Option<String>,
     #[serde(default)]
     pub requires_approval: Option<bool>,
+    #[serde(default)]
+    pub usage: Option<LlmUsageStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -275,6 +285,36 @@ pub struct TaskReleaseOrFailResponse {
     pub released_lease_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct TaskCreateSubtaskRequest {
+    pub workspace_id: String,
+    pub parent_task_id: String,
+    pub agent_id: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub isolation_mode: Option<IsolationMode>,
+    #[serde(default)]
+    pub write_scope: Vec<String>,
+    #[serde(default)]
+    pub read_scope: Vec<String>,
+    #[serde(default)]
+    pub preferred_provider: Option<AgentProvider>,
+    #[serde(default)]
+    pub edge_kind: Option<EdgeKind>,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TaskCreateSubtaskResponse {
+    pub task: TaskNode,
+    pub edge: TaskEdge,
+    pub remaining_child_slots: usize,
+}
+
 // =============================================================================
 // 4. Bounded Discussion & HITL (3 Tools)
 // =============================================================================
@@ -282,8 +322,11 @@ pub struct TaskReleaseOrFailResponse {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DiscussionPostRequest {
     pub workspace_id: String,
+    /// Channel UUID (`id`) or visible channel name (e.g. `task:<uuid>`, `wave:0`, `handoff:<a>-><b>`).
     pub channel_id: String,
     pub agent_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
     #[serde(default)]
     pub task_id: Option<String>,
     pub content: String,
@@ -300,8 +343,11 @@ pub struct DiscussionPostResponse {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DiscussionReadRequest {
     pub workspace_id: String,
+    /// Channel UUID (`id`) or visible channel name (e.g. `task:<uuid>`, `wave:0`, `handoff:<a>-><b>`).
     pub channel_id: String,
     pub agent_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
     #[serde(default)]
     pub task_id: Option<String>,
     #[serde(default)]
@@ -376,7 +422,7 @@ pub struct LeaseReleaseResponse {
 }
 
 // =============================================================================
-// Tool Router Implementation (All 17 Tools)
+// Tool Router Implementation (All 18 Tools)
 // =============================================================================
 
 #[tool_router(vis = "pub(crate)")]
@@ -396,6 +442,21 @@ impl LokiroMcpServer {
             .map_err(map_lokiro_err)?;
 
         let now = Utc::now();
+        let mut metadata = req
+            .metadata
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        if let Some(obj) = metadata.as_object_mut() {
+            if let Some(model) = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                obj.insert("model".to_string(), Value::String(model.to_string()));
+            }
+            if let Some(effort) = req.effort {
+                obj.insert(
+                    "effort".to_string(),
+                    Value::String(effort.as_str().to_string()),
+                );
+            }
+        }
+
         let agent = AgentInfo {
             id: req.agent_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
             workspace_id: req.workspace_id,
@@ -406,9 +467,7 @@ impl LokiroMcpServer {
             capabilities: req.capabilities,
             current_task_id: None,
             last_heartbeat_at: now,
-            metadata: req
-                .metadata
-                .unwrap_or_else(|| Value::Object(Default::default())),
+            metadata,
             registered_at: now,
         };
 
@@ -445,10 +504,18 @@ impl LokiroMcpServer {
             .map_err(map_lokiro_err)?;
 
         let now = Utc::now();
+        let mut needs_reconcile = false;
         for lease_id in &extended_leases {
-            let _ = self
+            if self
                 .lease_mgr
-                .renew(lease_id, &agent.id, req.ttl_seconds, now);
+                .renew(lease_id, &agent.id, req.ttl_seconds, now)
+                .is_err()
+            {
+                needs_reconcile = true;
+            }
+        }
+        if needs_reconcile {
+            self.reconcile_workspace_leases(&agent.workspace_id).await;
         }
 
         ok_json(&AgentHeartbeatResponse {
@@ -527,13 +594,13 @@ impl LokiroMcpServer {
             .map(|e| e.discovery_mode)
             .unwrap_or(DiscoveryMode::Isolated);
 
-        if let Some(target_peer) = req.peer_task_id.as_deref() {
-            if !can_discover(plan, &tid, target_peer) {
-                return Err(map_lokiro_err(LokiroError::PolicyViolation(format!(
-                    "task '{tid}' is not permitted to discover peer task '{target_peer}' under {:?}",
-                    discovery_mode
-                ))));
-            }
+        if let Some(target_peer) = req.peer_task_id.as_deref()
+            && !can_discover(plan, &tid, target_peer)
+        {
+            return Err(map_lokiro_err(LokiroError::PolicyViolation(format!(
+                "task '{tid}' is not permitted to discover peer task '{target_peer}' under {:?}",
+                discovery_mode
+            ))));
         }
 
         let mut peer_ids: Vec<String> = allowed_peers(plan, &tid)
@@ -731,9 +798,18 @@ impl LokiroMcpServer {
             .await
             .map_err(map_lokiro_err)?;
 
+        for lease in &claimed.leases {
+            let _ = self.lease_mgr.track(lease.clone());
+        }
+
+        let effective_run_id = req
+            .run_id
+            .clone()
+            .or_else(|| claimed.run_step.as_ref().map(|s| s.run_id.clone()));
+
         self.maybe_provision_worktree(
             &req.workspace_id,
-            req.run_id.as_deref(),
+            effective_run_id.as_deref(),
             &claimed.task,
             claimed.run_step.as_mut(),
         )
@@ -743,7 +819,7 @@ impl LokiroMcpServer {
             &self.store,
             &req.workspace_id,
             &claimed.task.id,
-            req.run_id.as_deref(),
+            effective_run_id.as_deref(),
             None,
         )
         .await
@@ -786,9 +862,18 @@ impl LokiroMcpServer {
             });
         };
 
+        for lease in &claimed.leases {
+            let _ = self.lease_mgr.track(lease.clone());
+        }
+
+        let effective_run_id = req
+            .run_id
+            .clone()
+            .or_else(|| claimed.run_step.as_ref().map(|s| s.run_id.clone()));
+
         self.maybe_provision_worktree(
             &req.workspace_id,
-            req.run_id.as_deref(),
+            effective_run_id.as_deref(),
             &claimed.task,
             claimed.run_step.as_mut(),
         )
@@ -798,7 +883,7 @@ impl LokiroMcpServer {
             &self.store,
             &req.workspace_id,
             &claimed.task.id,
-            req.run_id.as_deref(),
+            effective_run_id.as_deref(),
             None,
         )
         .await
@@ -842,6 +927,17 @@ impl LokiroMcpServer {
             .await
             .map_err(map_lokiro_err)?;
 
+        if let Some(usage) = req.usage {
+            self.record_mcp_usage(
+                &req.workspace_id,
+                req.run_id.as_deref(),
+                &req.task_id,
+                &req.agent_id,
+                usage,
+            )
+            .await;
+        }
+
         ok_json(&TaskReportProgressResponse {
             recorded: true,
             audit_seq: ev.seq,
@@ -858,9 +954,27 @@ impl LokiroMcpServer {
         Parameters(req): Parameters<TaskSubmitHandoffRequest>,
     ) -> Result<CallToolResult, McpError> {
         let mut resolved_diff_summary = req.diff_summary.clone();
+        let effective_run_id = if let Some(ref rid) = req.run_id {
+            Some(rid.clone())
+        } else if let Ok(runs) = self.store.list_runs(&req.workspace_id).await {
+            runs.into_iter()
+                .find(|r| {
+                    matches!(
+                        r.status,
+                        RunStatus::Running | RunStatus::WaitingApproval | RunStatus::Paused
+                    ) && r
+                        .compiled_plan
+                        .included_task_ids
+                        .iter()
+                        .any(|id| id == &req.task_id)
+                })
+                .map(|r| r.id)
+        } else {
+            None
+        };
 
         if resolved_diff_summary.is_none()
-            && let Some(rid) = req.run_id.as_deref()
+            && let Some(rid) = effective_run_id.as_deref()
         {
             let steps = self
                 .store
@@ -898,7 +1012,7 @@ impl LokiroMcpServer {
             .store
             .submit_task_handoff(
                 &req.workspace_id,
-                req.run_id.as_deref(),
+                effective_run_id.as_deref(),
                 &req.task_id,
                 &req.agent_id,
                 &req.handoff_summary,
@@ -907,6 +1021,20 @@ impl LokiroMcpServer {
             )
             .await
             .map_err(map_lokiro_err)?;
+
+        let _ = self.lease_mgr.release_for_task(&req.task_id);
+        self.reconcile_workspace_leases(&req.workspace_id).await;
+
+        if let Some(usage) = req.usage {
+            self.record_mcp_usage(
+                &req.workspace_id,
+                effective_run_id.as_deref(),
+                &req.task_id,
+                &req.agent_id,
+                usage,
+            )
+            .await;
+        }
 
         ok_json(&TaskSubmitHandoffResponse {
             task_status: handoff.task_status,
@@ -939,12 +1067,54 @@ impl LokiroMcpServer {
             .map_err(map_lokiro_err)?;
 
         for lid in &released_lease_ids {
-            let _ = self.lease_mgr.release(&req.workspace_id, lid, &req.agent_id);
+            let _ = self.lease_mgr.release_by_id(lid);
         }
+        self.reconcile_workspace_leases(&req.workspace_id).await;
 
         ok_json(&TaskReleaseOrFailResponse {
             task_status,
             released_lease_ids,
+        })
+    }
+
+    /// Create a bounded child optimization case beneath a human-created parent task (max 3 children per layer, max 1 agent layer beneath human nodes).
+    #[tool(
+        name = "task_create_subtask",
+        description = "Create a child optimization case directly beneath a human-created task (max 3 children per layer, max 1 agent layer under human nodes)"
+    )]
+    pub async fn task_create_subtask(
+        &self,
+        Parameters(req): Parameters<TaskCreateSubtaskRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let enforced_isolation = match req.isolation_mode {
+            Some(IsolationMode::ReadOnly) => Some(IsolationMode::ReadOnly),
+            _ => Some(IsolationMode::GitWorktree),
+        };
+        let created = self
+            .store
+            .create_subtask(CreateSubtaskInput {
+                workspace_id: req.workspace_id,
+                parent_task_id: req.parent_task_id,
+                title: req.title,
+                description: req.description,
+                created_by_type: TaskAuthorType::Agent,
+                created_by_id: req.agent_id,
+                priority: req.priority,
+                isolation_mode: enforced_isolation,
+                approval_policy: None,
+                write_scope: req.write_scope,
+                read_scope: req.read_scope,
+                preferred_provider: req.preferred_provider,
+                edge_kind: req.edge_kind,
+                metadata: req.metadata,
+            })
+            .await
+            .map_err(map_lokiro_err)?;
+
+        ok_json(&TaskCreateSubtaskResponse {
+            task: created.task,
+            edge: created.edge,
+            remaining_child_slots: created.remaining_child_slots,
         })
     }
 
@@ -969,23 +1139,24 @@ impl LokiroMcpServer {
             ))));
         }
 
-        let channel = self
-            .store
-            .get_channel(&req.channel_id)
-            .await
-            .map_err(map_lokiro_err)?;
-        if channel.workspace_id != req.workspace_id {
-            return Err(map_lokiro_err(LokiroError::NotFound(format!(
-                "discussion channel '{}' in workspace '{}'",
-                req.channel_id, req.workspace_id
-            ))));
-        }
-
         let effective_task_id = req.task_id.or(agent.current_task_id);
+        let channel = self
+            .resolve_discussion_channel(
+                &req.workspace_id,
+                &req.channel_id,
+                req.run_id.as_deref(),
+                effective_task_id.as_deref(),
+            )
+            .await?;
+
         if let Some(rid) = channel.run_id.as_deref() {
             let run = self.store.get_run(rid).await.map_err(map_lokiro_err)?;
             if let Some(tid) = effective_task_id.as_deref() {
-                if !can_access_channel(&run.compiled_plan, tid, &channel.name) {
+                let is_conflict_participant = channel.name.starts_with("conflict:")
+                    && channel.participant_task_ids.iter().any(|id| id == tid);
+                if !can_access_channel(&run.compiled_plan, tid, &channel.name)
+                    && !is_conflict_participant
+                {
                     return Err(map_lokiro_err(LokiroError::PolicyViolation(format!(
                         "task '{tid}' is not permitted to access channel '{}'",
                         channel.name
@@ -1002,7 +1173,7 @@ impl LokiroMcpServer {
         let (message, remaining_budget) = self
             .store
             .post_discussion_message(
-                &req.channel_id,
+                &channel.id,
                 &agent.id,
                 &agent.name,
                 SenderType::Agent,
@@ -1022,7 +1193,7 @@ impl LokiroMcpServer {
     /// Read messages from a bounded discussion channel and highlight `[HUMAN DIRECTOR]` directives.
     #[tool(
         name = "discussion_read",
-        description = "Read discussion messages in a channel and highlight [HUMAN DIRECTOR] directives"
+        description = "Read discussion messages in a channel (by channel ID or visible name such as task:<uuid>) and highlight [HUMAN DIRECTOR] directives"
     )]
     pub async fn discussion_read(
         &self,
@@ -1040,34 +1211,40 @@ impl LokiroMcpServer {
             ))));
         }
 
-        let channel = self
-            .store
-            .get_channel(&req.channel_id)
-            .await
-            .map_err(map_lokiro_err)?;
-        if channel.workspace_id != req.workspace_id {
-            return Err(map_lokiro_err(LokiroError::NotFound(format!(
-                "discussion channel '{}' in workspace '{}'",
-                req.channel_id, req.workspace_id
-            ))));
-        }
-
         let effective_task_id = req.task_id.or(agent.current_task_id);
-        if let Some(rid) = channel.run_id.as_deref()
-            && let Some(tid) = effective_task_id.as_deref()
-        {
+        let channel = self
+            .resolve_discussion_channel(
+                &req.workspace_id,
+                &req.channel_id,
+                req.run_id.as_deref(),
+                effective_task_id.as_deref(),
+            )
+            .await?;
+
+        if let Some(rid) = channel.run_id.as_deref() {
             let run = self.store.get_run(rid).await.map_err(map_lokiro_err)?;
-            if !can_access_channel(&run.compiled_plan, tid, &channel.name) {
+            if let Some(tid) = effective_task_id.as_deref() {
+                let is_conflict_participant = channel.name.starts_with("conflict:")
+                    && channel.participant_task_ids.iter().any(|id| id == tid);
+                if !can_access_channel(&run.compiled_plan, tid, &channel.name)
+                    && !is_conflict_participant
+                {
+                    return Err(map_lokiro_err(LokiroError::PolicyViolation(format!(
+                        "task '{tid}' is not permitted to read channel '{}'",
+                        channel.name
+                    ))));
+                }
+            } else if !channel.participant_task_ids.is_empty() {
                 return Err(map_lokiro_err(LokiroError::PolicyViolation(format!(
-                    "task '{tid}' is not permitted to read channel '{}'",
-                    channel.name
+                    "agent '{}' has no authorized task_id for scoped channel '{}'",
+                    req.agent_id, channel.name
                 ))));
             }
         }
 
         let messages = self
             .store
-            .list_discussion_messages(&req.channel_id, req.since, req.limit)
+            .list_discussion_messages(&channel.id, req.since, req.limit)
             .await
             .map_err(map_lokiro_err)?;
 
@@ -1164,11 +1341,15 @@ impl LokiroMcpServer {
                 .map_err(map_lokiro_err)?;
 
         let now = Utc::now();
+        let snapshot_seq = self.lease_mgr.current_seq();
         let active = self
             .store
             .list_active_leases(&req.workspace_id)
             .await
             .map_err(map_lokiro_err)?;
+        let _ = self
+            .lease_mgr
+            .reconcile_workspace(&req.workspace_id, active.clone(), snapshot_seq);
         let conflicts = LeaseEvaluator::find_conflicts(
             &req.workspace_id,
             &req.task_id,
@@ -1205,18 +1386,7 @@ impl LokiroMcpServer {
             .await
             .map_err(map_lokiro_err)?;
 
-        let _ = self.lease_mgr.acquire(
-            LeaseAcquireRequest {
-                workspace_id: lease.workspace_id.clone(),
-                run_id: lease.run_id.clone(),
-                task_id: lease.task_id.clone(),
-                agent_id: lease.agent_id.clone(),
-                glob_pattern: lease.glob_pattern.clone(),
-                exclusive: lease.exclusive,
-                ttl_seconds: Some(ttl),
-            },
-            now,
-        );
+        let _ = self.lease_mgr.track(lease.clone());
 
         ok_json(&LeaseAcquireResponse { lease })
     }
@@ -1250,9 +1420,7 @@ impl LokiroMcpServer {
             .await
             .map_err(map_lokiro_err)?;
 
-        let _ = self
-            .lease_mgr
-            .release(&req.workspace_id, &req.lease_id, &req.agent_id);
+        let _ = self.lease_mgr.release_by_id(&req.lease_id);
 
         ok_json(&LeaseReleaseResponse {
             released: true,
@@ -1262,6 +1430,118 @@ impl LokiroMcpServer {
 }
 
 impl LokiroMcpServer {
+    async fn reconcile_workspace_leases(&self, workspace_id: &str) {
+        let snapshot_seq = self.lease_mgr.current_seq();
+        if let Ok(active) = self.store.list_active_leases(workspace_id).await {
+            let _ = self
+                .lease_mgr
+                .reconcile_workspace(workspace_id, active, snapshot_seq);
+        }
+    }
+    async fn record_mcp_usage(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        task_id: &str,
+        agent_id: &str,
+        usage: LlmUsageStats,
+    ) {
+        let agent = self.store.get_agent(agent_id).await.ok();
+        let provider = agent
+            .as_ref()
+            .map(|a| a.provider)
+            .unwrap_or(AgentProvider::Custom);
+        let transport = agent
+            .as_ref()
+            .map(|a| a.transport)
+            .unwrap_or(AgentTransport::McpStreamableHttp);
+        let agent_model = agent
+            .as_ref()
+            .and_then(|a| a.metadata.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let model = usage
+            .model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(agent_model)
+            .unwrap_or_else(|| provider.as_str().to_string());
+
+        let record = LlmUsageRecord {
+            id: String::new(),
+            workspace_id: workspace_id.to_string(),
+            run_id: run_id.map(ToString::to_string),
+            task_id: Some(task_id.to_string()),
+            step_id: None,
+            agent_id: Some(agent_id.to_string()),
+            provider,
+            transport,
+            model,
+            phase: "mcp_reported".to_string(),
+            input_tokens: usage.input_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            output_tokens: usage.output_tokens,
+            thinking_tokens: usage.thinking_tokens,
+            context_window: usage.context_window,
+            context_used_tokens: usage.context_used_tokens,
+            ttft_ms: usage.ttft_ms,
+            streaming_ms: usage.streaming_ms,
+            duration_ms: usage.duration_ms,
+            tool_calls_count: usage.tool_calls_count,
+            tool_exec_ms: usage.tool_exec_ms,
+            cost_usd: None,
+            cache_savings_usd: None,
+            estimated: usage.estimated,
+            metadata: serde_json::json!({ "reported_via": "mcp" }),
+            created_at: Utc::now(),
+        };
+
+        if let Err(err) = self.store.record_llm_usage(record).await {
+            tracing::warn!(%agent_id, %task_id, error = %err, "failed to record MCP usage telemetry");
+        }
+    }
+
+    async fn resolve_discussion_channel(
+        &self,
+        workspace_id: &str,
+        channel_id_or_name: &str,
+        run_id_hint: Option<&str>,
+        effective_task_id: Option<&str>,
+    ) -> Result<DiscussionChannel, McpError> {
+        let effective_run_id = if let Some(rid) = run_id_hint {
+            Some(rid.to_string())
+        } else if let Some(tid) = effective_task_id {
+            let runs = self
+                .store
+                .list_runs(workspace_id)
+                .await
+                .map_err(map_lokiro_err)?;
+            runs.into_iter()
+                .filter(|r| {
+                    r.compiled_plan
+                        .included_task_ids
+                        .iter()
+                        .any(|id| id == tid)
+                })
+                .max_by_key(|r| (r.status == RunStatus::Running, r.created_at))
+                .map(|r| r.id)
+        } else {
+            None
+        };
+
+        self.store
+            .resolve_channel(
+                workspace_id,
+                channel_id_or_name,
+                effective_run_id.as_deref(),
+            )
+            .await
+            .map_err(map_lokiro_err)
+    }
+
     async fn maybe_provision_worktree(
         &self,
         workspace_id: &str,

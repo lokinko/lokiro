@@ -22,7 +22,7 @@ use lokiro_store::Store;
 
 use crate::resources;
 
-/// Official `rmcp` MCP server exposing Lokiro's 17 coordination tools and 3 resources.
+/// Official `rmcp` MCP server exposing Lokiro's 18 coordination tools and 3 resources.
 #[derive(Clone)]
 pub struct LokiroMcpServer {
     pub store: Store,

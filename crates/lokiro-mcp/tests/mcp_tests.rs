@@ -13,21 +13,21 @@ use uuid::Uuid;
 use lokiro_core::compiler::compile_workflow;
 use lokiro_core::{
     AgentProvider, AgentTransport, ApprovalKind, ApprovalPolicy, CompileOptions, DiscoveryMode,
-    DiscoveryPolicy, EdgeKind, IsolationMode, MasterContextDoc, TaskEdge, TaskNode, TaskStatus,
-    UnmetUpstreamStrategy, Workspace,
+    DiscoveryPolicy, EdgeKind, IsolationMode, MasterContextDoc, TaskAuthorType, TaskEdge,
+    TaskNode, TaskStatus, Workspace,
 };
 use lokiro_mcp::tools::{
     AgentHeartbeatRequest, AgentRegisterRequest, ContextGetPacketRequest,
     ContextProposePatchRequest, ContextReadDocRequest, DiscussionPostRequest,
     DiscussionReadRequest, HumanRequestApprovalRequest, LeaseAcquireRequestParams,
     LeaseReleaseRequest, PeerDiscoverRequest, TaskClaimNextRequest, TaskClaimRequest,
-    TaskListReadyRequest, TaskReleaseOrFailRequest, TaskReleaseOutcome,
+    TaskCreateSubtaskRequest, TaskListReadyRequest, TaskReleaseOrFailRequest, TaskReleaseOutcome,
     TaskReportProgressRequest, TaskSubmitHandoffRequest,
 };
 use lokiro_mcp::{
     LokiroMcpServer, build_streamable_http_service, run_stdio_proxy_io,
 };
-use lokiro_runtime::{LeaseManager, WorktreeManager};
+use lokiro_runtime::{LeaseManager, WorktreeManager, resolve_git_binary};
 use lokiro_store::Store;
 
 fn make_task(
@@ -55,6 +55,9 @@ fn make_task(
         context_doc_ids: Vec::new(),
         assigned_agent_id: None,
         preferred_provider: None,
+        created_by_type: TaskAuthorType::Human,
+        created_by_id: "human_director".to_string(),
+        parent_task_id: None,
         kanban_column: "backlog".to_string(),
         position_x: 0.0,
         position_y: 0.0,
@@ -94,11 +97,11 @@ fn parse_tool_json(res: rmcp::model::CallToolResult) -> Value {
 }
 
 #[tokio::test]
-async fn advertises_all_17_tools_and_3_resources_over_mcp() {
+async fn advertises_all_18_tools_and_3_resources_over_mcp() {
     let store = Store::in_memory().await.expect("in-memory store");
     let server = LokiroMcpServer::from_store(store.clone());
 
-    // 1. Verify all 17 tools are registered in ToolRouter
+    // 1. Verify all 18 tools are registered in ToolRouter
     let expected_tools: HashSet<&str> = [
         "agent_register",
         "agent_heartbeat",
@@ -112,6 +115,7 @@ async fn advertises_all_17_tools_and_3_resources_over_mcp() {
         "task_report_progress",
         "task_submit_handoff",
         "task_release_or_fail",
+        "task_create_subtask",
         "discussion_post",
         "discussion_read",
         "human_request_approval",
@@ -127,7 +131,7 @@ async fn advertises_all_17_tools_and_3_resources_over_mcp() {
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert_eq!(router_tools.len(), 17);
+    assert_eq!(router_tools.len(), 18);
     for expected in &expected_tools {
         assert!(
             router_tools.contains(*expected),
@@ -193,7 +197,7 @@ async fn advertises_all_17_tools_and_3_resources_over_mcp() {
     let tools_resp: Value =
         serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
     let tools_arr = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_arr.len(), 17);
+    assert_eq!(tools_arr.len(), 18);
 
     // resources/list (template descriptors when store is empty)
     send_rpc(
@@ -270,7 +274,6 @@ async fn advertises_all_17_tools_and_3_resources_over_mcp() {
         &["t1".to_string()],
         &CompileOptions {
             entry_task_ids: vec!["t1".to_string()],
-            unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
             max_parallel_per_wave: None,
             include_pinned_context: true,
         },
@@ -427,7 +430,6 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
         &["task-a".to_string(), "task-c".to_string()],
         &CompileOptions {
             entry_task_ids: vec!["task-a".to_string(), "task-c".to_string()],
-            unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
             max_parallel_per_wave: None,
             include_pinned_context: true,
         },
@@ -444,6 +446,8 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
                 name: "agent-a".to_string(),
                 provider: AgentProvider::Codex,
                 transport: AgentTransport::McpStreamableHttp,
+                model: Some("codex/gpt-6.2-sol".to_string()),
+                effort: Some(lokiro_core::ReasoningEffort::High),
                 capabilities: vec!["rust".to_string()],
                 metadata: None,
                 agent_id: Some("agent-a".to_string()),
@@ -452,6 +456,8 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
             .unwrap(),
     );
     assert_eq!(reg_a["agent"]["id"], "agent-a");
+    assert_eq!(reg_a["agent"]["metadata"]["model"], "codex/gpt-6.2-sol");
+    assert_eq!(reg_a["agent"]["metadata"]["effort"], "high");
 
     server
         .agent_register(Parameters(AgentRegisterRequest {
@@ -459,6 +465,8 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
             name: "agent-c".to_string(),
             provider: AgentProvider::Antigravity,
             transport: AgentTransport::McpStdio,
+            model: None,
+            effort: None,
             capabilities: vec![],
             metadata: None,
             agent_id: Some("agent-c".to_string()),
@@ -466,22 +474,122 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
         .await
         .unwrap();
 
-    // Claim task-a and task-c
+    // Wave 0 has leaves task-b and task-c (isolated).
+    // First claim Wave 0 isolated task-c, verify 0 peers and wrong-channel rejection, then complete & approve it.
     server
         .task_claim(Parameters(TaskClaimRequest {
             workspace_id: ws.id.clone(),
-            task_id: "task-a".to_string(),
+            task_id: "task-c".to_string(),
+            agent_id: "agent-c".to_string(),
+            run_id: Some(run.id.clone()),
+            lease_ttl_seconds: None,
+        }))
+        .await
+        .unwrap();
+
+    // Isolated task-c sees 0 peers
+    let disc_c = parse_tool_json(
+        server
+            .peer_discover(Parameters(PeerDiscoverRequest {
+                workspace_id: ws.id.clone(),
+                agent_id: "agent-c".to_string(),
+                run_id: Some(run.id.clone()),
+                task_id: Some("task-c".to_string()),
+                peer_task_id: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(disc_c["discovery_mode"], "isolated");
+    assert!(disc_c["visible_peers"].as_array().unwrap().is_empty());
+
+    let ch_a = channels
+        .iter()
+        .find(|c| c.name == "task:task-a")
+        .expect("task:task-a channel");
+
+    // Out-of-scope agent-c cannot post to task:task-a
+    let err_wrong_channel = server
+        .discussion_post(Parameters(DiscussionPostRequest {
+            workspace_id: ws.id.clone(),
+            channel_id: ch_a.id.clone(),
+            agent_id: "agent-c".to_string(),
+            run_id: None,
+            task_id: Some("task-c".to_string()),
+            content: "intrusion".to_string(),
+            reply_to_id: None,
+        }))
+        .await
+        .expect_err("out-of-scope channel post must be rejected");
+    assert!(err_wrong_channel.message.contains("policy violation"));
+
+    let c_handoff = parse_tool_json(
+        server
+            .task_submit_handoff(Parameters(TaskSubmitHandoffRequest {
+                workspace_id: ws.id.clone(),
+                task_id: "task-c".to_string(),
+                agent_id: "agent-c".to_string(),
+                run_id: Some(run.id.clone()),
+                handoff_summary: "task-c done".to_string(),
+                diff_summary: None,
+                requires_approval: None,
+                usage: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    store
+        .resolve_approval(
+            c_handoff["approval_id"].as_str().unwrap(),
+            true,
+            "Director",
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Complete & approve Wave 0 leaf task-b -> now all Wave 0 leaves are done so Wave 1 task-a unlocks!
+    server
+        .task_claim(Parameters(TaskClaimRequest {
+            workspace_id: ws.id.clone(),
+            task_id: "task-b".to_string(),
             agent_id: "agent-a".to_string(),
             run_id: Some(run.id.clone()),
             lease_ttl_seconds: None,
         }))
         .await
         .unwrap();
+    let b_handoff = parse_tool_json(
+        server
+            .task_submit_handoff(Parameters(TaskSubmitHandoffRequest {
+                workspace_id: ws.id.clone(),
+                task_id: "task-b".to_string(),
+                agent_id: "agent-a".to_string(),
+                run_id: Some(run.id.clone()),
+                handoff_summary: "task-b done".to_string(),
+                diff_summary: None,
+                requires_approval: None,
+                usage: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    store
+        .resolve_approval(
+            b_handoff["approval_id"].as_str().unwrap(),
+            true,
+            "Director",
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Claim Wave 1 task-a
     server
         .task_claim(Parameters(TaskClaimRequest {
             workspace_id: ws.id.clone(),
-            task_id: "task-c".to_string(),
-            agent_id: "agent-c".to_string(),
+            task_id: "task-a".to_string(),
+            agent_id: "agent-a".to_string(),
             run_id: Some(run.id.clone()),
             lease_ttl_seconds: None,
         }))
@@ -525,42 +633,6 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
             || out_of_scope_err.message.contains("not permitted")
     );
 
-    // Isolated task-c sees 0 peers
-    let disc_c = parse_tool_json(
-        server
-            .peer_discover(Parameters(PeerDiscoverRequest {
-                workspace_id: ws.id.clone(),
-                agent_id: "agent-c".to_string(),
-                run_id: Some(run.id.clone()),
-                task_id: Some("task-c".to_string()),
-                peer_task_id: None,
-            }))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(disc_c["discovery_mode"], "isolated");
-    assert!(disc_c["visible_peers"].as_array().unwrap().is_empty());
-
-    // Find channel `task:task-a`
-    let ch_a = channels
-        .iter()
-        .find(|c| c.name == "task:task-a")
-        .expect("task:task-a channel");
-
-    // Out-of-scope agent-c cannot post to task:task-a
-    let err_wrong_channel = server
-        .discussion_post(Parameters(DiscussionPostRequest {
-            workspace_id: ws.id.clone(),
-            channel_id: ch_a.id.clone(),
-            agent_id: "agent-c".to_string(),
-            task_id: Some("task-c".to_string()),
-            content: "intrusion".to_string(),
-            reply_to_id: None,
-        }))
-        .await
-        .expect_err("out-of-scope channel post must be rejected");
-    assert!(err_wrong_channel.message.contains("policy violation"));
-
     // agent-a has max_messages_per_run = 2 -> 1st and 2nd succeed, 3rd fails
     let post1 = parse_tool_json(
         server
@@ -568,6 +640,7 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
                 workspace_id: ws.id.clone(),
                 channel_id: ch_a.id.clone(),
                 agent_id: "agent-a".to_string(),
+                run_id: None,
                 task_id: Some("task-a".to_string()),
                 content: "message 1".to_string(),
                 reply_to_id: None,
@@ -583,6 +656,7 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
                 workspace_id: ws.id.clone(),
                 channel_id: ch_a.id.clone(),
                 agent_id: "agent-a".to_string(),
+                run_id: None,
                 task_id: Some("task-a".to_string()),
                 content: "message 2".to_string(),
                 reply_to_id: None,
@@ -597,6 +671,7 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
             workspace_id: ws.id.clone(),
             channel_id: ch_a.id.clone(),
             agent_id: "agent-a".to_string(),
+            run_id: None,
             task_id: Some("task-a".to_string()),
             content: "message 3 over budget".to_string(),
             reply_to_id: None,
@@ -617,6 +692,7 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
                 workspace_id: ws.id.clone(),
                 channel_id: ch_a.id.clone(),
                 agent_id: "agent-a".to_string(),
+                run_id: None,
                 task_id: Some("task-a".to_string()),
                 since: None,
                 limit: None,
@@ -684,26 +760,26 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
         .await
         .unwrap();
 
-    let mut t1 = make_task(
+    let t1 = make_task(
         &ws.id,
         "t1",
-        "Implement MCP Server",
+        "Parent Integration Roll-up",
         IsolationMode::SharedLock,
         ApprovalPolicy::None,
         DiscoveryPolicy::default(),
-        vec!["crates/lokiro-mcp/**"],
+        vec!["crates/lokiro-server/**"],
     );
-    t1.context_doc_ids = vec![scoped_doc.id.clone()];
 
-    let t2 = make_task(
+    let mut t2 = make_task(
         &ws.id,
         "t2",
-        "Review & Finalize",
+        "Implement MCP Server Leaf",
         IsolationMode::SharedLock,
         ApprovalPolicy::OnComplete,
         DiscoveryPolicy::default(),
-        vec!["crates/lokiro-server/**"],
+        vec!["crates/lokiro-mcp/**"],
     );
+    t2.context_doc_ids = vec![scoped_doc.id.clone()];
 
     store.create_task(t1.clone()).await.unwrap();
     store.create_task(t2.clone()).await.unwrap();
@@ -725,7 +801,6 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
         &["t1".to_string()],
         &CompileOptions {
             entry_task_ids: vec!["t1".to_string()],
-            unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
             max_parallel_per_wave: None,
             include_pinned_context: true,
         },
@@ -740,6 +815,8 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
             name: "worker-1".to_string(),
             provider: AgentProvider::Codex,
             transport: AgentTransport::McpStreamableHttp,
+            model: None,
+            effort: None,
             capabilities: vec!["rust".to_string()],
             metadata: None,
             agent_id: Some("worker-1".to_string()),
@@ -747,7 +824,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
         .await
         .unwrap();
 
-    // 2. List ready tasks -> only t1
+    // 2. List ready tasks -> Wave 0 leaf t2 only (Bottom-Up!)
     let ready = parse_tool_json(
         server
             .task_list_ready(Parameters(TaskListReadyRequest {
@@ -760,9 +837,9 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
             .unwrap(),
     );
     assert_eq!(ready["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(ready["tasks"][0]["id"], "t1");
+    assert_eq!(ready["tasks"][0]["id"], "t2");
 
-    // 3. task_claim_next -> claims t1 & returns ContextPacket
+    // 3. task_claim_next -> claims leaf t2 & returns ContextPacket
     let claimed = parse_tool_json(
         server
             .task_claim_next(Parameters(TaskClaimNextRequest {
@@ -776,7 +853,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
             .unwrap(),
     );
     assert_eq!(claimed["claimed"], true);
-    assert_eq!(claimed["task"]["id"], "t1");
+    assert_eq!(claimed["task"]["id"], "t2");
     assert_eq!(claimed["context_packet"]["pinned_docs"][0]["id"], pinned_doc.id);
     assert_eq!(claimed["context_packet"]["scoped_docs"][0]["id"], scoped_doc.id);
 
@@ -785,7 +862,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
         server
             .context_get_packet(Parameters(ContextGetPacketRequest {
                 workspace_id: ws.id.clone(),
-                task_id: "t1".to_string(),
+                task_id: "t2".to_string(),
                 run_id: Some(run.id.clone()),
                 token_budget: None,
             }))
@@ -813,7 +890,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
             .context_propose_patch(Parameters(ContextProposePatchRequest {
                 workspace_id: ws.id.clone(),
                 doc_id: scoped_doc.id.clone(),
-                task_id: Some("t1".to_string()),
+                task_id: Some("t2".to_string()),
                 agent_id: "worker-1".to_string(),
                 base_version: 1,
                 proposed_content: "Use rmcp 3.12 tool_router and StreamableHttpService.".to_string(),
@@ -830,7 +907,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
     let bad_lease = server
         .lease_acquire(Parameters(LeaseAcquireRequestParams {
             workspace_id: ws.id.clone(),
-            task_id: "t1".to_string(),
+            task_id: "t2".to_string(),
             agent_id: "worker-1".to_string(),
             run_id: Some(run.id.clone()),
             glob_pattern: "crates/lokiro-core/**".to_string(),
@@ -845,7 +922,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
         server
             .lease_acquire(Parameters(LeaseAcquireRequestParams {
                 workspace_id: ws.id.clone(),
-                task_id: "t1".to_string(),
+                task_id: "t2".to_string(),
                 agent_id: "worker-1".to_string(),
                 run_id: Some(run.id.clone()),
                 glob_pattern: "crates/lokiro-mcp/src/**".to_string(),
@@ -882,59 +959,23 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
     );
     assert_eq!(rel["released"], true);
 
-    // 7. Report progress & submit handoff for t1 -> Done & unlocks t2!
+    // 7. Report progress, HITL request, release/reclaim, and submit handoff for leaf t2 -> InReview!
     let prog = parse_tool_json(
         server
             .task_report_progress(Parameters(TaskReportProgressRequest {
                 workspace_id: ws.id.clone(),
-                task_id: "t1".to_string(),
+                task_id: "t2".to_string(),
                 agent_id: "worker-1".to_string(),
                 run_id: Some(run.id.clone()),
                 percent: Some(50),
-                message: "Implemented 17 tools".to_string(),
+                message: "Implemented 18 tools".to_string(),
+                usage: None,
             }))
             .await
             .unwrap(),
     );
     assert_eq!(prog["recorded"], true);
 
-    let handoff1 = parse_tool_json(
-        server
-            .task_submit_handoff(Parameters(TaskSubmitHandoffRequest {
-                workspace_id: ws.id.clone(),
-                task_id: "t1".to_string(),
-                agent_id: "worker-1".to_string(),
-                run_id: Some(run.id.clone()),
-                handoff_summary: "All 17 MCP tools implemented".to_string(),
-                diff_summary: Some("crates/lokiro-mcp/src/tools.rs | 400 +++".to_string()),
-                requires_approval: None,
-            }))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(handoff1["task_status"], "done");
-    assert_eq!(handoff1["unlocked_downstream_task_ids"], json!(["t2"]));
-    assert!(handoff1.get("approval_id").is_none());
-
-    // 8. Claim t2 -> ContextPacket includes t1 upstream handoff; handoff enters in_review!
-    let claim2 = parse_tool_json(
-        server
-            .task_claim(Parameters(TaskClaimRequest {
-                workspace_id: ws.id.clone(),
-                task_id: "t2".to_string(),
-                agent_id: "worker-1".to_string(),
-                run_id: Some(run.id.clone()),
-                lease_ttl_seconds: None,
-            }))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(
-        claim2["context_packet"]["upstream_handoffs"][0]["handoff_summary"],
-        "All 17 MCP tools implemented"
-    );
-
-    // Request HITL approval explicitly too
     let hitl = parse_tool_json(
         server
             .human_request_approval(Parameters(HumanRequestApprovalRequest {
@@ -952,7 +993,6 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
     );
     assert_eq!(hitl["approval"]["status"], "pending");
 
-    // Release t2 then re-claim and submit handoff -> OnComplete policy triggers in_review
     let released = parse_tool_json(
         server
             .task_release_or_fail(Parameters(TaskReleaseOrFailRequest {
@@ -986,15 +1026,56 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
                 task_id: "t2".to_string(),
                 agent_id: "worker-1".to_string(),
                 run_id: Some(run.id.clone()),
-                handoff_summary: "Ready for director review".to_string(),
-                diff_summary: None,
+                handoff_summary: "All 18 MCP tools implemented".to_string(),
+                diff_summary: Some("crates/lokiro-mcp/src/tools.rs | 400 +++".to_string()),
                 requires_approval: None,
+                usage: None,
             }))
             .await
             .unwrap(),
     );
     assert_eq!(handoff2["task_status"], "in_review");
-    assert!(handoff2["approval_id"].as_str().is_some());
+    let leaf_approval_id = handoff2["approval_id"].as_str().unwrap().to_string();
+
+    // 8. Human approves leaf t2 -> Wave 1 parent t1 unlocks -> claim t1 includes t2 handoff!
+    store
+        .resolve_approval(&leaf_approval_id, true, "human_director", Some("Leaf verified"))
+        .await
+        .unwrap();
+
+    let claim1 = parse_tool_json(
+        server
+            .task_claim(Parameters(TaskClaimRequest {
+                workspace_id: ws.id.clone(),
+                task_id: "t1".to_string(),
+                agent_id: "worker-1".to_string(),
+                run_id: Some(run.id.clone()),
+                lease_ttl_seconds: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        claim1["context_packet"]["upstream_handoffs"][0]["handoff_summary"],
+        "All 18 MCP tools implemented"
+    );
+
+    let handoff1 = parse_tool_json(
+        server
+            .task_submit_handoff(Parameters(TaskSubmitHandoffRequest {
+                workspace_id: ws.id.clone(),
+                task_id: "t1".to_string(),
+                agent_id: "worker-1".to_string(),
+                run_id: Some(run.id.clone()),
+                handoff_summary: "Parent integration complete".to_string(),
+                diff_summary: None,
+                requires_approval: None,
+                usage: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(handoff1["task_status"], "done");
 }
 
 #[tokio::test]
@@ -1072,7 +1153,7 @@ async fn task_submit_handoff_captures_git_diff_from_worktree() {
         vec!["config", "user.email", "test@lokiro.dev"],
         vec!["config", "user.name", "Lokiro Test"],
     ] {
-        let out = tokio::process::Command::new("git")
+        let out = tokio::process::Command::new(resolve_git_binary())
             .args(&args)
             .current_dir(&temp_dir)
             .output()
@@ -1084,7 +1165,7 @@ async fn task_submit_handoff_captures_git_diff_from_worktree() {
         .await
         .unwrap();
     for args in [vec!["add", "."], vec!["commit", "-m", "init"]] {
-        let out = tokio::process::Command::new("git")
+        let out = tokio::process::Command::new(resolve_git_binary())
             .args(&args)
             .current_dir(&temp_dir)
             .output()
@@ -1113,7 +1194,6 @@ async fn task_submit_handoff_captures_git_diff_from_worktree() {
         &["task-wt".to_string()],
         &CompileOptions {
             entry_task_ids: vec!["task-wt".to_string()],
-            unmet_upstream_strategy: UnmetUpstreamStrategy::BlockAndWarn,
             max_parallel_per_wave: None,
             include_pinned_context: true,
         },
@@ -1127,6 +1207,8 @@ async fn task_submit_handoff_captures_git_diff_from_worktree() {
             name: "wt-worker".to_string(),
             provider: AgentProvider::Codex,
             transport: AgentTransport::McpStreamableHttp,
+            model: None,
+            effort: None,
             capabilities: vec![],
             metadata: None,
             agent_id: Some("wt-worker".to_string()),
@@ -1166,11 +1248,13 @@ async fn task_submit_handoff_captures_git_diff_from_worktree() {
                 handoff_summary: "Added hello.txt".to_string(),
                 diff_summary: None,
                 requires_approval: None,
+                usage: None,
             }))
             .await
             .unwrap(),
     );
-    assert_eq!(handoff["task_status"], "done");
+    assert_eq!(handoff["task_status"], "in_review");
+    assert!(handoff["approval_id"].as_str().is_some());
 
     let steps = store.list_run_steps(&run.id).await.unwrap();
     let captured_diff = steps[0]
@@ -1182,4 +1266,743 @@ async fn task_submit_handoff_captures_git_diff_from_worktree() {
 
     let _ = server.worktree_mgr.cleanup_run_worktrees(&temp_dir, &run.id).await;
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+#[tokio::test]
+async fn mcp_task_create_subtask_enforces_limit_3_and_single_agent_layer() {
+    let store = Store::in_memory().await.unwrap();
+    let server = LokiroMcpServer::from_store(store.clone());
+    let ws = setup_workspace(&store, "/tmp/lokiro-mcp-subtask").await;
+
+    let root = make_task(
+        &ws.id,
+        "root-human",
+        "Human Optimization Root",
+        IsolationMode::SharedLock,
+        ApprovalPolicy::OnComplete,
+        DiscoveryPolicy::default(),
+        vec!["src/**"],
+    );
+    store.create_task(root).await.unwrap();
+
+    let mut child_ids = Vec::new();
+    for i in 1..=3 {
+        let res = parse_tool_json(
+            server
+                .task_create_subtask(Parameters(TaskCreateSubtaskRequest {
+                    workspace_id: ws.id.clone(),
+                    parent_task_id: "root-human".to_string(),
+                    agent_id: "agent-decomposer".to_string(),
+                    title: format!("MCP Subtask {i}"),
+                    description: format!("Leaf optimization {i}"),
+                    priority: Some(20),
+                    isolation_mode: Some(IsolationMode::GitWorktree),
+                    write_scope: vec![format!("src/sub_{i}.rs")],
+                    read_scope: vec![],
+                    preferred_provider: Some(AgentProvider::Antigravity),
+                    edge_kind: None,
+                    metadata: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(res["task"]["created_by_type"], "agent");
+        assert_eq!(res["remaining_child_slots"], 3 - i);
+        child_ids.push(res["task"]["id"].as_str().unwrap().to_string());
+    }
+
+    // 4th child fails
+    let err_4th = server
+        .task_create_subtask(Parameters(TaskCreateSubtaskRequest {
+            workspace_id: ws.id.clone(),
+            parent_task_id: "root-human".to_string(),
+            agent_id: "agent-decomposer".to_string(),
+            title: "MCP Subtask 4".to_string(),
+            description: "Overflow".to_string(),
+            priority: None,
+            isolation_mode: None,
+            write_scope: vec![],
+            read_scope: vec![],
+            preferred_provider: None,
+            edge_kind: None,
+            metadata: None,
+        }))
+        .await;
+    assert!(err_4th.is_err());
+
+    // Agent cannot nest beneath agent-created subtask
+    let err_nested = server
+        .task_create_subtask(Parameters(TaskCreateSubtaskRequest {
+            workspace_id: ws.id.clone(),
+            parent_task_id: child_ids[0].clone(),
+            agent_id: "agent-decomposer".to_string(),
+            title: "Nested Subtask".to_string(),
+            description: "Should be forbidden".to_string(),
+            priority: None,
+            isolation_mode: None,
+            write_scope: vec![],
+            read_scope: vec![],
+            preferred_provider: None,
+            edge_kind: None,
+            metadata: None,
+        }))
+        .await;
+    assert!(err_nested.is_err());
+}
+
+#[tokio::test]
+async fn discussion_post_and_read_resolve_channel_by_visible_name_and_id() {
+    let store = Store::in_memory().await.unwrap();
+    let server = LokiroMcpServer::from_store(store.clone());
+    let ws = setup_workspace(&store, "/tmp/lokiro-mcp-channel-name").await;
+
+    let t = make_task(
+        &ws.id,
+        "task-named",
+        "Task With Named Channel",
+        IsolationMode::SharedLock,
+        ApprovalPolicy::OnComplete,
+        DiscoveryPolicy {
+            mode: DiscoveryMode::SameWave,
+            allowed_peer_ids: vec![],
+            allowed_channels: vec![],
+            max_messages_per_run: 5,
+            allow_direct_peer_messaging: false,
+        },
+        vec!["src/**"],
+    );
+    store.create_task(t).await.unwrap();
+
+    let tasks = store.list_tasks(&ws.id, None).await.unwrap();
+    let edges = store.list_edges(&ws.id).await.unwrap();
+    let docs = store.list_context_docs(&ws.id).await.unwrap();
+    let plan = lokiro_core::compile_workflow_with_docs(
+        &tasks,
+        &edges,
+        &docs,
+        &["task-named".to_string()],
+        &CompileOptions {
+            entry_task_ids: vec!["task-named".to_string()],
+            max_parallel_per_wave: None,
+            include_pinned_context: false,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = store.start_run(&ws.id, plan, "tester").await.unwrap();
+
+    server
+        .agent_register(Parameters(AgentRegisterRequest {
+            agent_id: Some("agent-named".to_string()),
+            workspace_id: ws.id.clone(),
+            name: "Named Channel Tester".to_string(),
+            provider: AgentProvider::Antigravity,
+            transport: AgentTransport::McpStreamableHttp,
+            model: None,
+            effort: None,
+            capabilities: vec![],
+            metadata: None,
+        }))
+        .await
+        .unwrap();
+
+    server
+        .task_claim(Parameters(TaskClaimRequest {
+            workspace_id: ws.id.clone(),
+            task_id: "task-named".to_string(),
+            agent_id: "agent-named".to_string(),
+            run_id: Some(run.id.clone()),
+            lease_ttl_seconds: None,
+        }))
+        .await
+        .unwrap();
+
+    let disc = parse_tool_json(
+        server
+            .peer_discover(Parameters(PeerDiscoverRequest {
+                workspace_id: ws.id.clone(),
+                agent_id: "agent-named".to_string(),
+                run_id: Some(run.id.clone()),
+                task_id: Some("task-named".to_string()),
+                peer_task_id: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    let visible_names: Vec<String> = disc["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(visible_names.iter().any(|n| n == "task:task-named"));
+
+    // Post directly using visible channel name (`task:task-named`) instead of UUID
+    let posted = parse_tool_json(
+        server
+            .discussion_post(Parameters(DiscussionPostRequest {
+                workspace_id: ws.id.clone(),
+                channel_id: "task:task-named".to_string(),
+                agent_id: "agent-named".to_string(),
+                run_id: None,
+                task_id: Some("task-named".to_string()),
+                content: "Hello via visible channel name".to_string(),
+                reply_to_id: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    let resolved_uuid = posted["message"]["channel_id"].as_str().unwrap().to_string();
+
+    store
+        .post_human_interjection(&resolved_uuid, "Director", "Check invariants", None)
+        .await
+        .unwrap();
+
+    // Read by visible channel name
+    let read_by_name = parse_tool_json(
+        server
+            .discussion_read(Parameters(DiscussionReadRequest {
+                workspace_id: ws.id.clone(),
+                channel_id: "task:task-named".to_string(),
+                agent_id: "agent-named".to_string(),
+                run_id: None,
+                task_id: Some("task-named".to_string()),
+                since: None,
+                limit: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read_by_name["channel"]["id"], resolved_uuid);
+    assert_eq!(read_by_name["human_directives_count"], 1);
+    assert_eq!(read_by_name["messages"].as_array().unwrap().len(), 2);
+
+    // Read by canonical channel UUID still works identically
+    let read_by_uuid = parse_tool_json(
+        server
+            .discussion_read(Parameters(DiscussionReadRequest {
+                workspace_id: ws.id.clone(),
+                channel_id: resolved_uuid.clone(),
+                agent_id: "agent-named".to_string(),
+                run_id: None,
+                task_id: Some("task-named".to_string()),
+                since: None,
+                limit: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read_by_uuid["messages"].as_array().unwrap().len(), 2);
+
+    // Unknown channel name returns resource_not_found
+    let missing_err = server
+        .discussion_read(Parameters(DiscussionReadRequest {
+            workspace_id: ws.id.clone(),
+            channel_id: "task:nonexistent".to_string(),
+            agent_id: "agent-named".to_string(),
+            run_id: None,
+            task_id: Some("task-named".to_string()),
+            since: None,
+            limit: None,
+        }))
+        .await
+        .expect_err("nonexistent channel name must error");
+    assert!(missing_err.message.contains("resource not found") || missing_err.message.contains("nonexistent"));
+
+    // Unbound agent (no current_task_id and no task_id arg) cannot read a task-scoped channel
+    server
+        .agent_register(Parameters(AgentRegisterRequest {
+            workspace_id: ws.id.clone(),
+            name: "Unbound Snooper".to_string(),
+            provider: AgentProvider::Antigravity,
+            transport: AgentTransport::McpStreamableHttp,
+            model: None,
+            effort: None,
+            capabilities: Vec::new(),
+            metadata: None,
+            agent_id: Some("agent-snooper".to_string()),
+        }))
+        .await
+        .unwrap();
+    let snooper_err = server
+        .discussion_read(Parameters(DiscussionReadRequest {
+            workspace_id: ws.id.clone(),
+            channel_id: resolved_uuid.clone(),
+            agent_id: "agent-snooper".to_string(),
+            run_id: Some(run.id.clone()),
+            task_id: None,
+            since: None,
+            limit: None,
+        }))
+        .await
+        .expect_err("agent without authorized task_id must be denied scoped channel read");
+    assert!(
+        snooper_err.message.contains("policy violation")
+            || snooper_err.message.contains("no authorized task_id")
+    );
+}
+
+#[tokio::test]
+async fn mcp_cross_task_context_passing_handoff_patch_discussion_and_cross_run() {
+    let store = Store::in_memory().await.expect("in-memory store");
+    let ws = setup_workspace(&store, "/tmp/lokiro-ctx-passing-ws").await;
+
+    // Pinned doc v1 + Scoped doc matching "storage" write_scope
+    let now = Utc::now();
+    store
+        .create_context_doc(
+            MasterContextDoc {
+                id: "doc-pinned-1".to_string(),
+                workspace_id: ws.id.clone(),
+                slug: "arch-guide".to_string(),
+                title: "Architecture Guide".to_string(),
+                content: "v1 pinned context baseline".to_string(),
+                version: 1,
+                pinned: true,
+                tags: vec!["architecture".to_string()],
+                updated_by: "human".to_string(),
+                created_at: now,
+                updated_at: now,
+            },
+            "initial",
+        )
+        .await
+        .unwrap();
+
+    store
+        .create_context_doc(
+            MasterContextDoc {
+                id: "doc-scoped-1".to_string(),
+                workspace_id: ws.id.clone(),
+                slug: "storage-spec".to_string(),
+                title: "Storage Spec".to_string(),
+                content: "WAL journal rules for storage layer".to_string(),
+                version: 1,
+                pinned: false,
+                tags: vec!["storage".to_string()],
+                updated_by: "human".to_string(),
+                created_at: now,
+                updated_at: now,
+            },
+            "initial",
+        )
+        .await
+        .unwrap();
+
+    let disc_wide = DiscoveryPolicy {
+        mode: DiscoveryMode::WorkspaceWide,
+        allowed_peer_ids: Vec::new(),
+        allowed_channels: vec!["global".to_string()],
+        max_messages_per_run: 20,
+        allow_direct_peer_messaging: true,
+    };
+
+    let root = make_task(
+        &ws.id,
+        "ctx-root",
+        "Integrate Storage & API",
+        IsolationMode::SharedLock,
+        ApprovalPolicy::None,
+        disc_wide.clone(),
+        vec!["crates/app/**"],
+    );
+    let leaf1 = make_task(
+        &ws.id,
+        "ctx-leaf-1",
+        "Build Storage Engine",
+        IsolationMode::SharedLock,
+        ApprovalPolicy::OnComplete,
+        disc_wide.clone(),
+        vec!["crates/storage/**"],
+    );
+    let leaf2 = make_task(
+        &ws.id,
+        "ctx-leaf-2",
+        "Build API Layer",
+        IsolationMode::SharedLock,
+        ApprovalPolicy::OnComplete,
+        disc_wide,
+        vec!["crates/api/**"],
+    );
+    for t in [&root, &leaf1, &leaf2] {
+        store.create_task(t.clone()).await.unwrap();
+    }
+
+    let edge1 = TaskEdge {
+        id: Uuid::new_v4().to_string(),
+        workspace_id: ws.id.clone(),
+        from_task_id: root.id.clone(),
+        to_task_id: leaf1.id.clone(),
+        kind: EdgeKind::ArtifactHandoff,
+        condition: None,
+        created_at: Utc::now(),
+    };
+    let edge2 = TaskEdge {
+        id: Uuid::new_v4().to_string(),
+        workspace_id: ws.id.clone(),
+        from_task_id: root.id.clone(),
+        to_task_id: leaf2.id.clone(),
+        kind: EdgeKind::HardDependency,
+        condition: None,
+        created_at: Utc::now(),
+    };
+    store.create_edge(edge1).await.unwrap();
+    store.create_edge(edge2).await.unwrap();
+
+    let tasks = store.list_tasks(&ws.id, None).await.unwrap();
+    let edges = store.list_edges(&ws.id).await.unwrap();
+    let docs = store.list_context_docs(&ws.id).await.unwrap();
+    let plan = lokiro_core::compile_workflow_with_docs(
+        &tasks,
+        &edges,
+        &docs,
+        std::slice::from_ref(&root.id),
+        &CompileOptions {
+            entry_task_ids: vec![root.id.clone()],
+            max_parallel_per_wave: None,
+            include_pinned_context: true,
+        },
+    )
+    .unwrap();
+    let (run, _, channels) = store.start_run(&ws.id, plan, "human_director").await.unwrap();
+    let shared_channel = channels
+        .iter()
+        .find(|c| c.name == "global")
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| format!("task:{}", leaf1.id));
+
+    let server = LokiroMcpServer::new(
+        store.clone(),
+        Arc::new(WorktreeManager::new()),
+        Arc::new(LeaseManager::new()),
+    );
+
+    for (aid, name) in [("agent-l1", "Leaf1"), ("agent-l2", "Leaf2"), ("agent-r", "Root")] {
+        server
+            .agent_register(Parameters(AgentRegisterRequest {
+                workspace_id: ws.id.clone(),
+                name: name.to_string(),
+                provider: AgentProvider::Antigravity,
+                transport: AgentTransport::McpStreamableHttp,
+                model: Some("pro".to_string()),
+                effort: None,
+                capabilities: Vec::new(),
+                metadata: None,
+                agent_id: Some(aid.to_string()),
+            }))
+            .await
+            .unwrap();
+    }
+
+    // Agent 1 claims Leaf 1 -> inspects ContextPacket -> proposes patch (approved to v2) -> posts discussion -> submits handoff
+    server
+        .task_claim(Parameters(TaskClaimRequest {
+            workspace_id: ws.id.clone(),
+            task_id: leaf1.id.clone(),
+            agent_id: "agent-l1".to_string(),
+            run_id: Some(run.id.clone()),
+            lease_ttl_seconds: None,
+        }))
+        .await
+        .unwrap();
+
+    let pkt1 = parse_tool_json(
+        server
+            .context_get_packet(Parameters(ContextGetPacketRequest {
+                workspace_id: ws.id.clone(),
+                task_id: leaf1.id.clone(),
+                run_id: Some(run.id.clone()),
+                token_budget: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pkt1["pinned_docs"][0]["version"], 1);
+    assert_eq!(pkt1["scoped_docs"][0]["slug"], "storage-spec");
+
+    let prop_res = parse_tool_json(
+        server
+            .context_propose_patch(Parameters(ContextProposePatchRequest {
+                workspace_id: ws.id.clone(),
+                doc_id: "doc-pinned-1".to_string(),
+                base_version: 1,
+                proposed_content: "v2 pinned context updated by Leaf 1".to_string(),
+                diff_summary: "Add storage invariants from Leaf 1".to_string(),
+                rationale: "Downstream Root needs new storage invariants".to_string(),
+                agent_id: "agent-l1".to_string(),
+                task_id: Some(leaf1.id.clone()),
+            }))
+            .await
+            .unwrap(),
+    );
+    let approval_id = prop_res["approval"]["id"].as_str().unwrap().to_string();
+    store
+        .resolve_approval(&approval_id, true, "human_director", Some("LGTM"))
+        .await
+        .unwrap();
+
+    server
+        .discussion_post(Parameters(DiscussionPostRequest {
+            workspace_id: ws.id.clone(),
+            channel_id: shared_channel.clone(),
+            agent_id: "agent-l1".to_string(),
+            run_id: Some(run.id.clone()),
+            task_id: Some(leaf1.id.clone()),
+            content: "Storage schema uses WAL v2 header".to_string(),
+            reply_to_id: None,
+        }))
+        .await
+        .unwrap();
+
+    let h1 = parse_tool_json(
+        server
+            .task_submit_handoff(Parameters(TaskSubmitHandoffRequest {
+                workspace_id: ws.id.clone(),
+                task_id: leaf1.id.clone(),
+                agent_id: "agent-l1".to_string(),
+                run_id: Some(run.id.clone()),
+                handoff_summary: "Leaf1 implemented WAL journal engine".to_string(),
+                diff_summary: Some("crates/storage/src/wal.rs (+120)".to_string()),
+                requires_approval: None,
+                usage: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    let h1_app = h1["approval_id"].as_str().unwrap().to_string();
+
+    // Agent 2 claims Leaf 2 and submits handoff
+    server
+        .task_claim(Parameters(TaskClaimRequest {
+            workspace_id: ws.id.clone(),
+            task_id: leaf2.id.clone(),
+            agent_id: "agent-l2".to_string(),
+            run_id: Some(run.id.clone()),
+            lease_ttl_seconds: None,
+        }))
+        .await
+        .unwrap();
+    let h2 = parse_tool_json(
+        server
+            .task_submit_handoff(Parameters(TaskSubmitHandoffRequest {
+                workspace_id: ws.id.clone(),
+                task_id: leaf2.id.clone(),
+                agent_id: "agent-l2".to_string(),
+                run_id: Some(run.id.clone()),
+                handoff_summary: "Leaf2 exposed HTTP endpoints".to_string(),
+                diff_summary: Some("crates/api/src/routes.rs (+85)".to_string()),
+                requires_approval: None,
+                usage: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    let h2_app = h2["approval_id"].as_str().unwrap().to_string();
+
+    // Approve both leaves -> Wave 1 unlocks Root
+    store
+        .resolve_approval(&h1_app, true, "human_director", Some("Verified Leaf1"))
+        .await
+        .unwrap();
+    store
+        .resolve_approval(&h2_app, true, "human_director", Some("Verified Leaf2"))
+        .await
+        .unwrap();
+
+    // Agent 3 claims Root and checks ContextPacket (both with run_id and cross-run run_id=None)
+    server
+        .task_claim(Parameters(TaskClaimRequest {
+            workspace_id: ws.id.clone(),
+            task_id: root.id.clone(),
+            agent_id: "agent-r".to_string(),
+            run_id: Some(run.id.clone()),
+            lease_ttl_seconds: None,
+        }))
+        .await
+        .unwrap();
+
+    for opt_run in [Some(run.id.clone()), None] {
+        let root_pkt = parse_tool_json(
+            server
+                .context_get_packet(Parameters(ContextGetPacketRequest {
+                    workspace_id: ws.id.clone(),
+                    task_id: root.id.clone(),
+                    run_id: opt_run.clone(),
+                    token_budget: None,
+                }))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(root_pkt["pinned_docs"][0]["version"], 2);
+        assert_eq!(
+            root_pkt["pinned_docs"][0]["content"],
+            "v2 pinned context updated by Leaf 1"
+        );
+        let handoffs = root_pkt["upstream_handoffs"].as_array().unwrap();
+        assert_eq!(handoffs.len(), 2, "expected 2 upstream handoffs for {opt_run:?}: {root_pkt}");
+        let uh1 = handoffs.iter().find(|u| u["task_id"] == "ctx-leaf-1").unwrap();
+        let uh2 = handoffs.iter().find(|u| u["task_id"] == "ctx-leaf-2").unwrap();
+        assert_eq!(uh1["edge_kind"], "artifact_handoff");
+        assert_eq!(uh1["handoff_summary"], "Leaf1 implemented WAL journal engine");
+        assert_eq!(uh1["diff_summary"], "crates/storage/src/wal.rs (+120)");
+        assert_eq!(uh2["edge_kind"], "hard_dependency");
+        assert_eq!(uh2["handoff_summary"], "Leaf2 exposed HTTP endpoints");
+        assert_eq!(uh2["diff_summary"], "crates/api/src/routes.rs (+85)");
+    }
+}
+
+#[tokio::test]
+async fn mcp_create_subtask_enforces_git_worktree_and_conflict_channel_allows_both_parties() {
+    let store = Store::in_memory().await.unwrap();
+    let server = LokiroMcpServer::from_store(store.clone());
+    let ws = setup_workspace(&store, "/tmp/lokiro-mcp-conflict-chan").await;
+
+    let mut root = make_task(
+        &ws.id,
+        "root-human-wt",
+        "Root Human Task",
+        IsolationMode::SharedLock,
+        ApprovalPolicy::None,
+        DiscoveryPolicy::default(),
+        vec!["src/**"],
+    );
+    root.status = TaskStatus::Ready;
+    store.create_task(root).await.unwrap();
+
+    let sub1 = parse_tool_json(
+        server
+            .task_create_subtask(Parameters(TaskCreateSubtaskRequest {
+                workspace_id: ws.id.clone(),
+                parent_task_id: "root-human-wt".to_string(),
+                agent_id: "planner".to_string(),
+                title: "Sub A".to_string(),
+                description: "Work A".to_string(),
+                priority: None,
+                isolation_mode: Some(IsolationMode::SharedLock),
+                write_scope: vec!["src/shared.rs".to_string()],
+                read_scope: vec![],
+                preferred_provider: None,
+                edge_kind: None,
+                metadata: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(sub1["task"]["isolation_mode"], "git_worktree");
+    let t1_id = sub1["task"]["id"].as_str().unwrap().to_string();
+
+    let sub2 = parse_tool_json(
+        server
+            .task_create_subtask(Parameters(TaskCreateSubtaskRequest {
+                workspace_id: ws.id.clone(),
+                parent_task_id: "root-human-wt".to_string(),
+                agent_id: "planner".to_string(),
+                title: "Sub B".to_string(),
+                description: "Work B".to_string(),
+                priority: None,
+                isolation_mode: None,
+                write_scope: vec!["src/shared.rs".to_string()],
+                read_scope: vec![],
+                preferred_provider: None,
+                edge_kind: None,
+                metadata: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(sub2["task"]["isolation_mode"], "git_worktree");
+    let t2_id = sub2["task"]["id"].as_str().unwrap().to_string();
+
+    let tasks = store.list_tasks(&ws.id, None).await.unwrap();
+    let edges = store.list_edges(&ws.id).await.unwrap();
+    let plan = compile_workflow(
+        &tasks,
+        &edges,
+        &["root-human-wt".to_string()],
+        &CompileOptions {
+            entry_task_ids: vec!["root-human-wt".to_string()],
+            max_parallel_per_wave: None,
+            include_pinned_context: true,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = store
+        .start_run(&ws.id, plan, "human_director")
+        .await
+        .unwrap();
+
+    for aid in ["ag-1", "ag-2", "ag-outsider"] {
+        store
+            .register_agent(lokiro_core::AgentInfo {
+                id: aid.to_string(),
+                workspace_id: ws.id.clone(),
+                name: aid.to_string(),
+                provider: AgentProvider::Mock,
+                transport: AgentTransport::InProcess,
+                status: lokiro_core::AgentStatus::Idle,
+                capabilities: vec![],
+                current_task_id: None,
+                last_heartbeat_at: Utc::now(),
+                metadata: json!({}),
+                registered_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let conflict_ch = store
+        .ensure_conflict_channel(
+            &ws.id,
+            &run.id,
+            "conflict:sub2+sub1",
+            "Joint merge conflict resolution",
+            vec![t1_id.clone(), t2_id.clone()],
+            40,
+        )
+        .await
+        .unwrap();
+
+    // Both participant tasks can post & read in the dynamic conflict:* channel
+    server
+        .discussion_post(Parameters(DiscussionPostRequest {
+            workspace_id: ws.id.clone(),
+            channel_id: conflict_ch.id.clone(),
+            agent_id: "ag-1".to_string(),
+            run_id: Some(run.id.clone()),
+            task_id: Some(t1_id.clone()),
+            content: "Keep invariant X from Sub A".to_string(),
+            reply_to_id: None,
+        }))
+        .await
+        .unwrap();
+
+    let read_res = parse_tool_json(
+        server
+            .discussion_read(Parameters(DiscussionReadRequest {
+                workspace_id: ws.id.clone(),
+                channel_id: conflict_ch.id.clone(),
+                agent_id: "ag-2".to_string(),
+                run_id: Some(run.id.clone()),
+                task_id: Some(t2_id.clone()),
+                since: None,
+                limit: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read_res["messages"].as_array().unwrap().len(), 1);
+
+    // Non-participant task is still rejected
+    let outsider_res = server
+        .discussion_post(Parameters(DiscussionPostRequest {
+            workspace_id: ws.id.clone(),
+            channel_id: conflict_ch.id,
+            agent_id: "ag-outsider".to_string(),
+            run_id: Some(run.id),
+            task_id: Some("root-human-wt".to_string()),
+            content: "Should fail".to_string(),
+            reply_to_id: None,
+        }))
+        .await;
+    assert!(outsider_res.is_err());
 }

@@ -14,9 +14,14 @@ use rmcp::model::{
 };
 use serde::Serialize;
 
-use lokiro_core::context::{ContextPacket, UpstreamHandoffSlice, build_context_packet};
+use lokiro_core::context::{
+    AncestorContextSlice, ContextPacket, SiblingTaskSlice, UpstreamHandoffSlice,
+    build_context_packet,
+};
 use lokiro_core::policy::can_access_channel;
-use lokiro_core::{LokiroError, LokiroResult, MasterContextDoc, RunStatus, TaskStatus};
+use lokiro_core::{
+    EdgeKind, LokiroError, LokiroResult, MasterContextDoc, RunStatus, TaskNode, TaskStatus,
+};
 use lokiro_store::Store;
 
 pub const URI_TEMPLATE_MASTER_CONTEXT: &str = "lokiro://workspaces/{id}/master-context";
@@ -286,26 +291,52 @@ pub async fn assemble_context_packet(
     let step_map: HashMap<&str, &lokiro_core::RunStep> =
         steps.iter().map(|s| (s.task_id.as_str(), s)).collect();
 
-    let mut seen_upstream = BTreeSet::new();
-    let mut upstream_handoffs = Vec::new();
-    for edge in edges.iter().filter(|e| e.to_task_id == task_id) {
-        if !seen_upstream.insert((edge.from_task_id.clone(), edge.kind)) {
-            continue;
+    let mut seen_upstream_edges = BTreeSet::new();
+    let mut seen_upstream_ids = BTreeSet::new();
+    let mut candidates: Vec<(String, EdgeKind)> = Vec::new();
+    for edge in edges.iter().filter(|e| e.from_task_id == task_id) {
+        if seen_upstream_edges.insert((edge.to_task_id.clone(), edge.kind)) {
+            seen_upstream_ids.insert(edge.to_task_id.clone());
+            candidates.push((edge.to_task_id.clone(), edge.kind));
         }
-        if let Some(pred_task) = task_map.get(edge.from_task_id.as_str()) {
-            let pred_step = step_map.get(pred_task.id.as_str()).copied();
-            let is_done = pred_task.status == TaskStatus::Done
-                || pred_step.is_some_and(|s| s.status == TaskStatus::Done)
-                || pred_step.is_some_and(|s| {
-                    s.handoff_summary.is_some() || s.diff_summary.is_some()
-                });
+    }
+    for t in all_tasks
+        .iter()
+        .filter(|t| t.parent_task_id.as_deref() == Some(task_id))
+    {
+        if !seen_upstream_ids.contains(&t.id) {
+            seen_upstream_ids.insert(t.id.clone());
+            candidates.push((t.id.clone(), EdgeKind::HardDependency));
+        }
+    }
+
+    let candidate_ids: Vec<String> = candidates.iter().map(|(id, _)| id.clone()).collect();
+    let latest_handoffs = store
+        .latest_task_handoffs(workspace_id, &candidate_ids)
+        .await?;
+
+    let mut upstream_handoffs = Vec::new();
+    for (child_id, edge_kind) in candidates {
+        if let Some(child_task) = task_map.get(child_id.as_str()) {
+            let child_step = step_map.get(child_task.id.as_str()).copied();
+            let fallback = latest_handoffs.get(&child_task.id);
+            let handoff_summary = child_step
+                .and_then(|s| s.handoff_summary.clone())
+                .or_else(|| fallback.and_then(|f| f.0.clone()));
+            let diff_summary = child_step
+                .and_then(|s| s.diff_summary.clone())
+                .or_else(|| fallback.and_then(|f| f.1.clone()));
+            let is_done = child_task.status == TaskStatus::Done
+                || child_step.is_some_and(|s| s.status == TaskStatus::Done)
+                || handoff_summary.is_some()
+                || diff_summary.is_some();
             if is_done {
                 upstream_handoffs.push(UpstreamHandoffSlice {
-                    task_id: pred_task.id.clone(),
-                    task_title: pred_task.title.clone(),
-                    edge_kind: edge.kind,
-                    diff_summary: pred_step.and_then(|s| s.diff_summary.clone()),
-                    handoff_summary: pred_step.and_then(|s| s.handoff_summary.clone()),
+                    task_id: child_task.id.clone(),
+                    task_title: child_task.title.clone(),
+                    edge_kind,
+                    diff_summary,
+                    handoff_summary,
                 });
             }
         }
@@ -330,7 +361,7 @@ pub async fn assemble_context_packet(
         Vec::new()
     };
 
-    Ok(build_context_packet(
+    let packet = build_context_packet(
         &task,
         run_id,
         &all_docs,
@@ -338,6 +369,126 @@ pub async fn assemble_context_packet(
         active_leases,
         visible_channels,
         token_budget,
+    );
+
+    // Build ancestor chain (root -> ... -> parent) with cycle guard
+    let mut ancestors_rev: Vec<AncestorContextSlice> = Vec::new();
+    let mut visited_ancestors: BTreeSet<String> = BTreeSet::new();
+    visited_ancestors.insert(task.id.clone());
+
+    let mut curr_task: &TaskNode = &task;
+    loop {
+        let next_parent_id = curr_task
+            .parent_task_id
+            .as_deref()
+            .filter(|pid| !visited_ancestors.contains(*pid))
+            .map(str::to_string)
+            .or_else(|| {
+                let mut candidates: Vec<&str> = edges
+                    .iter()
+                    .filter(|e| {
+                        e.to_task_id == curr_task.id && !visited_ancestors.contains(&e.from_task_id)
+                    })
+                    .map(|e| e.from_task_id.as_str())
+                    .collect();
+                candidates.sort_unstable();
+                candidates.first().map(|s| (*s).to_string())
+            });
+
+        let Some(pid) = next_parent_id else {
+            break;
+        };
+        if !visited_ancestors.insert(pid.clone()) {
+            break;
+        }
+        let Some(parent_node) = task_map.get(pid.as_str()).copied() else {
+            break;
+        };
+
+        let decomposition_summary = parent_node
+            .metadata
+            .get("decomposition_summary")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let shared_conv = parent_node
+            .metadata
+            .get("shared_conversation_id")
+            .or_else(|| parent_node.metadata.get("decomposition_conversation_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        ancestors_rev.push(AncestorContextSlice {
+            task_id: parent_node.id.clone(),
+            title: parent_node.title.clone(),
+            description: parent_node.description.clone(),
+            decomposition_summary,
+            shared_conversation_id: shared_conv,
+        });
+        curr_task = parent_node;
+    }
+    ancestors_rev.reverse();
+
+    // Collect sibling subtasks sharing the same parent_task_id
+    let mut sibling_tasks = Vec::new();
+    if let Some(ref pid) = task.parent_task_id {
+        let mut sibling_ids: Vec<String> = all_tasks
+            .iter()
+            .filter(|t| {
+                t.id != task.id
+                    && t.status != TaskStatus::Cancelled
+                    && t.parent_task_id.as_deref() == Some(pid.as_str())
+            })
+            .map(|t| t.id.clone())
+            .collect();
+        sibling_ids.sort();
+        let sibling_handoffs = store
+            .latest_task_handoffs(workspace_id, &sibling_ids)
+            .await?;
+
+        for sid in sibling_ids {
+            if let Some(sib) = task_map.get(sid.as_str()).copied() {
+                let sib_step = step_map.get(sid.as_str()).copied();
+                let handoff_summary = sib_step
+                    .and_then(|s| s.handoff_summary.clone())
+                    .or_else(|| sibling_handoffs.get(&sid).and_then(|f| f.0.clone()));
+                sibling_tasks.push(SiblingTaskSlice {
+                    task_id: sib.id.clone(),
+                    title: sib.title.clone(),
+                    status: sib.status,
+                    write_scope: sib.write_scope.clone(),
+                    handoff_summary,
+                });
+            }
+        }
+    }
+
+    let read_nonempty_meta = |key: &str| -> Option<String> {
+        task.metadata
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let shared_conversation_id = read_nonempty_meta("shared_conversation_id")
+        .or_else(|| read_nonempty_meta("parent_conversation_id"))
+        .or_else(|| {
+            ancestors_rev
+                .last()
+                .and_then(|p| p.shared_conversation_id.clone())
+        });
+    let shared_context_group =
+        read_nonempty_meta("shared_context_group").or_else(|| task.parent_task_id.clone());
+
+    Ok(packet.with_hierarchy(
+        ancestors_rev,
+        sibling_tasks,
+        shared_conversation_id,
+        shared_context_group,
     ))
 }
 
