@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  CheckSquare,
   ChevronDown,
   Columns3,
+  Folder,
   HelpCircle,
   ListTree,
   Loader2,
@@ -10,14 +12,23 @@ import {
   Plus,
   Search,
   Sparkles,
+  Workflow,
   X,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
+import {
+  formatWorkspacePathSummary,
+  getWorkspaceAccent,
+} from "../../state/workspaceSync";
 import type { AgentProvider, IsolationMode, TaskStatus } from "../../types";
+import { IsolationBadge } from "../shared/StatusBadges";
 import { KanbanBoard } from "./KanbanBoard";
 import { TaskInspectorDrawer } from "./TaskInspectorDrawer";
 import { TaskTreeView } from "./TaskTreeView";
+import { WorkspaceSpaceRail } from "./WorkspaceSpaceRail";
+
+const SPACE_RAIL_COLLAPSED_STORAGE_KEY = "lokiro-workspace-rail-collapsed";
 
 interface BoardAndDagWorkbenchProps {
   store: LokiroStore;
@@ -26,6 +37,13 @@ interface BoardAndDagWorkbenchProps {
 export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const { t } = useI18n();
   const [viewMode, setViewMode] = useState<"tree" | "outline" | "kanban">("tree");
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SPACE_RAIL_COLLAPSED_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [searchQuery, setSearchQuery] = useState("");
   const [showLegend, setShowLegend] = useState(false);
   const [treeAction, setTreeAction] = useState<{ kind: "expand" | "collapse"; seq: number } | null>(
@@ -38,10 +56,51 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const [newTitle, setNewTitle] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newStatus, setNewStatus] = useState<TaskStatus>("ready");
-  const [newIso, setNewIso] = useState<IsolationMode>("git_worktree");
+  const [newIso, setNewIso] = useState<IsolationMode>(
+    store.activeWorkspace?.default_isolation ?? "git_worktree"
+  );
   const [newProvider, setNewProvider] = useState<AgentProvider | "">("antigravity");
   const [newWriteScope, setNewWriteScope] = useState("");
   const [newRoleTag, setNewRoleTag] = useState("");
+
+  const toggleRailCollapsed = () => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SPACE_RAIL_COLLAPSED_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  // Reset transient workbench filters & modals when switching project spaces
+  useEffect(() => {
+    setSearchQuery("");
+    setShowCreateModal(false);
+    setNewIso(store.activeWorkspace?.default_isolation ?? "git_worktree");
+  }, [store.activeWorkspaceId, store.activeWorkspace?.default_isolation]);
+
+  const activeWorkspace = store.activeWorkspace;
+  const activeAccent = getWorkspaceAccent(activeWorkspace?.id ?? store.activeWorkspaceId);
+  const activeSummary = store.activeWorkspaceId
+    ? store.workspaceSummaries[store.activeWorkspaceId]
+    : undefined;
+  const totalTasksCount = store.isWorkspaceLoading
+    ? (activeSummary?.totalTasks ?? store.tasks.length)
+    : store.tasks.length;
+  const runningTasksCount = store.isWorkspaceLoading
+    ? (activeSummary?.runningTasks ?? 0)
+    : store.tasks.filter((task) => task.status === "running" || task.status === "claimed").length;
+  const activeRunsCount = store.isWorkspaceLoading
+    ? (activeSummary?.activeRuns ?? 0)
+    : store.runs.filter((run) => run.status === "running" || run.status === "waiting_approval")
+        .length;
+  const pendingApprovalsCount = store.isWorkspaceLoading
+    ? (activeSummary?.pendingApprovals ?? store.pendingApprovalsCount)
+    : store.pendingApprovalsCount;
+  const activePathSummary = formatWorkspacePathSummary(activeWorkspace?.root_path, 3);
 
   const selectedTask =
     store.tasks.find((task) => task.id === store.selectedTaskId) ?? null;
@@ -112,6 +171,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
 
   const openQuickCreate = (status: TaskStatus = "ready") => {
     setNewStatus(status);
+    setNewIso(store.activeWorkspace?.default_isolation ?? "git_worktree");
     setShowMoreOptions(false);
     setShowCreateModal(true);
   };
@@ -151,186 +211,265 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   };
 
   return (
-    <div className="relative flex h-full flex-col overflow-hidden">
-      {/* Unified Single Workspace Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-white/75 px-4 py-2 backdrop-blur-xs dark:border-zinc-800/80 dark:bg-zinc-950/75">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-900">
-            <button
-              type="button"
-              onClick={() => setViewMode("tree")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                viewMode === "tree"
-                  ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
-                  : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-              }`}
-            >
-              <Network className="h-3.5 w-3.5" />
-              {t("分支树", "Tree")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("outline")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                viewMode === "outline"
-                  ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
-                  : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-              }`}
-            >
-              <ListTree className="h-3.5 w-3.5" />
-              {t("大纲", "Outline")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("kanban")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                viewMode === "kanban"
-                  ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
-                  : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-              }`}
-            >
-              <Columns3 className="h-3.5 w-3.5" />
-              {t("看板", "Board")}
-            </button>
-          </div>
+    <div className="relative flex h-full flex-col overflow-hidden lg:flex-row">
+      {/* Workspace Project Space Rail (vertical collapsible on desktop, compact top strip on narrow screens) */}
+      <WorkspaceSpaceRail
+        store={store}
+        collapsed={railCollapsed}
+        onToggleCollapse={toggleRailCollapsed}
+      />
 
-          {viewMode !== "kanban" && (
-            <div className="hidden items-center gap-0.5 sm:flex">
+      {/* Active Workspace Main Workbench Column */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Active Project Space Context Strip */}
+        {activeWorkspace && (
+          <div className="relative flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-zinc-200/80 bg-zinc-50/90 px-4 py-1.5 dark:border-zinc-800/80 dark:bg-zinc-900/65">
+            <span
+              className={`absolute bottom-0 left-0 top-0 w-1 ${activeAccent.barClass}`}
+              aria-hidden="true"
+            />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <div
+                className={`inline-flex max-w-[220px] items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-semibold ${activeAccent.softBgClass} ${activeAccent.borderClass} ${activeAccent.textClass}`}
+                title={activeWorkspace.name}
+              >
+                <span className={`h-2 w-2 shrink-0 rounded-full ${activeAccent.dotClass}`} />
+                <span className="truncate">{activeWorkspace.name}</span>
+              </div>
+
+              <span
+                title={activeWorkspace.root_path}
+                className="inline-flex max-w-[260px] items-center gap-1 rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] text-zinc-600 ring-1 ring-zinc-200/70 sm:max-w-[340px] dark:bg-zinc-950/70 dark:text-zinc-300 dark:ring-zinc-800"
+              >
+                <Folder className="h-3 w-3 shrink-0 text-zinc-400" />
+                <span className="truncate">{activePathSummary}</span>
+              </span>
+
+              <IsolationBadge mode={activeWorkspace.default_isolation} />
+
+              {store.isWorkspaceLoading && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  {t("切换空间中...", "Switching space...")}
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="rounded-md bg-white/80 px-2 py-0.5 font-medium text-zinc-600 ring-1 ring-zinc-200/70 dark:bg-zinc-950/70 dark:text-zinc-300 dark:ring-zinc-800">
+                {t(`${totalTasksCount} 个任务`, `${totalTasksCount} tasks`)}
+              </span>
+
+              {runningTasksCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" />
+                  {t(`${runningTasksCount} 进行中`, `${runningTasksCount} running`)}
+                </span>
+              )}
+
+              {activeRunsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => store.setActiveTab("waves")}
+                  className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
+                >
+                  <Workflow className="h-3 w-3" />
+                  {t(`${activeRunsCount} 活跃运行`, `${activeRunsCount} active run`)}
+                </button>
+              )}
+
+              {pendingApprovalsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => store.setActiveTab("approvals")}
+                  className="inline-flex items-center gap-1 rounded-md bg-violet-500/10 px-2 py-0.5 font-medium text-violet-700 transition hover:bg-violet-500/20 dark:bg-violet-500/15 dark:text-violet-300 dark:hover:bg-violet-500/25"
+                >
+                  <CheckSquare className="h-3 w-3" />
+                  {t(`${pendingApprovalsCount} 待审批`, `${pendingApprovalsCount} pending`)}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Unified Single Workspace Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-white/75 px-4 py-2 backdrop-blur-xs dark:border-zinc-800/80 dark:bg-zinc-950/75">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-900">
               <button
                 type="button"
-                onClick={() => setTreeAction((prev) => ({ kind: "expand", seq: (prev?.seq ?? 0) + 1 }))}
-                className="rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+                onClick={() => setViewMode("tree")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  viewMode === "tree"
+                    ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
+                    : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                }`}
               >
-                {t("展开", "Expand")}
+                <Network className="h-3.5 w-3.5" />
+                {t("分支树", "Tree")}
               </button>
               <button
                 type="button"
-                onClick={() => setTreeAction((prev) => ({ kind: "collapse", seq: (prev?.seq ?? 0) + 1 }))}
-                className="rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+                onClick={() => setViewMode("outline")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  viewMode === "outline"
+                    ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
+                    : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                }`}
               >
-                {t("折叠", "Collapse")}
+                <ListTree className="h-3.5 w-3.5" />
+                {t("大纲", "Outline")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("kanban")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  viewMode === "kanban"
+                    ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
+                    : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                }`}
+              >
+                <Columns3 className="h-3.5 w-3.5" />
+                {t("看板", "Board")}
               </button>
             </div>
-          )}
 
-          <span className="hidden text-xs text-zinc-400 md:inline">
-            {t(`${store.tasks.length} 个任务`, `${store.tasks.length} tasks`)}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-zinc-400" />
-            <input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t("筛选任务...", "Filter tasks...")}
-              className="w-32 rounded-lg border border-zinc-200/80 bg-white py-1 pl-7 pr-6 text-xs text-zinc-800 outline-none transition focus:border-indigo-500 sm:w-44 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                aria-label={t("清空筛选", "Clear filter")}
-                onClick={() => setSearchQuery("")}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-              >
-                <X className="h-3 w-3" />
-              </button>
+            {viewMode !== "kanban" && (
+              <div className="hidden items-center gap-0.5 sm:flex">
+                <button
+                  type="button"
+                  onClick={() => setTreeAction((prev) => ({ kind: "expand", seq: (prev?.seq ?? 0) + 1 }))}
+                  className="rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+                >
+                  {t("展开", "Expand")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTreeAction((prev) => ({ kind: "collapse", seq: (prev?.seq ?? 0) + 1 }))}
+                  className="rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+                >
+                  {t("折叠", "Collapse")}
+                </button>
+              </div>
             )}
           </div>
 
-          {viewMode !== "kanban" && (
-            <button
-              type="button"
-              onClick={() => setShowLegend((v) => !v)}
-              title={t("图例说明", "Legend")}
-              aria-label={t("图例说明", "Legend")}
-              className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition ${
-                showLegend
-                  ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
-                  : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-900"
-              }`}
-            >
-              <HelpCircle className="h-3.5 w-3.5" />
-            </button>
-          )}
-
-          {parallelDecomposableTaskIds.length >= 2 && (
-            <button
-              type="button"
-              disabled={anyBatchDecomposing}
-              onClick={() => {
-                void store.decomposeTasksBatch(parallelDecomposableTaskIds, {
-                  use_mock: false,
-                });
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-violet-300/80 bg-violet-500/10 px-2.5 py-1.5 text-xs font-medium text-violet-700 transition hover:bg-violet-500/20 disabled:opacity-50 dark:border-violet-500/40 dark:text-violet-200 dark:hover:bg-violet-500/25"
-            >
-              {anyBatchDecomposing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" />
+          <div className="flex items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-zinc-400" />
+              <input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t("筛选任务...", "Filter tasks...")}
+                className="w-32 rounded-lg border border-zinc-200/80 bg-white py-1 pl-7 pr-6 text-xs text-zinc-800 outline-none transition focus:border-indigo-500 sm:w-44 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label={t("清空筛选", "Clear filter")}
+                  onClick={() => setSearchQuery("")}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
               )}
-              <span className="hidden sm:inline">
-                {anyBatchDecomposing
-                  ? t("并行拆解中...", "Decomposing...")
-                  : t(
-                      `并行拆解 (${parallelDecomposableTaskIds.length})`,
-                      `Parallel Decompose (${parallelDecomposableTaskIds.length})`
-                    )}
-              </span>
+            </div>
+
+            {viewMode !== "kanban" && (
+              <button
+                type="button"
+                onClick={() => setShowLegend((v) => !v)}
+                title={t("图例说明", "Legend")}
+                aria-label={t("图例说明", "Legend")}
+                className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                  showLegend
+                    ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
+                    : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-900"
+                }`}
+              >
+                <HelpCircle className="h-3.5 w-3.5" />
+              </button>
+            )}
+
+            {parallelDecomposableTaskIds.length >= 2 && (
+              <button
+                type="button"
+                disabled={anyBatchDecomposing}
+                onClick={() => {
+                  void store.decomposeTasksBatch(parallelDecomposableTaskIds, {
+                    use_mock: false,
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-violet-300/80 bg-violet-500/10 px-2.5 py-1.5 text-xs font-medium text-violet-700 transition hover:bg-violet-500/20 disabled:opacity-50 dark:border-violet-500/40 dark:text-violet-200 dark:hover:bg-violet-500/25"
+              >
+                {anyBatchDecomposing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden sm:inline">
+                  {anyBatchDecomposing
+                    ? t("并行拆解中...", "Decomposing...")
+                    : t(
+                        `并行拆解 (${parallelDecomposableTaskIds.length})`,
+                        `Parallel Decompose (${parallelDecomposableTaskIds.length})`
+                      )}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => openQuickCreate("ready")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t("新建任务", "New Task")}</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => openQuickCreate("ready")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">{t("新建任务", "New Task")}</span>
-          </button>
-          <button
-            type="button"
-            disabled={rootEntryIds.length === 0}
-            onClick={() => store.setCompileModalEntryIds(rootEntryIds)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-40"
-          >
-            <Play className="h-3 w-3 fill-current" />
-            {t("编译并运行", "Compile & Run")}
-          </button>
-        </div>
-      </div>
-
-      {/* Main Tree / Kanban + Inspector Split */}
-      <div className="relative flex flex-1 overflow-hidden">
-        <div className="min-w-0 flex-1 overflow-hidden bg-zinc-50 dark:bg-zinc-950">
-          {viewMode !== "kanban" ? (
-            <TaskTreeView
-              store={store}
-              orientation={viewMode === "outline" ? "outline" : "horizontal"}
-              searchQuery={searchQuery}
-              onClearSearch={() => setSearchQuery("")}
-              treeAction={treeAction}
-              showLegend={showLegend}
-              onCloseLegend={() => setShowLegend(false)}
-              onCreateRootTask={() => openQuickCreate("ready")}
-            />
-          ) : (
-            <KanbanBoard
-              store={store}
-              searchQuery={searchQuery}
-              onCreateQuickTask={openQuickCreate}
-            />
-          )}
+            <button
+              type="button"
+              disabled={rootEntryIds.length === 0}
+              onClick={() => store.setCompileModalEntryIds(rootEntryIds)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-40"
+            >
+              <Play className="h-3 w-3 fill-current" />
+              {t("编译并运行", "Compile & Run")}
+            </button>
+          </div>
         </div>
 
-        {selectedTask && (
-          <TaskInspectorDrawer
-            store={store}
-            task={selectedTask}
-            onClose={() => store.setSelectedTaskId(null)}
-          />
-        )}
+        {/* Main Tree / Kanban + Inspector Split */}
+        <div className="relative flex flex-1 overflow-hidden">
+          <div className="min-w-0 flex-1 overflow-hidden bg-zinc-50 dark:bg-zinc-950">
+            {viewMode !== "kanban" ? (
+              <TaskTreeView
+                key={store.activeWorkspaceId || "empty"}
+                store={store}
+                orientation={viewMode === "outline" ? "outline" : "horizontal"}
+                searchQuery={searchQuery}
+                onClearSearch={() => setSearchQuery("")}
+                treeAction={treeAction}
+                showLegend={showLegend}
+                onCloseLegend={() => setShowLegend(false)}
+                onCreateRootTask={() => openQuickCreate("ready")}
+              />
+            ) : (
+              <KanbanBoard
+                key={store.activeWorkspaceId || "empty"}
+                store={store}
+                searchQuery={searchQuery}
+                onCreateQuickTask={openQuickCreate}
+              />
+            )}
+          </div>
+
+          {selectedTask && (
+            <TaskInspectorDrawer
+              store={store}
+              task={selectedTask}
+              onClose={() => store.setSelectedTaskId(null)}
+            />
+          )}
+        </div>
       </div>
 
       {/* Frictionless Create Task Modal */}
@@ -346,10 +485,21 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
             onSubmit={handleCreateTask}
             className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
           >
-            <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                {t("新建任务", "New Task")}
-              </h3>
+            <div className="mb-4 flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  {t("新建任务", "New Task")}
+                </h3>
+                {activeWorkspace && (
+                  <span
+                    className={`inline-flex max-w-[180px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${activeAccent.softBgClass} ${activeAccent.borderClass} ${activeAccent.textClass}`}
+                    title={activeWorkspace.root_path}
+                  >
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${activeAccent.dotClass}`} />
+                    <span className="truncate">{activeWorkspace.name}</span>
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setShowCreateModal(false)}
