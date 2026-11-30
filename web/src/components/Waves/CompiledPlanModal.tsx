@@ -1,14 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertOctagon,
   AlertTriangle,
+  ArrowUpRight,
   Bot,
   CheckCircle2,
   ChevronDown,
+  Cpu,
+  FileText,
+  FolderGit2,
   GitFork,
   Info,
+  Layers,
+  MessageSquare,
   Play,
+  RotateCcw,
   ShieldAlert,
+  SkipForward,
   SlidersHorizontal,
   Sparkles,
   Workflow,
@@ -17,9 +25,20 @@ import {
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider, CompiledPlan, ReasoningEffort } from "../../types";
+import {
+  buildCompiledPlanPreview,
+  type LaneExecutionAction,
+  type ModelConfigSource,
+} from "../../utils/compiledPlanPreview";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
-import { AuthorBadge, HumanConfirmBadge, IsolationBadge } from "../shared/StatusBadges";
+import {
+  AuthorBadge,
+  HumanConfirmBadge,
+  IsolationBadge,
+  ProviderBadge,
+  TaskStatusPill,
+} from "../shared/StatusBadges";
 
 interface CompiledPlanModalProps {
   store: LokiroStore;
@@ -32,7 +51,7 @@ export function CompiledPlanModal({
   entryTaskIds,
   onClose,
 }: CompiledPlanModalProps) {
-  const { t, discoveryModeLabel } = useI18n();
+  const { t, locale, discoveryModeLabel } = useI18n();
   const [maxParallel, setMaxParallel] = useState<string>("");
   const [includePinned, setIncludePinned] = useState(true);
   const [resetDoneTasks, setResetDoneTasks] = useState(false);
@@ -45,8 +64,14 @@ export function CompiledPlanModal({
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [plan, setPlan] = useState<CompiledPlan | null>(null);
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
 
-  const taskMap = new Map(store.tasks.map((item) => [item.id, item]));
+  const laneRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const taskMap = useMemo(
+    () => new Map(store.tasks.map((item) => [item.id, item])),
+    [store.tasks]
+  );
   const presets = useMemo(
     () => mergeProviderPresets(store.connectors?.provider_presets),
     [store.connectors?.provider_presets]
@@ -67,6 +92,7 @@ export function CompiledPlanModal({
         include_pinned_context: nextPinned,
       });
       setPlan(compiled);
+      setHighlightedTaskId(null);
       if (!resetTouched) {
         const included = compiled.included_task_ids
           .map((id) => taskMap.get(id))
@@ -101,6 +127,58 @@ export function CompiledPlanModal({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [onClose]);
 
+  const preview = useMemo(() => {
+    if (!plan) return null;
+    return buildCompiledPlanPreview({
+      plan,
+      tasks: store.tasks,
+      docs: store.docs,
+      workspaces: store.workspaces,
+      activeWorkspace: store.activeWorkspace,
+      profiles: store.connectors?.profiles ?? [],
+      presets,
+      resetDoneTasks,
+      orchestratorOverride: {
+        provider: defaultProvider,
+        model: defaultModel,
+        effort: defaultEffort,
+      },
+      locale,
+    });
+  }, [
+    plan,
+    store.tasks,
+    store.docs,
+    store.workspaces,
+    store.activeWorkspace,
+    store.connectors?.profiles,
+    presets,
+    resetDoneTasks,
+    defaultProvider,
+    defaultModel,
+    defaultEffort,
+    locale,
+  ]);
+
+  const workspaceBadge = preview?.workspace ?? (
+    store.activeWorkspace
+      ? {
+          id: store.activeWorkspace.id,
+          name: store.activeWorkspace.name,
+          rootPath: store.activeWorkspace.root_path,
+          defaultIsolation: store.activeWorkspace.default_isolation,
+        }
+      : null
+  );
+
+  const focusLane = (taskId: string) => {
+    setHighlightedTaskId((prev) => (prev === taskId ? null : taskId));
+    const el = laneRefs.current[taskId];
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+    }
+  };
+
   const handleStart = async (mode: "pull" | "mock" | "live") => {
     if (!plan || plan.has_errors) return;
     setStarting(true);
@@ -133,16 +211,52 @@ export function CompiledPlanModal({
     }
   };
 
-  const resettableTasksCount = (plan?.included_task_ids ?? []).filter((id) => {
-    const st = taskMap.get(id)?.status;
-    return st === "done" || st === "failed" || st === "in_review" || st === "blocked";
-  }).length;
+  const actionMeta = (action: LaneExecutionAction) => {
+    switch (action) {
+      case "skip_done":
+        return {
+          label: t("已完成跳过", "Skip Done"),
+          cls: "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400",
+          Icon: SkipForward,
+        };
+      case "reset_rerun":
+        return {
+          label: t("重置重跑", "Reset & Rerun"),
+          cls: "bg-amber-500/15 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300",
+          Icon: RotateCcw,
+        };
+      case "auto_decompose":
+        return {
+          label: t("待自动拆解", "Auto Decompose"),
+          cls: "bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300",
+          Icon: Sparkles,
+        };
+      default:
+        return {
+          label: t("将执行", "Execute"),
+          cls: "bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300",
+          Icon: Play,
+        };
+    }
+  };
 
-  const unexpandedHumanLeaves = (plan?.leaf_task_ids ?? []).filter((id) => {
-    const item = taskMap.get(id);
-    if (!item || (item.created_by_type ?? "human") !== "human") return false;
-    return resetDoneTasks || item.status !== "done";
-  });
+  const sourceLabel = (src: ModelConfigSource) => {
+    switch (src) {
+      case "task":
+        return t("任务覆盖", "Task");
+      case "orchestrator":
+        return t("编排器", "Orchestrator");
+      case "profile":
+        return t("连接器配置", "Profile");
+      case "preset":
+        return t("默认预设", "Preset");
+      default:
+        return t("自动", "Auto");
+    }
+  };
+
+  const resettableTasksCount = preview?.resettableTasksCount ?? 0;
+  const unexpandedHumanLeavesCount = preview?.unexpandedHumanLeafIds.length ?? 0;
 
   return (
     <div
@@ -153,48 +267,156 @@ export function CompiledPlanModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+        className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
       >
-        {/* Clean Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-zinc-200/80 px-5 py-3.5 dark:border-zinc-800/80">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
-              <Workflow className="h-4 w-4" />
+        {/* Header with Workspace Identity */}
+        <div className="border-b border-zinc-200/80 px-5 py-3.5 dark:border-zinc-800/80">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex min-w-0 items-start gap-2.5">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
+                <Workflow className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    {t("执行计划预览", "Execution Plan")}
+                  </h2>
+                  {workspaceBadge && (
+                    <div
+                      title={
+                        workspaceBadge.rootPath
+                          ? `${workspaceBadge.name} · ${workspaceBadge.rootPath}`
+                          : workspaceBadge.name
+                      }
+                      className="inline-flex max-w-md items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-zinc-50 px-2 py-0.5 text-[11px] dark:border-zinc-800 dark:bg-zinc-950"
+                    >
+                      <FolderGit2 className="h-3 w-3 shrink-0 text-indigo-500" />
+                      <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">
+                        {workspaceBadge.name}
+                      </span>
+                      {workspaceBadge.rootPath && (
+                        <span className="hidden truncate font-mono text-[10px] text-zinc-400 sm:inline">
+                          {workspaceBadge.rootPath}
+                        </span>
+                      )}
+                      <IsolationBadge mode={workspaceBadge.defaultIsolation} />
+                    </div>
+                  )}
+                </div>
+                <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {t("入口任务：", "Entry:")}{" "}
+                  <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                    {preview
+                      ? preview.entryTasks.map((item) => item.title).join(", ")
+                      : entryTaskIds.map((id) => taskMap.get(id)?.title ?? id).join(", ")}
+                  </span>
+                </p>
+              </div>
             </div>
-            <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                {t("执行计划预览", "Execution Plan")}
-              </h2>
-              <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-                {t("入口：", "From ")}{" "}
-                <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                  {entryTaskIds.map((id) => taskMap.get(id)?.title ?? id).join(", ")}
-                </span>
-              </p>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowOptions((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                  showOptions
+                    ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300"
+                    : "border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                {t("选项", "Options")}
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setShowOptions((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-                showOptions
-                  ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300"
-                  : "border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-800"
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              {t("选项", "Options")}
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+          {/* KPI Summary Strip */}
+          {!loading && preview && (
+            <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2 py-0.5 font-medium text-zinc-700 dark:bg-zinc-800/90 dark:text-zinc-200">
+                {t(`${preview.kpis.waveCount} 波次`, `${preview.kpis.waveCount} waves`)}
+                <span className="text-zinc-400">·</span>
+                {t(`${preview.kpis.totalTasks} 任务`, `${preview.kpis.totalTasks} tasks`)}
+              </span>
+
+              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                {t(`将执行 ${preview.kpis.executeCount}`, `Run ${preview.kpis.executeCount}`)}
+              </span>
+
+              {preview.kpis.skipDoneCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2 py-0.5 font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                  {t(`已完成跳过 ${preview.kpis.skipDoneCount}`, `Skip ${preview.kpis.skipDoneCount}`)}
+                </span>
+              )}
+
+              {preview.kpis.resetRerunCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+                  {t(`重置重跑 ${preview.kpis.resetRerunCount}`, `Reset ${preview.kpis.resetRerunCount}`)}
+                </span>
+              )}
+
+              {preview.kpis.autoDecomposeCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-indigo-500/12 px-2 py-0.5 font-medium text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
+                  {t(
+                    `待自动拆解 ${preview.kpis.autoDecomposeCount}`,
+                    `Auto-decompose ${preview.kpis.autoDecomposeCount}`
+                  )}
+                </span>
+              )}
+
+              <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2 py-0.5 text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-300">
+                {t(
+                  `叶子 ${preview.kpis.leafCount} / 汇总 ${preview.kpis.rollupCount}`,
+                  `Leaf ${preview.kpis.leafCount} / Rollup ${preview.kpis.rollupCount}`
+                )}
+              </span>
+
+              <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-300">
+                {t(
+                  `验收门控 ${preview.kpis.humanConfirmCount}`,
+                  `Confirm ${preview.kpis.humanConfirmCount}`
+                )}
+              </span>
+
+              {preview.kpis.serialBarrierCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-orange-500/12 px-2 py-0.5 font-medium text-orange-700 dark:text-orange-300">
+                  <ShieldAlert className="h-3 w-3" />
+                  {t(
+                    `串行屏障 ${preview.kpis.serialBarrierCount}`,
+                    `Barriers ${preview.kpis.serialBarrierCount}`
+                  )}
+                </span>
+              )}
+
+              {preview.kpis.errorCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-rose-500/15 px-2 py-0.5 font-medium text-rose-700 dark:text-rose-300">
+                  <AlertOctagon className="h-3 w-3" />
+                  {t(`错误 ${preview.kpis.errorCount}`, `${preview.kpis.errorCount} err`)}
+                </span>
+              )}
+
+              {preview.kpis.warningCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 font-medium text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="h-3 w-3" />
+                  {t(`告警 ${preview.kpis.warningCount}`, `${preview.kpis.warningCount} warn`)}
+                </span>
+              )}
+
+              <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2 py-0.5 text-zinc-500 dark:bg-zinc-800/80 dark:text-zinc-400">
+                {t(
+                  `上下文 ${preview.kpis.contextDocCount} · 频道 ${preview.kpis.channelCount}`,
+                  `Docs ${preview.kpis.contextDocCount} · Channels ${preview.kpis.channelCount}`
+                )}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Collapsible Options Bar */}
@@ -265,7 +487,7 @@ export function CompiledPlanModal({
             </div>
           )}
 
-          {!loading && plan && (
+          {!loading && plan && preview && (
             <>
               {resettableTasksCount > 0 && (
                 <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
@@ -291,21 +513,22 @@ export function CompiledPlanModal({
                 </label>
               )}
 
-              {unexpandedHumanLeaves.length > 0 && (
+              {unexpandedHumanLeavesCount > 0 && (
                 <div className="flex items-start gap-2.5 rounded-xl border border-indigo-500/20 bg-indigo-500/8 px-3.5 py-2.5 text-xs text-indigo-800 dark:text-indigo-200">
                   <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-500" />
                   <span>
                     {t(
-                      `检测到 ${unexpandedHumanLeaves.length} 个未展开的人工节点：启动后智能体将先自动向下拆解 1 层子任务（≤ 3 个），随后自底向上实现并经人工验收推进。`,
-                      `${unexpandedHumanLeaves.length} human task(s) have no subtasks yet — agents will auto-decompose 1 layer (≤ 3 subtasks) before starting bottom-up execution with human acceptance gates.`
+                      `检测到 ${unexpandedHumanLeavesCount} 个未展开的人工节点：启动后智能体将先自动向下拆解 1 层子任务（≤ 3 个），随后自底向上实现并经人工验收推进。`,
+                      `${unexpandedHumanLeavesCount} human task(s) have no subtasks yet — agents will auto-decompose 1 layer (≤ 3 subtasks) before starting bottom-up execution with human acceptance gates.`
                     )}
                   </span>
                 </div>
               )}
 
-              {plan.diagnostics.length > 0 && (
+              {/* Readable Diagnostics with Click-to-Highlight Task Pills */}
+              {preview.diagnostics.length > 0 && (
                 <div className="space-y-2">
-                  {plan.diagnostics.map((d, idx) => {
+                  {preview.diagnostics.map((d, idx) => {
                     const cls =
                       d.severity === "error"
                         ? "border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200"
@@ -325,11 +548,48 @@ export function CompiledPlanModal({
                         className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-xs ${cls}`}
                       >
                         <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <div>
-                          <span className="mr-1.5 font-mono text-[10px] font-semibold">
-                            {d.code}
-                          </span>
-                          <span>{d.message}</span>
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="leading-relaxed">
+                            <span className="mr-1.5 rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10px] font-semibold dark:bg-white/10">
+                              {d.code}
+                            </span>
+                            <span>{d.formattedMessage}</span>
+                          </div>
+                          {d.tasks.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {d.tasks.map((taskRef) => {
+                                const isActive = highlightedTaskId === taskRef.id;
+                                const canJump = taskRef.waveIndex !== null;
+                                return (
+                                  <button
+                                    key={`${d.code}-${idx}-${taskRef.id}`}
+                                    type="button"
+                                    disabled={!canJump}
+                                    onClick={() => canJump && focusLane(taskRef.id)}
+                                    title={
+                                      canJump
+                                        ? t("点击定位并高亮对应波次泳道", "Click to highlight lane")
+                                        : taskRef.id
+                                    }
+                                    className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                                      isActive
+                                        ? "border-indigo-500 bg-indigo-600 text-white"
+                                        : canJump
+                                        ? "border-current/20 bg-white/70 hover:bg-white dark:bg-zinc-900/60 dark:hover:bg-zinc-900"
+                                        : "border-current/15 bg-black/5 opacity-75"
+                                    }`}
+                                  >
+                                    <span className="max-w-[180px] truncate">{taskRef.title}</span>
+                                    {taskRef.waveIndex !== null && (
+                                      <span className="font-mono text-[9px] opacity-75">
+                                        W{taskRef.waveIndex + 1}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       </div>
                     );
@@ -337,34 +597,52 @@ export function CompiledPlanModal({
                 </div>
               )}
 
+              {/* Execution Waves */}
               <div>
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    {t("执行波次", "Waves")}{" "}
-                    <span className="font-normal text-zinc-400">
-                      ·{" "}
-                      {t(
-                        `${plan.waves.length} 个波次，${plan.included_task_ids.length} 个任务`,
-                        `${plan.waves.length} waves, ${plan.included_task_ids.length} tasks`
-                      )}
-                    </span>
-                  </h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                      {t("执行波次", "Waves")}{" "}
+                      <span className="font-normal text-zinc-400">
+                        ·{" "}
+                        {t(
+                          `${preview.kpis.waveCount} 个波次，${preview.kpis.totalTasks} 个任务`,
+                          `${preview.kpis.waveCount} waves, ${preview.kpis.totalTasks} tasks`
+                        )}
+                      </span>
+                    </h3>
+                    {highlightedTaskId && (
+                      <button
+                        type="button"
+                        onClick={() => setHighlightedTaskId(null)}
+                        className="rounded-md bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+                      >
+                        {t("清除高亮", "Clear highlight")}
+                      </button>
+                    )}
+                  </div>
                   <span className="text-[11px] text-zinc-400">
-                    {t("自顶向下拆解 → 自底向上实现 → 人工验收", "Top-down plan → Bottom-up build → Human review")}
+                    {t(
+                      "自顶向下拆解 → 自底向上实现 → 人工验收",
+                      "Top-down plan → Bottom-up build → Human review"
+                    )}
                   </span>
                 </div>
 
-                {plan.waves.length === 0 ? (
+                {preview.waves.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-zinc-200 py-10 text-center text-xs text-zinc-500 dark:border-zinc-800">
-                    {t("存在编译错误，无法生成可执行波次。", "No runnable waves produced. Resolve errors above first.")}
+                    {t(
+                      "存在编译错误，无法生成可执行波次。",
+                      "No runnable waves produced. Resolve errors above first."
+                    )}
                   </div>
                 ) : (
                   <div className="flex gap-3 overflow-x-auto pb-2">
-                    {plan.waves.map((wave) => (
-                      <div key={wave.wave_index} className="flex items-stretch gap-3">
-                        {wave.is_serial_barrier && (
+                    {preview.waves.map((wave) => (
+                      <div key={wave.waveIndex} className="flex items-stretch gap-3">
+                        {wave.isSerialBarrier && (
                           <div
-                            title={wave.barrier_reason ?? t("串行屏障", "Serial barrier")}
+                            title={wave.barrierReason ?? t("串行屏障", "Serial barrier")}
                             className="flex w-9 shrink-0 flex-col items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 px-1 py-2 text-center"
                           >
                             <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
@@ -372,15 +650,15 @@ export function CompiledPlanModal({
                         )}
 
                         <div
-                          className={`flex w-64 shrink-0 flex-col rounded-xl border p-3 ${
-                            wave.is_serial_barrier
+                          className={`flex w-72 shrink-0 flex-col rounded-xl border p-3 ${
+                            wave.isSerialBarrier
                               ? "border-amber-400/50 bg-amber-50/30 dark:border-amber-500/30 dark:bg-amber-950/10"
                               : "border-zinc-200/80 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-950/60"
                           }`}
                         >
                           <div className="mb-2.5 flex items-center justify-between">
                             <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                              {t(`波次 ${wave.wave_index + 1}`, `Wave ${wave.wave_index + 1}`)}
+                              {t(`波次 ${wave.waveIndex + 1}`, `Wave ${wave.waveIndex + 1}`)}
                             </span>
                             <span className="text-[10px] font-medium text-zinc-400">
                               {wave.lanes.length > 1
@@ -389,39 +667,207 @@ export function CompiledPlanModal({
                             </span>
                           </div>
 
-                          {wave.barrier_reason && (
-                            <p className="mb-2.5 rounded-lg bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-800 dark:text-amber-200">
-                              {wave.barrier_reason}
+                          {wave.barrierReason && (
+                            <p className="mb-2.5 rounded-lg bg-amber-500/10 px-2 py-1.5 text-[10px] leading-relaxed text-amber-800 dark:text-amber-200">
+                              {wave.barrierReason}
                             </p>
                           )}
 
                           <div className="space-y-2">
                             {wave.lanes.map((lane) => {
-                              const taskItem = taskMap.get(lane.task_id);
+                              const act = actionMeta(lane.action);
+                              const ActionIcon = act.Icon;
+                              const isHighlighted = highlightedTaskId === lane.taskId;
+                              const modelTooltip = [
+                                `${t("引擎", "Provider")}: ${lane.effectiveModel.provider ?? t("自动", "Auto")} (${sourceLabel(lane.effectiveModel.providerSource)})`,
+                                lane.effectiveModel.model
+                                  ? `${t("模型", "Model")}: ${lane.effectiveModel.model} (${sourceLabel(lane.effectiveModel.modelSource)})`
+                                  : null,
+                                lane.effectiveModel.effort
+                                  ? `${t("推理强度", "Effort")}: ${lane.effectiveModel.effort} (${sourceLabel(lane.effectiveModel.effortSource)})`
+                                  : null,
+                                lane.effectiveModel.profileName
+                                  ? `${t("配置", "Profile")}: ${lane.effectiveModel.profileName}`
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" | ");
+
                               return (
                                 <div
-                                  key={lane.task_id}
-                                  className="rounded-lg border border-zinc-200/80 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-900"
+                                  key={lane.taskId}
+                                  ref={(el) => {
+                                    laneRefs.current[lane.taskId] = el;
+                                  }}
+                                  onClick={() =>
+                                    isHighlighted && setHighlightedTaskId(null)
+                                  }
+                                  className={`rounded-lg border p-2.5 transition ${
+                                    isHighlighted
+                                      ? "border-indigo-500 bg-indigo-50/60 ring-2 ring-indigo-500/50 dark:border-indigo-400 dark:bg-indigo-950/35"
+                                      : lane.action === "skip_done"
+                                      ? "border-zinc-200/70 bg-white/70 opacity-80 dark:border-zinc-800/80 dark:bg-zinc-900/70"
+                                      : "border-zinc-200/80 bg-white dark:border-zinc-800 dark:bg-zinc-900"
+                                  }`}
                                 >
-                                  <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                                    {taskItem?.title ?? lane.task_id}
+                                  {/* Title + Current Status */}
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div
+                                      title={`${lane.title} (${lane.taskId})`}
+                                      className="min-w-0 text-xs font-medium leading-snug text-zinc-900 dark:text-zinc-100"
+                                    >
+                                      {lane.title}
+                                    </div>
+                                    <TaskStatusPill status={lane.status} />
                                   </div>
-                                  <div className="mt-1.5 flex flex-wrap gap-1">
-                                    <AuthorBadge
-                                      authorType={lane.created_by_type ?? taskItem?.created_by_type}
-                                    />
-                                    {lane.requires_human_confirmation && <HumanConfirmBadge />}
-                                    <IsolationBadge mode={lane.isolation_mode} />
+
+                                  {/* Execution Action + Role + Author + Confirm + Isolation */}
+                                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                    <span
+                                      className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${act.cls}`}
+                                    >
+                                      <ActionIcon className="h-2.5 w-2.5 shrink-0" />
+                                      {act.label}
+                                      {lane.willReset && lane.willAutoDecompose && (
+                                        <span className="opacity-75">
+                                          {t("·拆解", "·split")}
+                                        </span>
+                                      )}
+                                    </span>
+
+                                    <span
+                                      className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                        lane.role === "leaf"
+                                          ? "bg-teal-500/10 text-teal-700 dark:text-teal-300"
+                                          : "bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                                      }`}
+                                    >
+                                      <Layers className="h-2.5 w-2.5 shrink-0" />
+                                      {lane.role === "leaf"
+                                        ? t("叶子", "Leaf")
+                                        : t("汇总", "Rollup")}
+                                    </span>
+
+                                    <AuthorBadge authorType={lane.authorType} />
+                                    {lane.requiresHumanConfirmation && <HumanConfirmBadge />}
+                                    <IsolationBadge mode={lane.isolationMode} />
                                   </div>
-                                  {lane.worktree_branch && (
-                                    <div className="mt-1.5 flex items-center gap-1 truncate font-mono text-[10px] text-teal-600 dark:text-teal-400">
+
+                                  {/* Effective Provider / Model / Effort */}
+                                  <div
+                                    title={modelTooltip}
+                                    className="mt-1.5 flex flex-wrap items-center gap-1"
+                                  >
+                                    {lane.effectiveModel.provider ? (
+                                      <ProviderBadge provider={lane.effectiveModel.provider} />
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                                        <Bot className="h-2.5 w-2.5" />
+                                        {t("自动引擎", "Auto")}
+                                      </span>
+                                    )}
+
+                                    {lane.effectiveModel.model && (
+                                      <span
+                                        className={`inline-flex max-w-[165px] items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                          lane.effectiveModel.modelSource === "task"
+                                            ? "bg-violet-500/12 text-violet-700 dark:text-violet-300"
+                                            : lane.effectiveModel.modelSource === "orchestrator"
+                                            ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                                            : "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+                                        }`}
+                                      >
+                                        <Cpu className="h-2.5 w-2.5 shrink-0" />
+                                        <span className="truncate">
+                                          {lane.effectiveModel.model}
+                                        </span>
+                                      </span>
+                                    )}
+
+                                    {lane.effectiveModel.effort && (
+                                      <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-[9px] uppercase text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                                        {lane.effectiveModel.effort}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {/* Worktree Branch Preview */}
+                                  {lane.worktreeBranch && (
+                                    <div
+                                      title={lane.worktreeBranch}
+                                      className="mt-1.5 flex items-center gap-1 truncate font-mono text-[10px] text-teal-600 dark:text-teal-400"
+                                    >
                                       <GitFork className="h-2.5 w-2.5 shrink-0" />
-                                      <span className="truncate">{lane.worktree_branch}</span>
+                                      <span className="truncate">{lane.worktreeBranch}</span>
                                     </div>
                                   )}
-                                  {lane.write_scope.length > 0 && (
-                                    <div className="mt-1 truncate font-mono text-[10px] text-zinc-400">
-                                      {lane.write_scope.join(", ")}
+
+                                  {/* Write Scope Tags & SharedLock Empty Scope Risk */}
+                                  {lane.isSharedLockEmptyScopeRisk ? (
+                                    <div
+                                      title={t(
+                                        "shared_lock 未声明 write_scope，编译器将按 **/* 全仓加锁并触发串行屏障",
+                                        "shared_lock task has empty write_scope; conservatively locked as **/*"
+                                      )}
+                                      className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200"
+                                    >
+                                      <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                                      {t("空范围 (**/* 锁风险)", "Empty scope (**/* risk)")}
+                                    </div>
+                                  ) : (
+                                    lane.writeScope.length > 0 && (
+                                      <div
+                                        title={lane.writeScope.join(", ")}
+                                        className="mt-1.5 flex flex-wrap items-center gap-1"
+                                      >
+                                        {lane.writeScope.slice(0, 2).map((scope) => (
+                                          <span
+                                            key={scope}
+                                            className="max-w-[190px] truncate rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-400"
+                                          >
+                                            {scope}
+                                          </span>
+                                        ))}
+                                        {lane.writeScope.length > 2 && (
+                                          <span className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[9px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                                            +{lane.writeScope.length - 2}
+                                          </span>
+                                        )}
+                                      </div>
+                                    )
+                                  )}
+
+                                  {/* Upstream Handoffs & Context Docs Mini Footer */}
+                                  {(lane.upstreamHandoffCount > 0 ||
+                                    lane.totalContextDocCount > 0) && (
+                                    <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-zinc-100 pt-1.5 text-[10px] text-zinc-500 dark:border-zinc-800/80 dark:text-zinc-400">
+                                      {lane.upstreamHandoffCount > 0 && (
+                                        <span
+                                          title={lane.upstreamHandoffTitles.join(", ")}
+                                          className="inline-flex items-center gap-0.5"
+                                        >
+                                          <ArrowUpRight className="h-2.5 w-2.5 text-indigo-400" />
+                                          {t(
+                                            `上游交接 ${lane.upstreamHandoffCount}`,
+                                            `${lane.upstreamHandoffCount} handoff${lane.upstreamHandoffCount > 1 ? "s" : ""}`
+                                          )}
+                                        </span>
+                                      )}
+                                      {lane.totalContextDocCount > 0 && (
+                                        <span
+                                          title={t(
+                                            `置顶 ${lane.pinnedDocCount} · 任务相关 ${lane.scopedDocCount}`,
+                                            `Pinned ${lane.pinnedDocCount} · Scoped ${lane.scopedDocCount}`
+                                          )}
+                                          className="inline-flex items-center gap-0.5"
+                                        >
+                                          <FileText className="h-2.5 w-2.5 text-zinc-400" />
+                                          {t(
+                                            `文档 ${lane.totalContextDocCount}`,
+                                            `${lane.totalContextDocCount} doc${lane.totalContextDocCount > 1 ? "s" : ""}`
+                                          )}
+                                        </span>
+                                      )}
                                     </div>
                                   )}
                                 </div>
@@ -435,14 +881,15 @@ export function CompiledPlanModal({
                 )}
               </div>
 
-              {/* Collapsible Visibility Matrix */}
-              {plan.visibility_matrix.length > 0 && (
+              {/* Collapsible Context Injection Plan (context_plan) */}
+              {preview.contextPlanRows.length > 0 && (
                 <details className="group rounded-xl border border-zinc-200/80 dark:border-zinc-800">
                   <summary className="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200">
-                    <span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <FileText className="h-3.5 w-3.5 text-indigo-500" />
                       {t(
-                        `智能体可见性与讨论频道 (${plan.visibility_matrix.length})`,
-                        `Agent Visibility & Channels (${plan.visibility_matrix.length})`
+                        `上下文注入计划 (${preview.contextPlanRows.length} 任务 · ${preview.kpis.contextDocCount} 文档)`,
+                        `Context Injection Plan (${preview.contextPlanRows.length} tasks · ${preview.kpis.contextDocCount} docs)`
                       )}
                     </span>
                     <ChevronDown className="h-3.5 w-3.5 text-zinc-400 transition group-open:rotate-180" />
@@ -452,34 +899,191 @@ export function CompiledPlanModal({
                       <thead className="bg-zinc-50 text-[11px] text-zinc-500 dark:bg-zinc-950 dark:text-zinc-400">
                         <tr>
                           <th className="px-3.5 py-2 font-medium">{t("任务", "Task")}</th>
-                          <th className="px-3.5 py-2 font-medium">{t("模式", "Mode")}</th>
-                          <th className="px-3.5 py-2 font-medium">{t("可见同伴", "Visible Peers")}</th>
-                          <th className="px-3.5 py-2 font-medium">{t("频道", "Channels")}</th>
+                          <th className="px-3.5 py-2 font-medium">{t("置顶文档", "Pinned Docs")}</th>
+                          <th className="px-3.5 py-2 font-medium">{t("相关文档", "Scoped Docs")}</th>
+                          <th className="px-3.5 py-2 font-medium">{t("上游交接", "Upstream Handoffs")}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-zinc-200/70 dark:divide-zinc-800">
-                        {plan.visibility_matrix.map((vis) => (
-                          <tr key={vis.task_id}>
+                        {preview.contextPlanRows.map((row) => (
+                          <tr key={row.taskId}>
                             <td className="px-3.5 py-2 font-medium text-zinc-900 dark:text-zinc-100">
-                              {taskMap.get(vis.task_id)?.title ?? vis.task_id}
+                              <button
+                                type="button"
+                                onClick={() => focusLane(row.taskId)}
+                                className="text-left hover:text-indigo-600 hover:underline dark:hover:text-indigo-400"
+                              >
+                                {row.taskTitle}
+                              </button>
                             </td>
-                            <td className="px-3.5 py-2 text-[11px] text-zinc-600 dark:text-zinc-400">
-                              {discoveryModeLabel(vis.discovery_mode)}
+                            <td className="px-3.5 py-2">
+                              {row.pinnedDocs.length === 0 ? (
+                                <span className="text-[11px] text-zinc-400">{t("无", "None")}</span>
+                              ) : (
+                                <div className="flex flex-wrap gap-1">
+                                  {row.pinnedDocs.map((doc) => (
+                                    <span
+                                      key={doc.id}
+                                      title={doc.slug}
+                                      className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+                                    >
+                                      {doc.title}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </td>
-                            <td className="px-3.5 py-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-                              {vis.visible_peer_task_ids.length === 0
-                                ? t("无", "None")
-                                : vis.visible_peer_task_ids
-                                    .map((pid) => taskMap.get(pid)?.title ?? pid)
-                                    .join(", ")}
+                            <td className="px-3.5 py-2">
+                              {row.scopedDocs.length === 0 ? (
+                                <span className="text-[11px] text-zinc-400">{t("无", "None")}</span>
+                              ) : (
+                                <div className="flex flex-wrap gap-1">
+                                  {row.scopedDocs.map((doc) => (
+                                    <span
+                                      key={doc.id}
+                                      title={doc.slug}
+                                      className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                                    >
+                                      {doc.title}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </td>
-                            <td className="px-3.5 py-2 font-mono text-[10px] text-zinc-400">
-                              {vis.visible_channels.join(", ")}
+                            <td className="px-3.5 py-2">
+                              {row.upstreamHandoffs.length === 0 ? (
+                                <span className="text-[11px] text-zinc-400">{t("无", "None")}</span>
+                              ) : (
+                                <div className="flex flex-wrap gap-1">
+                                  {row.upstreamHandoffs.map((up) => (
+                                    <button
+                                      key={up.id}
+                                      type="button"
+                                      onClick={() => up.waveIndex !== null && focusLane(up.id)}
+                                      className="rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+                                    >
+                                      {up.title}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
                             </td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
+                  </div>
+                </details>
+              )}
+
+              {/* Collapsible Visibility Matrix & Channel Budgets (channels + visibility_matrix) */}
+              {(preview.channels.length > 0 || preview.visibilityRows.length > 0) && (
+                <details className="group rounded-xl border border-zinc-200/80 dark:border-zinc-800">
+                  <summary className="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200">
+                    <span className="inline-flex items-center gap-1.5">
+                      <MessageSquare className="h-3.5 w-3.5 text-indigo-500" />
+                      {t(
+                        `可见性与频道预算 (${preview.channels.length} 频道 · ${preview.visibilityRows.length} 节点)`,
+                        `Visibility & Channel Budgets (${preview.channels.length} channels · ${preview.visibilityRows.length} tasks)`
+                      )}
+                    </span>
+                    <ChevronDown className="h-3.5 w-3.5 text-zinc-400 transition group-open:rotate-180" />
+                  </summary>
+
+                  <div className="divide-y divide-zinc-200/80 border-t border-zinc-200/80 dark:divide-zinc-800 dark:border-zinc-800">
+                    {preview.channels.length > 0 && (
+                      <div className="p-3.5">
+                        <div className="mb-2 text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
+                          {t("编译频道与消息预算", "Compiled Channels & Message Budgets")}
+                        </div>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          {preview.channels.map((ch) => (
+                            <div
+                              key={ch.rawName}
+                              className="rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-950/60"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <span
+                                  title={ch.rawName}
+                                  className="min-w-0 truncate font-medium text-zinc-900 dark:text-zinc-100"
+                                >
+                                  {ch.displayName}
+                                </span>
+                                <span className="shrink-0 rounded-full bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                                  {t(`预算 ${ch.messageBudget}`, `Budget ${ch.messageBudget}`)}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                {ch.topic}
+                              </p>
+                              {ch.participants.length > 0 && (
+                                <div className="mt-1.5 flex flex-wrap gap-1">
+                                  {ch.participants.map((p) => (
+                                    <span
+                                      key={`${ch.rawName}-${p.id}`}
+                                      className="rounded bg-white px-1.5 py-0.5 text-[10px] text-zinc-600 shadow-2xs dark:bg-zinc-900 dark:text-zinc-300"
+                                    >
+                                      {p.title}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {preview.visibilityRows.length > 0 && (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-zinc-50 text-[11px] text-zinc-500 dark:bg-zinc-950 dark:text-zinc-400">
+                            <tr>
+                              <th className="px-3.5 py-2 font-medium">{t("任务", "Task")}</th>
+                              <th className="px-3.5 py-2 font-medium">{t("发现模式", "Mode")}</th>
+                              <th className="px-3.5 py-2 font-medium">{t("可见同伴", "Visible Peers")}</th>
+                              <th className="px-3.5 py-2 font-medium">{t("可见频道", "Visible Channels")}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-zinc-200/70 dark:divide-zinc-800">
+                            {preview.visibilityRows.map((vis) => (
+                              <tr key={vis.taskId}>
+                                <td className="px-3.5 py-2 font-medium text-zinc-900 dark:text-zinc-100">
+                                  <button
+                                    type="button"
+                                    onClick={() => focusLane(vis.taskId)}
+                                    className="text-left hover:text-indigo-600 hover:underline dark:hover:text-indigo-400"
+                                  >
+                                    {vis.taskTitle}
+                                  </button>
+                                </td>
+                                <td className="px-3.5 py-2 text-[11px] text-zinc-600 dark:text-zinc-400">
+                                  {discoveryModeLabel(vis.discoveryMode)}
+                                </td>
+                                <td className="px-3.5 py-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                  {vis.visiblePeers.length === 0
+                                    ? t("无", "None")
+                                    : vis.visiblePeers.map((peer) => peer.title).join(", ")}
+                                </td>
+                                <td className="px-3.5 py-2">
+                                  <div className="flex flex-wrap gap-1">
+                                    {vis.visibleChannels.map((ch) => (
+                                      <span
+                                        key={`${vis.taskId}-${ch.rawName}`}
+                                        title={ch.rawName}
+                                        className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+                                      >
+                                        {ch.displayName}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </div>
                 </details>
               )}
@@ -559,7 +1163,7 @@ export function CompiledPlanModal({
           />
         </div>
 
-        {/* Clean Footer */}
+        {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/80 bg-zinc-50/70 px-5 py-3 dark:border-zinc-800/80 dark:bg-zinc-950/60">
           <div className="flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
             {loading ? (
