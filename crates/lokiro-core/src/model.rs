@@ -19,6 +19,67 @@ pub struct Workspace {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Aggregated task counts for a workspace inside the multi-task session view.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct WorkspaceTaskCounts {
+    pub total: usize,
+    pub active: usize,
+    pub in_review: usize,
+    pub done: usize,
+    pub blocked: usize,
+}
+
+/// Session-oriented summary of a single task within a workspace session group.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct TaskSessionSummary {
+    pub task: TaskNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<AgentProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<AgentTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub shared_conversation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_parent_task_id: Option<String>,
+    #[serde(default)]
+    pub child_count: usize,
+    #[serde(default)]
+    pub pending_approvals: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_summary: Option<String>,
+    pub last_activity_at: DateTime<Utc>,
+}
+
+/// A workspace bucket grouping all task sessions bound to the same normalized working path.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct WorkspaceSessionGroup {
+    pub workspace: Workspace,
+    pub normalized_root_path: String,
+    pub task_counts: WorkspaceTaskCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub tasks: Vec<TaskSessionSummary>,
+}
+
+/// Result returned when idempotently resolving or creating a workspace by working path.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ResolveWorkspaceResult {
+    pub workspace: Workspace,
+    pub created: bool,
+    pub normalized_root_path: String,
+}
+
 /// A versioned Master Context document governed by the workspace.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct MasterContextDoc {

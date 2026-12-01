@@ -21,8 +21,10 @@ use lokiro_core::{
     RunStatus, RunStep, SenderType, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun,
     Workspace,
     compiler::{normalize_scope_pattern, scopes_overlap},
-    default_context_window, estimate_usage_cost,
+    default_context_window, default_workspace_name_from_path, estimate_usage_cost,
+    normalize_workspace_root_path,
     policy::can_post_message,
+    workspace_path_key,
 };
 
 use crate::db::{
@@ -279,7 +281,7 @@ pub struct PendingWorktreeMergeRecord {
 }
 
 /// Persisted shared conversation session keyed by `(scope_key, parent_task_id)`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SharedSessionRecord {
     pub scope_key: String,
     pub parent_task_id: String,
@@ -424,25 +426,63 @@ impl Store {
     // Workspaces CRUD
     // -------------------------------------------------------------------------
 
-    pub async fn create_workspace(&self, ws: Workspace) -> LokiroResult<Workspace> {
-        sqlx::query(
-            r#"
-            INSERT INTO workspaces (id, name, root_path, description, default_isolation, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&ws.id)
-        .bind(&ws.name)
-        .bind(&ws.root_path)
-        .bind(&ws.description)
-        .bind(ws.default_isolation.as_str())
-        .bind(fmt_dt(ws.created_at))
-        .bind(fmt_dt(ws.updated_at))
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+    pub async fn create_workspace(&self, mut ws: Workspace) -> LokiroResult<Workspace> {
+        let normalized_root = normalize_workspace_root_path(&ws.root_path);
+        if normalized_root.is_empty() {
+            return Err(LokiroError::Validation(
+                "workspace root_path must not be empty".to_string(),
+            ));
+        }
+        let target_key = workspace_path_key(&normalized_root);
+        ws.root_path = normalized_root;
 
-        Ok(ws)
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<Workspace> = async {
+            let existing_rows = sqlx::query("SELECT * FROM workspaces ORDER BY created_at ASC")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            for row in &existing_rows {
+                let existing = row_to_workspace(row)?;
+                if workspace_path_key(&existing.root_path) == target_key {
+                    return Err(LokiroError::Conflict(format!(
+                        "workspace already exists for root_path '{}' (existing id '{}')",
+                        ws.root_path, existing.id
+                    )));
+                }
+            }
+
+            sqlx::query(
+                r#"
+                INSERT INTO workspaces (id, name, root_path, description, default_isolation, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&ws.id)
+            .bind(&ws.name)
+            .bind(&ws.root_path)
+            .bind(&ws.description)
+            .bind(ws.default_isolation.as_str())
+            .bind(fmt_dt(ws.created_at))
+            .bind(fmt_dt(ws.updated_at))
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok(ws)
+        }
+        .await;
+
+        match res {
+            Ok(created) => {
+                commit_tx(conn).await?;
+                Ok(created)
+            }
+            Err(err) => {
+                rollback_tx(conn).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn get_workspace(&self, workspace_id: &str) -> LokiroResult<Workspace> {
@@ -456,12 +496,401 @@ impl Store {
     }
 
     pub async fn get_workspace_by_root(&self, root_path: &str) -> LokiroResult<Option<Workspace>> {
-        let row = sqlx::query("SELECT * FROM workspaces WHERE root_path = ?")
-            .bind(root_path)
-            .fetch_optional(&self.pool)
+        let normalized = normalize_workspace_root_path(root_path);
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+
+        // Fast exact match against normalized path or raw historical path.
+        if let Some(row) = sqlx::query(
+            "SELECT * FROM workspaces WHERE root_path = ? OR root_path = ? ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(&normalized)
+        .bind(root_path.trim())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?
+        {
+            return Ok(Some(row_to_workspace(&row)?));
+        }
+
+        // Fallback canonical key match to handle legacy unnormalized slashes / Windows drive casing.
+        let target_key = workspace_path_key(&normalized);
+        let rows = sqlx::query("SELECT * FROM workspaces ORDER BY created_at ASC")
+            .fetch_all(&self.pool)
             .await
             .map_err(map_sqlx_err)?;
-        row.as_ref().map(row_to_workspace).transpose()
+        for row in &rows {
+            let ws = row_to_workspace(row)?;
+            if workspace_path_key(&ws.root_path) == target_key {
+                return Ok(Some(ws));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Idempotently resolves an existing workspace matching the normalized working path key
+    /// or creates a new workspace if none exists.
+    ///
+    /// Returns `(workspace, created)` where `created == true` iff a new row was inserted.
+    pub async fn resolve_or_create_workspace_by_path(
+        &self,
+        raw_path: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        default_isolation: Option<IsolationMode>,
+    ) -> LokiroResult<(Workspace, bool)> {
+        let normalized = normalize_workspace_root_path(raw_path);
+        if normalized.is_empty() {
+            return Err(LokiroError::Validation(
+                "workspace root_path must not be empty".to_string(),
+            ));
+        }
+        let target_key = workspace_path_key(&normalized);
+
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<(Workspace, bool)> = async {
+            let rows = sqlx::query("SELECT * FROM workspaces ORDER BY created_at ASC")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            for row in &rows {
+                let ws = row_to_workspace(row)?;
+                if workspace_path_key(&ws.root_path) == target_key {
+                    return Ok((ws, false));
+                }
+            }
+
+            let resolved_name = name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| default_workspace_name_from_path(&normalized));
+            let now = Utc::now();
+            let ws = Workspace {
+                id: Uuid::new_v4().to_string(),
+                name: resolved_name,
+                root_path: normalized,
+                description: description
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                default_isolation: default_isolation.unwrap_or(IsolationMode::GitWorktree),
+                created_at: now,
+                updated_at: now,
+            };
+
+            sqlx::query(
+                r#"
+                INSERT INTO workspaces (id, name, root_path, description, default_isolation, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&ws.id)
+            .bind(&ws.name)
+            .bind(&ws.root_path)
+            .bind(&ws.description)
+            .bind(ws.default_isolation.as_str())
+            .bind(fmt_dt(ws.created_at))
+            .bind(fmt_dt(ws.updated_at))
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok((ws, true))
+        }
+        .await;
+
+        match res {
+            Ok(outcome) => {
+                commit_tx(conn).await?;
+                Ok(outcome)
+            }
+            Err(err) => {
+                rollback_tx(conn).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Safely consolidates historical duplicate workspaces whose `root_path` values normalize to
+    /// the same [`workspace_path_key`] (e.g. differing only by slashes, trailing separator, or
+    /// Windows drive/path case) into the earliest canonical workspace.
+    ///
+    /// Reassigns tasks, edges, context docs/revisions/proposals, runs, agents, leases, channels,
+    /// messages, approvals, audit events, connector profiles, telemetry, runtime durability state,
+    /// shared sessions, and merge conflict records before removing the duplicate workspace rows.
+    ///
+    /// Returns the number of duplicate workspaces consolidated.
+    pub async fn consolidate_duplicate_path_workspaces(&self) -> LokiroResult<usize> {
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<usize> = async {
+            let rows = sqlx::query("SELECT * FROM workspaces ORDER BY created_at ASC, id ASC")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+
+            let mut groups: HashMap<String, Vec<Workspace>> = HashMap::new();
+            let mut key_order: Vec<String> = Vec::new();
+            for row in &rows {
+                let ws = row_to_workspace(row)?;
+                let key = workspace_path_key(&ws.root_path);
+                if !groups.contains_key(&key) {
+                    key_order.push(key.clone());
+                }
+                groups.entry(key).or_default().push(ws);
+            }
+
+            let mut consolidated_count = 0usize;
+            let now_str = fmt_dt(Utc::now());
+
+            for key in key_order {
+                let Some(group) = groups.get(&key) else {
+                    continue;
+                };
+                if group.len() <= 1 {
+                    continue;
+                }
+
+                let primary = &group[0];
+                let normalized_primary_root = normalize_workspace_root_path(&primary.root_path);
+
+                for dup in &group[1..] {
+                    // 1. Master Context docs: avoid UNIQUE(workspace_id, slug) collisions
+                    let existing_slugs: HashSet<String> = sqlx::query_scalar(
+                        "SELECT slug FROM master_context_docs WHERE workspace_id = ?",
+                    )
+                    .bind(&primary.id)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?
+                    .into_iter()
+                    .collect();
+
+                    let dup_docs = sqlx::query(
+                        "SELECT id, slug FROM master_context_docs WHERE workspace_id = ?",
+                    )
+                    .bind(&dup.id)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+                    let mut used_slugs = existing_slugs;
+                    let short_dup: String = dup.id.chars().take(8).collect();
+                    for doc_row in dup_docs {
+                        let doc_id: String = doc_row.get("id");
+                        let slug: String = doc_row.get("slug");
+                        let next_slug = if used_slugs.contains(&slug) {
+                            let mut candidate = format!("{slug}-{short_dup}");
+                            let mut idx = 2usize;
+                            while used_slugs.contains(&candidate) {
+                                candidate = format!("{slug}-{short_dup}-{idx}");
+                                idx += 1;
+                            }
+                            candidate
+                        } else {
+                            slug
+                        };
+                        used_slugs.insert(next_slug.clone());
+                        sqlx::query(
+                            "UPDATE master_context_docs SET workspace_id = ?, slug = ? WHERE id = ?",
+                        )
+                        .bind(&primary.id)
+                        .bind(&next_slug)
+                        .bind(&doc_id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                    }
+
+                    for table in [
+                        "master_context_revisions",
+                        "context_patch_proposals",
+                        "tasks",
+                        "workflow_runs",
+                        "agents",
+                        "file_leases",
+                        "discussion_messages",
+                        "approvals",
+                        "audit_events",
+                        "connector_profiles",
+                        "llm_usage_records",
+                        "run_runtime_state",
+                        "runtime_jobs",
+                        "worktree_merge_conflicts",
+                    ] {
+                        let sql = format!("UPDATE {table} SET workspace_id = ? WHERE workspace_id = ?");
+                        sqlx::query(&sql)
+                            .bind(&primary.id)
+                            .bind(&dup.id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                    }
+
+                    // 2. Task edges: avoid UNIQUE(workspace_id, from_task_id, to_task_id, kind)
+                    sqlx::query(
+                        "UPDATE OR IGNORE task_edges SET workspace_id = ? WHERE workspace_id = ?",
+                    )
+                    .bind(&primary.id)
+                    .bind(&dup.id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    sqlx::query("DELETE FROM task_edges WHERE workspace_id = ?")
+                        .bind(&dup.id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+
+                    // 3. Discussion channels: avoid UNIQUE(workspace_id, run_id, name)
+                    let dup_channels = sqlx::query(
+                        "SELECT id, run_id, name FROM discussion_channels WHERE workspace_id = ?",
+                    )
+                    .bind(&dup.id)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    for ch_row in dup_channels {
+                        let ch_id: String = ch_row.get("id");
+                        let ch_run_id: Option<String> = ch_row.get("run_id");
+                        let ch_name: String = ch_row.get("name");
+                        let conflict_id: Option<String> = if let Some(ref rid) = ch_run_id {
+                            sqlx::query_scalar(
+                                "SELECT id FROM discussion_channels WHERE workspace_id = ? AND run_id = ? AND name = ? LIMIT 1",
+                            )
+                            .bind(&primary.id)
+                            .bind(rid)
+                            .bind(&ch_name)
+                            .fetch_optional(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?
+                        } else {
+                            None
+                        };
+
+                        if let Some(target_ch_id) = conflict_id {
+                            sqlx::query(
+                                "UPDATE discussion_messages SET channel_id = ?, workspace_id = ? WHERE channel_id = ?",
+                            )
+                            .bind(&target_ch_id)
+                            .bind(&primary.id)
+                            .bind(&ch_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                            sqlx::query(
+                                "UPDATE worktree_merge_conflicts SET conflict_channel_id = ? WHERE conflict_channel_id = ?",
+                            )
+                            .bind(&target_ch_id)
+                            .bind(&ch_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                            sqlx::query("DELETE FROM discussion_channels WHERE id = ?")
+                                .bind(&ch_id)
+                                .execute(&mut *conn)
+                                .await
+                                .map_err(map_sqlx_err)?;
+                        } else {
+                            sqlx::query(
+                                "UPDATE discussion_channels SET workspace_id = ? WHERE id = ?",
+                            )
+                            .bind(&primary.id)
+                            .bind(&ch_id)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        }
+                    }
+
+                    // 4. Shared sessions scoped to `ws:{dup.id}` or `ws:{dup.id}:...`
+                    let dup_ws_scope = format!("ws:{}", dup.id);
+                    let primary_ws_scope = format!("ws:{}", primary.id);
+                    sqlx::query(
+                        "UPDATE OR IGNORE shared_sessions SET scope_key = ? WHERE scope_key = ?",
+                    )
+                    .bind(&primary_ws_scope)
+                    .bind(&dup_ws_scope)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    sqlx::query("DELETE FROM shared_sessions WHERE scope_key = ?")
+                        .bind(&dup_ws_scope)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+
+                    let dup_prefix = format!("ws:{}:", dup.id);
+                    let primary_prefix = format!("ws:{}:", primary.id);
+                    let prefixed_rows = sqlx::query(
+                        "SELECT scope_key, parent_task_id FROM shared_sessions WHERE scope_key LIKE ?",
+                    )
+                    .bind(format!("{dup_prefix}%"))
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    for prow in prefixed_rows {
+                        let old_scope: String = prow.get("scope_key");
+                        let ptid: String = prow.get("parent_task_id");
+                        if let Some(suffix) = old_scope.strip_prefix(&dup_prefix) {
+                            let new_scope = format!("{primary_prefix}{suffix}");
+                            sqlx::query(
+                                "UPDATE OR IGNORE shared_sessions SET scope_key = ? WHERE scope_key = ? AND parent_task_id = ?",
+                            )
+                            .bind(&new_scope)
+                            .bind(&old_scope)
+                            .bind(&ptid)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                            sqlx::query(
+                                "DELETE FROM shared_sessions WHERE scope_key = ? AND parent_task_id = ?",
+                            )
+                            .bind(&old_scope)
+                            .bind(&ptid)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(map_sqlx_err)?;
+                        }
+                    }
+
+                    // 5. Remove now-empty duplicate workspace row
+                    sqlx::query("DELETE FROM workspaces WHERE id = ?")
+                        .bind(&dup.id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+
+                    consolidated_count += 1;
+                }
+
+                // 6. Normalize the canonical primary workspace root_path once duplicates are removed
+                if primary.root_path != normalized_primary_root {
+                    sqlx::query("UPDATE workspaces SET root_path = ?, updated_at = ? WHERE id = ?")
+                        .bind(&normalized_primary_root)
+                        .bind(&now_str)
+                        .bind(&primary.id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                }
+            }
+
+            Ok(consolidated_count)
+        }
+        .await;
+
+        match res {
+            Ok(count) => {
+                commit_tx(conn).await?;
+                Ok(count)
+            }
+            Err(err) => {
+                rollback_tx(conn).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn list_workspaces(&self) -> LokiroResult<Vec<Workspace>> {
@@ -1520,6 +1949,18 @@ impl Store {
             .await
             .map_err(map_sqlx_err)?
         };
+        rows.iter().map(row_to_task).collect()
+    }
+
+    /// Lists all tasks across all workspaces in a single query to avoid N+1 roundtrips
+    /// when aggregating cross-workspace session views.
+    pub async fn list_all_workspace_tasks(&self) -> LokiroResult<Vec<TaskNode>> {
+        let rows = sqlx::query(
+            "SELECT * FROM tasks ORDER BY workspace_id ASC, priority DESC, updated_at DESC, created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
         rows.iter().map(row_to_task).collect()
     }
 
@@ -7176,6 +7617,48 @@ impl Store {
         .await
         .map_err(map_sqlx_err)?;
         Ok(count > 0)
+    }
+
+    /// Lists all persisted shared sessions matching `scope_key`, newest first.
+    pub async fn list_shared_sessions_for_scope(
+        &self,
+        scope_key: &str,
+    ) -> LokiroResult<Vec<SharedSessionRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM shared_sessions WHERE scope_key = ? ORDER BY updated_at DESC, parent_task_id ASC",
+        )
+        .bind(scope_key)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_shared_session).collect()
+    }
+
+    /// Lists all persisted shared sessions belonging to `workspace_id`, covering
+    /// workspace-scoped keys (`ws:{workspace_id}` and `ws:{workspace_id}:...`) as well
+    /// as run-scoped keys for workflow runs belonging to `workspace_id`.
+    pub async fn list_shared_sessions_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> LokiroResult<Vec<SharedSessionRecord>> {
+        let ws_scope = format!("ws:{workspace_id}");
+        let ws_prefix = format!("ws:{workspace_id}:%");
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM shared_sessions
+            WHERE scope_key = ?
+               OR scope_key LIKE ?
+               OR scope_key IN (SELECT id FROM workflow_runs WHERE workspace_id = ?)
+            ORDER BY updated_at DESC, scope_key ASC, parent_task_id ASC
+            "#,
+        )
+        .bind(&ws_scope)
+        .bind(&ws_prefix)
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_shared_session).collect()
     }
 
     /// Deletes all shared sessions associated with `scope_key`.

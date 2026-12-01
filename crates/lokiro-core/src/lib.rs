@@ -5,6 +5,7 @@ pub mod context;
 pub mod model;
 pub mod policy;
 pub mod telemetry;
+pub mod workspace_path;
 
 pub use compiler::{
     compile_workflow, compile_workflow_with_docs, normalize_scope_pattern, scopes_overlap,
@@ -20,3 +21,6 @@ pub use policy::{
     can_post_message, remaining_budget, visibility_entry,
 };
 pub use telemetry::*;
+pub use workspace_path::{
+    default_workspace_name_from_path, normalize_workspace_root_path, workspace_path_key,
+};
