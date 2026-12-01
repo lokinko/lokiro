@@ -1,9 +1,12 @@
 //! Isolated Git worktree provisioning, diff capture, merge, and cross-platform cleanup.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 use lokiro_core::{LokiroError, LokiroResult};
 
@@ -12,6 +15,18 @@ pub const DEFAULT_MAX_PATCH_BYTES: usize = 64 * 1024;
 
 /// Default maximum conflict excerpt size captured per conflicted file (8 KiB).
 const MAX_CONFLICT_EXCERPT_BYTES: usize = 8 * 1024;
+
+/// Number of context lines included before and after each conflict block in excerpts.
+const CONFLICT_CONTEXT_LINES: usize = 3;
+
+/// Maximum bytes retained for any single line while streaming conflict excerpts.
+const MAX_CONFLICT_EXCERPT_LINE_BYTES: usize = 1024;
+
+/// Maximum bytes retained from stderr when running bounded streaming Git commands.
+const MAX_BOUNDED_STDERR_BYTES: usize = 8 * 1024;
+
+/// Suffix appended when diff patches or conflict excerpts are truncated.
+const TRUNCATION_MARKER: &str = "\n... [truncated]";
 
 /// Metadata describing an active isolated Git worktree for a workflow task.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,7 +294,7 @@ impl WorktreeManager {
             stat = stat.trim_end().to_string();
         }
 
-        let mut patch = if has_tracked_changes {
+        let (mut patch, mut cut_short) = if has_tracked_changes {
             let diff_args: &[&str] = if has_head {
                 &[
                     "-c",
@@ -298,27 +313,34 @@ impl WorktreeManager {
                     "diff",
                 ]
             };
-            let diff_out = run_git(&clean_wt, diff_args).await?;
-            String::from_utf8_lossy(&diff_out.stdout).into_owned()
+            run_git_bounded_stdout(&clean_wt, diff_args, self.max_patch_bytes).await?
         } else {
-            String::new()
+            (String::new(), false)
         };
 
         for uf in &untracked_files {
-            if patch.len() >= self.max_patch_bytes {
+            if cut_short || patch.len() > self.max_patch_bytes {
+                cut_short = true;
                 break;
             }
+            let remaining_budget = self.max_patch_bytes.saturating_sub(patch.len());
             let file_path = clean_wt.join(uf);
-            let synthetic = render_untracked_patch(&file_path, uf).await;
+            let (synthetic, file_cut_short) =
+                render_untracked_patch(&file_path, uf, remaining_budget).await;
             if !synthetic.is_empty() {
                 if !patch.is_empty() && !patch.ends_with('\n') {
                     patch.push('\n');
                 }
                 patch.push_str(&synthetic);
             }
+            if file_cut_short {
+                cut_short = true;
+                break;
+            }
         }
 
-        let (bounded_patch, truncated) = truncate_utf8_with_marker(&patch, self.max_patch_bytes);
+        let (bounded_patch, truncated) =
+            truncate_utf8_with_marker_forced(&patch, self.max_patch_bytes, cut_short);
 
         Ok(DiffSummary {
             changed_files,
@@ -550,22 +572,24 @@ impl WorktreeManager {
                 .join("\n");
 
             if unmerged_paths.is_empty() {
-                let _ = exec_git(&clean_root, &["merge", "--abort"]).await;
+                abort_merge_if_in_progress(&clean_root).await;
                 return Err(LokiroError::Conflict(format!(
                     "merge conflict merging '{branch}' into '{target_branch}': {raw_output}"
                 )));
             }
 
+            let mut commits_by_path = list_target_commits_for_paths(
+                &clean_root,
+                merge_base_sha.as_deref(),
+                target_head_sha.as_deref(),
+                &unmerged_paths,
+            )
+            .await;
+
             let mut conflicted_files = Vec::with_capacity(unmerged_paths.len());
             for path in unmerged_paths {
                 let conflict_excerpt = read_conflict_excerpt(&clean_root.join(&path)).await;
-                let target_commits = list_target_commits_for_path(
-                    &clean_root,
-                    merge_base_sha.as_deref(),
-                    target_head_sha.as_deref(),
-                    &path,
-                )
-                .await;
+                let target_commits = commits_by_path.remove(&path).unwrap_or_default();
                 conflicted_files.push(ConflictedFileInfo {
                     path,
                     target_commits,
@@ -574,7 +598,7 @@ impl WorktreeManager {
             }
 
             // Always leave `repo_root` completely clean after extracting conflict metadata.
-            let _ = exec_git(&clean_root, &["merge", "--abort"]).await;
+            abort_merge_if_in_progress(&clean_root).await;
 
             return Ok(MergeWorktreeOutcome::Conflict(MergeConflictDetails {
                 branch: branch.to_string(),
@@ -633,7 +657,7 @@ impl WorktreeManager {
         target_branch: &str,
     ) -> LokiroResult<Vec<String>> {
         let clean_wt = strip_windows_verbatim_prefix(worktree_path);
-        let _ = exec_git(&clean_wt, &["merge", "--abort"]).await;
+        abort_merge_if_in_progress(&clean_wt).await;
         let out = exec_git(
             &clean_wt,
             &["merge", "--no-commit", "--no-ff", target_branch],
@@ -656,7 +680,7 @@ impl WorktreeManager {
     /// Best-effort abort of any in-progress merge inside `worktree_path`.
     pub async fn abort_worktree_merge(&self, worktree_path: &Path) -> LokiroResult<()> {
         let clean_wt = strip_windows_verbatim_prefix(worktree_path);
-        let _ = exec_git(&clean_wt, &["merge", "--abort"]).await;
+        abort_merge_if_in_progress(&clean_wt).await;
         Ok(())
     }
 
@@ -678,14 +702,7 @@ impl WorktreeManager {
         let mut remaining = Vec::new();
         for rel in check_paths {
             let full = clean_wt.join(&rel);
-            let Ok(text) = tokio::fs::read_to_string(&full).await else {
-                continue;
-            };
-            if text.lines().any(|line| {
-                line.starts_with("<<<<<<<")
-                    || line.starts_with("=======")
-                    || line.starts_with(">>>>>>>")
-            }) {
+            if file_has_conflict_markers(&full).await {
                 remaining.push(rel);
             }
         }
@@ -701,8 +718,15 @@ impl WorktreeManager {
         let clean_wt = strip_windows_verbatim_prefix(worktree_path);
         run_git(&clean_wt, &["add", "-A"]).await?;
 
-        let has_merge_head = git_succeeds(&clean_wt, &["rev-parse", "--verify", "MERGE_HEAD"]).await;
-        let has_staged_diff = !git_succeeds(&clean_wt, &["diff", "--cached", "--quiet"]).await;
+        let has_merge_head = match has_merge_in_progress(&clean_wt).await {
+            Some(in_progress) => in_progress,
+            None => git_succeeds(&clean_wt, &["rev-parse", "--verify", "MERGE_HEAD"]).await,
+        };
+        let has_staged_diff = if has_merge_head {
+            false
+        } else {
+            !git_succeeds(&clean_wt, &["diff", "--cached", "--quiet"]).await
+        };
         if has_merge_head || has_staged_diff {
             run_git(&clean_wt, &["commit", "-m", message]).await?;
         }
@@ -732,9 +756,10 @@ impl WorktreeManager {
             owned_args.extend(paths.iter().cloned());
         }
         let refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-        let out = run_git(&clean_wt, &refs).await?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let (bounded, _) = truncate_utf8_with_marker(&text, self.max_patch_bytes);
+        let (text, cut_short) =
+            run_git_bounded_stdout(&clean_wt, &refs, self.max_patch_bytes).await?;
+        let (bounded, _) =
+            truncate_utf8_with_marker_forced(&text, self.max_patch_bytes, cut_short);
         Ok(bounded)
     }
 
@@ -1013,45 +1038,453 @@ async fn list_merged_files(
         .collect()
 }
 
-async fn list_target_commits_for_path(
+async fn run_git_bounded_stdout(
+    cwd: &Path,
+    args: &[&str],
+    max_bytes: usize,
+) -> LokiroResult<(String, bool)> {
+    let args_desc = args.join(" ");
+    let mut cmd = tokio::process::Command::new(resolve_git_binary());
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        LokiroError::Runtime(format!("failed to execute git {args_desc}: {err}"))
+    })?;
+
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        LokiroError::Runtime(format!("failed to capture git stdout for {args_desc}"))
+    })?;
+    let mut stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        if let Some(ref mut err_pipe) = stderr {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match err_pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = MAX_BOUNDED_STDERR_BYTES.saturating_sub(captured.len());
+                        if room > 0 {
+                            captured.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                    }
+                }
+            }
+        }
+        captured
+    });
+
+    let read_cap = max_bytes.saturating_add(4);
+    let mut buf = Vec::with_capacity(read_cap.min(16 * 1024));
+    let mut chunk = [0u8; 4096];
+    let mut exceeded = false;
+
+    loop {
+        let n = stdout.read(&mut chunk).await.map_err(|err| {
+            LokiroError::Runtime(format!("failed to read git stdout for {args_desc}: {err}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        let remaining = read_cap.saturating_sub(buf.len());
+        if n >= remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            if buf.len() > max_bytes || n > remaining {
+                exceeded = true;
+                break;
+            }
+        } else {
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > max_bytes {
+                exceeded = true;
+                break;
+            }
+        }
+    }
+
+    drop(stdout);
+
+    if exceeded {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = stderr_task.await;
+        let text = decode_potentially_cut_utf8(&buf);
+        return Ok((text, true));
+    }
+
+    let status = child.wait().await.map_err(|err| {
+        LokiroError::Runtime(format!("failed to wait for git {args_desc}: {err}"))
+    })?;
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+        let stdout_str = String::from_utf8_lossy(&buf);
+        return Err(LokiroError::Runtime(format!(
+            "git {args_desc} failed (status {:?}): {} {}",
+            status.code(),
+            stdout_str.trim(),
+            stderr_str.trim()
+        )));
+    }
+
+    Ok((String::from_utf8_lossy(&buf).into_owned(), false))
+}
+
+fn decode_potentially_cut_utf8(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(valid) => valid.to_string(),
+        Err(err) if err.error_len().is_none() => {
+            // Incomplete multi-byte UTF-8 sequence at the bounded cut point.
+            String::from_utf8_lossy(&bytes[..err.valid_up_to()]).into_owned()
+        }
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+async fn resolve_git_dir(worktree_or_repo: &Path) -> Option<PathBuf> {
+    let dot_git = worktree_or_repo.join(".git");
+    let meta = tokio::fs::metadata(&dot_git).await.ok()?;
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    if meta.is_file() {
+        let content = tokio::fs::read_to_string(&dot_git).await.ok()?;
+        for line in content.lines() {
+            if let Some(raw_dir) = line.trim().strip_prefix("gitdir:") {
+                let raw_path = PathBuf::from(raw_dir.trim());
+                let resolved = if raw_path.is_absolute() {
+                    raw_path
+                } else {
+                    worktree_or_repo.join(raw_path)
+                };
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+async fn has_merge_in_progress(worktree_or_repo: &Path) -> Option<bool> {
+    let git_dir = resolve_git_dir(worktree_or_repo).await?;
+    Some(
+        tokio::fs::try_exists(git_dir.join("MERGE_HEAD"))
+            .await
+            .unwrap_or(false),
+    )
+}
+
+async fn abort_merge_if_in_progress(worktree_or_repo: &Path) {
+    if matches!(has_merge_in_progress(worktree_or_repo).await, Some(false)) {
+        return;
+    }
+    let _ = exec_git(worktree_or_repo, &["merge", "--abort"]).await;
+}
+
+async fn file_has_conflict_markers(full_path: &Path) -> bool {
+    let Ok(file) = tokio::fs::File::open(full_path).await else {
+        return false;
+    };
+    let mut reader = tokio::io::BufReader::new(file);
+    let mut prefix = [0u8; 7];
+    let mut prefix_len: usize = 0;
+    let mut skip_to_eol = false;
+
+    loop {
+        let Ok(buf) = reader.fill_buf().await else {
+            return false;
+        };
+        if buf.is_empty() {
+            return false;
+        }
+        let consumed = buf.len();
+        for &b in buf {
+            if b == b'\n' {
+                prefix_len = 0;
+                skip_to_eol = false;
+                continue;
+            }
+            if skip_to_eol {
+                continue;
+            }
+            prefix[prefix_len] = b;
+            prefix_len += 1;
+            if prefix_len == 7 {
+                if &prefix == b"<<<<<<<" || &prefix == b"=======" || &prefix == b">>>>>>>" {
+                    return true;
+                }
+                skip_to_eol = true;
+            }
+        }
+        reader.consume(consumed);
+    }
+}
+
+fn is_git_commit_sha(line: &str) -> bool {
+    (line.len() == 40 || line.len() == 64) && line.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn list_target_commits_for_paths(
     cwd: &Path,
     merge_base_sha: Option<&str>,
     target_head_sha: Option<&str>,
-    path: &str,
-) -> Vec<String> {
-    let mut args = vec!["log".to_string(), "--format=%H".to_string()];
-    match (merge_base_sha, target_head_sha) {
-        (Some(base), Some(head)) if base != head => args.push(format!("{base}..{head}")),
-        _ => {
+    paths: &[String],
+) -> HashMap<String, Vec<String>> {
+    let mut by_path: HashMap<String, Vec<String>> = HashMap::with_capacity(paths.len());
+    if paths.is_empty() {
+        return by_path;
+    }
+
+    let use_range = matches!((merge_base_sha, target_head_sha), (Some(b), Some(h)) if b != h);
+
+    // Batch paths into single `git log` calls (chunked only to avoid OS command-line length limits).
+    for chunk in paths.chunks(64) {
+        let requested_set: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+        let mut args = vec![
+            "-c".to_string(),
+            "core.quotepath=false".to_string(),
+            "log".to_string(),
+            "--format=%H".to_string(),
+            "--name-only".to_string(),
+        ];
+        if use_range {
+            if let (Some(base), Some(head)) = (merge_base_sha, target_head_sha) {
+                args.push(format!("{base}..{head}"));
+            }
+        } else {
             args.push("-n".to_string());
-            args.push("5".to_string());
+            args.push((chunk.len().saturating_mul(5)).clamp(5, 64).to_string());
+        }
+        args.push("--".to_string());
+        args.extend(chunk.iter().cloned());
+
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Ok(out) = exec_git(cwd, &refs).await else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+
+        let mut current_sha: Option<String> = None;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_git_commit_sha(trimmed) && !requested_set.contains(trimmed) {
+                current_sha = Some(trimmed.to_string());
+                continue;
+            }
+            if let Some(ref sha) = current_sha {
+                let path = unquote_git_path(trimmed);
+                if requested_set.contains(path.as_str()) {
+                    let entry = by_path.entry(path).or_default();
+                    if !use_range && entry.len() >= 5 {
+                        continue;
+                    }
+                    if !entry.contains(sha) {
+                        entry.push(sha.clone());
+                    }
+                }
+            }
         }
     }
-    args.push("--".to_string());
-    args.push(path.to_string());
 
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Ok(out) = exec_git(cwd, &refs).await else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+    by_path
+}
+
+async fn read_bounded_line(
+    reader: &mut tokio::io::BufReader<tokio::fs::File>,
+    max_line_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut raw = Vec::new();
+    let mut saw_any = false;
+
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let line_part = &buf[..nl_pos];
+            let room = max_line_bytes.saturating_sub(raw.len());
+            if room > 0 {
+                raw.extend_from_slice(&line_part[..line_part.len().min(room)]);
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        } else {
+            let room = max_line_bytes.saturating_sub(raw.len());
+            if room > 0 {
+                raw.extend_from_slice(&buf[..buf.len().min(room)]);
+            }
+            let len = buf.len();
+            reader.consume(len);
+        }
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect()
+
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+
+    Ok(Some(decode_potentially_cut_utf8(&raw)))
+}
+
+fn append_excerpt_chunk_bounded(output: &mut String, chunk: &str, max_bytes: usize) -> bool {
+    if output.len() + chunk.len() <= max_bytes {
+        output.push_str(chunk);
+        return true;
+    }
+
+    let budget = max_bytes.saturating_sub(TRUNCATION_MARKER.len());
+    if output.len() > budget {
+        let mut end = budget;
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+    } else if output.len() < budget {
+        let remaining = budget - output.len();
+        let mut end = remaining.min(chunk.len());
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.push_str(&chunk[..end]);
+    }
+    output.push_str(TRUNCATION_MARKER);
+    false
 }
 
 async fn read_conflict_excerpt(full_path: &Path) -> String {
-    let Ok(bytes) = tokio::fs::read(full_path).await else {
+    let Ok(file) = tokio::fs::File::open(full_path).await else {
         return String::new();
     };
-    let text = String::from_utf8_lossy(&bytes);
-    let (bounded, _) = truncate_utf8_with_marker(&text, MAX_CONFLICT_EXCERPT_BYTES);
-    bounded
+    let mut reader = tokio::io::BufReader::new(file);
+
+    let mut pre_context: VecDeque<(usize, String)> =
+        VecDeque::with_capacity(CONFLICT_CONTEXT_LINES + 1);
+    let mut output = String::new();
+    let mut fallback_head = String::new();
+    let mut fallback_truncated = false;
+    let mut found_conflict = false;
+    let mut in_conflict = false;
+    let mut trailing_context: usize = 0;
+    let mut last_emitted_line: usize = 0;
+    let mut line_no: usize = 0;
+
+    while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_CONFLICT_EXCERPT_LINE_BYTES).await
+    {
+        line_no += 1;
+
+        if !found_conflict && !fallback_truncated {
+            let fallback_line = format!("{line_no}: {line}\n");
+            if fallback_head.len() + fallback_line.len() <= MAX_CONFLICT_EXCERPT_BYTES {
+                fallback_head.push_str(&fallback_line);
+            } else {
+                append_excerpt_chunk_bounded(
+                    &mut fallback_head,
+                    &fallback_line,
+                    MAX_CONFLICT_EXCERPT_BYTES,
+                );
+                fallback_truncated = true;
+            }
+        }
+
+        let is_start = line.starts_with("<<<<<<<");
+        let is_mid = line.starts_with("=======");
+        let is_end = line.starts_with(">>>>>>>");
+
+        if in_conflict {
+            let formatted = format!("{line_no}: {line}\n");
+            if !append_excerpt_chunk_bounded(&mut output, &formatted, MAX_CONFLICT_EXCERPT_BYTES) {
+                return output;
+            }
+            last_emitted_line = line_no;
+            if is_end {
+                in_conflict = false;
+                trailing_context = CONFLICT_CONTEXT_LINES;
+                pre_context.clear();
+            }
+            continue;
+        }
+
+        if is_start || is_mid || is_end {
+            if !found_conflict {
+                found_conflict = true;
+                fallback_head.clear();
+                fallback_head.shrink_to_fit();
+            }
+
+            let first_ctx_line = pre_context
+                .iter()
+                .find(|(ln, _)| *ln > last_emitted_line)
+                .map(|(ln, _)| *ln)
+                .unwrap_or(line_no);
+            if !output.is_empty() && last_emitted_line > 0 && first_ctx_line > last_emitted_line + 1
+                && !append_excerpt_chunk_bounded(&mut output, "...\n", MAX_CONFLICT_EXCERPT_BYTES)
+            {
+                return output;
+            }
+
+            while let Some((ctx_no, ctx_text)) = pre_context.pop_front() {
+                if ctx_no <= last_emitted_line {
+                    continue;
+                }
+                let formatted = format!("{ctx_no}: {ctx_text}\n");
+                if !append_excerpt_chunk_bounded(&mut output, &formatted, MAX_CONFLICT_EXCERPT_BYTES)
+                {
+                    return output;
+                }
+                last_emitted_line = ctx_no;
+            }
+
+            let formatted = format!("{line_no}: {line}\n");
+            if !append_excerpt_chunk_bounded(&mut output, &formatted, MAX_CONFLICT_EXCERPT_BYTES) {
+                return output;
+            }
+            last_emitted_line = line_no;
+
+            if is_start {
+                in_conflict = true;
+                trailing_context = 0;
+            } else {
+                trailing_context = CONFLICT_CONTEXT_LINES;
+            }
+            continue;
+        }
+
+        if trailing_context > 0 {
+            let formatted = format!("{line_no}: {line}\n");
+            if !append_excerpt_chunk_bounded(&mut output, &formatted, MAX_CONFLICT_EXCERPT_BYTES) {
+                return output;
+            }
+            last_emitted_line = line_no;
+            trailing_context -= 1;
+            continue;
+        }
+
+        if pre_context.len() == CONFLICT_CONTEXT_LINES {
+            pre_context.pop_front();
+        }
+        pre_context.push_back((line_no, line));
+    }
+
+    if found_conflict {
+        output
+    } else {
+        fallback_head
+    }
 }
 
 fn unquote_git_path(raw: &str) -> String {
@@ -1063,43 +1496,83 @@ fn unquote_git_path(raw: &str) -> String {
     }
 }
 
-async fn render_untracked_patch(full_path: &Path, rel_path: &str) -> String {
-    let Ok(bytes) = tokio::fs::read(full_path).await else {
-        return String::new();
+async fn render_untracked_patch(
+    full_path: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> (String, bool) {
+    let Ok(file) = tokio::fs::File::open(full_path).await else {
+        return (String::new(), false);
     };
 
-    match String::from_utf8(bytes) {
-        Ok(text) => {
+    let read_cap = max_bytes.saturating_add(4);
+    let mut buf = Vec::with_capacity(read_cap.min(16 * 1024));
+    let mut limited = file.take(read_cap as u64 + 1);
+    if limited.read_to_end(&mut buf).await.is_err() {
+        return (String::new(), false);
+    }
+
+    let read_truncated = buf.len() > read_cap;
+    if read_truncated {
+        buf.truncate(read_cap);
+    }
+
+    let text_opt = match std::str::from_utf8(&buf) {
+        Ok(s) => Some(s),
+        Err(err) if read_truncated && err.error_len().is_none() => {
+            std::str::from_utf8(&buf[..err.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    };
+
+    match text_opt {
+        Some(text) => {
             let lines: Vec<&str> = text.lines().collect();
             let count = lines.len();
             let mut out = format!(
                 "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{count} @@\n"
             );
+            let mut cut_short = read_truncated;
+            let emit_cap = max_bytes.saturating_add(4);
             for line in lines {
+                if out.len() > emit_cap {
+                    cut_short = true;
+                    break;
+                }
                 out.push('+');
                 out.push_str(line);
                 out.push('\n');
             }
-            out
+            if out.len() > max_bytes {
+                cut_short = true;
+            }
+            (out, cut_short)
         }
-        Err(_) => format!(
-            "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary file {rel_path} added\n"
-        ),
+        None => {
+            let msg = format!(
+                "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary file {rel_path} added\n"
+            );
+            let cut_short = msg.len() > max_bytes;
+            (msg, cut_short)
+        }
     }
 }
 
-fn truncate_utf8_with_marker(input: &str, max_bytes: usize) -> (String, bool) {
-    if input.len() <= max_bytes {
+fn truncate_utf8_with_marker_forced(
+    input: &str,
+    max_bytes: usize,
+    force_truncate: bool,
+) -> (String, bool) {
+    if !force_truncate && input.len() <= max_bytes {
         return (input.to_string(), false);
     }
 
-    let marker = "\n... [truncated]";
-    let budget = max_bytes.saturating_sub(marker.len());
+    let budget = max_bytes.saturating_sub(TRUNCATION_MARKER.len());
     let mut end = budget.min(input.len());
     while end > 0 && !input.is_char_boundary(end) {
         end -= 1;
     }
     let mut out = input[..end].to_string();
-    out.push_str(marker);
+    out.push_str(TRUNCATION_MARKER);
     (out, true)
 }

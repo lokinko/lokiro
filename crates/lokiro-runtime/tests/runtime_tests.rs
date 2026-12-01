@@ -2680,3 +2680,306 @@ async fn detailed_worktree_merge_detects_conflict_keeps_repo_clean_and_resolves_
     assert!(final_content.contains("change from B"));
     assert!(!final_content.contains("<<<<<<<"));
 }
+
+#[tokio::test]
+async fn large_file_tail_conflict_excerpt_and_streaming_marker_detection() {
+    use lokiro_runtime::MergeWorktreeOutcome;
+
+    let temp = TempDirGuard::new("wt-large-tail-conflict");
+    let repo_root = temp.path.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]).await;
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lokiro.local"]).await;
+    run_git_cmd(&repo_root, &["config", "user.name", "Lokiro Tester"]).await;
+
+    // Build a > 90 KiB file so the conflict at the tail lies well past the 8 KiB excerpt limit.
+    let mut base_body = String::new();
+    for idx in 1..=1200 {
+        base_body.push_str(&format!(
+            "line-{idx:04}: padding content for large file streaming conflict scan verification 0123456789\n"
+        ));
+    }
+    let mut base_file = base_body.clone();
+    base_file.push_str("tail-anchor-before\ntail-conflict-target = base\ntail-anchor-after\n");
+    std::fs::write(repo_root.join("large.txt"), &base_file).unwrap();
+    run_git_cmd(&repo_root, &["add", "-A"]).await;
+    run_git_cmd(&repo_root, &["commit", "-m", "init large file"]).await;
+
+    let mgr = WorktreeManager::new();
+    let wt_a = mgr
+        .create_worktree(&repo_root, "run-tail", "task-a", Some("main"))
+        .await
+        .unwrap();
+    let wt_b = mgr
+        .create_worktree(&repo_root, "run-tail", "task-b", Some("main"))
+        .await
+        .unwrap();
+
+    let mut content_a = base_body.clone();
+    content_a.push_str("tail-anchor-before\ntail-conflict-target = value_from_A\ntail-anchor-after\n");
+    std::fs::write(wt_a.worktree_path.join("large.txt"), &content_a).unwrap();
+    mgr.commit_worktree_changes(&wt_a.worktree_path, "feat: A tail edit")
+        .await
+        .unwrap();
+
+    let mut content_b = base_body.clone();
+    content_b.push_str("tail-anchor-before\ntail-conflict-target = value_from_B\ntail-anchor-after\n");
+    std::fs::write(wt_b.worktree_path.join("large.txt"), &content_b).unwrap();
+    mgr.commit_worktree_changes(&wt_b.worktree_path, "feat: B tail edit")
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        mgr.merge_worktree_to_base_detailed(&repo_root, &wt_a.branch, "main")
+            .await
+            .unwrap(),
+        MergeWorktreeOutcome::Merged { .. }
+    ));
+
+    let details = match mgr
+        .merge_worktree_to_base_detailed(&repo_root, &wt_b.branch, "main")
+        .await
+        .unwrap()
+    {
+        MergeWorktreeOutcome::Conflict(d) => d,
+        MergeWorktreeOutcome::Merged { .. } => panic!("expected tail conflict"),
+    };
+
+    assert_eq!(details.conflicted_files.len(), 1);
+    let excerpt = &details.conflicted_files[0].conflict_excerpt;
+    assert!(
+        excerpt.len() <= 8 * 1024,
+        "excerpt exceeded 8 KiB: {} bytes",
+        excerpt.len()
+    );
+    assert!(excerpt.contains("<<<<<<<"), "excerpt missing start marker: {excerpt}");
+    assert!(excerpt.contains("======="), "excerpt missing mid marker: {excerpt}");
+    assert!(excerpt.contains(">>>>>>>"), "excerpt missing end marker: {excerpt}");
+    assert!(excerpt.contains("value_from_A"), "excerpt missing A side: {excerpt}");
+    assert!(excerpt.contains("value_from_B"), "excerpt missing B side: {excerpt}");
+    assert!(excerpt.contains("1201: tail-anchor-before"), "excerpt missing line-numbered context: {excerpt}");
+    assert!(
+        !excerpt.starts_with("1: line-0001"),
+        "excerpt should extract conflict block rather than file head"
+    );
+
+    // Abort when no merge is active should cleanly be a no-op.
+    mgr.abort_worktree_merge(&wt_b.worktree_path).await.unwrap();
+
+    // Prepare isolated merge in wt_b and verify streaming marker detection.
+    let unmerged = mgr
+        .prepare_conflict_resolution_worktree(&wt_b.worktree_path, "main")
+        .await
+        .unwrap();
+    assert_eq!(unmerged, vec!["large.txt".to_string()]);
+
+    let remaining = mgr
+        .find_remaining_conflict_markers(&wt_b.worktree_path, &unmerged)
+        .await
+        .unwrap();
+    assert_eq!(remaining, vec!["large.txt".to_string()]);
+
+    let mut resolved = base_body;
+    resolved.push_str("tail-anchor-before\ntail-conflict-target = combined_A_B\ntail-anchor-after\n");
+    std::fs::write(wt_b.worktree_path.join("large.txt"), &resolved).unwrap();
+
+    let remaining_after = mgr
+        .find_remaining_conflict_markers(&wt_b.worktree_path, &unmerged)
+        .await
+        .unwrap();
+    assert!(remaining_after.is_empty());
+
+    // Abort an actual in-progress merge cleanly restores worktree state.
+    mgr.abort_worktree_merge(&wt_b.worktree_path).await.unwrap();
+    assert!(mgr.list_dirty_paths(&repo_root).await.is_empty());
+}
+
+#[tokio::test]
+async fn multi_file_conflict_batched_target_commits_mapping() {
+    use lokiro_runtime::MergeWorktreeOutcome;
+
+    let temp = TempDirGuard::new("wt-batch-commits");
+    let repo_root = temp.path.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]).await;
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lokiro.local"]).await;
+    run_git_cmd(&repo_root, &["config", "user.name", "Lokiro Tester"]).await;
+
+    std::fs::write(repo_root.join("alpha.txt"), "alpha base\n").unwrap();
+    std::fs::write(repo_root.join("beta.txt"), "beta base\n").unwrap();
+    std::fs::write(repo_root.join("gamma.txt"), "gamma base\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "-A"]).await;
+    run_git_cmd(&repo_root, &["commit", "-m", "init three files"]).await;
+
+    let mgr = WorktreeManager::new();
+    let wt_a = mgr
+        .create_worktree(&repo_root, "run-batch", "task-a", Some("main"))
+        .await
+        .unwrap();
+    let wt_b = mgr
+        .create_worktree(&repo_root, "run-batch", "task-b", Some("main"))
+        .await
+        .unwrap();
+
+    // Task A edits alpha.txt and beta.txt, merges into main.
+    std::fs::write(wt_a.worktree_path.join("alpha.txt"), "alpha from A\n").unwrap();
+    std::fs::write(wt_a.worktree_path.join("beta.txt"), "beta from A\n").unwrap();
+    let sha_a = mgr
+        .commit_worktree_changes(&wt_a.worktree_path, "feat: A edits alpha and beta")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        mgr.merge_worktree_to_base_detailed(&repo_root, &wt_a.branch, "main")
+            .await
+            .unwrap(),
+        MergeWorktreeOutcome::Merged { .. }
+    ));
+
+    // Task C branches from updated main, edits beta.txt and gamma.txt, merges into main.
+    let wt_c = mgr
+        .create_worktree(&repo_root, "run-batch", "task-c", Some("main"))
+        .await
+        .unwrap();
+    std::fs::write(wt_c.worktree_path.join("beta.txt"), "beta from C\n").unwrap();
+    std::fs::write(wt_c.worktree_path.join("gamma.txt"), "gamma from C\n").unwrap();
+    let sha_c = mgr
+        .commit_worktree_changes(&wt_c.worktree_path, "feat: C edits beta and gamma")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        mgr.merge_worktree_to_base_detailed(&repo_root, &wt_c.branch, "main")
+            .await
+            .unwrap(),
+        MergeWorktreeOutcome::Merged { .. }
+    ));
+
+    // Task B (branched from initial main) edits all three files conflictingly.
+    std::fs::write(wt_b.worktree_path.join("alpha.txt"), "alpha from B\n").unwrap();
+    std::fs::write(wt_b.worktree_path.join("beta.txt"), "beta from B\n").unwrap();
+    std::fs::write(wt_b.worktree_path.join("gamma.txt"), "gamma from B\n").unwrap();
+    mgr.commit_worktree_changes(&wt_b.worktree_path, "feat: B edits all three")
+        .await
+        .unwrap();
+
+    let details = match mgr
+        .merge_worktree_to_base_detailed(&repo_root, &wt_b.branch, "main")
+        .await
+        .unwrap()
+    {
+        MergeWorktreeOutcome::Conflict(d) => d,
+        MergeWorktreeOutcome::Merged { .. } => panic!("expected multi-file conflict"),
+    };
+
+    assert_eq!(details.conflicted_files.len(), 3);
+    let by_path: std::collections::HashMap<&str, &Vec<String>> = details
+        .conflicted_files
+        .iter()
+        .map(|f| (f.path.as_str(), &f.target_commits))
+        .collect();
+
+    assert!(by_path["alpha.txt"].contains(&sha_a));
+    assert!(!by_path["alpha.txt"].contains(&sha_c));
+    assert!(by_path["beta.txt"].contains(&sha_a));
+    assert!(by_path["beta.txt"].contains(&sha_c));
+    assert!(by_path["gamma.txt"].contains(&sha_c));
+    assert!(!by_path["gamma.txt"].contains(&sha_a));
+}
+
+#[tokio::test]
+async fn bounded_streaming_diff_and_untracked_file_truncation() {
+    let temp = TempDirGuard::new("wt-bounded-stream");
+    let repo_root = temp.path.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]).await;
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lokiro.local"]).await;
+    run_git_cmd(&repo_root, &["config", "user.name", "Lokiro Tester"]).await;
+
+    std::fs::write(repo_root.join("big.txt"), "initial\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "-A"]).await;
+    run_git_cmd(&repo_root, &["commit", "-m", "init"]).await;
+
+    let max_bytes = 256;
+    let mgr = WorktreeManager::with_max_patch_bytes(max_bytes);
+    let wt = mgr
+        .create_worktree(&repo_root, "run-bound", "task-1", Some("main"))
+        .await
+        .unwrap();
+
+    // 1. Huge untracked UTF-8 file (with multi-byte Chinese characters across byte boundaries).
+    let huge_utf8 = "中文测试内容-streaming-bounded-untracked-line\n".repeat(4000);
+    std::fs::write(wt.worktree_path.join("huge_untracked.txt"), &huge_utf8).unwrap();
+
+    let untracked_diff = mgr.capture_diff_summary(&wt.worktree_path).await.unwrap();
+    assert!(untracked_diff.truncated);
+    assert!(untracked_diff.patch.len() <= max_bytes);
+    assert!(untracked_diff.patch.ends_with("... [truncated]"));
+    assert!(
+        !untracked_diff.patch.contains("Binary file"),
+        "bounded UTF-8 read should not misclassify valid UTF-8 text as binary: {}",
+        untracked_diff.patch
+    );
+    assert!(untracked_diff
+        .changed_files
+        .contains(&"huge_untracked.txt".to_string()));
+
+    // 2. Huge tracked diff output exceeding max_patch_bytes (streaming git diff termination).
+    let huge_tracked = "tracked-diff-streaming-line-0123456789abcdef\n".repeat(4000);
+    std::fs::write(wt.worktree_path.join("big.txt"), &huge_tracked).unwrap();
+
+    let tracked_diff = mgr.capture_diff_summary(&wt.worktree_path).await.unwrap();
+    assert!(tracked_diff.truncated);
+    assert!(tracked_diff.patch.len() <= max_bytes);
+    assert!(tracked_diff.patch.ends_with("... [truncated]"));
+
+    // 3. capture_conflict_resolution_diff also enforces streaming byte cap.
+    let res_diff = mgr
+        .capture_conflict_resolution_diff(
+            &wt.worktree_path,
+            "main",
+            &["big.txt".to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(res_diff.len() <= max_bytes);
+    assert!(res_diff.ends_with("... [truncated]"));
+}
+
+#[test]
+fn lease_overlap_and_coverage_rolling_dp_regression() {
+    // Rootless wildcard overlap and disjoint suffixes/prefixes
+    assert!(LeaseEvaluator::patterns_overlap("*.rs", "crates/a/src/lib.rs").unwrap());
+    assert!(!LeaseEvaluator::patterns_overlap("*.rs", "crates/a/src/lib.ts").unwrap());
+    assert!(LeaseEvaluator::patterns_overlap("*README*", "docs/README.md").unwrap());
+    assert!(LeaseEvaluator::patterns_overlap("README*", "README/notes.md").unwrap());
+    assert!(!LeaseEvaluator::patterns_overlap("README*", "docs/README.md").unwrap());
+
+    // Cross-segment single-star wildcards vs disjoint prefixes/suffixes
+    assert!(LeaseEvaluator::patterns_overlap("src/*.rs", "src/nested/main.rs").unwrap());
+    assert!(!LeaseEvaluator::patterns_overlap("src/*.rs", "src/nested/main.ts").unwrap());
+    assert!(!LeaseEvaluator::patterns_overlap("crates/lokiro-core/**", "crates/lokiro-runtime/**").unwrap());
+    assert!(!LeaseEvaluator::patterns_overlap("src/**/foo.rs", "src/**/bar.rs").unwrap());
+
+    // Multi-globstar and segment wildcard DP edge cases
+    assert!(LeaseEvaluator::patterns_overlap("a/**/**/b.rs", "a/b.rs").unwrap());
+    assert!(LeaseEvaluator::patterns_overlap("a/**/x/*/z.rs", "a/b/c/x/y/z.rs").unwrap());
+    assert!(LeaseEvaluator::patterns_overlap("src/foo*bar*baz.rs", "src/foo_1_bar_2_baz.rs").unwrap());
+    assert!(LeaseEvaluator::patterns_overlap("src/foo?bar.rs", "src/fooxbar.rs").unwrap());
+    assert!(!LeaseEvaluator::patterns_overlap("src/foo?bar.rs", "src/fooxxbar.rs").unwrap());
+    assert!(LeaseEvaluator::patterns_overlap("src/*a.rs", "src/b*.rs").unwrap());
+    assert!(!LeaseEvaluator::patterns_overlap("src/a*b.rs", "src/c*d.rs").unwrap());
+    assert!(LeaseEvaluator::patterns_overlap("src/{a,b}/[0-9]*.rs", "src/b/3_mod.rs").unwrap());
+    assert!(!LeaseEvaluator::patterns_overlap("src/{a,b}/*.rs", "src/c/mod.rs").unwrap());
+
+    // Coverage regression checks
+    assert!(LeaseEvaluator::is_pattern_covered("a/b/c/d.rs", &["a/**/**/d.rs".into()]).unwrap());
+    assert!(LeaseEvaluator::is_pattern_covered("a/d.rs", &["a/**/**/d.rs".into()]).unwrap());
+    assert!(LeaseEvaluator::is_pattern_covered("src/api/v1/**", &["src/**".into()]).unwrap());
+    assert!(!LeaseEvaluator::is_pattern_covered("src/**", &["src/api/**".into()]).unwrap());
+    assert!(LeaseEvaluator::is_pattern_covered("src/foo_bar.rs", &["src/foo*.rs".into()]).unwrap());
+    assert!(!LeaseEvaluator::is_pattern_covered("src/baz_bar.rs", &["src/foo*.rs".into()]).unwrap());
+}

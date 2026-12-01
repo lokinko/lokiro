@@ -113,8 +113,8 @@ impl LeaseEvaluator {
         let expanded_b = expand_braces(&norm_b, 32);
 
         for ea in &expanded_a {
+            let segs_a: Vec<&str> = ea.split('/').collect();
             for eb in &expanded_b {
-                let segs_a: Vec<&str> = ea.split('/').collect();
                 let segs_b: Vec<&str> = eb.split('/').collect();
                 if path_segments_overlap(&segs_a, &segs_b) {
                     return Ok(true);
@@ -122,9 +122,14 @@ impl LeaseEvaluator {
             }
         }
 
-        // Cross-check with globset's default (non-literal-separator) matcher on concrete probes
-        // so rootless globs like `*.rs` overlap `src/main.rs` accurately.
-        globset_probe_overlap(&expanded_a, &expanded_b)
+        // Cross-check with globset's default (non-literal-separator) matcher only when a
+        // rootless wildcard or cross-segment wildcard with compatible literal prefix/suffix
+        // could still match across `/` boundaries.
+        if needs_globset_probe(&expanded_a, &expanded_b) {
+            return globset_probe_overlap(&expanded_a, &expanded_b);
+        }
+
+        Ok(false)
     }
 
     /// Returns `true` if any pattern in `scopes_a` overlaps any pattern in `scopes_b`.
@@ -718,74 +723,71 @@ fn expand_braces(pattern: &str, max_variants: usize) -> Vec<String> {
 fn path_segments_overlap(segs_a: &[&str], segs_b: &[&str]) -> bool {
     let n = segs_a.len();
     let m = segs_b.len();
-    let mut dp = vec![vec![false; m + 1]; n + 1];
-    dp[n][m] = true;
+    let mut dp = vec![false; m + 1];
+    dp[m] = true;
 
-    for i in (0..=n).rev() {
-        for j in (0..=m).rev() {
-            if i == n && j == m {
-                continue;
-            }
-            let a_is_globstar = i < n && segs_a[i] == "**";
-            let b_is_globstar = j < m && segs_b[j] == "**";
+    for j in (0..m).rev() {
+        dp[j] = segs_b[j] == "**" && dp[j + 1];
+    }
+
+    for i in (0..n).rev() {
+        let a_is_globstar = segs_a[i] == "**";
+        let mut prev_diag = dp[m];
+        dp[m] = a_is_globstar && dp[m];
+
+        for j in (0..m).rev() {
+            let saved_next_j = dp[j];
+            let b_is_globstar = segs_b[j] == "**";
 
             let mut res = false;
-            if a_is_globstar {
-                res |= dp[i + 1][j];
-                if j < m {
-                    res |= dp[i][j + 1];
-                }
+            if a_is_globstar || b_is_globstar {
+                res |= saved_next_j | dp[j + 1];
             }
-            if b_is_globstar {
-                res |= dp[i][j + 1];
-                if i < n {
-                    res |= dp[i + 1][j];
-                }
-            }
-            if i < n
-                && j < m
-                && !a_is_globstar
+            if !a_is_globstar
                 && !b_is_globstar
+                && prev_diag
                 && segment_glob_overlaps(segs_a[i], segs_b[j])
             {
-                res |= dp[i + 1][j + 1];
+                res = true;
             }
-            dp[i][j] = res;
+            dp[j] = res;
+            prev_diag = saved_next_j;
         }
     }
 
-    dp[0][0]
+    dp[0]
 }
 
 fn path_segments_covered_by(sub: &[&str], sup: &[&str]) -> bool {
     let n = sub.len();
     let m = sup.len();
-    let mut dp = vec![vec![false; m + 1]; n + 1];
-    dp[n][m] = true;
+    let mut dp = vec![false; m + 1];
+    dp[m] = true;
 
-    for i in (0..=n).rev() {
-        for j in (0..=m).rev() {
-            if i == n && j == m {
-                continue;
+    for j in (0..m).rev() {
+        dp[j] = sup[j] == "**" && dp[j + 1];
+    }
+
+    for i in (0..n).rev() {
+        let sub_is_globstar = sub[i] == "**";
+        let mut prev_diag = dp[m];
+        dp[m] = false;
+
+        for j in (0..m).rev() {
+            let saved_next_j = dp[j];
+            if sup[j] == "**" {
+                dp[j] = dp[j + 1] | saved_next_j;
+            } else if sub_is_globstar {
+                // A recursive pattern is only covered if sup[j] is `**` (handled above).
+                dp[j] = false;
+            } else {
+                dp[j] = prev_diag && segment_covered_by(sub[i], sup[j]);
             }
-            if j < m && sup[j] == "**" {
-                let mut res = dp[i][j + 1];
-                if i < n {
-                    res |= dp[i + 1][j];
-                }
-                dp[i][j] = res;
-            } else if i < n && j < m {
-                if sub[i] == "**" {
-                    // A recursive pattern is only covered if sup[j] is `**` (handled above).
-                    dp[i][j] = false;
-                } else {
-                    dp[i][j] = segment_covered_by(sub[i], sup[j]) && dp[i + 1][j + 1];
-                }
-            }
+            prev_diag = saved_next_j;
         }
     }
 
-    dp[0][0]
+    dp[0]
 }
 
 /// Checks whether two single-segment glob tokens can match a common filename segment.
@@ -797,46 +799,108 @@ fn segment_glob_overlaps(a: &str, b: &str) -> bool {
         // Conservative overlap when character classes appear inside the same segment.
         return true;
     }
+    if !a.contains('*') && !a.contains('?') && !b.contains('*') && !b.contains('?') {
+        return false;
+    }
 
     let ac: Vec<char> = a.chars().collect();
     let bc: Vec<char> = b.chars().collect();
     let n = ac.len();
     let m = bc.len();
-    let mut dp = vec![vec![false; m + 1]; n + 1];
-    dp[n][m] = true;
+    let mut dp = vec![false; m + 1];
+    dp[m] = true;
 
-    for i in (0..=n).rev() {
-        for j in (0..=m).rev() {
-            if i == n && j == m {
-                continue;
-            }
-            let a_star = i < n && ac[i] == '*';
-            let b_star = j < m && bc[j] == '*';
+    for j in (0..m).rev() {
+        dp[j] = bc[j] == '*' && dp[j + 1];
+    }
+
+    for i in (0..n).rev() {
+        let a_star = ac[i] == '*';
+        let mut prev_diag = dp[m];
+        dp[m] = a_star && dp[m];
+
+        for j in (0..m).rev() {
+            let saved_next_j = dp[j];
+            let b_star = bc[j] == '*';
 
             let mut res = false;
-            if a_star {
-                res |= dp[i + 1][j];
-                if j < m {
-                    res |= dp[i][j + 1];
-                }
+            if a_star || b_star {
+                res |= saved_next_j | dp[j + 1];
             }
-            if b_star {
-                res |= dp[i][j + 1];
-                if i < n {
-                    res |= dp[i + 1][j];
-                }
+            if !a_star
+                && !b_star
+                && prev_diag
+                && (ac[i] == '?' || bc[j] == '?' || ac[i] == bc[j])
+            {
+                res = true;
             }
-            if i < n && j < m && !a_star && !b_star {
-                let chars_match = ac[i] == '?' || bc[j] == '?' || ac[i] == bc[j];
-                if chars_match {
-                    res |= dp[i + 1][j + 1];
-                }
-            }
-            dp[i][j] = res;
+            dp[j] = res;
+            prev_diag = saved_next_j;
         }
     }
 
-    dp[0][0]
+    dp[0]
+}
+
+fn has_glob_wildcard(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+fn has_non_globstar_wildcard(pattern: &str) -> bool {
+    pattern
+        .split('/')
+        .any(|seg| seg != "**" && has_glob_wildcard(seg))
+}
+
+fn literal_prefix(pattern: &str) -> &str {
+    let end = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
+    let prefix = &pattern[..end];
+    if pattern[end..].starts_with("**") {
+        prefix.strip_suffix('/').unwrap_or(prefix)
+    } else {
+        prefix
+    }
+}
+
+fn literal_suffix(pattern: &str) -> &str {
+    if pattern.contains('[') && !pattern.contains(']') {
+        return "";
+    }
+    match pattern.rfind(['*', '?', '[', ']']) {
+        Some(idx) => &pattern[idx + 1..],
+        None => pattern,
+    }
+}
+
+fn needs_globset_probe(patterns_a: &[String], patterns_b: &[String]) -> bool {
+    for pa in patterns_a {
+        let a_rootless = !pa.contains('/') && has_glob_wildcard(pa);
+        let a_seg_wc = has_non_globstar_wildcard(pa);
+        let a_prefix = literal_prefix(pa);
+        let a_suffix = literal_suffix(pa);
+
+        for pb in patterns_b {
+            let b_rootless = !pb.contains('/') && has_glob_wildcard(pb);
+            let b_seg_wc = has_non_globstar_wildcard(pb);
+
+            if !a_rootless && !b_rootless && !a_seg_wc && !b_seg_wc {
+                continue;
+            }
+
+            let b_prefix = literal_prefix(pb);
+            if !a_prefix.starts_with(b_prefix) && !b_prefix.starts_with(a_prefix) {
+                continue;
+            }
+
+            let b_suffix = literal_suffix(pb);
+            if !a_suffix.ends_with(b_suffix) && !b_suffix.ends_with(a_suffix) {
+                continue;
+            }
+
+            return true;
+        }
+    }
+    false
 }
 
 fn segment_covered_by(sub: &str, sup: &str) -> bool {

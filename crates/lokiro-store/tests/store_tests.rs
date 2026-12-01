@@ -3270,6 +3270,564 @@ async fn create_subtask_enforces_git_worktree_and_conflict_records_crud() {
 }
 
 #[tokio::test]
+async fn migration_0008_conflict_indexes_and_explain_query_plan() {
+    let store = Store::in_memory().await.unwrap();
+
+    // Verify all 4 composite indexes from 0008_conflict_query_indexes.sql exist.
+    let index_names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (
+            'idx_audit_ws_event_seq',
+            'idx_audit_run_task_seq',
+            'idx_worktree_conflicts_run_task_status',
+            'idx_messages_channel_created_desc'
+        ) ORDER BY name",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        index_names,
+        vec![
+            "idx_audit_run_task_seq",
+            "idx_audit_ws_event_seq",
+            "idx_messages_channel_created_desc",
+            "idx_worktree_conflicts_run_task_status",
+        ]
+    );
+
+    let explain = |sql: &str| {
+        let pool = store.pool().clone();
+        let query = format!("EXPLAIN QUERY PLAN {sql}");
+        async move {
+            let rows = sqlx::query(&query).fetch_all(&pool).await.unwrap();
+            rows.iter()
+                .map(|r| r.get::<String, _>("detail"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        }
+    };
+
+    let plan_ws_event = explain(
+        "SELECT * FROM audit_events WHERE workspace_id = 'ws-1' AND event_type = 'worktree.merged' AND seq > 0 ORDER BY seq DESC LIMIT 32",
+    )
+    .await;
+    assert!(
+        plan_ws_event.contains("idx_audit_ws_event_seq"),
+        "expected idx_audit_ws_event_seq in plan: {plan_ws_event}"
+    );
+    assert!(
+        !plan_ws_event.contains("TEMP B-TREE"),
+        "unexpected temp B-tree in plan: {plan_ws_event}"
+    );
+
+    let plan_run_task = explain(
+        "SELECT agent_id FROM audit_events WHERE run_id = 'run-1' AND task_id = 't-1' AND workspace_id = 'ws-1' AND agent_id IS NOT NULL AND TRIM(agent_id) != '' ORDER BY seq DESC LIMIT 1",
+    )
+    .await;
+    assert!(
+        plan_run_task.contains("idx_audit_run_task_seq"),
+        "expected idx_audit_run_task_seq in plan: {plan_run_task}"
+    );
+    assert!(
+        !plan_run_task.contains("TEMP B-TREE"),
+        "unexpected temp B-tree in plan: {plan_run_task}"
+    );
+
+    let plan_active_conflict = explain(
+        "SELECT * FROM worktree_merge_conflicts WHERE run_id = 'run-1' AND incoming_task_id = 't-1' AND status IN ('resolving', 'escalated', 'failed') ORDER BY +created_at DESC LIMIT 1",
+    )
+    .await;
+    assert!(
+        plan_active_conflict.contains("idx_worktree_conflicts_run_task_status"),
+        "expected idx_worktree_conflicts_run_task_status in plan: {plan_active_conflict}"
+    );
+
+    let plan_recent_msgs = explain(
+        "SELECT * FROM discussion_messages WHERE channel_id = 'ch-1' ORDER BY created_at DESC LIMIT 20",
+    )
+    .await;
+    assert!(
+        plan_recent_msgs.contains("idx_messages_channel_created_desc"),
+        "expected idx_messages_channel_created_desc in plan: {plan_recent_msgs}"
+    );
+    assert!(
+        !plan_recent_msgs.contains("TEMP B-TREE"),
+        "unexpected temp B-tree in plan: {plan_recent_msgs}"
+    );
+}
+
+#[tokio::test]
+async fn worktree_conflict_single_update_utf8_truncation_and_list_limit() {
+    use chrono::Duration as ChronoDuration;
+    use lokiro_store::{WorktreeConflictStatus, WorktreeMergeConflictRecord};
+
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-copt", "/tmp/ws-copt"))
+        .await
+        .unwrap();
+    let task = store
+        .create_task(make_task(
+            "t-inc",
+            "ws-copt",
+            TaskStatus::Ready,
+            IsolationMode::GitWorktree,
+            &["src/**"],
+        ))
+        .await
+        .unwrap();
+    let plan = compile_workflow(
+        std::slice::from_ref(&task),
+        &[],
+        std::slice::from_ref(&task.id),
+        &CompileOptions {
+            entry_task_ids: vec![task.id.clone()],
+            max_parallel_per_wave: None,
+            include_pinned_context: true,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = store
+        .start_run("ws-copt", plan, "human_director")
+        .await
+        .unwrap();
+
+    // Updating a missing conflict must return NotFound.
+    let missing = store
+        .update_worktree_merge_conflict_status(
+            "missing-conflict",
+            WorktreeConflictStatus::Failed,
+            None,
+            None,
+            None,
+            Some("boom"),
+        )
+        .await;
+    assert!(matches!(missing, Err(LokiroError::NotFound(_))));
+
+    // Upsert with oversized multi-byte UTF-8 summary (> 8 KiB) and error (> 4 KiB).
+    let long_summary = "解决冲突摘要-UTF8边界验证-".repeat(600);
+    let long_error = "合并错误详情-UTF8边界验证-".repeat(400);
+    assert!(long_summary.len() > 8 * 1024);
+    assert!(long_error.len() > 4 * 1024);
+
+    let now = Utc::now();
+    let inserted = store
+        .upsert_worktree_merge_conflict(WorktreeMergeConflictRecord {
+            id: "conf-trunc".to_string(),
+            workspace_id: "ws-copt".to_string(),
+            run_id: run.id.clone(),
+            incoming_task_id: task.id.clone(),
+            incoming_agent_id: Some("ag-1".to_string()),
+            counterparty_task_id: None,
+            counterparty_agent_id: None,
+            branch: "lokiro/run/inc".to_string(),
+            target_branch: "main".to_string(),
+            worktree_path: "/tmp/wt/inc".to_string(),
+            conflicted_files: vec!["src/lib.rs".to_string()],
+            conflict_channel_id: None,
+            status: WorktreeConflictStatus::Resolving,
+            rounds_attempted: 1,
+            resolved_merge_sha: None,
+            resolution_summary: Some(long_summary.clone()),
+            last_error: Some(long_error.clone()),
+            created_at: now,
+            updated_at: now,
+            resolved_at: None,
+        })
+        .await
+        .unwrap();
+    let inserted_summary = inserted.resolution_summary.as_deref().unwrap();
+    let inserted_error = inserted.last_error.as_deref().unwrap();
+    assert!(inserted_summary.len() <= 8 * 1024);
+    assert!(inserted_summary.ends_with("... [truncated]"));
+    assert!(inserted_error.len() <= 4 * 1024);
+    assert!(inserted_error.ends_with("... [truncated]"));
+
+    // Partial update preserves untouched columns (rounds_attempted, summary, last_error, resolved_at).
+    let escalated = store
+        .update_worktree_merge_conflict_status(
+            "conf-trunc",
+            WorktreeConflictStatus::Escalated,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(escalated.status, WorktreeConflictStatus::Escalated);
+    assert_eq!(escalated.rounds_attempted, 1);
+    assert_eq!(escalated.resolution_summary.as_deref(), Some(inserted_summary));
+    assert_eq!(escalated.last_error.as_deref(), Some(inserted_error));
+    assert!(escalated.resolved_at.is_none());
+
+    // Update with oversized error truncates safely.
+    let failed = store
+        .update_worktree_merge_conflict_status(
+            "conf-trunc",
+            WorktreeConflictStatus::Failed,
+            Some(2),
+            None,
+            None,
+            Some(&long_error),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.rounds_attempted, 2);
+    assert!(failed.last_error.as_deref().unwrap().len() <= 4 * 1024);
+    assert!(failed.last_error.as_deref().unwrap().ends_with("... [truncated]"));
+
+    // Transitioning to Resolved with last_error=None clears last_error and populates resolved_at.
+    let resolved = store
+        .update_worktree_merge_conflict_status(
+            "conf-trunc",
+            WorktreeConflictStatus::Resolved,
+            Some(3),
+            Some("abc123def"),
+            Some(&long_summary),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.status, WorktreeConflictStatus::Resolved);
+    assert_eq!(resolved.rounds_attempted, 3);
+    assert_eq!(resolved.resolved_merge_sha.as_deref(), Some("abc123def"));
+    assert!(resolved.resolution_summary.as_deref().unwrap().len() <= 8 * 1024);
+    assert!(resolved.last_error.is_none());
+    assert!(resolved.resolved_at.is_some());
+
+    // Insert 204 additional conflicts (205 total) to verify workspace-wide default cap (200)
+    // while run-scoped listing remains complete.
+    for i in 0..204 {
+        let ts = now + ChronoDuration::seconds(i + 1);
+        store
+            .upsert_worktree_merge_conflict(WorktreeMergeConflictRecord {
+                id: format!("conf-bulk-{i:03}"),
+                workspace_id: "ws-copt".to_string(),
+                run_id: run.id.clone(),
+                incoming_task_id: task.id.clone(),
+                incoming_agent_id: None,
+                counterparty_task_id: None,
+                counterparty_agent_id: None,
+                branch: format!("lokiro/run/b-{i}"),
+                target_branch: "main".to_string(),
+                worktree_path: format!("/tmp/wt/{i}"),
+                conflicted_files: vec![],
+                conflict_channel_id: None,
+                status: WorktreeConflictStatus::Resolved,
+                rounds_attempted: 1,
+                resolved_merge_sha: None,
+                resolution_summary: None,
+                last_error: None,
+                created_at: ts,
+                updated_at: ts,
+                resolved_at: Some(ts),
+            })
+            .await
+            .unwrap();
+    }
+
+    let ws_capped = store
+        .list_worktree_merge_conflicts("ws-copt", None)
+        .await
+        .unwrap();
+    assert_eq!(ws_capped.len(), 200);
+    assert_eq!(ws_capped[0].id, "conf-bulk-203");
+
+    let run_full = store
+        .list_worktree_merge_conflicts("ws-copt", Some(&run.id))
+        .await
+        .unwrap();
+    assert_eq!(run_full.len(), 205);
+}
+
+#[tokio::test]
+async fn targeted_conflict_projection_queries_work() {
+    use chrono::Duration as ChronoDuration;
+    use lokiro_core::SenderType;
+    use lokiro_store::{WorktreeConflictStatus, WorktreeMergeConflictRecord};
+
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-proj", "/tmp/ws-proj"))
+        .await
+        .unwrap();
+    let t1 = store
+        .create_task(make_task(
+            "t-p1",
+            "ws-proj",
+            TaskStatus::Ready,
+            IsolationMode::GitWorktree,
+            &["a/**"],
+        ))
+        .await
+        .unwrap();
+    let t2 = store
+        .create_task(make_task(
+            "t-p2",
+            "ws-proj",
+            TaskStatus::Ready,
+            IsolationMode::GitWorktree,
+            &["b/**"],
+        ))
+        .await
+        .unwrap();
+    let plan = compile_workflow(
+        &[t1.clone(), t2.clone()],
+        &[],
+        &[t1.id.clone(), t2.id.clone()],
+        &CompileOptions {
+            entry_task_ids: vec![t1.id.clone(), t2.id.clone()],
+            max_parallel_per_wave: None,
+            include_pinned_context: true,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = store
+        .start_run("ws-proj", plan, "human_director")
+        .await
+        .unwrap();
+
+    // 1. find_active_worktree_merge_conflict ignores Resolved and returns latest unresolved record.
+    assert!(
+        store
+            .find_active_worktree_merge_conflict(&run.id, &t1.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let t0 = Utc::now();
+    store
+        .upsert_worktree_merge_conflict(WorktreeMergeConflictRecord {
+            id: "c-resolved".to_string(),
+            workspace_id: "ws-proj".to_string(),
+            run_id: run.id.clone(),
+            incoming_task_id: t1.id.clone(),
+            incoming_agent_id: None,
+            counterparty_task_id: None,
+            counterparty_agent_id: None,
+            branch: "lokiro/r/1".to_string(),
+            target_branch: "main".to_string(),
+            worktree_path: "/tmp/w1".to_string(),
+            conflicted_files: vec!["a.rs".to_string()],
+            conflict_channel_id: None,
+            status: WorktreeConflictStatus::Resolved,
+            rounds_attempted: 1,
+            resolved_merge_sha: Some("sha1".to_string()),
+            resolution_summary: None,
+            last_error: None,
+            created_at: t0,
+            updated_at: t0,
+            resolved_at: Some(t0),
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .find_active_worktree_merge_conflict(&run.id, &t1.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    store
+        .upsert_worktree_merge_conflict(WorktreeMergeConflictRecord {
+            id: "c-older-escalated".to_string(),
+            workspace_id: "ws-proj".to_string(),
+            run_id: run.id.clone(),
+            incoming_task_id: t1.id.clone(),
+            incoming_agent_id: None,
+            counterparty_task_id: None,
+            counterparty_agent_id: None,
+            branch: "lokiro/r/1".to_string(),
+            target_branch: "main".to_string(),
+            worktree_path: "/tmp/w1".to_string(),
+            conflicted_files: vec!["a.rs".to_string()],
+            conflict_channel_id: None,
+            status: WorktreeConflictStatus::Escalated,
+            rounds_attempted: 1,
+            resolved_merge_sha: None,
+            resolution_summary: None,
+            last_error: None,
+            created_at: t0 + ChronoDuration::seconds(1),
+            updated_at: t0 + ChronoDuration::seconds(1),
+            resolved_at: None,
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_worktree_merge_conflict(WorktreeMergeConflictRecord {
+            id: "c-latest-resolving".to_string(),
+            workspace_id: "ws-proj".to_string(),
+            run_id: run.id.clone(),
+            incoming_task_id: t1.id.clone(),
+            incoming_agent_id: None,
+            counterparty_task_id: None,
+            counterparty_agent_id: None,
+            branch: "lokiro/r/1".to_string(),
+            target_branch: "main".to_string(),
+            worktree_path: "/tmp/w1".to_string(),
+            conflicted_files: vec!["a.rs".to_string()],
+            conflict_channel_id: None,
+            status: WorktreeConflictStatus::Resolving,
+            rounds_attempted: 2,
+            resolved_merge_sha: None,
+            resolution_summary: None,
+            last_error: None,
+            created_at: t0 + ChronoDuration::seconds(2),
+            updated_at: t0 + ChronoDuration::seconds(2),
+            resolved_at: None,
+        })
+        .await
+        .unwrap();
+
+    let active = store
+        .find_active_worktree_merge_conflict(&run.id, &t1.id)
+        .await
+        .unwrap()
+        .expect("should find latest unresolved conflict");
+    assert_eq!(active.id, "c-latest-resolving");
+    assert!(
+        store
+            .find_active_worktree_merge_conflict(&run.id, &t2.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. find_latest_task_agent_id returns the most recent non-empty agent_id for (ws, run, task).
+    assert!(
+        store
+            .find_latest_task_agent_id("ws-proj", &run.id, &t1.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .append_audit_event(
+            "ws-proj",
+            Some(&run.id),
+            Some(&t1.id),
+            Some("agent-initial"),
+            "task.claimed",
+            "agent:agent-initial",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    store
+        .append_audit_event(
+            "ws-proj",
+            Some(&run.id),
+            Some(&t2.id),
+            Some("agent-other-task"),
+            "task.claimed",
+            "agent:agent-other-task",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    store
+        .append_audit_event(
+            "ws-proj",
+            Some(&run.id),
+            Some(&t1.id),
+            Some("agent-final"),
+            "task.handoff",
+            "agent:agent-final",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    store
+        .append_audit_event(
+            "ws-proj",
+            Some(&run.id),
+            Some(&t1.id),
+            None,
+            "approval.resolved",
+            "human_director",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    store
+        .append_audit_event(
+            "ws-proj",
+            Some(&run.id),
+            Some(&t1.id),
+            Some("   "),
+            "task.note",
+            "system",
+            json!({}),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .find_latest_task_agent_id("ws-proj", &run.id, &t1.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("agent-final")
+    );
+    assert_eq!(
+        store
+            .find_latest_task_agent_id("ws-proj", &run.id, &t2.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("agent-other-task")
+    );
+
+    // 3. list_recent_discussion_messages returns the tail window in ascending chronological order.
+    let ch = store
+        .ensure_conflict_channel(
+            "ws-proj",
+            &run.id,
+            "conflict:proj",
+            "Conflict discussion",
+            vec![t1.id.clone(), t2.id.clone()],
+            40,
+        )
+        .await
+        .unwrap();
+    for i in 1..=8 {
+        store
+            .post_discussion_message(
+                &ch.id,
+                "system",
+                "System",
+                SenderType::System,
+                None,
+                &format!("msg-{i}"),
+                None,
+            )
+            .await
+            .unwrap();
+        // Ensure strictly increasing RFC3339 timestamps across rapid inserts on Windows.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+
+    assert!(
+        store
+            .list_recent_discussion_messages(&ch.id, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let recent = store
+        .list_recent_discussion_messages(&ch.id, 3)
+        .await
+        .unwrap();
+    let contents: Vec<&str> = recent.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(contents, vec!["msg-6", "msg-7", "msg-8"]);
+}
+
+#[tokio::test]
 async fn resolve_or_create_workspace_by_path_groups_same_path_and_splits_distinct_paths() {
     let store = Store::in_memory().await.unwrap();
 
