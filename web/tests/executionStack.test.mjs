@@ -537,3 +537,47 @@ test("buildExecutionStack: empty wave list degrades cleanly without errors", () 
   assert.equal(stack.activeStepNumber, null);
   assert.equal(stack.poppedFrameCount, 0);
 });
+
+test("buildExecutionStack & formatBarrierReason: use readable titles for overly long and prefixed tasks", () => {
+  const tasks = [
+    makeTask(
+      "t-root",
+      "当前发起的任务和子任务标题过长且难读，需要复用原有的原生标题生成能力并同步到界面",
+      { metadata: { conversation_generated_title: "原生标题精简与同步" } }
+    ),
+    makeTask("t-leaf", "[lokiro] Lokiro: 优化运行前弹窗", { parent_task_id: "t-root" }),
+  ];
+  const edges = [makeEdge("t-root", "t-leaf")];
+  const plan = makePlan(
+    [
+      {
+        wave_index: 0,
+        is_serial_barrier: false,
+        barrier_reason: null,
+        lanes: [makeLane("t-leaf", 0, { is_leaf: true })],
+      },
+      {
+        wave_index: 1,
+        is_serial_barrier: true,
+        barrier_reason: "write_scope overlap between 't-root' and [t-leaf]",
+        lanes: [makeLane("t-root", 0, { is_leaf: false })],
+      },
+    ],
+    ["t-root", "t-leaf"],
+    { entry_task_ids: ["t-root"], leaf_task_ids: ["t-leaf"] }
+  );
+
+  const stack = buildExecutionStack({ plan, tasks, edges });
+  assert.equal(stack.frames[0].lanes[0].title, "优化运行前弹窗");
+  assert.equal(stack.frames[0].lanes[0].unlocks[0].title, "原生标题精简与同步");
+  assert.equal(stack.frames[1].lanes[0].title, "原生标题精简与同步");
+  assert.equal(stack.frames[1].lanes[0].dependsOn[0].title, "优化运行前弹窗");
+  assert.equal(
+    stack.frames[1].formattedBarrierReason,
+    "write_scope overlap between 「原生标题精简与同步」 and [「优化运行前弹窗」]"
+  );
+  assert.equal(
+    formatBarrierReason("blocked by 't-leaf'", new Map(tasks.map((t) => [t.id, t]))),
+    "blocked by 「优化运行前弹窗」"
+  );
+});

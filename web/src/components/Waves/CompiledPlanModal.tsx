@@ -42,6 +42,7 @@ import {
   type ExecutionStackTaskRef,
 } from "../../utils/executionStack";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
+import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
 import {
   AuthorBadge,
@@ -441,6 +442,7 @@ export function CompiledPlanModal({
   const renderLaneCard = (laneInfo: ExecutionStackLane) => {
     const lanePreview = lanePreviewByTaskId.get(laneInfo.taskId);
     const title = lanePreview?.title ?? laneInfo.title;
+    const fullTitle = laneInfo.task ? resolveReadableTaskTitle(laneInfo.task).fullTitle : title;
     const status = lanePreview?.status ?? laneInfo.effectiveStatus;
     const isHighlighted = highlightedTaskId === laneInfo.taskId;
     const listSep = t("、", ", ");
@@ -494,7 +496,7 @@ export function CompiledPlanModal({
           {/* Title + Execution Action */}
           <div className="flex items-start justify-between gap-2">
             <div
-              title={showTechDetails ? `${title} (${laneInfo.taskId})` : title}
+              title={showTechDetails ? `${fullTitle} (${laneInfo.taskId})` : fullTitle}
               className="min-w-0 text-xs font-medium leading-snug text-zinc-900 dark:text-zinc-100"
             >
               {title}
@@ -747,12 +749,25 @@ export function CompiledPlanModal({
                   )}
                 </div>
 
-                <p className="truncate text-xs text-zinc-600 dark:text-zinc-400">
+                <p
+                  title={entryTaskIds
+                    .map((id) => {
+                      const task = taskMap.get(id);
+                      return task ? resolveReadableTaskTitle(task).fullTitle : id;
+                    })
+                    .join(", ")}
+                  className="truncate text-xs text-zinc-600 dark:text-zinc-400"
+                >
                   {t("入口任务：", "Entry:")}{" "}
                   <span className="font-medium text-zinc-900 dark:text-zinc-100">
                     {preview
                       ? preview.entryTasks.map((item) => item.title).join(", ")
-                      : entryTaskIds.map((id) => taskMap.get(id)?.title ?? id).join(", ")}
+                      : entryTaskIds
+                          .map((id) => {
+                            const task = taskMap.get(id);
+                            return task ? resolveReadableTaskTitle(task).displayTitle : id;
+                          })
+                          .join(", ")}
                   </span>
                 </p>
 

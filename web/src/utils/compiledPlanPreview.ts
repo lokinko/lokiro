@@ -15,6 +15,7 @@ import type {
   Workspace,
 } from "../types";
 import { DEFAULT_PROVIDER_PRESETS, findProviderPreset, readStr } from "./modelPresets";
+import { resolveReadableTaskTitle } from "./taskTitle";
 
 export type PreviewLocale = "zh" | "en";
 
@@ -249,13 +250,23 @@ export function isResettableTaskStatus(status?: TaskStatus | null): boolean {
   return Boolean(status && RESETTABLE_STATUSES.has(status));
 }
 
+function readableTaskTitle(task: TaskNode | undefined): string {
+  if (!task) return "";
+  const raw = task.title?.trim() ?? "";
+  const hasGenerated =
+    typeof task.metadata?.conversation_generated_title === "string" &&
+    task.metadata.conversation_generated_title.trim().length > 0;
+  if (!raw && !hasGenerated) return "";
+  return resolveReadableTaskTitle(task).displayTitle;
+}
+
 export function formatTaskDisplayLabel(
   taskId: string,
   taskMap: Map<string, TaskNode>,
   includeShortId = false
 ): string {
   const task = taskMap.get(taskId);
-  const title = task?.title?.trim();
+  const title = readableTaskTitle(task);
   const short = shortTaskId(taskId);
   if (title) {
     return includeShortId ? `${title} (${short})` : title;
@@ -299,10 +310,11 @@ export function formatTextWithTaskTitles(
   out = out.replace(UUID_PATTERN, (match, offset: number, source: string) => {
     const task = taskMap.get(match);
     if (!task) return match;
-    const title = task.title.trim();
+    const title = readableTaskTitle(task);
     if (!title) return match;
+    const rawTitle = task.title.trim();
     const before = source.slice(0, offset);
-    if (before.endsWith(`${title} (`)) {
+    if (before.endsWith(`${title} (`) || (rawTitle && before.endsWith(`${rawTitle} (`))) {
       return shortTaskId(match);
     }
     return `${title} (${shortTaskId(match)})`;
@@ -315,8 +327,9 @@ export function formatTextWithTaskTitles(
 
   for (const id of nonUuidIds) {
     const task = taskMap.get(id);
-    const title = task?.title?.trim();
+    const title = readableTaskTitle(task);
     if (!title || title === id) continue;
+    const rawTitle = task?.title?.trim() ?? "";
     const escaped = escapeRegExp(id);
     const label = `${title} (${shortTaskId(id)})`;
 
@@ -324,7 +337,10 @@ export function formatTextWithTaskTitles(
       const re = new RegExp(`(^|[^A-Za-z0-9_-])(${escaped})(?=$|[^A-Za-z0-9_-])`, "g");
       out = out.replace(re, (full, prefix: string, _matched: string, offset: number, source: string) => {
         const beforeMatch = source.slice(0, offset + prefix.length);
-        if (beforeMatch.endsWith(`${title} (`)) {
+        if (
+          beforeMatch.endsWith(`${title} (`) ||
+          (rawTitle && beforeMatch.endsWith(`${rawTitle} (`))
+        ) {
           return full;
         }
         return `${prefix}${label}`;

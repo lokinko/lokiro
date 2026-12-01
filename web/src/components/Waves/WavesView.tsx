@@ -44,6 +44,7 @@ import {
   type StackFrameRole,
 } from "../../utils/executionStack";
 import { readStr, resolveModelDisplay } from "../../utils/modelPresets";
+import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import {
   AuthorBadge,
   HumanConfirmBadge,
@@ -73,8 +74,18 @@ function escapeRegex(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function readableTitleFromTask(task: TaskNode | undefined): string {
+  if (!task) return "";
+  const raw = task.title?.trim() ?? "";
+  const hasGenerated =
+    typeof task.metadata?.conversation_generated_title === "string" &&
+    task.metadata.conversation_generated_title.trim().length > 0;
+  if (!raw && !hasGenerated) return "";
+  return resolveReadableTaskTitle(task).displayTitle;
+}
+
 function taskTitleOf(taskId: string, taskMap: Map<string, TaskNode>): string {
-  const title = taskMap.get(taskId)?.title?.trim();
+  const title = readableTitleFromTask(taskMap.get(taskId));
   if (title) return title;
   return taskId.length > 12 ? taskId.slice(0, 8) : taskId;
 }
@@ -97,9 +108,11 @@ function formatReadableTaskText(text: string, taskMap: Map<string, TaskNode>): s
 
   out = out.replace(UUID_REGEX, (match, offset: number, source: string) => {
     const task = taskMap.get(match);
-    const title = task?.title?.trim();
+    const title = readableTitleFromTask(task);
     if (!title) return match;
-    if (source.slice(0, offset).endsWith(`${title} (`)) {
+    const rawTitle = task?.title?.trim() ?? "";
+    const before = source.slice(0, offset);
+    if (before.endsWith(`${title} (`) || (rawTitle && before.endsWith(`${rawTitle} (`))) {
       return match.slice(0, 8);
     }
     return `${title} (${match.slice(0, 8)})`;
@@ -110,14 +123,17 @@ function formatReadableTaskText(text: string, taskMap: Map<string, TaskNode>): s
     .sort((a, b) => b.length - a.length);
 
   for (const id of nonUuidIds) {
-    const title = taskMap.get(id)?.title?.trim();
+    const task = taskMap.get(id);
+    const title = readableTitleFromTask(task);
     if (!title || title === id) continue;
+    const rawTitle = task?.title?.trim() ?? "";
     const escaped = escapeRegex(id);
     const label = `${title} (${id.slice(0, 8)})`;
     if (id.length >= 6) {
       const re = new RegExp(`(^|[^A-Za-z0-9_-])(${escaped})(?=$|[^A-Za-z0-9_-])`, "g");
       out = out.replace(re, (full, prefix: string, _m: string, offset: number, source: string) => {
-        if (source.slice(0, offset + prefix.length).endsWith(`${title} (`)) {
+        const before = source.slice(0, offset + prefix.length);
+        if (before.endsWith(`${title} (`) || (rawTitle && before.endsWith(`${rawTitle} (`))) {
           return full;
         }
         return `${prefix}${label}`;
@@ -1334,9 +1350,9 @@ export function WavesView({ store }: WavesViewProps) {
           </div>
           <div className="grid gap-2 md:grid-cols-2">
             {runConflicts.map((c) => {
-              const incomingTitle = taskMap.get(c.incoming_task_id)?.title ?? c.incoming_task_id;
+              const incomingTitle = taskTitleOf(c.incoming_task_id, taskMap);
               const cpTitle = c.counterparty_task_id
-                ? taskMap.get(c.counterparty_task_id)?.title ?? c.counterparty_task_id
+                ? taskTitleOf(c.counterparty_task_id, taskMap)
                 : t("外部目标分支提交", "Target branch commit");
               const statusBadge =
                 c.status === "resolved"

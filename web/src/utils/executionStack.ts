@@ -9,6 +9,7 @@ import type {
   TaskStatus,
   WaveLane,
 } from "../types";
+import { resolveReadableTaskTitle } from "./taskTitle";
 
 export type ExecutionStackDirection = "pop_order" | "bottom_up";
 
@@ -95,7 +96,9 @@ export interface BuildExecutionStackInput {
   direction?: ExecutionStackDirection;
 }
 
-export type TaskTitleEntry = string | Pick<TaskNode, "title">;
+export type TaskTitleEntry =
+  | string
+  | (Pick<TaskNode, "title"> & Partial<Pick<TaskNode, "description" | "metadata">>);
 export type TaskTitleLookup =
   | ReadonlyMap<string, TaskTitleEntry>
   | Readonly<Record<string, TaskTitleEntry>>;
@@ -106,9 +109,20 @@ function escapeRegExp(value: string): string {
 
 function extractTitle(entry: TaskTitleEntry | undefined): string | null {
   if (!entry) return null;
-  const title = typeof entry === "string" ? entry : entry.title;
-  const trimmed = title.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  if (typeof entry === "string") {
+    const trimmed = entry.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  const raw = entry.title.trim();
+  const hasGenerated =
+    typeof entry.metadata?.conversation_generated_title === "string" &&
+    entry.metadata.conversation_generated_title.trim().length > 0;
+  if (!raw && !hasGenerated) return null;
+  return resolveReadableTaskTitle({
+    title: entry.title,
+    description: entry.description ?? "",
+    metadata: entry.metadata ?? {},
+  }).displayTitle;
 }
 
 /**
@@ -392,7 +406,7 @@ export function buildExecutionStack(
 
   const toTaskRef = (taskId: string): ExecutionStackTaskRef => ({
     taskId,
-    title: taskMap.get(taskId)?.title ?? taskId,
+    title: extractTitle(taskMap.get(taskId)) ?? taskId,
     stepNumber: stepNumberByTask.get(taskId) ?? null,
   });
 
@@ -446,7 +460,7 @@ export function buildExecutionStack(
       return {
         lane,
         taskId: lane.task_id,
-        title: task?.title ?? lane.task_id,
+        title: extractTitle(task) ?? lane.task_id,
         task,
         step,
         effectiveStatus,

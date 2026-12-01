@@ -841,3 +841,109 @@ test("buildCompiledPlanPreview: populates groupedDiagnostics and defaultModelSum
   assert.equal(preview.defaultModelSummary.isCustomOverride, false);
   assert.equal(preview.defaultModelSummary.label, "跟随配置 · Codex / codex/gpt-6.2-sol (high)");
 });
+
+test("buildCompiledPlanPreview: integrates resolveReadableTaskTitle for legacy long and prefixed titles", () => {
+  const rootId = "aaaa1111-1111-4111-8111-111111111111";
+  const childId = "bbbb2222-2222-4222-8222-222222222222";
+  const tasks = [
+    makeTask(rootId, {
+      title:
+        "当前发起的任务和子任务标题过长且难读，需要复用原有的原生标题生成能力并同步到所有任务视图与弹窗中展示",
+      metadata: { conversation_generated_title: "精简任务标题与原生同步" },
+    }),
+    makeTask(childId, {
+      title: "[lokiro] Lokiro: 精简运行前弹窗",
+      status: "ready",
+      isolation_mode: "shared_lock",
+      write_scope: [],
+    }),
+  ];
+
+  const plan = {
+    plan_hash: "sha256:readable-titles",
+    workspace_id: "ws-alpha",
+    entry_task_ids: [rootId],
+    included_task_ids: [rootId, childId],
+    leaf_task_ids: [childId],
+    human_confirm_task_ids: [childId],
+    waves: [
+      {
+        wave_index: 0,
+        is_serial_barrier: false,
+        barrier_reason: null,
+        lanes: [
+          {
+            lane_index: 0,
+            task_id: childId,
+            isolation_mode: "shared_lock",
+            write_scope: [],
+            worktree_branch: null,
+            is_leaf: true,
+            requires_human_confirmation: true,
+            created_by_type: "agent",
+          },
+        ],
+      },
+      {
+        wave_index: 1,
+        is_serial_barrier: false,
+        barrier_reason: null,
+        lanes: [
+          {
+            lane_index: 0,
+            task_id: rootId,
+            isolation_mode: "read_only",
+            write_scope: [],
+            worktree_branch: null,
+            is_leaf: false,
+            requires_human_confirmation: false,
+            created_by_type: "human",
+          },
+        ],
+      },
+    ],
+    channels: [
+      {
+        name: `handoff:${childId}->${rootId}`,
+        topic: `Handoff ${childId} -> ${rootId}`,
+        participant_task_ids: [childId, rootId],
+        message_budget: 20,
+      },
+    ],
+    visibility_matrix: [],
+    context_plan: [],
+    diagnostics: [
+      {
+        code: "EMPTY_WRITE_SCOPE_WILDCARD",
+        severity: "warning",
+        message: `shared_lock task '${childId}' has empty write_scope`,
+        task_ids: [childId],
+      },
+    ],
+    has_errors: false,
+    compiled_at: "2026-12-01T00:00:00Z",
+  };
+
+  const preview = buildCompiledPlanPreview({
+    plan,
+    tasks,
+    docs: [],
+    resetDoneTasks: false,
+    locale: "zh",
+  });
+
+  assert.equal(preview.entryTasks[0].title, "精简任务标题与原生同步");
+  assert.equal(preview.waves[0].lanes[0].title, "精简运行前弹窗");
+  assert.equal(preview.waves[1].lanes[0].title, "精简任务标题与原生同步");
+  assert.equal(
+    preview.channels[0].displayName,
+    "交接：精简运行前弹窗 → 精简任务标题与原生同步"
+  );
+  assert.match(
+    preview.groupedDiagnostics.actionableWarnings[0].friendlyMessage,
+    /精简运行前弹窗/
+  );
+  assert.ok(
+    !preview.groupedDiagnostics.actionableWarnings[0].friendlyMessage.includes("[lokiro] Lokiro:")
+  );
+});
