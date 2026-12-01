@@ -1,0 +1,546 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { registerHooks } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+// Allow Node's native TS loader to resolve extensionless relative imports used by Vite/TS bundler.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      (specifier.startsWith("./") || specifier.startsWith("../")) &&
+      !path.extname(specifier) &&
+      context.parentURL
+    ) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      const candidate = path.resolve(parentDir, `${specifier}.ts`);
+      if (fs.existsSync(candidate)) {
+        return { url: pathToFileURL(candidate).href, shortCircuit: true };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
+  buildCompiledPlanPreview,
+  formatChannelName,
+  formatTextWithTaskTitles,
+  resolveEffectiveModelConfig,
+  resolveLaneExecutionAction,
+} = await import("../src/utils/compiledPlanPreview.ts");
+
+function makeTask(id, overrides = {}) {
+  return {
+    id,
+    workspace_id: "ws-alpha",
+    title: `Task ${id}`,
+    description: "",
+    status: "ready",
+    priority: 10,
+    isolation_mode: "git_worktree",
+    approval_policy: "none",
+    discovery_policy: {
+      mode: "up_down_only",
+      allowed_peer_ids: [],
+      allowed_channels: [],
+      max_messages_per_run: 20,
+      allow_direct_peer_messaging: false,
+    },
+    write_scope: ["src/**"],
+    read_scope: [],
+    context_doc_ids: [],
+    assigned_agent_id: null,
+    preferred_provider: null,
+    created_by_type: "agent",
+    created_by_id: "agent-1",
+    parent_task_id: null,
+    kanban_column: "ready",
+    position_x: 0,
+    position_y: 0,
+    version: 1,
+    metadata: {},
+    created_at: "2026-11-30T10:00:00Z",
+    updated_at: "2026-11-30T10:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeProfile(id, overrides = {}) {
+  return {
+    id,
+    workspace_id: "ws-alpha",
+    name: `Profile ${id}`,
+    provider: "codex",
+    transport: "codex_app_server",
+    model: "gpt-5-codex",
+    effort: "medium",
+    roles: [],
+    mcp_server_name: "lokiro",
+    custom_mcp_url: null,
+    extra_config: {},
+    enabled: true,
+    created_at: "2026-11-30T09:00:00Z",
+    updated_at: "2026-11-30T09:00:00Z",
+    ...overrides,
+  };
+}
+
+test("buildCompiledPlanPreview: aggregates workspace metadata, KPIs, lane roles/actions, and reset toggling", () => {
+  const rootId = "11111111-1111-4111-8111-111111111111";
+  const doneLeafId = "22222222-2222-4222-8222-222222222222";
+  const humanLeafId = "33333333-3333-4333-8333-333333333333";
+  const sharedRiskId = "44444444-4444-4444-8444-444444444444";
+
+  const tasks = [
+    makeTask(rootId, {
+      title: "Parent Rollup",
+      status: "backlog",
+      isolation_mode: "read_only",
+      write_scope: [],
+      created_by_type: "human",
+    }),
+    makeTask(doneLeafId, {
+      title: "Completed Agent Leaf",
+      status: "done",
+      isolation_mode: "git_worktree",
+      write_scope: ["crates/a/**"],
+      created_by_type: "agent",
+    }),
+    makeTask(humanLeafId, {
+      title: "Unexpanded Human Leaf",
+      status: "ready",
+      isolation_mode: "git_worktree",
+      write_scope: ["crates/b/**"],
+      created_by_type: "human",
+    }),
+    makeTask(sharedRiskId, {
+      title: "Unscoped SharedLock Leaf",
+      status: "failed",
+      isolation_mode: "shared_lock",
+      write_scope: [],
+      created_by_type: "agent",
+    }),
+  ];
+
+  const docs = [
+    {
+      id: "doc-pin",
+      workspace_id: "ws-alpha",
+      slug: "invariants",
+      title: "Core Invariants",
+      content: "Rules",
+      version: 1,
+      pinned: true,
+      tags: [],
+      updated_by: "human",
+      created_at: "2026-11-30T09:00:00Z",
+      updated_at: "2026-11-30T09:00:00Z",
+    },
+    {
+      id: "doc-api",
+      workspace_id: "ws-alpha",
+      slug: "api",
+      title: "API Spec",
+      content: "REST",
+      version: 1,
+      pinned: false,
+      tags: [],
+      updated_by: "human",
+      created_at: "2026-11-30T09:00:00Z",
+      updated_at: "2026-11-30T09:00:00Z",
+    },
+  ];
+
+  const workspaces = [
+    {
+      id: "ws-alpha",
+      name: "lokiro-main",
+      root_path: "/repo/lokiro",
+      description: "Main space",
+      default_isolation: "git_worktree",
+      created_at: "2026-11-30T08:00:00Z",
+      updated_at: "2026-11-30T08:00:00Z",
+    },
+  ];
+
+  const plan = {
+    plan_hash: "sha256:abcdef1234",
+    workspace_id: "ws-alpha",
+    entry_task_ids: [rootId],
+    included_task_ids: [rootId, doneLeafId, humanLeafId, sharedRiskId],
+    execution_order: "bottom_up",
+    leaf_task_ids: [doneLeafId, humanLeafId, sharedRiskId],
+    human_confirm_task_ids: [doneLeafId, humanLeafId, sharedRiskId],
+    waves: [
+      {
+        wave_index: 0,
+        is_serial_barrier: false,
+        barrier_reason: null,
+        lanes: [
+          {
+            lane_index: 0,
+            task_id: doneLeafId,
+            isolation_mode: "git_worktree",
+            write_scope: ["crates/a/**"],
+            worktree_branch: "lokiro/w0/22222222",
+            is_leaf: true,
+            requires_human_confirmation: true,
+            created_by_type: "agent",
+          },
+          {
+            lane_index: 1,
+            task_id: humanLeafId,
+            isolation_mode: "git_worktree",
+            write_scope: ["crates/b/**"],
+            worktree_branch: "lokiro/w0/33333333",
+            is_leaf: true,
+            requires_human_confirmation: true,
+            created_by_type: "human",
+          },
+        ],
+      },
+      {
+        wave_index: 1,
+        is_serial_barrier: true,
+        barrier_reason: `write_scope overlap between '${sharedRiskId}' and [${doneLeafId}]`,
+        lanes: [
+          {
+            lane_index: 0,
+            task_id: sharedRiskId,
+            isolation_mode: "shared_lock",
+            write_scope: [],
+            worktree_branch: null,
+            is_leaf: true,
+            requires_human_confirmation: true,
+            created_by_type: "agent",
+          },
+        ],
+      },
+      {
+        wave_index: 2,
+        is_serial_barrier: false,
+        barrier_reason: null,
+        lanes: [
+          {
+            lane_index: 0,
+            task_id: rootId,
+            isolation_mode: "read_only",
+            write_scope: [],
+            worktree_branch: null,
+            is_leaf: false,
+            requires_human_confirmation: false,
+            created_by_type: "human",
+          },
+        ],
+      },
+    ],
+    channels: [
+      {
+        name: `handoff:${doneLeafId}->${rootId}`,
+        topic: `Handoff coordination ${doneLeafId} -> ${rootId}`,
+        participant_task_ids: [doneLeafId, rootId],
+        message_budget: 20,
+      },
+      {
+        name: `task:${humanLeafId}`,
+        topic: "Task channel for 'Unexpanded Human Leaf'",
+        participant_task_ids: [humanLeafId],
+        message_budget: 15,
+      },
+    ],
+    visibility_matrix: [
+      {
+        task_id: rootId,
+        visible_peer_task_ids: [doneLeafId],
+        visible_channels: [`handoff:${doneLeafId}->${rootId}`, `task:${rootId}`],
+        discovery_mode: "up_down_only",
+      },
+    ],
+    context_plan: [
+      {
+        task_id: rootId,
+        doc_ids: ["doc-api"],
+        pinned_doc_ids: ["doc-pin"],
+        upstream_handoff_task_ids: [doneLeafId, humanLeafId, sharedRiskId],
+      },
+      {
+        task_id: doneLeafId,
+        doc_ids: [],
+        pinned_doc_ids: ["doc-pin"],
+        upstream_handoff_task_ids: [],
+      },
+    ],
+    diagnostics: [
+      {
+        code: "DONE_TASK_SATISFIED",
+        severity: "info",
+        message: `downstream task '${doneLeafId}' is already done`,
+        task_ids: [doneLeafId],
+      },
+      {
+        code: "EMPTY_WRITE_SCOPE_WILDCARD",
+        severity: "warning",
+        message: `shared_lock task '${sharedRiskId}' has empty write_scope`,
+        task_ids: [sharedRiskId],
+      },
+    ],
+    has_errors: false,
+    compiled_at: "2026-11-30T10:01:00Z",
+  };
+
+  // Without resetDoneTasks
+  const previewNoReset = buildCompiledPlanPreview({
+    plan,
+    tasks,
+    docs,
+    workspaces,
+    resetDoneTasks: false,
+    locale: "zh",
+  });
+
+  assert.equal(previewNoReset.workspace.name, "lokiro-main");
+  assert.equal(previewNoReset.workspace.rootPath, "/repo/lokiro");
+  assert.equal(previewNoReset.workspace.defaultIsolation, "git_worktree");
+
+  assert.equal(previewNoReset.kpis.waveCount, 3);
+  assert.equal(previewNoReset.kpis.totalTasks, 4);
+  assert.equal(previewNoReset.kpis.executeCount, 3);
+  assert.equal(previewNoReset.kpis.skipDoneCount, 1);
+  assert.equal(previewNoReset.kpis.resetRerunCount, 0);
+  assert.equal(previewNoReset.kpis.autoDecomposeCount, 1);
+  assert.equal(previewNoReset.kpis.leafCount, 3);
+  assert.equal(previewNoReset.kpis.rollupCount, 1);
+  assert.equal(previewNoReset.kpis.humanConfirmCount, 3);
+  assert.equal(previewNoReset.kpis.serialBarrierCount, 1);
+  assert.equal(previewNoReset.kpis.warningCount, 1);
+  assert.equal(previewNoReset.kpis.errorCount, 0);
+  assert.equal(previewNoReset.kpis.infoCount, 1);
+  assert.equal(previewNoReset.kpis.contextDocCount, 2);
+  assert.equal(previewNoReset.kpis.pinnedDocCount, 1);
+  assert.equal(previewNoReset.kpis.channelCount, 2);
+  assert.equal(previewNoReset.resettableTasksCount, 2);
+
+  // Check individual lane properties
+  const w0Done = previewNoReset.waves[0].lanes[0];
+  assert.equal(w0Done.action, "skip_done");
+  assert.equal(w0Done.role, "leaf");
+  assert.equal(w0Done.worktreeBranch, "lokiro/w0/22222222");
+
+  const w0Human = previewNoReset.waves[0].lanes[1];
+  assert.equal(w0Human.action, "auto_decompose");
+  assert.equal(w0Human.willAutoDecompose, true);
+
+  const w1Shared = previewNoReset.waves[1].lanes[0];
+  assert.equal(w1Shared.isSharedLockEmptyScopeRisk, true);
+  assert.equal(w1Shared.action, "execute");
+
+  const w2Root = previewNoReset.waves[2].lanes[0];
+  assert.equal(w2Root.role, "rollup");
+  assert.equal(w2Root.action, "execute");
+  assert.equal(w2Root.upstreamHandoffCount, 3);
+  assert.equal(w2Root.totalContextDocCount, 2);
+
+  // Check barrier_reason and diagnostic UUID formatting
+  assert.match(
+    previewNoReset.waves[1].barrierReason,
+    /Unscoped SharedLock Leaf \(44444444\).*Completed Agent Leaf \(22222222\)/
+  );
+  assert.ok(!previewNoReset.waves[1].barrierReason.includes(sharedRiskId));
+  assert.match(
+    previewNoReset.diagnostics[0].formattedMessage,
+    /Completed Agent Leaf \(22222222\)/
+  );
+  assert.equal(previewNoReset.diagnostics[0].tasks[0].waveIndex, 0);
+
+  // Check channels & visibility formatting
+  assert.equal(
+    previewNoReset.channels[0].displayName,
+    "交接：Completed Agent Leaf → Parent Rollup"
+  );
+  assert.match(
+    previewNoReset.channels[0].topic,
+    /Completed Agent Leaf \(22222222\) -> Parent Rollup \(11111111\)/
+  );
+
+  // With resetDoneTasks = true: done + failed tasks both flip to reset_rerun
+  const previewReset = buildCompiledPlanPreview({
+    plan,
+    tasks,
+    docs,
+    workspaces,
+    resetDoneTasks: true,
+    locale: "en",
+  });
+  assert.equal(previewReset.kpis.executeCount, 4);
+  assert.equal(previewReset.kpis.skipDoneCount, 0);
+  assert.equal(previewReset.kpis.resetRerunCount, 2);
+  assert.equal(previewReset.waves[0].lanes[0].action, "reset_rerun");
+  assert.equal(previewReset.waves[1].lanes[0].action, "reset_rerun");
+  assert.equal(
+    previewReset.channels[0].displayName,
+    "Handoff: Completed Agent Leaf → Parent Rollup"
+  );
+});
+
+test("resolveLaneExecutionAction: marks done human leaf with resetDoneTasks as reset_rerun + willAutoDecompose", () => {
+  const doneHuman = makeTask("h-1", {
+    status: "done",
+    created_by_type: "human",
+  });
+
+  const skipped = resolveLaneExecutionAction(doneHuman, true, "human", false);
+  assert.deepEqual(skipped, {
+    action: "skip_done",
+    willReset: false,
+    willAutoDecompose: false,
+  });
+
+  const resetAndSplit = resolveLaneExecutionAction(doneHuman, true, "human", true);
+  assert.deepEqual(resetAndSplit, {
+    action: "reset_rerun",
+    willReset: true,
+    willAutoDecompose: true,
+  });
+});
+
+test("resolveEffectiveModelConfig: respects task > orchestrator > profile > preset precedence without cross-provider leakage", () => {
+  const codexProfile = makeProfile("prof-codex", {
+    name: "Codex Default",
+    provider: "codex",
+    model: "gpt-5-codex",
+    effort: "medium",
+    enabled: true,
+  });
+  const agyProfile = makeProfile("prof-agy", {
+    name: "Antigravity Neon",
+    provider: "antigravity",
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
+    enabled: true,
+  });
+  const profiles = [codexProfile, agyProfile];
+
+  // 1. Task-level overrides win over orchestrator & profile
+  const taskOverride = makeTask("t1", {
+    preferred_provider: "gemini",
+    metadata: { model: "gemini-2.5-pro", effort: "max" },
+  });
+  const r1 = resolveEffectiveModelConfig(
+    taskOverride,
+    { provider: "codex", model: "codex/gpt-6.2-sol", effort: "low" },
+    profiles
+  );
+  assert.equal(r1.provider, "gemini");
+  assert.equal(r1.providerSource, "task");
+  assert.equal(r1.model, "gemini-2.5-pro");
+  assert.equal(r1.modelSource, "task");
+  assert.equal(r1.effort, "max");
+  assert.equal(r1.effortSource, "task");
+
+  // 2. Orchestrator override beats matching workspace profile
+  const plainTask = makeTask("t2");
+  const r2 = resolveEffectiveModelConfig(
+    plainTask,
+    { provider: "codex", model: "codex/gpt-6.2-sol", effort: "high" },
+    profiles
+  );
+  assert.equal(r2.provider, "codex");
+  assert.equal(r2.providerSource, "orchestrator");
+  assert.equal(r2.model, "codex/gpt-6.2-sol");
+  assert.equal(r2.modelSource, "orchestrator");
+  assert.equal(r2.effort, "high");
+  assert.equal(r2.effortSource, "orchestrator");
+  assert.equal(r2.profileName, "Codex Default");
+
+  // 3. Explicit connector_profile_id beats orchestrator provider, while orchestrator model still beats profile model
+  const profilePinnedTask = makeTask("t3", {
+    metadata: { connector_profile_id: "prof-agy" },
+  });
+  const r3 = resolveEffectiveModelConfig(
+    profilePinnedTask,
+    { provider: "codex", model: "", effort: "" },
+    profiles
+  );
+  assert.equal(r3.provider, "antigravity");
+  assert.equal(r3.providerSource, "profile");
+  assert.equal(r3.model, "gemini-4-neon-xhigh");
+  assert.equal(r3.modelSource, "profile");
+  assert.equal(r3.effort, "xhigh");
+  assert.equal(r3.effortSource, "profile");
+
+  // 4. Task preferred_provider with NO matching enabled profile falls back to preset default (no cross-provider leak!)
+  const geminiTask = makeTask("t4", { preferred_provider: "gemini" });
+  const r4 = resolveEffectiveModelConfig(geminiTask, {}, profiles);
+  assert.equal(r4.provider, "gemini");
+  assert.equal(r4.providerSource, "task");
+  assert.equal(r4.model, "gemini-2.5-flash");
+  assert.equal(r4.modelSource, "preset");
+  assert.equal(r4.effort, "medium");
+  assert.equal(r4.effortSource, "preset");
+  assert.equal(r4.profileName, null);
+
+  // 5. Completely empty config with no profiles stays auto
+  const r5 = resolveEffectiveModelConfig(plainTask, {}, []);
+  assert.equal(r5.provider, null);
+  assert.equal(r5.providerSource, "auto");
+  assert.equal(r5.model, null);
+  assert.equal(r5.modelSource, "auto");
+});
+
+test("formatTextWithTaskTitles & formatChannelName: formats UUIDs, avoids double-formatting, and protects short prose words", () => {
+  const uuidA = "aaaa1111-2222-4333-8444-555555555555";
+  const uuidB = "bbbb1111-2222-4333-8444-666666666666";
+  const taskMap = new Map([
+    [uuidA, makeTask(uuidA, { title: "Build Compiler" })],
+    [uuidB, makeTask(uuidB, { title: "Verify UI" })],
+    ["a", makeTask("a", { title: "Alpha Node" })],
+  ]);
+
+  // Raw UUIDs replaced cleanly
+  assert.equal(
+    formatTextWithTaskTitles(
+      `write_scope overlap between '${uuidA}' and [${uuidB}]`,
+      taskMap
+    ),
+    "write_scope overlap between 'Build Compiler (aaaa1111)' and [Verify UI (bbbb1111)]"
+  );
+
+  // Backend pre-formatted string is idempotent (no double formatting)
+  const preformatted =
+    "downstream task 'Build Compiler (aaaa1111)' is already done";
+  assert.equal(formatTextWithTaskTitles(preformatted, taskMap), preformatted);
+
+  // Short task ID "a" replaces quoted 'a' without corrupting article "a"
+  assert.equal(
+    formatTextWithTaskTitles("a task 'a' has empty scope", taskMap),
+    "a task 'Alpha Node (a)' has empty scope"
+  );
+
+  // Channel name formatting in zh & en
+  assert.equal(
+    formatChannelName(`task:${uuidA}`, taskMap, "zh").displayName,
+    "任务：Build Compiler"
+  );
+  assert.equal(
+    formatChannelName(`task:${uuidA}`, taskMap, "en").displayName,
+    "Task: Build Compiler"
+  );
+  assert.equal(
+    formatChannelName(`handoff:${uuidA}->${uuidB}`, taskMap, "zh").displayName,
+    "交接：Build Compiler → Verify UI"
+  );
+  assert.equal(
+    formatChannelName(`handoff:${uuidA}->${uuidB}`, taskMap, "en").displayName,
+    "Handoff: Build Compiler → Verify UI"
+  );
+  assert.equal(
+    formatChannelName("wave:0", taskMap, "zh").displayName,
+    "波次 1 协同"
+  );
+  assert.equal(
+    formatChannelName("workspace:run", taskMap, "en").displayName,
+    "Workspace Run"
+  );
+});

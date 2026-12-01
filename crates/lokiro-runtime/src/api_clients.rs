@@ -555,12 +555,26 @@ impl RuntimeAdapter for CodexApiAdapter {
             if (resp.status() == StatusCode::BAD_REQUEST || resp.status() == StatusCode::NOT_FOUND)
                 && ctx.session_continuation.is_some()
             {
-                let fallback_prompt = ctx
+                let fallback_raw = ctx
                     .metadata
                     .get("fallback_full_prompt")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&ctx.prompt);
+                let fallback_prompt = if let Some(sys) = ctx
+                    .system_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    fallback_raw
+                        .strip_prefix(sys)
+                        .map(str::trim_start)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback_raw)
+                } else {
+                    fallback_raw
+                };
                 body = build_body(false, fallback_prompt);
                 resp = self
                     .client
@@ -728,7 +742,12 @@ impl RuntimeAdapter for CodexApiAdapter {
                 .as_ref()
                 .and_then(extract_usage_from_json)
                 .unwrap_or_else(|| {
-                    let est_in = estimate_tokens(&ctx.prompt) as u64;
+                    let sys_tokens = ctx
+                        .system_prompt
+                        .as_deref()
+                        .map(estimate_tokens)
+                        .unwrap_or(0) as u64;
+                    let est_in = sys_tokens.saturating_add(estimate_tokens(&ctx.prompt) as u64);
                     let est_out = estimate_tokens(&summary) as u64;
                     LlmUsageStats {
                         model: Some(model.to_string()),
@@ -1086,7 +1105,19 @@ impl RuntimeAdapter for GeminiApiAdapter {
 
             let duration_ms = started_at.elapsed().as_millis() as u64;
             let mut usage = extract_usage_from_json(&resp_json).unwrap_or_else(|| {
-                let est_in = estimate_tokens(&ctx.prompt) as u64;
+                let sys_tokens = ctx
+                    .system_prompt
+                    .as_deref()
+                    .map(estimate_tokens)
+                    .unwrap_or(0) as u64;
+                let history_tokens: u64 = ctx
+                    .conversation_history
+                    .iter()
+                    .map(|t| estimate_tokens(&t.text) as u64)
+                    .sum();
+                let est_in = sys_tokens
+                    .saturating_add(history_tokens)
+                    .saturating_add(estimate_tokens(&ctx.prompt) as u64);
                 let est_out = estimate_tokens(&summary) as u64;
                 LlmUsageStats {
                     model: Some(model.to_string()),

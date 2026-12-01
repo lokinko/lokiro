@@ -14,7 +14,8 @@ pub use context::{
     AncestorContextSlice, ContextPacket, ContextSectionTokens, DEFAULT_CONTEXT_TOKEN_BUDGET,
     SiblingTaskSlice, UpstreamHandoffSlice, build_context_packet, derive_prompt_cache_key,
     estimate_tokens, render_layered_context_sections, sanitize_context_summary,
-    score_doc_relevance, select_relevant_doc_ids, truncate_to_token_budget,
+    score_doc_relevance, select_relevant_doc_ids, short_sha256, truncate_text_bounded,
+    truncate_to_token_budget,
 };
 pub use model::*;
 pub use policy::{

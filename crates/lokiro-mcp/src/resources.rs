@@ -14,6 +14,7 @@ use rmcp::model::{
 };
 use serde::Serialize;
 
+use lokiro_core::compiler::scopes_overlap;
 use lokiro_core::context::{
     AncestorContextSlice, ContextPacket, SiblingTaskSlice, UpstreamHandoffSlice,
     build_context_packet,
@@ -360,7 +361,15 @@ pub async fn assemble_context_packet(
         }
     }
 
-    let active_leases = store.list_active_leases(workspace_id).await?;
+    let mut active_leases = store.list_active_leases(workspace_id).await?;
+    if run_id.is_some() && (!task.write_scope.is_empty() || !task.read_scope.is_empty()) {
+        active_leases.retain(|lease| {
+            lease.task_id == task.id
+                || lease.run_id.as_deref() == run_id
+                || scopes_overlap(&[lease.glob_pattern.clone()], &task.write_scope)
+                || scopes_overlap(&[lease.glob_pattern.clone()], &task.read_scope)
+        });
+    }
 
     let visible_channels = if let Some(rid) = run_id {
         let run = store.get_run(rid).await?;
@@ -529,11 +538,12 @@ pub async fn assemble_context_packet(
         }
     }
 
-    Ok(packet.with_hierarchy(
+    Ok(packet.with_hierarchy_budgeted(
         ancestors_rev,
         sibling_tasks,
         shared_conversation_id,
         shared_context_group,
+        token_budget,
     ))
 }
 

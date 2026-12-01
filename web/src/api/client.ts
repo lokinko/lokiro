@@ -1,6 +1,7 @@
 import type {
   AgentInfo,
   ApprovalRequest,
+  ApprovalStatus,
   AuditEvent,
   CompileOptions,
   CompiledPlan,
@@ -58,6 +59,10 @@ import type {
   WorkspaceSessionsResponse,
   WorktreeMergeConflict,
 } from "../types";
+import {
+  computeWorkspaceSummary,
+  type WorkspaceSummary,
+} from "../state/workspaceSync";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -207,6 +212,20 @@ export const lokiroApi = {
       }
     ),
 
+  getWorkspaceSummary: async (workspaceId: string): Promise<WorkspaceSummary> => {
+    const [tasks, runs, pendingApprovals] = await Promise.all([
+      lokiroApi.listTasks(workspaceId),
+      lokiroApi.listRuns(workspaceId),
+      lokiroApi.listApprovals(workspaceId, { status: "pending" }),
+    ]);
+    return computeWorkspaceSummary(
+      workspaceId,
+      tasks,
+      runs,
+      pendingApprovals,
+      new Date().toISOString()
+    );
+  },
   // Master Context
   getContext: async (workspaceId: string): Promise<WorkspaceContextResponse> => {
     const res = await request<WorkspaceContextResponse | MasterContextDoc[]>(
@@ -440,9 +459,13 @@ export const lokiroApi = {
     ),
 
   // Approvals
-  listApprovals: async (workspaceId: string): Promise<ApprovalRequest[]> => {
+  listApprovals: async (
+    workspaceId: string,
+    params: { status?: ApprovalStatus } = {}
+  ): Promise<ApprovalRequest[]> => {
+    const qs = params.status ? `?status=${encodeURIComponent(params.status)}` : "";
     const res = await request<ApprovalRequest[] | { approvals: ApprovalRequest[] }>(
-      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/approvals`
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/approvals${qs}`
     );
     return unwrapArray<ApprovalRequest>(res, "approvals");
   },

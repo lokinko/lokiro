@@ -9,8 +9,8 @@ use lokiro_core::{
     UpstreamHandoffSlice, allowed_peers, analyze_context_cache_diagnostics, build_context_packet,
     build_dashboard_snapshot, can_direct_message, can_discover, can_post_message,
     compile_workflow, compile_workflow_with_docs, derive_prompt_cache_key, estimate_tokens,
-    remaining_budget, render_layered_context_sections, sanitize_context_summary, scopes_overlap,
-    truncate_to_token_budget,
+    remaining_budget, render_layered_context_sections, sanitize_context_summary,
+    score_doc_relevance, scopes_overlap, truncate_to_token_budget,
 };
 
 fn ts(sec: i64) -> chrono::DateTime<Utc> {
@@ -997,4 +997,290 @@ fn telemetry_diagnostics_classifies_all_three_cache_drop_causes_spikes_and_recom
         .expect("dashboard snapshot must include context_diagnostics");
     assert_eq!(snap_diag.cache_drops.total_drops, 3);
     assert_eq!(snap_diag.peak_context_tokens, 151_000);
+}
+
+#[test]
+fn score_doc_relevance_ignores_volatile_bookkeeping_metadata_and_keeps_semantic_keys() {
+    let mut task = make_task("t-meta", TaskStatus::Ready, IsolationMode::GitWorktree, &[]);
+    task.metadata = serde_json::json!({
+        "decomposition_summary": "mentions billing and auth",
+        "human_supplements": [{"note": "please check billing"}],
+        "shared_conversation_id": "conv-billing-123",
+        "area": "storage"
+    });
+
+    let billing_doc = MasterContextDoc {
+        id: "doc-billing".to_string(),
+        workspace_id: "ws-1".to_string(),
+        slug: "billing".to_string(),
+        title: "Billing Rules".to_string(),
+        content: "Billing details".to_string(),
+        version: 1,
+        pinned: false,
+        tags: vec!["billing".to_string()],
+        updated_by: "human".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let storage_doc = MasterContextDoc {
+        id: "doc-storage".to_string(),
+        workspace_id: "ws-1".to_string(),
+        slug: "storage".to_string(),
+        title: "Storage Guide".to_string(),
+        content: "Storage details".to_string(),
+        version: 1,
+        pinned: false,
+        tags: vec!["storage".to_string()],
+        updated_by: "human".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+
+    assert_eq!(score_doc_relevance(&billing_doc, &task), 0);
+    assert_eq!(score_doc_relevance(&storage_doc, &task), 50);
+}
+
+#[test]
+fn with_hierarchy_budgeted_deduplicates_upstream_and_bounds_tokens() {
+    let task = make_task("leaf-1", TaskStatus::Ready, IsolationMode::GitWorktree, &["src/**"]);
+    let base = build_context_packet(
+        &task,
+        Some("run-1"),
+        &[],
+        vec![UpstreamHandoffSlice {
+            task_id: "sib-1".to_string(),
+            task_title: "Sibling 1".to_string(),
+            edge_kind: EdgeKind::SoftContext,
+            diff_summary: None,
+            handoff_summary: Some("Upstream handoff summary".to_string()),
+        }],
+        vec![],
+        vec![],
+        Some(300),
+    );
+
+    let big_text = "x".repeat(4000);
+    let ancestors = vec![
+        AncestorContextSlice {
+            task_id: "root".to_string(),
+            title: "Root".to_string(),
+            description: big_text.clone(),
+            decomposition_summary: Some(big_text.clone()),
+            shared_conversation_id: None,
+        },
+        AncestorContextSlice {
+            task_id: "parent".to_string(),
+            title: "Parent".to_string(),
+            description: big_text.clone(),
+            decomposition_summary: Some(big_text.clone()),
+            shared_conversation_id: Some("conv-p".to_string()),
+        },
+    ];
+    let siblings = vec![
+        SiblingTaskSlice {
+            task_id: "sib-1".to_string(),
+            title: "Sibling 1".to_string(),
+            status: TaskStatus::Done,
+            write_scope: vec![],
+            handoff_summary: Some("Upstream handoff summary".to_string()),
+        },
+        SiblingTaskSlice {
+            task_id: "sib-2".to_string(),
+            title: "Sibling 2".to_string(),
+            status: TaskStatus::Done,
+            write_scope: vec![],
+            handoff_summary: Some(big_text),
+        },
+    ];
+
+    let bounded = base.with_hierarchy_budgeted(
+        ancestors,
+        siblings,
+        Some("conv-p".to_string()),
+        Some("parent".to_string()),
+        Some(300),
+    );
+
+    // sib-1's handoff duplicates upstream_handoffs so it must be deduplicated
+    let sib1 = bounded
+        .sibling_tasks
+        .iter()
+        .find(|s| s.task_id == "sib-1")
+        .unwrap();
+    assert!(sib1.handoff_summary.is_none());
+
+    // Overall tokens should stay strictly bounded near/under budget
+    assert!(
+        bounded.total_estimated_tokens <= 340,
+        "expected compacted hierarchy tokens <= 340, got {}",
+        bounded.total_estimated_tokens
+    );
+    assert_eq!(bounded.ancestor_chain.len(), 2);
+    assert_eq!(bounded.ancestor_chain[1].task_id, "parent");
+}
+
+#[test]
+fn preview_worktree_branches_and_readable_diagnostics_preserve_determinism() {
+    let root_id = "11111111-aaaa-4bbb-8ccc-000000000001";
+    let wt_a_id = "22222222-aaaa-4bbb-8ccc-000000000002";
+    let wt_b_id = "33333333-aaaa-4bbb-8ccc-000000000003";
+    let sl_empty_id = "44444444-aaaa-4bbb-8ccc-000000000004";
+    let sl_overlap_id = "55555555-aaaa-4bbb-8ccc-000000000005";
+    let done_id = "66666666-aaaa-4bbb-8ccc-000000000006";
+    let cancelled_id = "77777777-aaaa-4bbb-8ccc-000000000007";
+
+    let mut root = make_task(root_id, TaskStatus::Ready, IsolationMode::ReadOnly, &[]);
+    root.title = "Release Rollup".to_string();
+    root.priority = 100;
+
+    let mut wt_a = make_task(wt_a_id, TaskStatus::Backlog, IsolationMode::GitWorktree, &["crates/core/**"]);
+    wt_a.title = "Worktree Alpha".to_string();
+    wt_a.priority = 90;
+
+    let mut wt_b = make_task(wt_b_id, TaskStatus::Backlog, IsolationMode::GitWorktree, &["crates/core/src/compiler.rs"]);
+    wt_b.title = "Worktree Beta".to_string();
+    wt_b.priority = 80;
+
+    let mut sl_empty = make_task(sl_empty_id, TaskStatus::Backlog, IsolationMode::SharedLock, &[]);
+    sl_empty.title = "Shared Lock Wildcard".to_string();
+    sl_empty.priority = 70;
+
+    let mut sl_overlap = make_task(sl_overlap_id, TaskStatus::Backlog, IsolationMode::SharedLock, &["web/**"]);
+    sl_overlap.title = "Shared Lock Web".to_string();
+    sl_overlap.priority = 60;
+
+    let mut done_leaf = make_task(done_id, TaskStatus::Done, IsolationMode::ReadOnly, &[]);
+    done_leaf.title = "Already Finished".to_string();
+    done_leaf.priority = 50;
+
+    let mut cancelled_leaf = make_task(cancelled_id, TaskStatus::Cancelled, IsolationMode::ReadOnly, &[]);
+    cancelled_leaf.title = "Cancelled Draft".to_string();
+
+    let tasks = vec![root, wt_a, wt_b, sl_empty, sl_overlap, done_leaf, cancelled_leaf];
+    let edges = vec![
+        make_edge(root_id, wt_a_id, EdgeKind::HardDependency),
+        make_edge(root_id, wt_b_id, EdgeKind::HardDependency),
+        make_edge(root_id, sl_empty_id, EdgeKind::HardDependency),
+        make_edge(root_id, sl_overlap_id, EdgeKind::HardDependency),
+        make_edge(root_id, done_id, EdgeKind::HardDependency),
+        make_edge(root_id, cancelled_id, EdgeKind::HardDependency),
+    ];
+
+    let opts = CompileOptions {
+        entry_task_ids: vec![root_id.to_string()],
+        max_parallel_per_wave: None,
+        include_pinned_context: true,
+    };
+
+    let plan = compile_workflow(&tasks, &edges, &[root_id.to_string()], &opts).unwrap();
+
+    // Verify deterministic preview worktree_branch on GitWorktree lanes only
+    for wave in &plan.waves {
+        for lane in &wave.lanes {
+            if lane.isolation_mode == IsolationMode::GitWorktree {
+                let expected = format!("lokiro/w{}/{}", wave.wave_index, &lane.task_id[..8]);
+                assert_eq!(lane.worktree_branch.as_deref(), Some(expected.as_str()));
+            } else {
+                assert_eq!(lane.worktree_branch, None);
+            }
+        }
+    }
+
+    // Verify readable "Title (short_id)" labels in diagnostics & barrier_reason without raw UUIDs
+    let cancelled_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "CANCELLED_DOWNSTREAM_SKIPPED")
+        .expect("CANCELLED_DOWNSTREAM_SKIPPED diagnostic");
+    assert_eq!(cancelled_diag.task_ids, vec![cancelled_id]);
+    assert!(cancelled_diag.message.contains("Cancelled Draft (77777777)"));
+    assert!(cancelled_diag.message.contains("Release Rollup (11111111)"));
+    assert!(!cancelled_diag.message.contains(cancelled_id));
+
+    let done_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "DONE_TASK_SATISFIED")
+        .expect("DONE_TASK_SATISFIED diagnostic");
+    assert_eq!(done_diag.task_ids, vec![done_id]);
+    assert!(done_diag.message.contains("Already Finished (66666666)"));
+    assert!(!done_diag.message.contains(done_id));
+
+    let empty_scope_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "EMPTY_WRITE_SCOPE_WILDCARD")
+        .expect("EMPTY_WRITE_SCOPE_WILDCARD diagnostic");
+    assert_eq!(empty_scope_diag.task_ids, vec![sl_empty_id]);
+    assert!(empty_scope_diag.message.contains("Shared Lock Wildcard (44444444)"));
+    assert!(!empty_scope_diag.message.contains(sl_empty_id));
+
+    let wt_overlap_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "WORKTREE_MERGE_OVERLAP")
+        .expect("WORKTREE_MERGE_OVERLAP diagnostic");
+    assert_eq!(wt_overlap_diag.task_ids, vec![wt_a_id, wt_b_id]);
+    assert!(wt_overlap_diag.message.contains("Worktree Alpha (22222222)"));
+    assert!(wt_overlap_diag.message.contains("Worktree Beta (33333333)"));
+    assert!(!wt_overlap_diag.message.contains(wt_a_id));
+
+    let barrier_wave = plan
+        .waves
+        .iter()
+        .find(|w| w.is_serial_barrier)
+        .expect("serial barrier wave");
+    let barrier_reason = barrier_wave.barrier_reason.as_deref().unwrap();
+    assert!(
+        barrier_reason.contains("Shared Lock Wildcard (44444444)")
+            || barrier_reason.contains("Shared Lock Web (55555555)"),
+        "unexpected barrier_reason: {barrier_reason}"
+    );
+    assert!(!barrier_reason.contains(sl_empty_id));
+    assert!(!barrier_reason.contains(sl_overlap_id));
+
+    let barrier_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "SERIAL_BARRIER_INSERTED")
+        .expect("SERIAL_BARRIER_INSERTED diagnostic");
+    assert_eq!(barrier_diag.message, barrier_reason);
+
+    // Hierarchy error diagnostics also format readable titles and keep full task_ids
+    let hierarchy_diag = plan
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "HIERARCHY_MAX_CHILDREN_EXCEEDED")
+        .expect("HIERARCHY_MAX_CHILDREN_EXCEEDED diagnostic");
+    assert!(hierarchy_diag.message.contains("Release Rollup (11111111)"));
+    assert!(!hierarchy_diag.message.contains(root_id));
+    assert_eq!(hierarchy_diag.task_ids[0], root_id);
+
+    // Determinism: reversed inputs produce the exact same plan_hash
+    let mut rev_tasks = tasks;
+    rev_tasks.reverse();
+    let mut rev_edges = edges;
+    rev_edges.reverse();
+    let plan2 = compile_workflow(&rev_tasks, &rev_edges, &[root_id.to_string()], &opts).unwrap();
+    assert_eq!(plan.plan_hash, plan2.plan_hash);
+
+    // Verify max_parallel_per_wave barrier_reason uses readable title
+    let mp_opts = CompileOptions {
+        entry_task_ids: vec![root_id.to_string()],
+        max_parallel_per_wave: Some(1),
+        include_pinned_context: true,
+    };
+    let mp_plan = compile_workflow(&rev_tasks, &rev_edges, &[root_id.to_string()], &mp_opts).unwrap();
+    let deferred_wave = mp_plan
+        .waves
+        .iter()
+        .find(|w| {
+            w.barrier_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("max_parallel_per_wave limit (1)"))
+        })
+        .expect("max_parallel_per_wave deferred wave");
+    let deferred_reason = deferred_wave.barrier_reason.as_deref().unwrap();
+    assert!(deferred_reason.contains("Worktree Beta (33333333)"));
+    assert!(!deferred_reason.contains(wt_b_id));
 }

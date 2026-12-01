@@ -2035,6 +2035,51 @@ export function scopesOverlapDemo(aScopes: string[], bScopes: string[]): string 
   return null;
 }
 
+function shortTaskIdDemo(id: string): string {
+  return id.slice(0, 8);
+}
+
+function formatTaskLabelDemo(task: TaskNode | undefined, fallbackId: string): string {
+  const shortId = shortTaskIdDemo(fallbackId);
+  const title = task?.title?.trim();
+  return title ? `${title} (${shortId})` : shortId;
+}
+
+function scoreDocRelevanceDemo(doc: MasterContextDoc, task: TaskNode): number {
+  let score = 0;
+  if (task.context_doc_ids.includes(doc.id)) {
+    score += 100;
+  }
+  const metadataText = JSON.stringify(task.metadata ?? {}).toLowerCase();
+  const titleDescLower = `${task.title} ${task.description}`.toLowerCase();
+  const scopes = [...task.write_scope, ...task.read_scope];
+
+  for (const rawTag of doc.tags ?? []) {
+    const tag = rawTag.trim().toLowerCase();
+    if (!tag) continue;
+    const matchesScope = scopes.some((scope) => {
+      const s = scope.trim().toLowerCase();
+      const trimmed = s.replace(/^\*+|\*+$/g, "");
+      return s.includes(tag) || (trimmed.length > 0 && tag.includes(trimmed));
+    });
+    const matchesMeta = metadataText.includes(tag) || titleDescLower.includes(tag);
+    if (matchesScope || matchesMeta) {
+      score += 50;
+    }
+  }
+  return score;
+}
+
+function selectRelevantDocIdsDemo(docs: MasterContextDoc[], task: TaskNode): string[] {
+  const ids = new Set<string>(task.context_doc_ids ?? []);
+  for (const doc of docs) {
+    if (!doc.pinned && scoreDocRelevanceDemo(doc, task) > 0) {
+      ids.add(doc.id);
+    }
+  }
+  return Array.from(ids).sort();
+}
+
 /**
  * Deterministic client-side DAG-to-Wave compiler mirror for offline/demo mode.
  */
@@ -2047,15 +2092,18 @@ export function compilePlanLocally(
 ): CompiledPlan {
   const taskMap = new Map(tasks.map((t) => [t.id, t]));
   const diagnostics: CompilerDiagnostic[] = [];
-  const included = new Set<string>();
+  const entrySet = new Set(
+    options.entry_task_ids.filter((id) => {
+      const t = taskMap.get(id);
+      return Boolean(t && t.status !== "cancelled");
+    })
+  );
+  const sortedEntries = Array.from(entrySet).sort();
+  const included = new Set<string>(sortedEntries);
 
   // Step 1: Downstream BFS from entry_task_ids
-  const queue = [...options.entry_task_ids.filter((id) => taskMap.has(id))];
-  for (const id of queue) {
-    if (taskMap.get(id)?.status !== "cancelled") {
-      included.add(id);
-    }
-  }
+  const queue = [...sortedEntries];
+  const skippedCancelled = new Set<string>();
 
   let cursor = 0;
   while (cursor < queue.length) {
@@ -2065,7 +2113,19 @@ export function compilePlanLocally(
       .sort((a, b) => a.to_task_id.localeCompare(b.to_task_id));
     for (const edge of outgoing) {
       const target = taskMap.get(edge.to_task_id);
-      if (!target || target.status === "cancelled") continue;
+      if (!target) continue;
+      if (target.status === "cancelled") {
+        if (!skippedCancelled.has(target.id)) {
+          skippedCancelled.add(target.id);
+          diagnostics.push({
+            code: "CANCELLED_DOWNSTREAM_SKIPPED",
+            severity: "info",
+            message: `skipped cancelled downstream task '${formatTaskLabelDemo(target, target.id)}' reachable from '${formatTaskLabelDemo(taskMap.get(cur), cur)}'`,
+            task_ids: [target.id],
+          });
+        }
+        continue;
+      }
       if (!included.has(edge.to_task_id)) {
         included.add(edge.to_task_id);
         queue.push(edge.to_task_id);
@@ -2073,21 +2133,43 @@ export function compilePlanLocally(
     }
   }
 
+  const subIds = Array.from(included).sort();
+
+  for (const id of subIds) {
+    const task = taskMap.get(id);
+    if (!entrySet.has(id) && task?.status === "done") {
+      diagnostics.push({
+        code: "DONE_TASK_SATISFIED",
+        severity: "info",
+        message: `downstream task '${formatTaskLabelDemo(task, id)}' is already done and remains satisfied without re-execution`,
+        task_ids: [id],
+      });
+    }
+  }
+
   // Step 2: Unified Bottom-Up execution (Child -> Parent) with mandatory leaf human confirmation
   const executionOrder = "bottom_up" as const;
 
   // Step 3: Kahn topological sort + exact cycle path extraction
-  const subIds = Array.from(included).sort();
   const indeg = new Map<string, number>();
   const depth = new Map<string, number>();
-  const adj = new Map<string, string[]>();
+  const adj = new Map<string, Set<string>>();
+  const preds = new Map<string, Set<string>>();
   const childrenMap = new Map<string, Set<string>>();
 
   for (const id of subIds) {
     indeg.set(id, 0);
     depth.set(id, 0);
-    adj.set(id, []);
+    adj.set(id, new Set());
+    preds.set(id, new Set());
     childrenMap.set(id, new Set());
+  }
+
+  for (const id of subIds) {
+    const pid = taskMap.get(id)?.parent_task_id;
+    if (pid && included.has(pid)) {
+      childrenMap.get(pid)!.add(id);
+    }
   }
 
   for (const e of edges) {
@@ -2095,8 +2177,11 @@ export function compilePlanLocally(
       childrenMap.get(e.from_task_id)!.add(e.to_task_id);
       const execFrom = e.to_task_id;
       const execTo = e.from_task_id;
-      adj.get(execFrom)!.push(execTo);
-      indeg.set(execTo, (indeg.get(execTo) ?? 0) + 1);
+      if (!adj.get(execFrom)!.has(execTo)) {
+        adj.get(execFrom)!.add(execTo);
+        preds.get(execTo)!.add(execFrom);
+        indeg.set(execTo, (indeg.get(execTo) ?? 0) + 1);
+      }
     }
   }
 
@@ -2111,6 +2196,15 @@ export function compilePlanLocally(
     );
   });
   const humanConfirmSet = new Set(humanConfirmIds);
+
+  if (leafTaskIds.length > 0) {
+    diagnostics.push({
+      code: "LEAF_HUMAN_CONFIRMATION_ENABLED",
+      severity: "info",
+      message: `${leafTaskIds.length} bottom leaf case(s) scheduled first (Wave 0+) and require explicit human confirmation before parent waves unlock`,
+      task_ids: [...leafTaskIds],
+    });
+  }
 
   const readyQueue = subIds
     .filter((id) => (indeg.get(id) ?? 0) === 0)
@@ -2160,10 +2254,11 @@ export function compilePlanLocally(
       if (!color.get(r) && dfs(r)) break;
     }
 
+    const cycleLabels = cyclePath.map((id) => formatTaskLabelDemo(taskMap.get(id), id));
     diagnostics.push({
       code: "DAG_CYCLE_DETECTED",
       severity: "error",
-      message: `Cycle detected in DAG: ${cyclePath.join(" -> ")}`,
+      message: `Cycle detected in DAG: ${cycleLabels.join(" -> ")}`,
       task_ids: cyclePath,
     });
   }
@@ -2175,6 +2270,18 @@ export function compilePlanLocally(
   const hasErrors = diagnostics.some((d) => d.severity === "error");
 
   if (!hasErrors) {
+    for (const id of subIds) {
+      const task = taskMap.get(id)!;
+      if (task.isolation_mode === "shared_lock" && task.write_scope.length === 0) {
+        diagnostics.push({
+          code: "EMPTY_WRITE_SCOPE_WILDCARD",
+          severity: "warning",
+          message: `shared_lock task '${formatTaskLabelDemo(task, task.id)}' has empty write_scope; conservatively treated as '**/*'`,
+          task_ids: [task.id],
+        });
+      }
+    }
+
     for (let d = 0; d <= maxDepth; d++) {
       const layerTasks = subIds
         .filter((id) => depth.get(id) === d)
@@ -2182,22 +2289,14 @@ export function compilePlanLocally(
         .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
 
       const buckets: Array<{ tasks: TaskNode[]; barrierReason: string | null }> = [];
+      const worktreeOverlapPairs = new Set<string>();
 
       for (const task of layerTasks) {
-        if (task.isolation_mode === "shared_lock" && task.write_scope.length === 0) {
-          diagnostics.push({
-            code: "EMPTY_WRITE_SCOPE_WILDCARD",
-            severity: "warning",
-            message: `Task "${task.title}" uses SharedLock with empty write_scope; treated as **/*.`,
-            task_ids: [task.id],
-          });
-        }
-
         let placed = false;
         for (const bucket of buckets) {
           if (bucket.tasks.length >= maxPerWave) continue;
 
-          let conflictReason: string | null = null;
+          let conflicts = false;
           for (const existing of bucket.tasks) {
             if (existing.isolation_mode === "read_only" || task.isolation_mode === "read_only") {
               continue;
@@ -2208,23 +2307,29 @@ export function compilePlanLocally(
             ) {
               const mergeOverlap = scopesOverlapDemo(existing.write_scope, task.write_scope);
               if (mergeOverlap) {
-                diagnostics.push({
-                  code: "WORKTREE_MERGE_OVERLAP",
-                  severity: "warning",
-                  message: `Parallel GitWorktree tasks "${existing.title}" and "${task.title}" touch overlapping paths (${mergeOverlap}); review merge reconciliation.`,
-                  task_ids: [existing.id, task.id],
-                });
+                const [firstId, secondId] =
+                  existing.id < task.id ? [existing.id, task.id] : [task.id, existing.id];
+                const pairKey = `${firstId}|${secondId}`;
+                if (!worktreeOverlapPairs.has(pairKey)) {
+                  worktreeOverlapPairs.add(pairKey);
+                  diagnostics.push({
+                    code: "WORKTREE_MERGE_OVERLAP",
+                    severity: "warning",
+                    message: `git_worktree tasks '${formatTaskLabelDemo(taskMap.get(firstId), firstId)}' and '${formatTaskLabelDemo(taskMap.get(secondId), secondId)}' have overlapping write_scope; plan merge reconciliation`,
+                    task_ids: [firstId, secondId],
+                  });
+                }
               }
               continue;
             }
             const overlap = scopesOverlapDemo(existing.write_scope, task.write_scope);
             if (overlap) {
-              conflictReason = `SharedLock write_scope overlap (${overlap}) with "${existing.title}"`;
+              conflicts = true;
               break;
             }
           }
 
-          if (!conflictReason) {
+          if (!conflicts) {
             bucket.tasks.push(task);
             placed = true;
             break;
@@ -2232,16 +2337,37 @@ export function compilePlanLocally(
         }
 
         if (!placed) {
-          const reason =
-            buckets.length > 0
-              ? `SharedLock write_scope conflict or max_parallel_per_wave cap`
-              : null;
-          if (reason) {
+          let reason: string | null = null;
+          if (buckets.length > 0) {
+            const conflictIds: string[] = [];
+            for (const prevBucket of buckets) {
+              for (const prev of prevBucket.tasks) {
+                if (
+                  task.isolation_mode !== "read_only" &&
+                  prev.isolation_mode !== "read_only" &&
+                  !(
+                    task.isolation_mode === "git_worktree" &&
+                    prev.isolation_mode === "git_worktree"
+                  ) &&
+                  scopesOverlapDemo(task.write_scope, prev.write_scope) !== null
+                ) {
+                  conflictIds.push(prev.id);
+                }
+              }
+            }
+            if (conflictIds.length === 0) {
+              reason = `max_parallel_per_wave limit (${maxPerWave}) reached; deferred '${formatTaskLabelDemo(task, task.id)}'`;
+            } else {
+              const conflictLabels = conflictIds.map((cid) =>
+                formatTaskLabelDemo(taskMap.get(cid), cid)
+              );
+              reason = `write_scope overlap between '${formatTaskLabelDemo(task, task.id)}' and [${conflictLabels.join(", ")}]`;
+            }
             diagnostics.push({
               code: "SERIAL_BARRIER_INSERTED",
               severity: "info",
-              message: `Inserted serial barrier before "${task.title}": ${reason}.`,
-              task_ids: [task.id],
+              message: reason,
+              task_ids: [task.id, ...conflictIds],
             });
           }
           buckets.push({ tasks: [task], barrierReason: reason });
@@ -2274,8 +2400,7 @@ export function compilePlanLocally(
     }
   }
 
-  // Step 6: Visibility matrix & Channels
-  const channels: CompiledChannelSpec[] = [];
+  // Step 6: Visibility matrix & Channels (aligned with backend compiler.rs)
   const visibility_matrix: VisibilityEntry[] = [];
   const taskWaveMap = new Map<string, number>();
   for (const w of waves) {
@@ -2284,71 +2409,196 @@ export function compilePlanLocally(
     }
   }
 
-  for (const w of waves) {
-    if (w.lanes.length > 1) {
-      channels.push({
-        name: `wave:${w.wave_index}`,
-        topic: `Wave ${w.wave_index} parallel coordination`,
-        participant_task_ids: w.lanes.map((l) => l.task_id),
-        message_budget: 20,
-      });
+  const channelDeclaredTasks = new Map<string, Set<string>>();
+  for (const id of subIds) {
+    const task = taskMap.get(id)!;
+    if (task.discovery_policy.mode === "channel_scoped") {
+      for (const ch of task.discovery_policy.allowed_channels) {
+        if (!channelDeclaredTasks.has(ch)) channelDeclaredTasks.set(ch, new Set());
+        channelDeclaredTasks.get(ch)!.add(id);
+      }
     }
   }
+
+  const channelParticipants = new Map<string, Set<string>>();
+  const channelTopics = new Map<string, string>();
+  const registerChannelTopic = (name: string, topic: string) => {
+    if (!channelTopics.has(name)) {
+      channelTopics.set(name, topic);
+    }
+  };
 
   for (const id of subIds) {
     const task = taskMap.get(id)!;
     const mode = task.discovery_policy.mode;
-    const up = edges.filter((e) => e.to_task_id === id && included.has(e.from_task_id)).map((e) => e.from_task_id);
-    const down = edges.filter((e) => e.from_task_id === id && included.has(e.to_task_id)).map((e) => e.to_task_id);
+    const waveIdx = taskWaveMap.get(id) ?? 0;
+    const up = Array.from(preds.get(id) ?? []).sort();
+    const down = Array.from(adj.get(id) ?? []).sort();
     const sameWave =
-      waves.find((w) => w.wave_index === taskWaveMap.get(id))?.lanes.map((l) => l.task_id).filter((pid) => pid !== id) ??
-      [];
+      waves
+        .find((w) => w.wave_index === waveIdx)
+        ?.lanes.map((l) => l.task_id)
+        .filter((pid) => pid !== id) ?? [];
 
-    let peers: string[] = [];
-    const visChannels = [`task:${id}`];
+    const peers = new Set<string>();
+    const chs = new Set<string>();
 
-    if (mode === "up_down_only") {
-      peers = Array.from(new Set([...up, ...down]));
-      for (const p of up) visChannels.push(`handoff:${p}->${id}`);
+    if (mode === "isolated") {
+      const taskCh = `task:${id}`;
+      registerChannelTopic(taskCh, `Isolated task channel for '${task.title}'`);
+      chs.add(taskCh);
+    } else if (mode === "up_down_only") {
+      for (const u of up) {
+        if (u !== id) {
+          peers.add(u);
+          const h = `handoff:${u}->${id}`;
+          registerChannelTopic(
+            h,
+            `Handoff coordination ${formatTaskLabelDemo(taskMap.get(u), u)} -> ${formatTaskLabelDemo(task, id)}`
+          );
+          chs.add(h);
+        }
+      }
+      for (const v of down) {
+        if (v !== id) {
+          peers.add(v);
+          const h = `handoff:${id}->${v}`;
+          registerChannelTopic(
+            h,
+            `Handoff coordination ${formatTaskLabelDemo(task, id)} -> ${formatTaskLabelDemo(taskMap.get(v), v)}`
+          );
+          chs.add(h);
+        }
+      }
+      const taskCh = `task:${id}`;
+      registerChannelTopic(taskCh, `Task channel for '${task.title}'`);
+      chs.add(taskCh);
     } else if (mode === "same_wave") {
-      peers = Array.from(new Set([...sameWave, ...up, ...down]));
-      if (sameWave.length > 0) visChannels.push(`wave:${taskWaveMap.get(id)}`);
+      for (const p of sameWave) peers.add(p);
+      for (const u of up) {
+        if (u !== id) {
+          peers.add(u);
+          const h = `handoff:${u}->${id}`;
+          registerChannelTopic(
+            h,
+            `Handoff coordination ${formatTaskLabelDemo(taskMap.get(u), u)} -> ${formatTaskLabelDemo(task, id)}`
+          );
+          chs.add(h);
+        }
+      }
+      for (const v of down) {
+        if (v !== id) {
+          peers.add(v);
+          const h = `handoff:${id}->${v}`;
+          registerChannelTopic(
+            h,
+            `Handoff coordination ${formatTaskLabelDemo(task, id)} -> ${formatTaskLabelDemo(taskMap.get(v), v)}`
+          );
+          chs.add(h);
+        }
+      }
+      const waveCh = `wave:${waveIdx}`;
+      registerChannelTopic(waveCh, `Wave ${waveIdx} parallel coordination`);
+      chs.add(waveCh);
+      const taskCh = `task:${id}`;
+      registerChannelTopic(taskCh, `Task channel for '${task.title}'`);
+      chs.add(taskCh);
     } else if (mode === "channel_scoped") {
-      peers = Array.from(new Set([...task.discovery_policy.allowed_peer_ids, ...sameWave]));
-      visChannels.push(...task.discovery_policy.allowed_channels);
+      for (const peerId of task.discovery_policy.allowed_peer_ids) {
+        if (peerId !== id && included.has(peerId)) peers.add(peerId);
+      }
+      for (const ch of task.discovery_policy.allowed_channels) {
+        registerChannelTopic(ch, `Scoped coordination channel '${ch}'`);
+        chs.add(ch);
+        for (const m of channelDeclaredTasks.get(ch) ?? []) {
+          if (m !== id) peers.add(m);
+        }
+      }
     } else if (mode === "workspace_wide") {
-      peers = subIds.filter((pid) => pid !== id);
-      visChannels.push("workspace:run");
+      for (const other of subIds) {
+        if (other !== id) peers.add(other);
+      }
+      const wsCh = "workspace:run";
+      registerChannelTopic(wsCh, "Workspace-wide run coordination");
+      chs.add(wsCh);
+      const waveCh = `wave:${waveIdx}`;
+      registerChannelTopic(waveCh, `Wave ${waveIdx} coordination`);
+      chs.add(waveCh);
+      const taskCh = `task:${id}`;
+      registerChannelTopic(taskCh, `Task channel for '${task.title}'`);
+      chs.add(taskCh);
+    }
+
+    for (const ch of chs) {
+      if (!channelParticipants.has(ch)) channelParticipants.set(ch, new Set());
+      channelParticipants.get(ch)!.add(id);
     }
 
     visibility_matrix.push({
       task_id: id,
-      visible_peer_task_ids: peers,
-      visible_channels: Array.from(new Set(visChannels)),
+      visible_peer_task_ids: Array.from(peers).sort(),
+      visible_channels: Array.from(chs).sort(),
       discovery_mode: mode,
     });
   }
 
+  const channels: CompiledChannelSpec[] = Array.from(channelParticipants.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, participants]) => {
+      const participantIds = Array.from(participants).sort();
+      const messageBudget = participantIds.reduce((maxBudget, tid) => {
+        const b = taskMap.get(tid)?.discovery_policy.max_messages_per_run ?? 20;
+        return Math.max(maxBudget, b);
+      }, 0);
+      return {
+        name,
+        topic: channelTopics.get(name) ?? `Channel ${name}`,
+        participant_task_ids: participantIds,
+        message_budget: messageBudget || 20,
+      };
+    });
+
+  // Step 7: ContextPlanEntry slicing plan (pinned docs, relevant task docs, and upstream handoffs)
   const pinnedIds = options.include_pinned_context
-    ? docs.filter((d) => d.pinned).map((d) => d.id)
+    ? Array.from(
+        new Set(
+          docs
+            .filter((d) => d.pinned)
+            .sort((a, b) => a.slug.localeCompare(b.slug) || a.id.localeCompare(b.id))
+            .map((d) => d.id)
+        )
+      )
     : [];
 
   const context_plan: ContextPlanEntry[] = subIds.map((id) => {
     const t = taskMap.get(id)!;
-    const up = edges
-      .filter((e) => e.from_task_id === id && included.has(e.to_task_id))
-      .map((e) => e.to_task_id);
+    const docIds = selectRelevantDocIdsDemo(docs, t);
+    const upstreamHandoffs = new Set<string>();
+    for (const e of edges) {
+      if (e.from_task_id === id) {
+        const target = taskMap.get(e.to_task_id);
+        if (included.has(e.to_task_id) || target?.status === "done") {
+          upstreamHandoffs.add(e.to_task_id);
+        }
+      }
+    }
+    for (const cid of childrenMap.get(id) ?? []) {
+      const child = taskMap.get(cid);
+      if (included.has(cid) || child?.status === "done") {
+        upstreamHandoffs.add(cid);
+      }
+    }
     return {
       task_id: id,
-      doc_ids: t.context_doc_ids,
-      pinned_doc_ids: pinnedIds,
-      upstream_handoff_task_ids: up,
+      doc_ids: docIds,
+      pinned_doc_ids: [...pinnedIds],
+      upstream_handoff_task_ids: Array.from(upstreamHandoffs).sort(),
     };
   });
 
   // Deterministic pseudo-hash for demo mode
   const rawHashInput = JSON.stringify({
-    entry: options.entry_task_ids,
+    entry: sortedEntries,
     subIds,
     waves: waves.map((w) => w.lanes.map((l) => l.task_id)),
   });
@@ -2362,7 +2612,7 @@ export function compilePlanLocally(
   return {
     plan_hash: `sha256:${hex}demo9a4e7c21b0f3`,
     workspace_id: workspaceId,
-    entry_task_ids: options.entry_task_ids,
+    entry_task_ids: sortedEntries,
     included_task_ids: subIds,
     execution_order: executionOrder,
     leaf_task_ids: leafTaskIds,

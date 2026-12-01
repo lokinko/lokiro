@@ -1917,17 +1917,34 @@ async fn compile_workspace(
         .map(|l| l.task_id.clone())
         .collect();
     if !worktree_task_ids.is_empty() {
-        let dirty = state
+        let mut dirty = state
             .worktree_mgr
             .list_dirty_paths(Path::new(&ws.root_path))
             .await;
         if !dirty.is_empty() {
+            dirty.sort();
+            const MAX_DIRTY_EXAMPLES: usize = 5;
+            let sample_paths = dirty
+                .iter()
+                .take(MAX_DIRTY_EXAMPLES)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let extra = dirty.len().saturating_sub(MAX_DIRTY_EXAMPLES);
+            let paths_detail = if extra > 0 {
+                format!("{sample_paths}, +{extra} more")
+            } else {
+                sample_paths
+            };
             plan.diagnostics.push(CompilerDiagnostic {
                 code: "DIRTY_WORKSPACE_REPO".to_string(),
                 severity: DiagnosticSeverity::Warning,
                 message: format!(
-                    "Workspace Git repository has {} uncommitted/untracked path(s); git_worktree lanes branch from HEAD and will not include uncommitted edits (merge back may conflict).",
-                    dirty.len()
+                    "Workspace '{}' ({}) Git repository has {} uncommitted/untracked path(s): [{}]; git_worktree lanes branch from HEAD and will not include uncommitted edits (merge back may conflict).",
+                    ws.name,
+                    ws.root_path,
+                    dirty.len(),
+                    paths_detail
                 ),
                 task_ids: worktree_task_ids,
             });

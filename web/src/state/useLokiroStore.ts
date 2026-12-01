@@ -84,9 +84,18 @@ import {
   deriveTaskActivities,
 } from "./taskActivity";
 import {
+  computeWorkspaceSummary,
+  createWorkspaceSwitchResetState,
   DEFAULT_MAX_CACHED_AUDIT_EVENTS,
   mergeWorkspaceAuditEvents,
+  persistActiveWorkspaceId,
+  pruneWorkspaceSummaries,
+  readPersistedWorkspaceId,
+  readWorkspaceIdFromSearch,
+  resolveInitialWorkspaceId,
+  syncWorkspaceIdToUrl,
   WorkspaceSwitchCoordinator,
+  type WorkspaceSummary,
 } from "./workspaceSync";
 import { getCurrentLocale, tFor } from "../i18n";
 
@@ -142,10 +151,21 @@ export function useLokiroStore() {
   const [activeTab, setActiveTab] = useState<ConsoleTab>("board");
 
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>("");
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    return (
+      readWorkspaceIdFromSearch(window.location.search) ??
+      readPersistedWorkspaceId() ??
+      ""
+    );
+  });
   // Tracks which workspace has completed initial HTTP hydration so the WebSocket only opens
   // after `auditLastSeqRef` reflects the latest hydrated audit window (never replaying from 0).
   const [hydratedWorkspaceId, setHydratedWorkspaceId] = useState<string>("");
+  const [workspaceSummaries, setWorkspaceSummaries] = useState<Record<string, WorkspaceSummary>>(
+    {}
+  );
+  const [summariesRefreshing, setSummariesRefreshing] = useState(false);
 
   const [tasks, setTasks] = useState<TaskNode[]>([]);
   const [edges, setEdges] = useState<TaskEdge[]>([]);
@@ -198,6 +218,27 @@ export function useLokiroStore() {
   const wsRef = useRef<LokiroEventStream | null>(null);
   const mockTimersRef = useRef<number[]>([]);
   const wsSyncRef = useRef<WorkspaceSwitchCoordinator>(new WorkspaceSwitchCoordinator());
+  const activeWorkspaceIdRef = useRef<string>(activeWorkspaceId);
+  activeWorkspaceIdRef.current = activeWorkspaceId;
+  const workspacesRef = useRef<Workspace[]>(workspaces);
+  workspacesRef.current = workspaces;
+  const backendModeRef = useRef<BackendMode>(backendMode);
+  backendModeRef.current = backendMode;
+  const summaryRefreshGenRef = useRef<number>(0);
+  const demoActiveStateRef = useRef<{
+    tasks: TaskNode[];
+    runs: WorkflowRun[];
+    approvals: ApprovalRequest[];
+  }>({
+    tasks: [],
+    runs: [],
+    approvals: [],
+  });
+  demoActiveStateRef.current = {
+    tasks,
+    runs,
+    approvals,
+  };
   const activeRunIdRef = useRef<string | null>(activeRunId);
   activeRunIdRef.current = activeRunId;
   const runsRef = useRef<WorkflowRun[]>(runs);
@@ -242,6 +283,159 @@ export function useLokiroStore() {
     };
   }, []);
 
+  const clearMockTimers = useCallback(() => {
+    for (const timer of mockTimersRef.current) {
+      window.clearTimeout(timer);
+    }
+    mockTimersRef.current = [];
+  }, []);
+
+  const beginWorkspaceSwitch = useCallback(
+    (
+      wsId: string,
+      options: { syncPersistence?: boolean; preserveTaskId?: string | null } = {}
+    ) => {
+      cancelPendingWsRefresh();
+      clearMockTimers();
+      wsRef.current?.disconnect();
+      wsRef.current = null;
+      setWsState("offline");
+      wsSyncRef.current.beginSwitch(wsId);
+      activeRunIdRef.current = null;
+      activeWorkspaceIdRef.current = wsId;
+      const reset = createWorkspaceSwitchResetState();
+      setHydratedWorkspaceId(reset.hydratedWorkspaceId);
+      setActiveWorkspaceId(wsId);
+      setTasks(reset.tasks);
+      setEdges(reset.edges);
+      setDocs(reset.docs);
+      setRevisionsByDoc(reset.revisionsByDoc);
+      setProposals(reset.proposals);
+      setRuns(reset.runs);
+      setActiveRunId(reset.activeRunId);
+      setRunSteps(reset.runSteps);
+      setAgents(reset.agents);
+      setLeases(reset.leases);
+      setChannels(reset.channels);
+      setMessagesByChannel(reset.messagesByChannel);
+      setApprovals(reset.approvals);
+      setWorktreeConflicts(reset.worktreeConflicts);
+      setAuditEvents(reset.auditEvents);
+      setConnectors(reset.connectors);
+      setSelectedTaskId(options.preserveTaskId ?? reset.selectedTaskId);
+      setCompileModalEntryIds(reset.compileModalEntryIds);
+      setLastCompiledPlan(reset.lastCompiledPlan);
+      setDecomposingTaskIds(reset.decomposingTaskIds);
+      setSummarizingApprovalIds(reset.summarizingApprovalIds);
+      setSummarizingAllApprovals(reset.summarizingAllApprovals);
+      dashboardReqGenRef.current += 1;
+      dashboardVisibleInFlightRef.current = 0;
+      setLiveDashboard(reset.liveDashboard);
+      setDashboardLoading(reset.dashboardLoading);
+      setDashboardError(reset.dashboardError);
+      if (options.syncPersistence !== false) {
+        persistActiveWorkspaceId(wsId);
+        syncWorkspaceIdToUrl(wsId);
+      }
+    },
+    [cancelPendingWsRefresh, clearMockTimers]
+  );
+
+  const refreshWorkspaceSummaries = useCallback(
+    async (options?: {
+      targetWorkspaces?: Workspace[];
+      skipWorkspaceId?: string;
+      includeWorkspaceList?: boolean;
+    }) => {
+      const isOfflineDemo = () => backendModeRef.current === "offline-demo";
+      if (isOfflineDemo()) {
+        const wsList = options?.targetWorkspaces ?? workspacesRef.current;
+        const curId = activeWorkspaceIdRef.current;
+        const cur = demoActiveStateRef.current;
+        const nowIso = new Date().toISOString();
+        const next: Record<string, WorkspaceSummary> = {};
+        for (const ws of wsList) {
+          if (ws.id === curId) {
+            next[ws.id] = computeWorkspaceSummary(ws.id, cur.tasks, cur.runs, cur.approvals, nowIso);
+          } else {
+            const cached = demoSlicesRef.current[ws.id];
+            next[ws.id] = computeWorkspaceSummary(
+              ws.id,
+              cached?.tasks ?? [],
+              cached?.runs ?? [],
+              cached?.approvals ?? [],
+              nowIso
+            );
+          }
+        }
+        setWorkspaceSummaries(next);
+        return;
+      }
+
+      const gen = ++summaryRefreshGenRef.current;
+      setSummariesRefreshing(true);
+      try {
+        let wsList = options?.targetWorkspaces ?? workspacesRef.current;
+        if (options?.includeWorkspaceList) {
+          const freshList = await lokiroApi.listWorkspaces();
+          if (summaryRefreshGenRef.current !== gen || isOfflineDemo()) {
+            return;
+          }
+          wsList = freshList;
+          setWorkspaces(freshList);
+          setWorkspaceSummaries((prev) =>
+            pruneWorkspaceSummaries(
+              prev,
+              freshList.map((w) => w.id)
+            )
+          );
+        }
+
+        const targets = wsList.filter((ws) => ws.id !== options?.skipWorkspaceId);
+        const concurrency = 4;
+        for (let i = 0; i < targets.length; i += concurrency) {
+          const batch = targets.slice(i, i + concurrency);
+          const settled = await Promise.all(
+            batch.map(async (ws) => {
+              try {
+                return await lokiroApi.getWorkspaceSummary(ws.id);
+              } catch {
+                return null;
+              }
+            })
+          );
+          if (summaryRefreshGenRef.current !== gen || isOfflineDemo()) {
+            return;
+          }
+          const validSummaries = settled.filter((s): s is WorkspaceSummary => s !== null);
+          if (validSummaries.length > 0) {
+            setWorkspaceSummaries((prev) => {
+              const next = { ...prev };
+              for (const summary of validSummaries) {
+                if (
+                  options?.skipWorkspaceId &&
+                  summary.workspaceId === activeWorkspaceIdRef.current &&
+                  summary.workspaceId === wsSyncRef.current.hydratedWorkspaceId
+                ) {
+                  continue;
+                }
+                next[summary.workspaceId] = summary;
+              }
+              return next;
+            });
+          }
+        }
+      } catch {
+        // Ignore transient background summary refresh errors
+      } finally {
+        if (summaryRefreshGenRef.current === gen) {
+          setSummariesRefreshing(false);
+        }
+      }
+    },
+    []
+  );
+
   // Apply theme class to <html>
   useEffect(() => {
     const root = document.documentElement;
@@ -266,9 +460,10 @@ export function useLokiroStore() {
   const hydrateDemoWorkspace = useCallback(
     (reason?: string) => {
       cancelPendingWsRefresh();
+      clearMockTimers();
       wsRef.current?.disconnect();
       wsRef.current = null;
-      setHydratedWorkspaceId("");
+      backendModeRef.current = "offline-demo";
       setBackendMode("offline-demo");
       setWsState("offline");
       setBannerError(
@@ -281,10 +476,33 @@ export function useLokiroStore() {
       setWorkspaces(demoSeed.workspaces);
       setDemoSlicesByWorkspace(demoSeed.workspaceSlices);
       demoSlicesRef.current = demoSeed.workspaceSlices;
-      const wsId = demoSeed.workspaces[0]?.id ?? "ws-lokiro-demo";
+      const wsId =
+        resolveInitialWorkspaceId(demoSeed.workspaces, {
+          urlWorkspaceId:
+            typeof window !== "undefined" ? readWorkspaceIdFromSearch(window.location.search) : null,
+          currentId: activeWorkspaceIdRef.current,
+          storedWorkspaceId: readPersistedWorkspaceId(),
+        }) ||
+        demoSeed.workspaces[0]?.id ||
+        "ws-lokiro-demo";
       const firstSlice = demoSeed.workspaceSlices[wsId];
+      const reset = createWorkspaceSwitchResetState();
       wsSyncRef.current.beginSwitch(wsId);
+      activeWorkspaceIdRef.current = wsId;
+      setHydratedWorkspaceId(reset.hydratedWorkspaceId);
       setActiveWorkspaceId(wsId);
+      setSelectedTaskId(reset.selectedTaskId);
+      setCompileModalEntryIds(reset.compileModalEntryIds);
+      setLastCompiledPlan(reset.lastCompiledPlan);
+      setDecomposingTaskIds(reset.decomposingTaskIds);
+      setSummarizingApprovalIds(reset.summarizingApprovalIds);
+      setSummarizingAllApprovals(reset.summarizingAllApprovals);
+      dashboardReqGenRef.current += 1;
+      dashboardVisibleInFlightRef.current = 0;
+      setLiveDashboard(reset.liveDashboard);
+      setDashboardLoading(reset.dashboardLoading);
+      setDashboardError(reset.dashboardError);
+
       setTasks(firstSlice?.tasks ?? demoSeed.tasks);
       setEdges(firstSlice?.edges ?? demoSeed.edges);
       setDocs(firstSlice?.docs ?? demoSeed.docs);
@@ -292,7 +510,8 @@ export function useLokiroStore() {
       setProposals(firstSlice?.proposals ?? demoSeed.proposals);
       const demoRuns = firstSlice?.runs ?? demoSeed.runs;
       setRuns(demoRuns);
-      const latestRun = demoRuns[0];
+      const latestRun = demoRuns[0] ?? null;
+      activeRunIdRef.current = latestRun?.id ?? null;
       setActiveRunId(latestRun?.id ?? null);
       const demoRunStepsMap = firstSlice?.runSteps ?? demoSeed.runSteps;
       setRunSteps(latestRun ? demoRunStepsMap[latestRun.id] ?? [] : []);
@@ -305,8 +524,21 @@ export function useLokiroStore() {
       setAuditEvents(firstSlice?.auditEvents ?? demoSeed.auditEvents);
       setConnectors(demoSeed.connectors);
       setDemoUsageRecords(firstSlice?.usageRecords ?? demoSeed.usageRecords);
+      const nowIso = new Date().toISOString();
+      const demoSummaries: Record<string, WorkspaceSummary> = {};
+      for (const w of demoSeed.workspaces) {
+        const s = demoSeed.workspaceSlices[w.id];
+        demoSummaries[w.id] = computeWorkspaceSummary(
+          w.id,
+          s?.tasks ?? (w.id === wsId ? demoSeed.tasks : []),
+          s?.runs ?? (w.id === wsId ? demoSeed.runs : []),
+          s?.approvals ?? (w.id === wsId ? demoSeed.approvals : []),
+          nowIso
+        );
+      }
+      setWorkspaceSummaries(demoSummaries);
     },
-    [cancelPendingWsRefresh, demoSeed]
+    [cancelPendingWsRefresh, clearMockTimers, demoSeed]
   );
 
   const updateDashboardSettings = useCallback(
@@ -479,6 +711,7 @@ export function useLokiroStore() {
           mergeWorkspaceAuditEvents(prev, mergedAudit, wsId, MAX_CACHED_AUDIT_EVENTS)
         );
         if (connectorStatus) setConnectors(connectorStatus);
+        backendModeRef.current = "live";
         setBackendMode("live");
         setBannerError(null);
         setHydratedWorkspaceId(wsId);
@@ -520,6 +753,7 @@ export function useLokiroStore() {
   );
 
   const connectOrRetry = useCallback(async () => {
+    backendModeRef.current = "connecting";
     setBackendMode("connecting");
     setHydratedWorkspaceId("");
     cancelPendingWsRefresh();
@@ -538,11 +772,25 @@ export function useLokiroStore() {
         wsList = [created];
       }
       setWorkspaces(wsList);
-      const targetId =
-        wsList.find((w) => w.id === activeWorkspaceId)?.id ?? wsList[0].id;
-      wsSyncRef.current.beginSwitch(targetId);
-      setAuditEvents([]);
-      setActiveWorkspaceId(targetId);
+      setWorkspaceSummaries((prev) =>
+        pruneWorkspaceSummaries(
+          prev,
+          wsList.map((w) => w.id)
+        )
+      );
+      const targetId = resolveInitialWorkspaceId(wsList, {
+        urlWorkspaceId:
+          typeof window !== "undefined" ? readWorkspaceIdFromSearch(window.location.search) : null,
+        currentId: activeWorkspaceIdRef.current,
+        storedWorkspaceId: readPersistedWorkspaceId(),
+      });
+      beginWorkspaceSwitch(targetId, { syncPersistence: true });
+      if (wsList.length > 1) {
+        void refreshWorkspaceSummaries({
+          targetWorkspaces: wsList,
+          skipWorkspaceId: targetId,
+        });
+      }
       await loadWorkspaceData(targetId);
     } catch (err) {
       if (isServerUnreachable(err)) {
@@ -560,7 +808,13 @@ export function useLokiroStore() {
         );
       }
     }
-  }, [activeWorkspaceId, cancelPendingWsRefresh, hydrateDemoWorkspace, loadWorkspaceData]);
+  }, [
+    beginWorkspaceSwitch,
+    cancelPendingWsRefresh,
+    hydrateDemoWorkspace,
+    loadWorkspaceData,
+    refreshWorkspaceSummaries,
+  ]);
 
   useEffect(() => {
     void connectOrRetry();
@@ -1130,45 +1384,12 @@ export function useLokiroStore() {
   ]);
 
   // Workspace actions
-  const beginWorkspaceSwitch = useCallback(
-    (wsId: string, preserveTaskId: string | null = null) => {
-      cancelPendingWsRefresh();
-      wsRef.current?.disconnect();
-      wsRef.current = null;
-      wsSyncRef.current.beginSwitch(wsId);
-      activeRunIdRef.current = null;
-      setHydratedWorkspaceId("");
-      setActiveWorkspaceId(wsId);
-      setTasks([]);
-      setEdges([]);
-      setDocs([]);
-      setRevisionsByDoc({});
-      setProposals([]);
-      setRuns([]);
-      setActiveRunId(null);
-      setRunSteps([]);
-      setAgents([]);
-      setLeases([]);
-      setChannels([]);
-      setMessagesByChannel({});
-      setApprovals([]);
-      setAuditEvents([]);
-      setSelectedTaskId(preserveTaskId);
-      setLastCompiledPlan(null);
-      setDecomposingTaskIds({});
-      dashboardReqGenRef.current += 1;
-      dashboardVisibleInFlightRef.current = 0;
-      setLiveDashboard(null);
-      setDashboardLoading(false);
-      setDashboardError(null);
-    },
-    [cancelPendingWsRefresh]
-  );
-
   const hydrateDemoSliceById = useCallback(
     (wsId: string, preserveTaskId: string | null = null) => {
       const slice = demoSlicesRef.current[wsId] ?? emptyDemoSlice();
       wsSyncRef.current.beginSwitch(wsId);
+      activeWorkspaceIdRef.current = wsId;
+      setHydratedWorkspaceId("");
       setActiveWorkspaceId(wsId);
       setTasks(slice.tasks);
       setEdges(slice.edges);
@@ -1185,11 +1406,22 @@ export function useLokiroStore() {
       setChannels(slice.channels);
       setMessagesByChannel(slice.messages);
       setApprovals(slice.approvals);
+      setWorktreeConflicts([]);
       setAuditEvents(slice.auditEvents);
       setDemoUsageRecords(slice.usageRecords);
       setSelectedTaskId(preserveTaskId);
+      setCompileModalEntryIds(null);
       setLastCompiledPlan(null);
       setDecomposingTaskIds({});
+      setSummarizingApprovalIds({});
+      setSummarizingAllApprovals(false);
+      dashboardReqGenRef.current += 1;
+      dashboardVisibleInFlightRef.current = 0;
+      setLiveDashboard(null);
+      setDashboardLoading(false);
+      setDashboardError(null);
+      persistActiveWorkspaceId(wsId);
+      syncWorkspaceIdToUrl(wsId);
     },
     [emptyDemoSlice]
   );
@@ -1197,12 +1429,15 @@ export function useLokiroStore() {
   const selectWorkspace = useCallback(
     async (wsId: string, opts: { preserveTaskId?: string | null } = {}) => {
       const targetTaskId = opts.preserveTaskId ?? null;
-      if (wsId === activeWorkspaceId) {
+      if (!wsId || wsId === activeWorkspaceIdRef.current) {
         if (targetTaskId !== null) setSelectedTaskId(targetTaskId);
         return;
       }
       if (backendMode === "live") {
-        beginWorkspaceSwitch(wsId, targetTaskId);
+        beginWorkspaceSwitch(wsId, {
+          syncPersistence: true,
+          preserveTaskId: targetTaskId,
+        });
         await loadWorkspaceData(wsId);
         return;
       }
@@ -1283,7 +1518,7 @@ export function useLokiroStore() {
           root_path: normalized || req.root_path,
         });
         setWorkspaces((prev) => upsertById(prev, [ws]));
-        beginWorkspaceSwitch(ws.id);
+        beginWorkspaceSwitch(ws.id, { syncPersistence: true });
         await loadWorkspaceData(ws.id);
         void refreshWorkspaceSessions({ silent: true });
         notify("success", tr(`已创建工作区 "${ws.name}"。`, `Workspace "${ws.name}" created.`));
@@ -1318,6 +1553,10 @@ export function useLokiroStore() {
       setDemoSlicesByWorkspace(nextSlices);
       setWorkspaces((prev) => [...prev, ws]);
       hydrateDemoSliceById(ws.id);
+      setWorkspaceSummaries((prev) => ({
+        ...prev,
+        [ws.id]: computeWorkspaceSummary(ws.id, [], [], [], nowIso),
+      }));
       notify("success", tr(`已创建演示工作区 "${ws.name}"。`, `Demo workspace "${ws.name}" created.`));
       return ws;
     },
@@ -1506,7 +1745,10 @@ export function useLokiroStore() {
           setTasks((prev) => upsertById(prev, [res.task]));
           setSelectedTaskId(res.task.id);
         } else {
-          beginWorkspaceSwitch(res.workspace.id, res.task.id);
+          beginWorkspaceSwitch(res.workspace.id, {
+            syncPersistence: true,
+            preserveTaskId: res.task.id,
+          });
           await loadWorkspaceData(res.workspace.id);
         }
         void refreshWorkspaceSessions({ silent: true });
@@ -1884,6 +2126,63 @@ export function useLokiroStore() {
     ]
   );
 
+  // Immediately keep active workspace's summary in sync once hydrated (or in offline-demo)
+  useEffect(() => {
+    if (!activeWorkspaceId || backendMode === "connecting") return;
+    if (backendMode === "live" && hydratedWorkspaceId !== activeWorkspaceId) return;
+    const summary = computeWorkspaceSummary(
+      activeWorkspaceId,
+      tasks,
+      runs,
+      approvals,
+      new Date().toISOString()
+    );
+    setWorkspaceSummaries((prev) => {
+      const existing = prev[activeWorkspaceId];
+      if (
+        existing &&
+        existing.totalTasks === summary.totalTasks &&
+        existing.runningTasks === summary.runningTasks &&
+        existing.inReviewTasks === summary.inReviewTasks &&
+        existing.doneTasks === summary.doneTasks &&
+        existing.activeRuns === summary.activeRuns &&
+        existing.pendingApprovals === summary.pendingApprovals
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        [activeWorkspaceId]: summary,
+      };
+    });
+  }, [activeWorkspaceId, approvals, backendMode, hydratedWorkspaceId, runs, tasks]);
+
+  // Periodically refresh summaries for non-active workspaces in live mode
+  useEffect(() => {
+    if (backendMode !== "live" || workspaces.length <= 1) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void refreshWorkspaceSummaries({
+        targetWorkspaces: workspacesRef.current,
+        skipWorkspaceId: activeWorkspaceIdRef.current,
+      });
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [backendMode, workspaces.length, refreshWorkspaceSummaries]);
+
+  // Sync active workspace if the user navigates browser history with ?workspace=<id>
+  useEffect(() => {
+    const onPopState = () => {
+      const urlWsId = readWorkspaceIdFromSearch(window.location.search);
+      if (!urlWsId || urlWsId === activeWorkspaceIdRef.current) return;
+      if (workspacesRef.current.some((w) => w.id === urlWsId)) {
+        void selectWorkspace(urlWsId);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [selectWorkspace]);
+
   // Task & Edge actions
   const createTask = useCallback(
     async (req: CreateTaskRequest) => {
@@ -2035,10 +2334,14 @@ export function useLokiroStore() {
 
   const decomposeTask = useCallback(
     async (taskId: string, req: DecomposeTaskRequest = {}) => {
+      const reqWsId = activeWorkspaceId;
+      const reqSwitchGen = wsSyncRef.current.switchGen;
+      const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
       setDecomposingTaskIds((prev) => ({ ...prev, [taskId]: true }));
       try {
         if (backendMode === "live") {
           const res = await lokiroApi.decomposeTask(taskId, req);
+          if (!isCurrentWs()) return res;
           taskMutationGenRef.current += 1;
           setTasks((prev) => upsertById(prev, res.created_tasks));
           setEdges((prev) => upsertById(prev, res.created_edges));
@@ -2094,14 +2397,16 @@ export function useLokiroStore() {
           summary,
         };
       } finally {
-        setDecomposingTaskIds((prev) => {
-          const next = { ...prev };
-          delete next[taskId];
-          return next;
-        });
+        if (isCurrentWs()) {
+          setDecomposingTaskIds((prev) => {
+            const next = { ...prev };
+            delete next[taskId];
+            return next;
+          });
+        }
       }
     },
-    [appendLocalAudit, backendMode, createSubtask, notify, tasks]
+    [activeWorkspaceId, appendLocalAudit, backendMode, createSubtask, notify, tasks]
   );
 
   const decomposeTasksBatch = useCallback(
@@ -2113,6 +2418,9 @@ export function useLokiroStore() {
         new Set(taskIds.map((id) => id.trim()).filter(Boolean))
       );
       if (uniqueIds.length === 0) return null;
+      const reqWsId = activeWorkspaceId;
+      const reqSwitchGen = wsSyncRef.current.switchGen;
+      const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
       setDecomposingTaskIds((prev) => {
         const next = { ...prev };
         for (const id of uniqueIds) next[id] = true;
@@ -2120,11 +2428,12 @@ export function useLokiroStore() {
       });
       try {
         if (backendMode === "live") {
-          const res = await lokiroApi.decomposeTasksBatch(activeWorkspaceId, {
+          const res = await lokiroApi.decomposeTasksBatch(reqWsId, {
             ...req,
             task_ids: uniqueIds,
           });
-          await loadWorkspaceData(activeWorkspaceId);
+          if (!isCurrentWs()) return res;
+          await loadWorkspaceData(reqWsId);
           notify(
             res.failed > 0 ? "info" : "success",
             res.failed > 0
@@ -2156,26 +2465,30 @@ export function useLokiroStore() {
         const succeeded = results.filter((r) => r.ok).length;
         const failed = results.length - succeeded;
         return {
-          workspace_id: activeWorkspaceId,
+          workspace_id: reqWsId,
           total_requested: results.length,
           succeeded,
           failed,
           results,
         };
       } catch (err) {
-        notify(
-          "error",
-          err instanceof Error
-            ? err.message
-            : tr("并行拆解失败", "Parallel decompose failed")
-        );
+        if (isCurrentWs()) {
+          notify(
+            "error",
+            err instanceof Error
+              ? err.message
+              : tr("并行拆解失败", "Parallel decompose failed")
+          );
+        }
         throw err;
       } finally {
-        setDecomposingTaskIds((prev) => {
-          const next = { ...prev };
-          for (const id of uniqueIds) delete next[id];
-          return next;
-        });
+        if (isCurrentWs()) {
+          setDecomposingTaskIds((prev) => {
+            const next = { ...prev };
+            for (const id of uniqueIds) delete next[id];
+            return next;
+          });
+        }
       }
     },
     [activeWorkspaceId, backendMode, decomposeTask, loadWorkspaceData, notify]
@@ -3358,6 +3671,9 @@ export function useLokiroStore() {
   // Approvals
   const summarizeApproval = useCallback(
     async (approvalId: string, req: SummarizeApprovalRequest = {}) => {
+      const reqWsId = activeWorkspaceId;
+      const reqSwitchGen = wsSyncRef.current.switchGen;
+      const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
       setSummarizingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
       const lang = req.language ?? getCurrentLocale();
       try {
@@ -3366,7 +3682,9 @@ export function useLokiroStore() {
             ...req,
             language: lang,
           });
-          setApprovals((prev) => prev.map((a) => (a.id === approvalId ? res.approval : a)));
+          if (isCurrentWs()) {
+            setApprovals((prev) => prev.map((a) => (a.id === approvalId ? res.approval : a)));
+          }
           return res.summary;
         }
 
@@ -3392,35 +3710,43 @@ export function useLokiroStore() {
           model: req.model ?? "demo-summarizer",
           generated_at: new Date().toISOString(),
         };
-        setApprovals((prev) =>
-          prev.map((a) =>
-            a.id === approvalId
-              ? { ...a, payload: { ...(a.payload ?? {}), ai_summary: demoSummary } }
-              : a
-          )
-        );
+        if (isCurrentWs()) {
+          setApprovals((prev) =>
+            prev.map((a) =>
+              a.id === approvalId
+                ? { ...a, payload: { ...(a.payload ?? {}), ai_summary: demoSummary } }
+                : a
+            )
+          );
+        }
         return demoSummary;
       } finally {
-        setSummarizingApprovalIds((prev) => {
-          const next = { ...prev };
-          delete next[approvalId];
-          return next;
-        });
+        if (isCurrentWs()) {
+          setSummarizingApprovalIds((prev) => {
+            const next = { ...prev };
+            delete next[approvalId];
+            return next;
+          });
+        }
       }
     },
-    [approvals, backendMode]
+    [activeWorkspaceId, approvals, backendMode]
   );
 
   const summarizePendingApprovals = useCallback(
     async (req: SummarizePendingApprovalsRequest = {}) => {
+      const reqWsId = activeWorkspaceId;
+      const reqSwitchGen = wsSyncRef.current.switchGen;
+      const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
       setSummarizingAllApprovals(true);
       const lang = req.language ?? getCurrentLocale();
       try {
         if (backendMode === "live") {
-          const res = await lokiroApi.summarizePendingApprovals(activeWorkspaceId, {
+          const res = await lokiroApi.summarizePendingApprovals(reqWsId, {
             ...req,
             language: lang,
           });
+          if (!isCurrentWs()) return res;
           if (res.summarized.length > 0) {
             const byId = new Map(res.summarized.map((a) => [a.id, a]));
             setApprovals((prev) => prev.map((a) => byId.get(a.id) ?? a));
@@ -3438,23 +3764,28 @@ export function useLokiroStore() {
         const pendingIds = approvals.filter((a) => a.status === "pending").map((a) => a.id);
         const summarized: ApprovalRequest[] = [];
         for (const id of pendingIds) {
+          if (!isCurrentWs()) break;
           await summarizeApproval(id, req);
         }
-        notify(
-          "success",
-          tr(
-            `AI 已总结 ${pendingIds.length} 项演示审批。`,
-            `AI summarized ${pendingIds.length} demo pending item(s).`
-          )
-        );
+        if (isCurrentWs()) {
+          notify(
+            "success",
+            tr(
+              `AI 已总结 ${pendingIds.length} 项演示审批。`,
+              `AI summarized ${pendingIds.length} demo pending item(s).`
+            )
+          );
+        }
         return {
-          workspace_id: activeWorkspaceId,
+          workspace_id: reqWsId,
           summarized,
           skipped_count: 0,
           failed_count: 0,
         };
       } finally {
-        setSummarizingAllApprovals(false);
+        if (isCurrentWs()) {
+          setSummarizingAllApprovals(false);
+        }
       }
     },
     [activeWorkspaceId, approvals, backendMode, notify, summarizeApproval]
@@ -3574,14 +3905,21 @@ export function useLokiroStore() {
         notify("info", tr("演示模式暂不支持协同冲突重试。", "Conflict retry requires live server mode."));
         return null;
       }
+      const reqWsId = activeWorkspaceId;
+      const reqSwitchGen = wsSyncRef.current.switchGen;
+      const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
       const res = await lokiroApi.retryWorktreeConflict(conflictId, guidance);
-      if (activeWorkspaceId) {
+      if (reqWsId && isCurrentWs()) {
         void lokiroApi
-          .listWorktreeConflicts(activeWorkspaceId)
-          .then(setWorktreeConflicts)
+          .listWorktreeConflicts(reqWsId)
+          .then((rows) => {
+            if (isCurrentWs()) setWorktreeConflicts(rows);
+          })
           .catch(() => {});
       }
-      notify("info", tr("已触发两方 Agent 重新协同解决冲突。", "Triggered joint two-agent conflict retry."));
+      if (isCurrentWs()) {
+        notify("info", tr("已触发两方 Agent 重新协同解决冲突。", "Triggered joint two-agent conflict retry."));
+      }
       return res;
     },
     [activeWorkspaceId, backendMode, notify]
@@ -3796,6 +4134,10 @@ export function useLokiroStore() {
   ]);
 
   const dashboard = backendMode === "live" ? liveDashboard : demoDashboard;
+  const isWorkspaceLoading =
+    backendMode === "live" &&
+    Boolean(activeWorkspaceId) &&
+    hydratedWorkspaceId !== activeWorkspaceId;
 
   // Derive multi-workspace session groups for Demo Mode, and keep Live Mode hydrated when on Sessions tab.
   const demoWorkspaceSessionGroups = useMemo(() => {
@@ -3889,6 +4231,10 @@ export function useLokiroStore() {
     updateDashboardSettings,
     refreshDashboard,
     workspaces,
+    workspaceSummaries,
+    summariesRefreshing,
+    refreshWorkspaceSummaries,
+    isWorkspaceLoading,
     activeWorkspace,
     activeWorkspaceId,
     selectWorkspace,
