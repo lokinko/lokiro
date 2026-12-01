@@ -74,6 +74,10 @@ pub fn router() -> Router<AppState> {
             "/api/v1/workspaces/{id}/tasks",
             get(list_tasks).post(create_task),
         )
+        .route(
+            "/api/v1/workspaces/{id}/tasks/generate-title",
+            post(generate_task_title),
+        )
         .route("/api/v1/tasks/by-path", post(create_task_by_path))
         .route(
             "/api/v1/tasks/{task_id}",
@@ -1729,6 +1733,55 @@ async fn decompose_tasks_batch(
         req.use_mock,
         override_cfg.as_ref(),
         req.max_parallel,
+    )
+    .await?;
+    Ok(Json(outcome))
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateTaskTitleRequest {
+    text: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    use_mock: bool,
+    #[serde(default)]
+    provider: Option<AgentProvider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<ReasoningEffort>,
+}
+
+async fn generate_task_title(
+    State(state): State<AppState>,
+    AxumPath(workspace_id): AxumPath<String>,
+    Json(req): Json<GenerateTaskTitleRequest>,
+) -> ApiResult<Json<orchestrator::GenerateTaskTitleOutcome>> {
+    let clean_model = req
+        .model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let override_cfg =
+        if req.provider.is_some() || clean_model.is_some() || req.effort.is_some() {
+            Some(OrchestratorModelOverride {
+                provider: req.provider,
+                model: clean_model,
+                effort: req.effort,
+            })
+        } else {
+            None
+        };
+    let outcome = orchestrator::generate_concise_task_title(
+        &state,
+        &workspace_id,
+        &req.text,
+        req.description.as_deref(),
+        req.language.as_deref(),
+        override_cfg.as_ref(),
+        req.use_mock,
     )
     .await?;
     Ok(Json(outcome))

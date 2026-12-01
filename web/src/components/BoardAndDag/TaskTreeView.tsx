@@ -7,6 +7,7 @@ import {
   CornerDownRight,
   GitBranch,
   Link2,
+  Loader2,
   Play,
   Plus,
   ShieldCheck,
@@ -37,6 +38,10 @@ import {
   TaskConversationBadge,
   type LiveActivityView,
 } from "../shared/TaskConversationBadge";
+import {
+  isOverlyLongTaskTitle,
+  resolveReadableTaskTitle,
+} from "../../utils/taskTitle";
 
 type TreeOrientation = "horizontal" | "outline";
 
@@ -92,7 +97,7 @@ export function TaskTreeView({
   onCloseLegend,
   onCreateRootTask,
 }: TaskTreeViewProps) {
-  const { t, edgeKindLabel, taskStatusLabel, authorLabel } = useI18n();
+  const { t, locale, edgeKindLabel, taskStatusLabel, authorLabel } = useI18n();
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
 
   // Quick Add Child Branch Modal
@@ -103,6 +108,7 @@ export function TaskTreeView({
   const [branchScope, setBranchScope] = useState("");
   const [branchEdgeKind, setBranchEdgeKind] = useState<EdgeKind>("hard_dependency");
   const [branchSubmitting, setBranchSubmitting] = useState(false);
+  const [generatingBranchTitle, setGeneratingBranchTitle] = useState(false);
 
   // Link Existing Task as Child Modal
   const [linkingParentId, setLinkingParentId] = useState<string | null>(null);
@@ -668,9 +674,17 @@ export function TaskTreeView({
               />
             )}
             <div className="min-w-0 flex-1">
-              <h4 className="line-clamp-2 text-[13px] font-medium leading-snug text-zinc-900 dark:text-zinc-100">
-                {task.title}
-              </h4>
+              {(() => {
+                const resolved = resolveReadableTaskTitle(task);
+                return (
+                  <h4
+                    title={resolved.fullTitle}
+                    className="line-clamp-2 text-[13px] font-medium leading-snug text-zinc-900 dark:text-zinc-100"
+                  >
+                    {resolved.displayTitle}
+                  </h4>
+                );
+              })()}
             </div>
           </div>
 
@@ -855,7 +869,7 @@ export function TaskTreeView({
 
           <button
             type="button"
-            title={t("从当前节点编译并运行", "Compile & Run from here")}
+            title={t("从此任务开始运行", "Run from this task")}
             onClick={(e) => {
               e.stopPropagation();
               store.setCompileModalEntryIds([task.id]);
@@ -1256,9 +1270,17 @@ export function TaskTreeView({
                 <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                   {t("添加子分支", "Add Subtask Branch")}
                 </h3>
-                <p className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-                  {addingParentTask.title}
-                </p>
+                {(() => {
+                  const parentResolved = resolveReadableTaskTitle(addingParentTask);
+                  return (
+                    <p
+                      title={parentResolved.fullTitle}
+                      className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400"
+                    >
+                      {parentResolved.displayTitle}
+                    </p>
+                  );
+                })()}
               </div>
               <button
                 type="button"
@@ -1270,14 +1292,52 @@ export function TaskTreeView({
             </div>
 
             <div className="space-y-3 text-xs">
-              <input
-                required
-                autoFocus
-                value={branchTitle}
-                onChange={(e) => setBranchTitle(e.target.value)}
-                placeholder={t("子分支标题...", "Branch title...")}
-                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none placeholder:font-normal focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
-              />
+              <div className="space-y-1.5">
+                <input
+                  required
+                  autoFocus
+                  value={branchTitle}
+                  onChange={(e) => setBranchTitle(e.target.value)}
+                  placeholder={t("子分支标题...", "Branch title...")}
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none placeholder:font-normal focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+                {isOverlyLongTaskTitle(branchTitle) && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-200/70 bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200">
+                    <span>
+                      {t(
+                        "子标题较长，可一键精简并将原文保留至描述",
+                        "Title is long — auto-distill and keep full text in description"
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={generatingBranchTitle}
+                      onClick={async () => {
+                        setGeneratingBranchTitle(true);
+                        try {
+                          const res = await store.generateTaskTitle({
+                            text: branchTitle,
+                            description: branchDesc,
+                            language: locale,
+                          });
+                          setBranchTitle(res.title);
+                          setBranchDesc(res.description);
+                        } finally {
+                          setGeneratingBranchTitle(false);
+                        }
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {generatingBranchTitle ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3" />
+                      )}
+                      {t("精简标题", "Auto-title")}
+                    </button>
+                  </div>
+                )}
+              </div>
               <textarea
                 rows={2}
                 value={branchDesc}

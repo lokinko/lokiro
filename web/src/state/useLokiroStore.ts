@@ -28,6 +28,8 @@ import {
   type DiscussionChannel,
   type DiscussionMessage,
   type FileLease,
+  type GenerateTaskTitleRequest,
+  type GenerateTaskTitleResponse,
   type InitConnectorsRequest,
   type InitConnectorsResponse,
   type LlmUsageRecord,
@@ -78,6 +80,10 @@ import {
   normalizeWorkingPath,
 } from "../utils/workspacePath";
 import { collectCascadeDeleteTaskIds } from "../utils/taskHierarchy";
+import {
+  compactLocalTaskTitle,
+  mergePreservedTaskDescription,
+} from "../utils/taskTitle";
 import {
   applyAuditEventToRunSteps,
   applyAuditEventToTasks,
@@ -2332,6 +2338,43 @@ export function useLokiroStore() {
     [activeWorkspaceId, backendMode, edges, notify, tasks]
   );
 
+  const generateTaskTitle = useCallback(
+    async (
+      req: GenerateTaskTitleRequest,
+      workspaceIdOverride?: string
+    ): Promise<GenerateTaskTitleResponse> => {
+      const rawText = req.text.trim();
+      const existingDesc = req.description?.trim() ?? "";
+      const localFallback = (): GenerateTaskTitleResponse => {
+        const title = compactLocalTaskTitle(rawText, 40);
+        return {
+          title,
+          description: mergePreservedTaskDescription(rawText, existingDesc, title),
+          generated_by: "local_compactor",
+          compacted: title !== rawText,
+        };
+      };
+      if (!rawText) {
+        return {
+          title: "",
+          description: existingDesc,
+          generated_by: "local_compactor",
+          compacted: false,
+        };
+      }
+      const targetWsId = workspaceIdOverride || activeWorkspaceId;
+      if (backendMode === "live" && targetWsId) {
+        try {
+          return await lokiroApi.generateTaskTitle(targetWsId, req);
+        } catch {
+          return localFallback();
+        }
+      }
+      return localFallback();
+    },
+    [activeWorkspaceId, backendMode]
+  );
+
   const decomposeTask = useCallback(
     async (taskId: string, req: DecomposeTaskRequest = {}) => {
       const reqWsId = activeWorkspaceId;
@@ -2368,8 +2411,9 @@ export function useLokiroStore() {
           },
           { task_id: taskId }
         );
+        const compactParentTitle = compactLocalTaskTitle(parent.title, 28);
         const res1 = await createSubtask(taskId, {
-          title: `${parent.title} — Case 1`,
+          title: `${compactParentTitle} — Case 1`,
           description: "Demo top-down decomposed leaf optimization case.",
           created_by_type: "agent",
           created_by_id: "demo-planner",
@@ -4277,6 +4321,7 @@ export function useLokiroStore() {
     connectOrRetry,
     createTask,
     createSubtask,
+    generateTaskTitle,
     decomposeTask,
     decomposeTasksBatch,
     updateTask,

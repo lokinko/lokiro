@@ -268,8 +268,8 @@ export function WavesView({ store }: WavesViewProps) {
         </h2>
         <p className="max-w-sm text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
           {t(
-            "前往任务板点击「编译并运行」，即可在此查看并行波次并对完成的子任务进行人工验收。",
-            "Start a workflow from the Board to watch parallel execution waves and confirm completed subtasks."
+            "前往任务板点击「运行任务」，即可在此查看执行进度并对完成的子任务进行人工验收。",
+            "Click \"Run\" on the Board to track execution progress here and confirm completed subtasks."
           )}
         </p>
         <button

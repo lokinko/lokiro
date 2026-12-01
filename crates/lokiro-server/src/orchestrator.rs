@@ -277,6 +277,13 @@ async fn save_workspace_shared_session(
     }
 }
 
+fn clear_exec_conversation_title_override(meta: &mut Value) {
+    if let Some(obj) = meta.as_object_mut() {
+        obj.remove("conversation_title");
+        obj.remove("force_conversation_title");
+    }
+}
+
 fn enrich_workspace_exec_metadata(
     meta: &mut Value,
     workspace_id: &str,
@@ -285,6 +292,7 @@ fn enrich_workspace_exec_metadata(
     if !meta.is_object() {
         *meta = json!({});
     }
+    clear_exec_conversation_title_override(meta);
     let normalized_root =
         crate::workspace_path::normalize_workspace_root_path(&workspace_root.to_string_lossy());
     let ws_tag = format!("workspace:{}", short_id(workspace_id));
@@ -302,6 +310,446 @@ fn enrich_workspace_exec_metadata(
             *entry = json!([ws_tag]);
         }
     }
+}
+
+const OVERLY_LONG_TITLE_THRESHOLD_UNITS: usize = 44;
+
+fn title_char_display_width(ch: char) -> usize {
+    match ch as u32 {
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x2FA1F => 2,
+        _ => 1,
+    }
+}
+
+fn title_display_width(s: &str) -> usize {
+    s.chars().map(title_char_display_width).sum()
+}
+
+fn strip_redundant_task_title_prefixes(raw: &str) -> String {
+    let mut current = raw.trim().to_string();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let next = if let Some(rest_after_open) = current.strip_prefix('[')
+            && let Some(close_idx) = rest_after_open.find(']')
+        {
+            let tail = rest_after_open[close_idx + 1..].trim_start();
+            let tail_lower = tail.to_ascii_lowercase();
+            if tail_lower.starts_with("lokiro:")
+                || tail_lower.starts_with("lokiro：")
+                || tail_lower.starts_with("lokiro shared")
+                || tail_lower.starts_with("summarize approval:")
+            {
+                Some(tail.to_string())
+            } else {
+                None
+            }
+        } else if lower.starts_with("lokiro shared")
+            && let Some(colon_idx) = current.find([':', '：'])
+        {
+            if colon_idx <= 48 {
+                let delim_len = current[colon_idx..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1);
+                Some(current[colon_idx + delim_len..].trim_start().to_string())
+            } else {
+                None
+            }
+        } else if lower.starts_with("lokiro:") {
+            Some(current["lokiro:".len()..].trim_start().to_string())
+        } else if lower.starts_with("lokiro：") {
+            Some(current["lokiro：".len()..].trim_start().to_string())
+        } else if lower.starts_with("summarize approval:") {
+            Some(
+                current["summarize approval:".len()..]
+                    .trim_start()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        match next {
+            Some(stripped) if stripped != current => current = stripped,
+            _ => break,
+        }
+    }
+    current
+}
+
+fn strip_leading_list_marker(raw: &str) -> &str {
+    let s = raw.trim_start();
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        return rest.trim_start();
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i <= 3 && i < bytes.len() {
+        let rest = &s[i..];
+        if let Some(tail) = rest
+            .strip_prefix(". ")
+            .or_else(|| rest.strip_prefix(") "))
+            .or_else(|| rest.strip_prefix("、"))
+        {
+            return tail.trim_start();
+        }
+    }
+    s
+}
+
+/// Returns `true` when a task title exceeds the concise readability threshold (`> 44` visual
+/// width units where CJK/fullwidth = 2 and ASCII = 1) or contains multiline / multi-sentence
+/// long prose that should be summarized.
+pub fn is_overly_long_task_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.lines().filter(|l| !l.trim().is_empty()).count() > 1 {
+        return true;
+    }
+    let width = title_display_width(trimmed);
+    if width > OVERLY_LONG_TITLE_THRESHOLD_UNITS {
+        return true;
+    }
+    if width > 30 {
+        for (idx, ch) in trimmed.char_indices() {
+            let next = idx + ch.len_utf8();
+            let is_sentence_break = matches!(ch, '。' | '！' | '？')
+                || (matches!(ch, '.' | '!' | '?')
+                    && trimmed[next..].starts_with(char::is_whitespace));
+            if is_sentence_break && !trimmed[next..].trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compacts a raw task title or requirement text to fit cleanly within `max_units` display width
+/// units (CJK/fullwidth = 2, ASCII = 1), preferring sentence/punctuation/word boundaries.
+pub fn compact_readable_title(raw: &str, max_units: usize) -> String {
+    let max_units = max_units.max(8);
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let collapsed = first_line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let no_prefix = strip_redundant_task_title_prefixes(&collapsed);
+    let cleaned = strip_leading_list_marker(&no_prefix)
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”' | '「' | '」'))
+        .trim();
+    if cleaned.is_empty() {
+        return "Untitled Task".to_string();
+    }
+    if title_display_width(cleaned) <= max_units {
+        return cleaned.to_string();
+    }
+
+    let min_sentence_units = max_units * 38 / 100;
+    let min_pause_units = max_units * 45 / 100;
+    let mut units = 0usize;
+    let mut sentence_cut: Option<usize> = None;
+    let mut pause_cut: Option<usize> = None;
+    let mut word_cut: Option<usize> = None;
+    let mut budget_end = 0usize;
+    let mut prev_char: Option<char> = None;
+
+    for (idx, ch) in cleaned.char_indices() {
+        let w = title_char_display_width(ch);
+        if units + w > max_units {
+            break;
+        }
+        units += w;
+        let next_idx = idx + ch.len_utf8();
+        if units <= max_units.saturating_sub(1) {
+            budget_end = next_idx;
+        }
+        if units >= min_sentence_units
+            && (matches!(ch, '。' | '！' | '？' | '；' | ';')
+                || (matches!(ch, '.' | '!' | '?')
+                    && cleaned[next_idx..].starts_with(char::is_whitespace)))
+        {
+            sentence_cut = Some(idx);
+        } else if units >= min_pause_units
+            && matches!(ch, '，' | '、' | ',' | '：' | ':' | '—' | '–')
+        {
+            pause_cut = Some(idx);
+        } else if units >= min_sentence_units
+            && ch.is_whitespace()
+            && prev_char.is_some_and(|p| !p.is_whitespace())
+        {
+            word_cut = Some(idx);
+        }
+        prev_char = Some(ch);
+    }
+
+    fn trim_trailing_punct(s: &str) -> &str {
+        s.trim()
+            .trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | '.' | ';' | ':' | '-' | '—' | '–' | '，' | '。' | '；' | '：' | '、'
+                )
+            })
+            .trim()
+    }
+
+    if let Some(cut) = sentence_cut.or(pause_cut) {
+        let candidate = trim_trailing_punct(&cleaned[..cut]);
+        if !candidate.is_empty() {
+            return candidate.to_string();
+        }
+    }
+
+    let mut slice = &cleaned[..budget_end];
+    if let Some(next_ch) = cleaned[budget_end..].chars().next()
+        && next_ch.is_ascii_alphanumeric()
+        && let Some(wc) = word_cut
+        && wc <= budget_end
+    {
+        slice = &cleaned[..wc];
+    }
+    let trimmed = trim_trailing_punct(slice);
+    if trimmed.is_empty() {
+        "Untitled Task".to_string()
+    } else {
+        format!("{trimmed}…")
+    }
+}
+
+fn validate_generated_title_candidate(candidate: &str) -> Option<String> {
+    let raw = candidate.trim();
+    if raw.is_empty() || raw.contains('\n') || raw.contains('\r') {
+        return None;
+    }
+    let cleaned = raw
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”' | '「' | '」'))
+        .trim();
+    let width = title_display_width(cleaned);
+    if !(4..=56).contains(&width) {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "new conversation"
+            | "untitled"
+            | "untitled conversation"
+            | "untitled task"
+            | "conversation"
+            | "antigravity conversation"
+            | "done"
+            | "completed"
+            | "complete"
+            | "decomposed"
+            | "finished"
+            | "success"
+            | "succeeded"
+            | "ok"
+            | "running"
+            | "starting"
+            | "idle"
+            | "error"
+            | "failed"
+            | "cancelled"
+            | "canceled"
+            | "none"
+            | "n/a"
+            | "pending"
+    ) {
+        return None;
+    }
+    if lower.starts_with("lokiro")
+        || lower.starts_with('[')
+        || lower.starts_with('{')
+        || lower.starts_with("```")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("error:")
+        || lower.starts_with("failed:")
+        || lower.starts_with("antigravity conversation ")
+        || lower.starts_with("summarize approval:")
+        || lower.starts_with("you are ")
+        || lower.starts_with("parent title:")
+        || lower.starts_with("task ")
+        || lower.starts_with("## ")
+        || lower.starts_with("### ")
+        || lower.starts_with("created ")
+        || lower.contains("lokiro:")
+        || lower.contains("lokiro：")
+        || lower.contains("lokiro shared")
+        || lower.contains("{\"subtasks\"")
+    {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+fn extract_generated_title_from_raw_output(raw: &Value) -> Option<String> {
+    for candidate in [
+        raw.get("generated_title").and_then(Value::as_str),
+        raw.get("conversation")
+            .and_then(|c| c.get("title"))
+            .and_then(Value::as_str),
+        raw.get("conversation")
+            .and_then(|c| c.get("state"))
+            .and_then(|s| s.get("title"))
+            .and_then(Value::as_str),
+        raw.get("conversation")
+            .and_then(|c| c.get("state"))
+            .and_then(|s| s.get("summary"))
+            .and_then(Value::as_str),
+    ] {
+        if let Some(valid) = candidate.and_then(validate_generated_title_candidate) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+fn extract_generated_title_from_outcome(
+    outcome: &lokiro_runtime::ExecutionOutcome,
+) -> Option<String> {
+    outcome
+        .raw_output
+        .as_ref()
+        .and_then(extract_generated_title_from_raw_output)
+}
+
+fn extract_generated_title_from_conversation(payload: &Value) -> Option<String> {
+    let conv = payload.get("conversation").unwrap_or(payload);
+    for candidate in [
+        conv.get("title").and_then(Value::as_str),
+        conv.get("state")
+            .and_then(|s| s.get("title"))
+            .and_then(Value::as_str),
+        conv.get("state")
+            .and_then(|s| s.get("summary"))
+            .and_then(Value::as_str),
+    ] {
+        if let Some(valid) = candidate.and_then(validate_generated_title_candidate) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+/// Non-destructively records a valid native generated conversation title on a task node, and
+/// replaces `task.title` only when the current title is overly long, has not been manually edited,
+/// and has not already been auto-compacted. Original text is preserved in `metadata.original_title`
+/// (and copied into `task.description` if empty).
+async fn maybe_sync_generated_task_title(
+    store: &lokiro_store::Store,
+    task_id: &str,
+    candidate: &str,
+    source: &str,
+) -> bool {
+    let Some(clean_title) = validate_generated_title_candidate(candidate) else {
+        return false;
+    };
+    let Ok(task) = store.get_task(task_id).await else {
+        return false;
+    };
+    let mut map = match task.metadata {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    let prev_generated = map
+        .get("conversation_generated_title")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let manually_edited = map
+        .get("title_manually_edited")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let already_compacted = map
+        .get("title_auto_compacted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let prev_source = map
+        .get("conversation_generated_title_source")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_authoritative_source = matches!(
+        source,
+        "conversation_completed"
+            | "shared_conversation_completed"
+            | "execution_outcome"
+            | "shared_execution_outcome"
+            | "decompose_outcome"
+    );
+    let can_upgrade_provisional = already_compacted
+        && !manually_edited
+        && is_authoritative_source
+        && matches!(
+            prev_source,
+            "conversation_state" | "shared_conversation_state"
+        );
+    let should_replace_title = !manually_edited
+        && task.title.trim() != clean_title
+        && ((!already_compacted && is_overly_long_task_title(&task.title))
+            || can_upgrade_provisional);
+
+    if prev_generated.as_deref() == Some(clean_title.as_str()) && !should_replace_title {
+        return false;
+    }
+
+    map.insert(
+        "conversation_generated_title".to_string(),
+        json!(clean_title),
+    );
+    map.insert(
+        "conversation_generated_title_source".to_string(),
+        json!(source),
+    );
+
+    let (next_title, next_description) = if should_replace_title {
+        map.entry("original_title".to_string())
+            .or_insert_with(|| json!(task.title));
+        map.insert("title_auto_compacted".to_string(), json!(true));
+        let desc = if task.description.trim().is_empty() {
+            Some(task.title.clone())
+        } else {
+            None
+        };
+        (Some(clean_title), desc)
+    } else {
+        (None, None)
+    };
+
+    store
+        .update_task(
+            task_id,
+            TaskUpdatePatch {
+                title: next_title,
+                description: next_description,
+                metadata: Some(Value::Object(map)),
+                expected_version: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .is_ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1596,6 +2044,7 @@ async fn recover_decomposing_job_sync_or_queue(
             transport,
             telemetry: &telemetry,
             conversation_id: job.conversation_id.clone(),
+            generated_title: None,
             summary,
             prompt_text: None,
             system_prefix: None,
@@ -1631,6 +2080,7 @@ async fn recover_decomposing_job_sync_or_queue(
                 .and_then(Value::as_u64)
                 .map(|v| (v as usize).min(remaining))
                 .unwrap_or(remaining);
+            let generated_title = extract_generated_title_from_conversation(&conv);
             let outcome = finalize_decompose_outcome(FinalizeDecomposeParams {
                 state,
                 workspace_id,
@@ -1641,6 +2091,7 @@ async fn recover_decomposing_job_sync_or_queue(
                 transport,
                 telemetry: &telemetry,
                 conversation_id: Some(cid.to_string()),
+                generated_title,
                 summary,
                 prompt_text: None,
                 system_prefix: None,
@@ -1905,6 +2356,8 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
                                     eff_model,
                                     job.effort,
                                 );
+                                let generated_title =
+                                    extract_generated_title_from_outcome(&outcome);
                                 match finalize_decompose_outcome(FinalizeDecomposeParams {
                                     state: &st,
                                     workspace_id: &ws,
@@ -1915,6 +2368,7 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
                                     transport,
                                     telemetry: &telemetry,
                                     conversation_id: Some(cid),
+                                    generated_title,
                                     summary: outcome.summary,
                                     prompt_text: None,
                                     system_prefix: None,
@@ -2465,6 +2919,8 @@ pub async fn recover_orchestrator_state(state: &AppState) -> LokiroResult<Recove
                                         re_job.model.clone(),
                                         re_job.effort,
                                     );
+                                    let generated_title =
+                                        extract_generated_title_from_outcome(&outcome);
                                     match finalize_decompose_outcome(FinalizeDecomposeParams {
                                         state: &st,
                                         workspace_id: &ws_id,
@@ -2475,6 +2931,7 @@ pub async fn recover_orchestrator_state(state: &AppState) -> LokiroResult<Recove
                                         transport,
                                         telemetry: &telemetry,
                                         conversation_id: Some(cid),
+                                        generated_title,
                                         summary: outcome.summary,
                                         prompt_text: None,
                                         system_prefix: None,
@@ -8004,6 +8461,18 @@ fn spawn_adapter_event_relay(
                             payload,
                         )
                         .await;
+                    if matches!(phase, "decomposing" | "executing")
+                        && run_state != "RUN_STATE_IDLE"
+                        && let Some(ref candidate) = summary
+                    {
+                        maybe_sync_generated_task_title(
+                            &store,
+                            &task_id,
+                            candidate,
+                            "conversation_state",
+                        )
+                        .await;
+                    }
                 }
                 AdapterEvent::Completed { raw_output, .. } => {
                     let (sync_payload, cid_opt, model_opt) = {
@@ -8047,6 +8516,18 @@ fn spawn_adapter_event_relay(
                                 )
                                 .await;
                         }
+                    }
+                    if matches!(phase, "decomposing" | "executing")
+                        && let Some(ref raw) = raw_output
+                        && let Some(candidate) = extract_generated_title_from_raw_output(raw)
+                    {
+                        maybe_sync_generated_task_title(
+                            &store,
+                            &task_id,
+                            &candidate,
+                            "conversation_completed",
+                        )
+                        .await;
                     }
                 }
                 AdapterEvent::ToolCall {
@@ -8181,6 +8662,17 @@ fn spawn_shared_group_event_relay(
                             )
                             .await;
                     }
+                    if run_state != "RUN_STATE_IDLE"
+                        && let Some(ref candidate) = summary
+                    {
+                        maybe_sync_generated_task_title(
+                            &store,
+                            &parent_task_id,
+                            candidate,
+                            "shared_conversation_state",
+                        )
+                        .await;
+                    }
                 }
                 AdapterEvent::Completed { raw_output, .. } => {
                     let (sync_payload, cid_opt, model_opt) = {
@@ -8226,6 +8718,17 @@ fn spawn_shared_group_event_relay(
                                 )
                                 .await;
                         }
+                    }
+                    if let Some(ref raw) = raw_output
+                        && let Some(candidate) = extract_generated_title_from_raw_output(raw)
+                    {
+                        maybe_sync_generated_task_title(
+                            &store,
+                            &parent_task_id,
+                            &candidate,
+                            "shared_conversation_completed",
+                        )
+                        .await;
                     }
                 }
                 AdapterEvent::ToolCall {
@@ -9332,6 +9835,11 @@ async fn execute_live_step_with_session(
         .await;
     }
 
+    if let Some(candidate) = extract_generated_title_from_outcome(&outcome) {
+        maybe_sync_generated_task_title(&state.store, task_id, &candidate, "execution_outcome")
+            .await;
+    }
+
     if let Err(err) = reconcile_task_outcome(
         state,
         workspace_id,
@@ -9646,11 +10154,8 @@ async fn execute_live_shared_group(
 
     let full_group_prompt = format!("{static_system_prefix}\n\n{dynamic_batch_body}");
     let mut group_meta = lead.task.metadata.clone();
+    clear_exec_conversation_title_override(&mut group_meta);
     if let Some(obj) = group_meta.as_object_mut() {
-        obj.insert(
-            "conversation_title".to_string(),
-            json!(format!("Lokiro Shared ({} subtasks): {}", sibling_count, parent_title)),
-        );
         obj.insert(
             "conversation_tags".to_string(),
             json!(["shared-context", format!("parent:{parent_task_id}")]),
@@ -9773,6 +10278,16 @@ async fn execute_live_shared_group(
                 ("shared_conversation_id", json!(cid)),
                 ("workspace_id", json!(workspace_id)),
             ],
+        )
+        .await;
+    }
+
+    if let Some(candidate) = extract_generated_title_from_outcome(&outcome) {
+        maybe_sync_generated_task_title(
+            &state.store,
+            parent_task_id,
+            &candidate,
+            "shared_execution_outcome",
         )
         .await;
     }
@@ -11949,6 +12464,7 @@ async fn decompose_task_top_down_inner(
             "Created {target_count} bottom-level optimization case(s) under '{}'. Ready for Bottom-Up execution.",
             parent.title
         );
+        let mock_base_title = compact_readable_title(&parent.title, 28);
         for idx in 1..=target_count {
             let ordinal = existing_count + idx;
             let mut child_meta = serde_json::Map::new();
@@ -11969,7 +12485,7 @@ async fn decompose_task_top_down_inner(
                 .create_subtask(CreateSubtaskInput {
                     workspace_id: workspace_id.to_string(),
                     parent_task_id: parent_task_id.to_string(),
-                    title: format!("{} — Case {}", parent.title, ordinal),
+                    title: format!("{mock_base_title} — Case {ordinal}"),
                     description: format!(
                         "Top-down decomposed optimization case #{ordinal} for '{}'.{}",
                         parent.title,
@@ -12156,7 +12672,7 @@ async fn decompose_task_top_down_inner(
 
     let antigravity_mcp_note = if binding.transport == AgentTransport::AntigravityConversation {
         format!(
-            "\n6. IMPORTANT (Antigravity Conversation Mode): `ConversationService` only returns a short summary, so you MUST register every child task via MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` using the `lokiro` MCP endpoint `http://127.0.0.1:{}/mcp`.",
+            "\n7. IMPORTANT (Antigravity Conversation Mode): `ConversationService` only returns a short summary, so you MUST register every child task via MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` using the `lokiro` MCP endpoint `http://127.0.0.1:{}/mcp`.",
             state.http_port
         )
     } else {
@@ -12174,7 +12690,8 @@ async fn decompose_task_top_down_inner(
          2. Maximum {MAX_CHILDREN_PER_PARENT} total children per layer; create at most {target_count} child case(s), strictly one layer under `{parent_task_id}`.\n\
          3. All implementation subtasks MUST use `isolation_mode=\"git_worktree\"` (each subtask runs inside its own isolated Git worktree; any merge conflicts on integration will be resolved jointly by both conflicting agents). Assign disjoint `write_scope` globs across siblings when possible so they schedule in the same wave and share a single conversation context.\n\
          4. Use the Workspace Architecture & Hot-File Map above to name the exact target file paths, key functions/structs, and `write_scope`/`read_scope` globs inside each subtask's description so downstream workers jump straight to target code instead of re-scanning the repository.\n\
-         5. Either call MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` for each case, OR return JSON strictly matching: {{\"subtasks\": [{{\"title\": \"...\", \"description\": \"...\", \"write_scope\": [\"...\"]}}]}}.{antigravity_mcp_note}",
+         5. Keep every subtask `title` short and scannable (Chinese <= 18 chars or English <= 48 chars): use a crisp verb-object phrase describing the core action. Do NOT copy the parent title, do NOT append crate/module parenthetical suffixes or long comma-separated lists — put all paths, symbols, and acceptance criteria inside `description`.\n\
+         6. Either call MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` for each case, OR return JSON strictly matching: {{\"subtasks\": [{{\"title\": \"...\", \"description\": \"...\", \"write_scope\": [\"...\"]}}]}}.{antigravity_mcp_note}",
         title = parent.title,
         desc = parent.description,
         hint_line = hint.map(|h| format!("Director Hint: {h}\n")).unwrap_or_default(),
@@ -12321,6 +12838,8 @@ async fn decompose_task_top_down_inner(
     )
     .await;
 
+    let generated_title = extract_generated_title_from_outcome(&outcome);
+
     finalize_decompose_outcome(FinalizeDecomposeParams {
         state,
         workspace_id,
@@ -12331,6 +12850,7 @@ async fn decompose_task_top_down_inner(
         transport: binding.transport,
         telemetry: &final_telemetry,
         conversation_id: conv_id,
+        generated_title,
         summary: outcome.summary,
         prompt_text: Some(effective_prompt),
         system_prefix: Some(system_prefix),
@@ -12353,6 +12873,7 @@ struct FinalizeDecomposeParams<'a> {
     transport: AgentTransport,
     telemetry: &'a ModelTelemetrySpec,
     conversation_id: Option<String>,
+    generated_title: Option<String>,
     summary: String,
     prompt_text: Option<String>,
     system_prefix: Option<String>,
@@ -12376,6 +12897,7 @@ async fn finalize_decompose_outcome(
         transport,
         telemetry,
         conversation_id,
+        generated_title,
         summary,
         prompt_text,
         system_prefix,
@@ -12485,6 +13007,56 @@ async fn finalize_decompose_outcome(
         }
     }
 
+    // Non-destructively normalize overly long newly created agent subtask titles while keeping
+    // concise titles untouched and preserving the full original title in metadata + description.
+    for ct in &mut created_tasks {
+        let manually_edited = ct
+            .metadata
+            .get("title_manually_edited")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if ct.created_by_type == TaskAuthorType::Agent
+            && !manually_edited
+            && is_overly_long_task_title(&ct.title)
+        {
+            let compacted = compact_readable_title(&ct.title, 40);
+            if !compacted.is_empty() && compacted != ct.title {
+                let original_title = ct.title.clone();
+                let next_desc = if ct.description.trim().is_empty() {
+                    original_title.clone()
+                } else if ct.description.contains(&original_title) {
+                    ct.description.clone()
+                } else {
+                    format!("{original_title}\n\n{}", ct.description.trim())
+                };
+                let mut meta_map = match ct.metadata.clone() {
+                    Value::Object(m) => m,
+                    _ => serde_json::Map::new(),
+                };
+                meta_map
+                    .entry("original_title".to_string())
+                    .or_insert_with(|| json!(original_title));
+                meta_map.insert("title_auto_compacted".to_string(), json!(true));
+                if let Ok(updated) = state
+                    .store
+                    .update_task(
+                        &ct.id,
+                        TaskUpdatePatch {
+                            title: Some(compacted),
+                            description: Some(next_desc),
+                            metadata: Some(Value::Object(meta_map)),
+                            expected_version: None,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    *ct = updated;
+                }
+            }
+        }
+    }
+
     // Persist sanitized decomposition understanding & conversation ID onto parent and all newly created subtasks.
     let clean_summary = sanitize_decomposition_summary(&summary, &parent.title, &created_tasks);
     let mut parent_patch = Vec::new();
@@ -12499,6 +13071,10 @@ async fn finalize_decompose_outcome(
     }
     if !parent_patch.is_empty() {
         merge_task_metadata(state, parent_task_id, &parent_patch).await;
+    }
+    if let Some(ref candidate) = generated_title {
+        maybe_sync_generated_task_title(&state.store, parent_task_id, candidate, "decompose_outcome")
+            .await;
     }
 
     let sibling_ids: Vec<String> = created_tasks.iter().map(|t| t.id.clone()).collect();
@@ -13130,7 +13706,7 @@ pub async fn summarize_approval_with_model(
     let synthetic_task = TaskNode {
         id: format!("summarize-{}", short_id(approval_id)),
         workspace_id: workspace.id.clone(),
-        title: format!("Summarize Approval: {}", approval.title),
+        title: compact_readable_title(&approval.title, 36),
         description: String::new(),
         status: TaskStatus::Ready,
         priority: 0,
@@ -13371,6 +13947,282 @@ pub async fn summarize_approval_with_model(
         )
         .await?;
     Ok((updated, summary))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerateTaskTitleOutcome {
+    pub title: String,
+    pub description: String,
+    pub generated_by: String,
+    pub compacted: bool,
+}
+
+fn merge_preserved_description(raw_text: &str, existing_desc: &str, final_title: &str) -> String {
+    let trimmed_text = raw_text.trim();
+    let trimmed_desc = existing_desc.trim();
+    if final_title.trim() == trimmed_text {
+        return trimmed_desc.to_string();
+    }
+    if trimmed_desc.is_empty() {
+        trimmed_text.to_string()
+    } else if trimmed_desc.contains(trimmed_text) {
+        trimmed_desc.to_string()
+    } else {
+        format!("{trimmed_text}\n\n{trimmed_desc}")
+    }
+}
+
+fn parse_generated_title_from_model_text(raw_output: &str) -> Option<String> {
+    let trimmed = raw_output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Try JSON object extraction (`{"title": "..."}`), optionally inside markdown code fences.
+    let mut candidates_to_parse = vec![trimmed.to_string()];
+    if let Some(start) = trimmed.find('{')
+        && let Some(end) = trimmed.rfind('}')
+        && end > start
+    {
+        candidates_to_parse.push(trimmed[start..=end].to_string());
+    }
+    for json_str in candidates_to_parse {
+        if let Ok(val) = serde_json::from_str::<Value>(&json_str)
+            && let Some(t) = val.get("title").and_then(Value::as_str)
+        {
+            let compact = compact_readable_title(t, 44);
+            if let Some(valid) = validate_generated_title_candidate(&compact) {
+                return Some(valid);
+            }
+        }
+    }
+    // 2. Fallback to first non-empty non-fence line.
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with("```") || l.starts_with('{') || l.starts_with('}') {
+            continue;
+        }
+        let cleaned = l
+            .strip_prefix("Title:")
+            .or_else(|| l.strip_prefix("title:"))
+            .or_else(|| l.strip_prefix("标题："))
+            .or_else(|| l.strip_prefix("标题:"))
+            .unwrap_or(l)
+            .trim();
+        let compact = compact_readable_title(cleaned, 44);
+        if let Some(valid) = validate_generated_title_candidate(&compact) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+/// Generates a concise, readable task title from a verbose user prompt or requirement text,
+/// reusing the workspace's live model binding pipeline (preferring lightweight models) with an
+/// instant deterministic local compaction fallback in mock/offline environments.
+pub async fn generate_concise_task_title(
+    state: &AppState,
+    workspace_id: &str,
+    raw_text: &str,
+    description: Option<&str>,
+    language: Option<&str>,
+    override_cfg: Option<&OrchestratorModelOverride>,
+    use_mock: bool,
+) -> LokiroResult<GenerateTaskTitleOutcome> {
+    let workspace = state.store.get_workspace(workspace_id).await?;
+    let trimmed_text = raw_text.trim();
+    if trimmed_text.is_empty() {
+        return Err(LokiroError::Validation("text must not be empty".into()));
+    }
+    let trimmed_desc = description.map(str::trim).unwrap_or("");
+    let local_title = compact_readable_title(trimmed_text, 40);
+
+    if use_mock {
+        let merged_desc = merge_preserved_description(trimmed_text, trimmed_desc, &local_title);
+        return Ok(GenerateTaskTitleOutcome {
+            compacted: local_title != trimmed_text,
+            title: local_title,
+            description: merged_desc,
+            generated_by: "local_compactor".to_string(),
+        });
+    }
+
+    let workspace_root = Path::new(&workspace.root_path);
+    let started_at = Utc::now();
+    let synthetic_id = format!("gen-title-{}", short_id(&Uuid::new_v4().to_string()));
+    let synthetic_task = TaskNode {
+        id: synthetic_id.clone(),
+        workspace_id: workspace.id.clone(),
+        title: local_title.clone(),
+        description: String::new(),
+        status: TaskStatus::Ready,
+        priority: 0,
+        isolation_mode: IsolationMode::ReadOnly,
+        approval_policy: ApprovalPolicy::None,
+        discovery_policy: Default::default(),
+        write_scope: Vec::new(),
+        read_scope: Vec::new(),
+        context_doc_ids: Vec::new(),
+        assigned_agent_id: None,
+        preferred_provider: override_cfg.and_then(|o| o.provider),
+        created_by_type: TaskAuthorType::Human,
+        created_by_id: "human_director".to_string(),
+        parent_task_id: None,
+        kanban_column: "ready".to_string(),
+        position_x: 0.0,
+        position_y: 0.0,
+        version: 1,
+        metadata: Value::Object(Default::default()),
+        created_at: started_at,
+        updated_at: started_at,
+    };
+
+    let mut effective_override = override_cfg.cloned().unwrap_or_default();
+    if effective_override.model.is_none() && effective_override.effort.is_none() {
+        effective_override.effort = Some(ReasoningEffort::Minimal);
+    }
+
+    let binding = resolve_live_binding(
+        state,
+        &workspace.id,
+        workspace_root,
+        &synthetic_task,
+        Some(&effective_override),
+    )
+    .await;
+
+    if binding.provider == AgentProvider::Mock || binding.adapter.is_none() {
+        let merged_desc = merge_preserved_description(trimmed_text, trimmed_desc, &local_title);
+        return Ok(GenerateTaskTitleOutcome {
+            compacted: local_title != trimmed_text,
+            title: local_title,
+            description: merged_desc,
+            generated_by: "local_fallback".to_string(),
+        });
+    }
+
+    let Some(adapter) = binding.adapter else {
+        unreachable!("checked above");
+    };
+
+    let lang_hint = match language.map(str::trim) {
+        Some(l) if l.eq_ignore_ascii_case("en") => "Write the title in concise natural English (<= 48 chars).",
+        Some(l) if l.eq_ignore_ascii_case("zh") => "请使用简洁自然的中文标题（不超过 18 个汉字）。",
+        _ => "Match the language of the input text (Chinese <= 18 chars, English <= 48 chars).",
+    };
+    let system_prompt = format!(
+        "You distill verbose software engineering task requests into a single concise, scannable title.\n\
+         {lang_hint}\n\
+         Rules:\n\
+         - Use a crisp verb-object phrase summarizing the core objective.\n\
+         - No prefixes (no '[ws]', no 'Lokiro:', no quotes, no numbering).\n\
+         - Do NOT modify any files or run any tools.\n\
+         - Reply with STRICT JSON only: {{\"title\": \"...\"}}"
+    );
+    let prompt = if trimmed_desc.is_empty() {
+        format!("Requirement:\n{}", truncate_chars(trimmed_text, 1500))
+    } else {
+        format!(
+            "Requirement:\n{}\n\nAdditional Context:\n{}",
+            truncate_chars(trimmed_text, 1200),
+            truncate_chars(trimmed_desc, 1200)
+        )
+    };
+
+    let (events_tx, _events_rx) = mpsc::channel(16);
+    let model_hint = binding.model.clone();
+    let mut title_meta = Value::Object(Default::default());
+    enrich_workspace_exec_metadata(&mut title_meta, &workspace.id, workspace_root);
+    let prompt_for_usage = format!("{system_prompt}\n\n{prompt}");
+    let ctx = ExecutionContext {
+        workspace_id: workspace.id.clone(),
+        run_id: None,
+        step_id: synthetic_id.clone(),
+        agent_id: "title-generator".to_string(),
+        task: synthetic_task,
+        workspace_root: workspace_root.to_path_buf(),
+        working_dir: workspace_root.to_path_buf(),
+        mcp_server_url: None,
+        prompt,
+        system_prompt: Some(system_prompt),
+        session_continuation: None,
+        cache_key: Some(format!("lokiro:{}:title-gen", workspace.id)),
+        conversation_history: Vec::new(),
+        model: binding.model.clone(),
+        effort: binding.effort,
+        approval_handler: None,
+        metadata: title_meta,
+    };
+
+    match adapter.execute(ctx, events_tx).await {
+        Ok(outcome) => {
+            let eff_model = outcome
+                .raw_output
+                .as_ref()
+                .and_then(|v| {
+                    v.get("effective_model")
+                        .or_else(|| v.get("resolved_model"))
+                        .and_then(Value::as_str)
+                })
+                .map(ToString::to_string)
+                .or(model_hint)
+                .unwrap_or_else(|| binding.provider.as_str().to_string());
+            record_step_usage(
+                state,
+                &workspace.id,
+                None,
+                None,
+                Some(&synthetic_id),
+                Some("title-generator"),
+                binding.provider,
+                binding.transport,
+                Some(&eff_model),
+                "title_generation",
+                &prompt_for_usage,
+                &outcome,
+            )
+            .await;
+
+            let assistant_text = outcome
+                .raw_output
+                .as_ref()
+                .and_then(|v| v.get("assistant_text"))
+                .and_then(Value::as_str);
+
+            let parsed_title = assistant_text
+                .and_then(parse_generated_title_from_model_text)
+                .or_else(|| parse_generated_title_from_model_text(&outcome.summary))
+                .or_else(|| extract_generated_title_from_outcome(&outcome));
+
+            if let Some(model_title) = parsed_title {
+                let merged_desc =
+                    merge_preserved_description(trimmed_text, trimmed_desc, &model_title);
+                Ok(GenerateTaskTitleOutcome {
+                    compacted: model_title != trimmed_text,
+                    title: model_title,
+                    description: merged_desc,
+                    generated_by: format!("{}:{}", binding.provider.as_str(), eff_model),
+                })
+            } else {
+                let merged_desc =
+                    merge_preserved_description(trimmed_text, trimmed_desc, &local_title);
+                Ok(GenerateTaskTitleOutcome {
+                    compacted: local_title != trimmed_text,
+                    title: local_title,
+                    description: merged_desc,
+                    generated_by: "local_fallback".to_string(),
+                })
+            }
+        }
+        Err(_) => {
+            let merged_desc = merge_preserved_description(trimmed_text, trimmed_desc, &local_title);
+            Ok(GenerateTaskTitleOutcome {
+                compacted: local_title != trimmed_text,
+                title: local_title,
+                description: merged_desc,
+                generated_by: "local_fallback".to_string(),
+            })
+        }
+    }
 }
 
 #[cfg(test)]

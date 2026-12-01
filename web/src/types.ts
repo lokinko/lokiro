@@ -161,6 +161,11 @@ export interface TaskMetadata {
   connector_profile_id?: string;
   group_id?: string;
   allowed_roles?: string[];
+  original_title?: string;
+  conversation_generated_title?: string;
+  conversation_generated_title_source?: string;
+  title_manually_edited?: boolean;
+  title_auto_compacted?: boolean;
   [key: string]: unknown;
 }
 
@@ -663,6 +668,23 @@ export interface UpdateTaskRequest {
   position_y?: number;
   metadata?: TaskMetadata;
   expected_version: number;
+}
+
+export interface GenerateTaskTitleRequest {
+  text: string;
+  description?: string;
+  language?: "zh" | "en";
+  use_mock?: boolean;
+  provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+}
+
+export interface GenerateTaskTitleResponse {
+  title: string;
+  description: string;
+  generated_by: string;
+  compacted: boolean;
 }
 
 export interface CreateEdgeRequest {

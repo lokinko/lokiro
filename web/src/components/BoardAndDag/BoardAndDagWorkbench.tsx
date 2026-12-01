@@ -23,6 +23,7 @@ import {
   getWorkspaceAccent,
 } from "../../state/workspaceSync";
 import type { AgentProvider, IsolationMode, TaskStatus } from "../../types";
+import { isOverlyLongTaskTitle } from "../../utils/taskTitle";
 import { IsolationBadge } from "../shared/StatusBadges";
 import { KanbanBoard } from "./KanbanBoard";
 import { TaskInspectorDrawer } from "./TaskInspectorDrawer";
@@ -36,7 +37,7 @@ interface BoardAndDagWorkbenchProps {
 }
 
 export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [viewMode, setViewMode] = useState<"tree" | "outline" | "kanban">("tree");
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
     try {
@@ -53,6 +54,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showMoreOptions, setShowMoreOptions] = useState(false);
   const [creatingTask, setCreatingTask] = useState(false);
+  const [generatingTitle, setGeneratingTitle] = useState(false);
 
   const [newTitle, setNewTitle] = useState("");
   const [newDesc, setNewDesc] = useState("");
@@ -404,6 +406,10 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
               <button
                 type="button"
                 disabled={anyBatchDecomposing}
+                title={t(
+                  "提前批量生成子任务便于审阅修改；也可直接点击「运行任务」在启动时自动拆解",
+                  "Pre-generate subtasks in batch to review or edit first; or click Run directly to auto-decompose on launch"
+                )}
                 onClick={() => {
                   void store.decomposeTasksBatch(parallelDecomposableTaskIds, {
                     use_mock: false,
@@ -437,11 +443,12 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
             <button
               type="button"
               disabled={rootEntryIds.length === 0}
+              title={t("预览执行步骤并启动任务", "Review steps and start run")}
               onClick={() => store.setCompileModalEntryIds(rootEntryIds)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-40"
             >
               <Play className="h-3 w-3 fill-current" />
-              {t("编译并运行", "Compile & Run")}
+              {t("运行任务", "Run")}
             </button>
           </div>
         </div>
@@ -519,14 +526,52 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
             </div>
 
             <div className="space-y-3.5 text-xs">
-              <input
-                required
-                autoFocus
-                value={newTitle}
-                onChange={(e) => setNewTitle(e.target.value)}
-                placeholder={t("任务标题...", "Task title...")}
-                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none transition placeholder:font-normal placeholder:text-zinc-400 focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
-              />
+              <div className="space-y-1.5">
+                <input
+                  required
+                  autoFocus
+                  value={newTitle}
+                  onChange={(e) => setNewTitle(e.target.value)}
+                  placeholder={t("任务标题...", "Task title...")}
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none transition placeholder:font-normal placeholder:text-zinc-400 focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+                {isOverlyLongTaskTitle(newTitle) && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-200/70 bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200">
+                    <span>
+                      {t(
+                        "标题较长，可一键提炼简洁标题并将原文保留到描述中",
+                        "Title is long — auto-distill a concise title and keep full text in description"
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={generatingTitle}
+                      onClick={async () => {
+                        setGeneratingTitle(true);
+                        try {
+                          const res = await store.generateTaskTitle({
+                            text: newTitle,
+                            description: newDesc,
+                            language: locale,
+                          });
+                          setNewTitle(res.title);
+                          setNewDesc(res.description);
+                        } finally {
+                          setGeneratingTitle(false);
+                        }
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {generatingTitle ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3" />
+                      )}
+                      {t("精简标题", "Auto-title")}
+                    </button>
+                  </div>
+                )}
+              </div>
 
               <textarea
                 rows={3}

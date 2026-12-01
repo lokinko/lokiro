@@ -1657,6 +1657,7 @@ impl AntigravityConversationAdapter {
         let mut waiting_polls = 0u32;
         let mut last_waiting_state: Option<String> = None;
         let mut last_summary = initial_summary.clone();
+        let mut last_generated_title: Option<String> = None;
         let mut last_transcript_fp: Option<TranscriptFingerprint> = None;
 
         let result = loop {
@@ -1709,12 +1710,23 @@ impl AntigravityConversationAdapter {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
+                    let current_generated_title = extract_generated_conversation_title(&conv);
+                    let title_updated = current_generated_title.is_some()
+                        && current_generated_title != last_generated_title;
+                    let event_summary = if title_updated {
+                        current_generated_title.as_deref()
+                    } else {
+                        match current_summary {
+                            Some(s) if !is_generic_conversation_summary(s) => Some(s),
+                            _ => current_generated_title.as_deref().or(current_summary),
+                        }
+                    };
 
                     if run_state == "RUN_STATE_RUNNING" {
                         waiting_polls = 0;
                         last_waiting_state = None;
-                        let summary_updated = current_summary != last_summary.as_deref();
-                        if !saw_running || summary_updated || effective_model_changed {
+                        let summary_updated = event_summary != last_summary.as_deref();
+                        if !saw_running || summary_updated || title_updated || effective_model_changed {
                             if !saw_running {
                                 saw_running = true;
                                 let _ = events
@@ -1737,7 +1749,10 @@ impl AntigravityConversationAdapter {
                                     })
                                     .await;
                             }
-                            last_summary = current_summary.map(ToString::to_string);
+                            last_summary = event_summary.map(ToString::to_string);
+                            if current_generated_title.is_some() {
+                                last_generated_title = current_generated_title.clone();
+                            }
                             let _ = events
                                 .send(AdapterEvent::ConversationState {
                                     step_id: step_id.to_string(),
@@ -1906,6 +1921,8 @@ impl AntigravityConversationAdapter {
             }
         };
 
+        let generated_title = extract_generated_conversation_title(&final_conv);
+
         let mut telemetry_output = json!({
             "conversation_id": conv_id,
             "configured_model": meta.configured_model,
@@ -1916,6 +1933,11 @@ impl AntigravityConversationAdapter {
             "fallback_used": meta.fallback_used,
             "conversation": final_conv,
         });
+        if let Some(ref title) = generated_title
+            && let Some(obj) = telemetry_output.as_object_mut()
+        {
+            obj.insert("generated_title".to_string(), json!(title));
+        }
         if let Some(ref text) = assistant_text
             && let Some(obj) = telemetry_output.as_object_mut()
         {
@@ -2078,36 +2100,22 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
             } else {
                 ws_short
             };
-            let ws_label = ctx
-                .metadata
-                .get("workspace_name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| {
-                    ctx.workspace_root
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-                        .map(ToString::to_string)
-                })
-                .unwrap_or_else(|| ws_short.clone());
 
-            let raw_title = ctx
+            let force_title = ctx
                 .metadata
-                .get("conversation_title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("Lokiro: {}", ctx.task.title));
-            let ws_prefix = format!("[{ws_label}]");
-            let title = if raw_title.starts_with(&ws_prefix) {
-                raw_title
+                .get("force_conversation_title")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let explicit_title = if force_title {
+                ctx.metadata
+                    .get("conversation_title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(compact_fallback_conversation_title)
+                    .filter(|s| !s.is_empty())
             } else {
-                format!("{ws_prefix} {raw_title}")
+                None
             };
 
             let prefer_cache_stable = adapter.prefer_cache_stable_model
@@ -2146,14 +2154,24 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 Self::compose_prompt_with_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt);
 
             let mut create_body = json!({
-                "title": title,
                 "model": requested_model,
                 "tags": tags,
                 "prompt": [{ "text": effective_prompt }],
             });
+            if let Some(ref title) = explicit_title {
+                create_body["title"] = json!(title);
+            }
             if let Some(pid) = adapter.project_id.as_deref() {
                 create_body["projectId"] = json!(pid);
             }
+
+            let fallback_title_source = ctx
+                .metadata
+                .get("conversation_title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.task.title);
 
             let mut fallback_candidates: Vec<String> = Vec::new();
             if resolution.fallback_tier == AntigravityModelTier::Pro
@@ -2175,26 +2193,66 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 Ok(v) => v,
                 Err((mut last_status, mut last_err)) => {
                     let mut recovered = None;
-                    for candidate in fallback_candidates {
-                        if !matches!(
-                            last_status,
-                            StatusCode::BAD_REQUEST
-                                | StatusCode::NOT_FOUND
-                                | StatusCode::UNPROCESSABLE_ENTITY
-                        ) {
-                            break;
-                        }
-                        create_body["model"] = json!(candidate);
-                        sent_model = candidate;
-                        fallback_used = true;
+                    if create_body.get("title").is_none()
+                        && is_title_required_create_error(last_status, &last_err)
+                    {
+                        create_body["title"] =
+                            json!(compact_fallback_conversation_title(fallback_title_source));
                         match adapter.call_service("CreateConversation", &create_body).await {
                             Ok(v) => {
                                 recovered = Some(v);
-                                break;
                             }
                             Err((st, msg)) => {
                                 last_status = st;
                                 last_err = msg;
+                            }
+                        }
+                    }
+
+                    if recovered.is_none() {
+                        for candidate in fallback_candidates {
+                            if !matches!(
+                                last_status,
+                                StatusCode::BAD_REQUEST
+                                    | StatusCode::NOT_FOUND
+                                    | StatusCode::UNPROCESSABLE_ENTITY
+                            ) {
+                                break;
+                            }
+                            create_body["model"] = json!(candidate);
+                            sent_model = candidate;
+                            fallback_used = true;
+                            match adapter.call_service("CreateConversation", &create_body).await {
+                                Ok(v) => {
+                                    recovered = Some(v);
+                                    break;
+                                }
+                                Err((st, msg)) => {
+                                    last_status = st;
+                                    last_err = msg;
+                                    if create_body.get("title").is_none()
+                                        && is_title_required_create_error(last_status, &last_err)
+                                    {
+                                        create_body["title"] = json!(
+                                            compact_fallback_conversation_title(
+                                                fallback_title_source
+                                            )
+                                        );
+                                        match adapter
+                                            .call_service("CreateConversation", &create_body)
+                                            .await
+                                        {
+                                            Ok(v) => {
+                                                recovered = Some(v);
+                                                break;
+                                            }
+                                            Err((st2, msg2)) => {
+                                                last_status = st2;
+                                                last_err = msg2;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2228,6 +2286,8 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let initial_event_summary = extract_generated_conversation_title(&created)
+                .or_else(|| initial_summary.clone());
             let initial_run_state = conv_obj
                 .and_then(|c| c.get("state"))
                 .and_then(|s| s.get("runState"))
@@ -2239,16 +2299,16 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
 
             let progress_msg = match (fallback_used, resolved_model.as_deref()) {
                 (true, Some(resolved)) if resolved != sent_model => format!(
-                    "Started Antigravity conversation {conv_id} with model {effective_model} (fallback from {requested_model} via tier {sent_model}; resolved {resolved}) ({title})"
+                    "Started Antigravity conversation {conv_id} with model {effective_model} (fallback from {requested_model} via tier {sent_model}; resolved {resolved})"
                 ),
                 (true, _) => format!(
-                    "Started Antigravity conversation {conv_id} with model {effective_model} (fallback from {requested_model}) ({title})"
+                    "Started Antigravity conversation {conv_id} with model {effective_model} (fallback from {requested_model})"
                 ),
                 (false, Some(resolved)) if resolved != requested_model => format!(
-                    "Started Antigravity conversation {conv_id} with model {effective_model} (requested {requested_model}; resolved {resolved}) ({title})"
+                    "Started Antigravity conversation {conv_id} with model {effective_model} (requested {requested_model}; resolved {resolved})"
                 ),
                 (false, _) => format!(
-                    "Started Antigravity conversation {conv_id} with model {effective_model} ({title})"
+                    "Started Antigravity conversation {conv_id} with model {effective_model}"
                 ),
             };
 
@@ -2272,7 +2332,7 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                     provider: AgentProvider::Antigravity,
                     model: Some(effective_model.clone()),
                     run_state: initial_conv_state,
-                    summary: initial_summary.clone(),
+                    summary: initial_event_summary,
                 })
                 .await;
 
@@ -2444,9 +2504,194 @@ fn extract_state_error_detail(state_obj: Option<&Value>, current_summary: Option
     }
 }
 
+const FALLBACK_CONVERSATION_TITLE_MAX_UNITS: usize = 44;
+
+fn char_display_width(ch: char) -> usize {
+    match ch as u32 {
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x2FA1F => 2,
+        _ => 1,
+    }
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn strip_templated_title_prefixes(raw: &str) -> String {
+    let mut current = raw.trim().to_string();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let next = if let Some(rest_after_open) = current.strip_prefix('[')
+            && let Some(close_idx) = rest_after_open.find(']')
+        {
+            let tail = rest_after_open[close_idx + 1..].trim_start();
+            let tail_lower = tail.to_ascii_lowercase();
+            if tail_lower.starts_with("lokiro:")
+                || tail_lower.starts_with("lokiro：")
+                || tail_lower.starts_with("lokiro shared")
+                || tail_lower.starts_with("summarize approval:")
+            {
+                Some(tail.to_string())
+            } else {
+                None
+            }
+        } else if lower.starts_with("lokiro shared")
+            && let Some(colon_idx) = current.find([':', '：'])
+        {
+            let prefix_len = current[..colon_idx].len();
+            if prefix_len <= 48 {
+                let delim_len = current[colon_idx..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1);
+                Some(current[colon_idx + delim_len..].trim_start().to_string())
+            } else {
+                None
+            }
+        } else if lower.starts_with("lokiro:") {
+            Some(current["lokiro:".len()..].trim_start().to_string())
+        } else if lower.starts_with("lokiro：") {
+            Some(current["lokiro：".len()..].trim_start().to_string())
+        } else if lower.starts_with("summarize approval:") {
+            Some(
+                current["summarize approval:".len()..]
+                    .trim_start()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        match next {
+            Some(stripped) if stripped != current => current = stripped,
+            _ => break,
+        }
+    }
+    current
+}
+
+/// Compacts a raw task or conversation title into a single concise readable line suitable as a
+/// compatibility fallback when `CreateConversation` explicitly requires a `title` field.
+pub fn compact_fallback_conversation_title(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let collapsed = first_line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = strip_templated_title_prefixes(&collapsed);
+    let cleaned = cleaned.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”')).trim();
+    if cleaned.is_empty() {
+        return "Lokiro Task".to_string();
+    }
+    if display_width(cleaned) <= FALLBACK_CONVERSATION_TITLE_MAX_UNITS {
+        return cleaned.to_string();
+    }
+
+    let max_units = FALLBACK_CONVERSATION_TITLE_MAX_UNITS;
+    let min_clause_units = max_units * 40 / 100;
+    let mut units = 0usize;
+    let mut sentence_cut: Option<usize> = None;
+    let mut pause_cut: Option<usize> = None;
+    let mut word_cut: Option<usize> = None;
+    let mut budget_end = 0usize;
+    let mut prev_char: Option<char> = None;
+
+    for (idx, ch) in cleaned.char_indices() {
+        let w = char_display_width(ch);
+        if units + w > max_units {
+            break;
+        }
+        units += w;
+        let next_idx = idx + ch.len_utf8();
+        if units <= max_units.saturating_sub(1) {
+            budget_end = next_idx;
+        }
+        if units >= min_clause_units {
+            if matches!(ch, '。' | '！' | '？' | '；' | ';')
+                || (matches!(ch, '.' | '!' | '?')
+                    && cleaned[next_idx..].starts_with(char::is_whitespace))
+            {
+                sentence_cut = Some(idx);
+            } else if matches!(ch, '，' | '、' | ',' | '：' | ':' | '—' | '–') {
+                pause_cut = Some(idx);
+            } else if ch.is_whitespace() && prev_char.is_some_and(|p| !p.is_whitespace()) {
+                word_cut = Some(idx);
+            }
+        }
+        prev_char = Some(ch);
+    }
+
+    if let Some(cut) = sentence_cut.or(pause_cut) {
+        let candidate = cleaned[..cut]
+            .trim()
+            .trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | '.' | ';' | ':' | '-' | '—' | '–' | '，' | '。' | '；' | '：' | '、'
+                )
+            })
+            .trim();
+        if !candidate.is_empty() {
+            return candidate.to_string();
+        }
+    }
+
+    let mut slice = &cleaned[..budget_end];
+    if let Some(next_ch) = cleaned[budget_end..].chars().next()
+        && next_ch.is_ascii_alphanumeric()
+        && let Some(wc) = word_cut
+        && wc <= budget_end
+    {
+        slice = &cleaned[..wc];
+    }
+    let trimmed = slice
+        .trim()
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                ',' | '.' | ';' | ':' | '-' | '—' | '–' | '，' | '。' | '；' | '：' | '、'
+            )
+        })
+        .trim();
+    if trimmed.is_empty() {
+        "Lokiro Task".to_string()
+    } else {
+        format!("{trimmed}…")
+    }
+}
+
+fn is_title_required_create_error(status: StatusCode, err_msg: &str) -> bool {
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return false;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("title")
+        && (lower.contains("required")
+            || lower.contains("missing")
+            || lower.contains("empty")
+            || lower.contains("blank")
+            || lower.contains("must")
+            || lower.contains("invalid"))
+}
+
 fn is_generic_conversation_summary(summary: &str) -> bool {
     let lower = summary.trim().to_ascii_lowercase();
-    lower.is_empty()
+    if lower.is_empty()
         || matches!(
             lower.as_str(),
             "new conversation"
@@ -2460,6 +2705,91 @@ fn is_generic_conversation_summary(summary: &str) -> bool {
         )
         || lower.starts_with("antigravity conversation ")
         || lower.starts_with("lokiro ")
+        || lower.starts_with("lokiro:")
+        || lower.starts_with("lokiro：")
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix('[')
+        && let Some((_, tail)) = rest.split_once(']')
+    {
+        let tail = tail.trim_start();
+        if tail.starts_with("lokiro:")
+            || tail.starts_with("lokiro：")
+            || tail.starts_with("lokiro ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_non_title_status_text(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return true;
+    }
+    if is_generic_conversation_summary(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "done"
+            | "completed"
+            | "complete"
+            | "decomposed"
+            | "finished"
+            | "success"
+            | "succeeded"
+            | "ok"
+            | "error"
+            | "failed"
+            | "cancelled"
+            | "canceled"
+    ) || lower.starts_with('{')
+        || lower.starts_with('[')
+        || lower.starts_with("```")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("error:")
+        || lower.starts_with("failed:")
+        || lower.starts_with("summarize approval:")
+}
+
+/// Extracts a native Antigravity-generated conversation title from a `Conversation` or
+/// `GetConversation`/`CreateConversation` JSON payload.
+/// Prefers `conversation.title` and `conversation.state.title`, falling back to a concise,
+/// single-line, non-generic `conversation.state.summary`.
+pub fn extract_generated_conversation_title(conv: &Value) -> Option<String> {
+    let inner = conv.get("conversation").unwrap_or(conv);
+    let state = inner.get("state");
+
+    for explicit in [
+        inner.get("title").and_then(Value::as_str),
+        state.and_then(|s| s.get("title")).and_then(Value::as_str),
+    ] {
+        if let Some(raw) = explicit {
+            let trimmed = raw.trim();
+            let width = display_width(trimmed);
+            if width >= 2 && width <= 80 && !is_non_title_status_text(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    if let Some(raw_summary) = state
+        .and_then(|s| s.get("summary"))
+        .and_then(Value::as_str)
+    {
+        let trimmed = raw_summary.trim();
+        let width = display_width(trimmed);
+        if width >= 4 && width <= 64 && !is_non_title_status_text(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    None
 }
 
 fn resolve_transcript_path(brain_dir_override: Option<PathBuf>, conv_id: &str) -> Option<PathBuf> {

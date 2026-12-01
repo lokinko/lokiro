@@ -11027,3 +11027,561 @@ async fn e2e_compile_preview_worktree_branches_readable_diagnostics_and_dirty_re
     assert!(dirty_msg2.contains("README.md") && dirty_msg2.contains("dirty_01.txt"), "got: {dirty_msg2}");
     assert!(!dirty_msg2.contains("more"), "unexpected overflow suffix: {dirty_msg2}");
 }
+
+#[tokio::test]
+async fn e2e_concise_titles_native_generation_backfill_and_generate_endpoint() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+    let recorded_creates: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let conv_outputs: Arc<std::sync::Mutex<HashMap<String, (Option<String>, String)>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let conv_seq = Arc::new(AtomicUsize::new(0));
+
+    let rec_srv = Arc::clone(&recorded_creates);
+    let out_srv = Arc::clone(&conv_outputs);
+    let seq_srv = Arc::clone(&conv_seq);
+
+    let ls_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let rec_ref = Arc::clone(&rec_srv);
+            let out_ref = Arc::clone(&out_srv);
+            let seq_ref = Arc::clone(&seq_srv);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        break;
+                    }
+                }
+                let Some(body_start) = header_end else {
+                    return;
+                };
+                let headers = String::from_utf8_lossy(&raw[..body_start]).to_string();
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < body_start + content_len {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let req_line = headers.lines().next().unwrap_or("");
+                let body_json: Value =
+                    serde_json::from_slice(&raw[body_start..body_start + content_len])
+                        .unwrap_or(Value::Null);
+
+                let resp_body = if req_line.contains("CreateConversation") {
+                    rec_ref.lock().unwrap().push(body_json.clone());
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let cid = format!("conv-title-{idx}");
+                    let prompt_text = body_json["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+
+                    let (gen_title, summary) = if prompt_text.contains("You distill verbose software engineering task requests") {
+                        (
+                            Some("优化任务标题精简展示".to_string()),
+                            r#"{"title":"优化任务标题精简展示"}"#.to_string(),
+                        )
+                    } else if prompt_text.contains("Top-Down planning") {
+                        (
+                            Some("复用原生对话标题生成".to_string()),
+                            r#"{"subtasks":[{"title":"Auth Handler","description":"Implement concise auth check","write_scope":["crates/a/**"]},{"title":"当前拆解出来的子任务标题非常非常长而且包含了过多冗余的细节描述需要编排器在落盘时自动进行非破坏性精简并保留原文","description":"Detail body for long subtask","write_scope":["crates/b/**"]}]}"#.to_string(),
+                        )
+                    } else if prompt_text.contains("Shared Sibling Execution Batch") {
+                        (
+                            Some("共享组原生生成标题".to_string()),
+                            "Shared batch completed cleanly".to_string(),
+                        )
+                    } else if prompt_text.contains("Short Title") {
+                        (
+                            Some("Alternate Generated Title".to_string()),
+                            "Executed short title task".to_string(),
+                        )
+                    } else {
+                        (
+                            Some("优化标题回填链路".to_string()),
+                            "Executed long title task".to_string(),
+                        )
+                    };
+
+                    out_ref.lock().unwrap().insert(cid.clone(), (gen_title, summary));
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "summary": ""
+                            }
+                        }
+                    })
+                } else {
+                    let cid = body_json
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let (gen_title, summary) = out_ref
+                        .lock()
+                        .unwrap()
+                        .get(&cid)
+                        .cloned()
+                        .unwrap_or((None, "Done".to_string()));
+                    let mut conv_obj = json!({
+                        "id": cid,
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "summary": summary
+                        }
+                    });
+                    if let Some(t) = gen_title {
+                        conv_obj["title"] = json!(t);
+                    }
+                    json!({ "conversation": conv_obj })
+                };
+
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = TempDirGuard::new("lokiro-e2e-concise-titles");
+    let ws_dir = tmp.path.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "csrf-title",
+            Some("proj-title".to_string()),
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "concise-title-ws",
+            "root_path": ws_dir.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201);
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    let prof = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/connectors/profiles"),
+        Some(json!({
+            "name": "agy-conv-title",
+            "provider": "antigravity",
+            "transport": "antigravity_conversation",
+            "model": "gemini-4-neon-high"
+        })),
+    )
+    .await;
+    assert_eq!(prof.status, 201);
+
+    // 1. Test POST /api/v1/workspaces/{id}/tasks/generate-title (mock + live)
+    let raw_verbose_req = "当前发起的任务和子任务标题过长且难读，希望默认复用 Antigravity 原生自动标题生成能力并在前端和编排器做非破坏性精简展示";
+    let gen_mock = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks/generate-title"),
+        Some(json!({
+            "text": raw_verbose_req,
+            "use_mock": true,
+            "language": "zh"
+        })),
+    )
+    .await;
+    assert_eq!(gen_mock.status, 200, "{}", gen_mock.text());
+    let gen_mock_json = gen_mock.json();
+    assert_eq!(gen_mock_json["generated_by"], "local_compactor");
+    assert_eq!(gen_mock_json["compacted"], true);
+    assert_eq!(gen_mock_json["description"], raw_verbose_req);
+    assert!(
+        !lokiro_server::orchestrator::is_overly_long_task_title(
+            gen_mock_json["title"].as_str().unwrap()
+        ),
+        "mock generated title should be concise: {gen_mock_json}"
+    );
+
+    let gen_live = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks/generate-title"),
+        Some(json!({
+            "text": raw_verbose_req,
+            "description": "补充验收说明",
+            "provider": "antigravity",
+            "language": "zh"
+        })),
+    )
+    .await;
+    assert_eq!(gen_live.status, 200, "{}", gen_live.text());
+    let gen_live_json = gen_live.json();
+    assert_eq!(gen_live_json["title"], "优化任务标题精简展示");
+    assert_eq!(gen_live_json["compacted"], true);
+    assert!(
+        gen_live_json["description"]
+            .as_str()
+            .unwrap()
+            .contains(raw_verbose_req)
+            && gen_live_json["description"]
+                .as_str()
+                .unwrap()
+                .contains("补充验收说明"),
+        "live generated description should preserve full requirement + existing description: {gen_live_json}"
+    );
+    assert!(
+        gen_live_json["generated_by"]
+            .as_str()
+            .unwrap()
+            .starts_with("antigravity:"),
+        "expected antigravity generated_by, got {gen_live_json}"
+    );
+
+    // 2. Test mock decompose compacts overly long parent title when naming child cases
+    let mock_parent = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": raw_verbose_req,
+            "description": "",
+            "isolation_mode": "shared_lock"
+        })),
+    )
+    .await;
+    assert_eq!(mock_parent.status, 201);
+    let mock_parent_id = mock_parent.json()["id"].as_str().unwrap().to_string();
+    let mock_dec = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{mock_parent_id}/decompose"),
+        Some(json!({ "max_subtasks": 2, "use_mock": true })),
+    )
+    .await;
+    assert_eq!(mock_dec.status, 200, "{}", mock_dec.text());
+    let mock_children = mock_dec.json()["created_tasks"].as_array().unwrap().clone();
+    assert_eq!(mock_children.len(), 2);
+    for child in &mock_children {
+        let ct = child["title"].as_str().unwrap();
+        assert!(
+            !lokiro_server::orchestrator::is_overly_long_task_title(ct),
+            "mock child title should be compact, got '{ct}'"
+        );
+    }
+
+    // 3. Test live decompose: parent with overly long title & empty description gets native generated
+    //    title backfill; short child stays untouched; overly long child gets compacted non-destructively.
+    let live_parent = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": raw_verbose_req,
+            "description": "",
+            "isolation_mode": "shared_lock",
+            "preferred_provider": "antigravity",
+            "metadata": {
+                "conversation_title": "stale-title-must-be-stripped",
+                "force_conversation_title": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(live_parent.status, 201);
+    let live_parent_id = live_parent.json()["id"].as_str().unwrap().to_string();
+
+    let live_dec = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{live_parent_id}/decompose"),
+        Some(json!({ "max_subtasks": 2, "provider": "antigravity" })),
+    )
+    .await;
+    assert_eq!(live_dec.status, 200, "{}", live_dec.text());
+    let live_dec_json = live_dec.json();
+    let live_children = live_dec_json["created_tasks"].as_array().unwrap();
+    assert_eq!(live_children.len(), 2);
+
+    let short_child = live_children
+        .iter()
+        .find(|t| t["title"] == "Auth Handler")
+        .expect("concise child title 'Auth Handler' must stay untouched");
+    assert!(
+        short_child["metadata"].get("original_title").is_none(),
+        "concise child should not be marked compacted: {short_child}"
+    );
+
+    let compacted_child = live_children
+        .iter()
+        .find(|t| t["title"] != "Auth Handler")
+        .expect("expected second normalized child");
+    let compacted_child_title = compacted_child["title"].as_str().unwrap();
+    assert!(
+        !lokiro_server::orchestrator::is_overly_long_task_title(compacted_child_title),
+        "long agent subtask title should be compacted, got '{compacted_child_title}'"
+    );
+    assert!(
+        compacted_child["metadata"]["original_title"]
+            .as_str()
+            .unwrap()
+            .contains("当前拆解出来的子任务标题非常非常长"),
+        "original long subtask title must be preserved in metadata.original_title: {compacted_child}"
+    );
+    assert!(
+        compacted_child["description"]
+            .as_str()
+            .unwrap()
+            .contains("当前拆解出来的子任务标题非常非常长")
+            && compacted_child["description"]
+                .as_str()
+                .unwrap()
+                .contains("Detail body for long subtask"),
+        "original long subtask title must be preserved in description: {compacted_child}"
+    );
+
+    let parent_after_dec = http_request(addr, "GET", &format!("/api/v1/tasks/{live_parent_id}"), None)
+        .await
+        .json();
+    assert_eq!(
+        parent_after_dec["title"], "复用原生对话标题生成",
+        "overly long parent title should be backfilled with Antigravity generated title: {parent_after_dec}"
+    );
+    assert_eq!(
+        parent_after_dec["description"], raw_verbose_req,
+        "empty parent description should preserve the original long title text"
+    );
+    assert_eq!(
+        parent_after_dec["metadata"]["original_title"], raw_verbose_req,
+        "parent metadata.original_title should preserve original title"
+    );
+    assert_eq!(
+        parent_after_dec["metadata"]["conversation_generated_title"],
+        "复用原生对话标题生成"
+    );
+
+    // 4. Test single-task & shared-group live execution:
+    //    - Short task title is NOT overwritten even when Antigravity returns a generated title
+    //    - Shared group execution does NOT inject `Lokiro Shared` or any `title` into CreateConversation
+    let short_task_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Short Title",
+            "description": "Must stay intact",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none",
+            "preferred_provider": "antigravity",
+            "write_scope": ["crates/short/**"]
+        })),
+    )
+    .await;
+    assert_eq!(short_task_res.status, 201);
+    let short_task_id = short_task_res.json()["id"].as_str().unwrap().to_string();
+
+    // Create a shared-group parent with two disjoint sibling subtasks (both approval_policy=none)
+    let sg_parent_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "这个共享父任务本身有一个非常非常长而且超过四十四宽度单位的原始标题用于在共享会话执行时验证标题回填能力",
+            "description": "",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none",
+            "preferred_provider": "antigravity"
+        })),
+    )
+    .await;
+    assert_eq!(sg_parent_res.status, 201);
+    let sg_parent_id = sg_parent_res.json()["id"].as_str().unwrap().to_string();
+
+    for (title, scope) in [
+        ("Sibling One", "crates/s1/**"),
+        ("Sibling Two", "crates/s2/**"),
+    ] {
+        let sub = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/tasks/{sg_parent_id}/subtasks"),
+            Some(json!({
+                "title": title,
+                "description": "Disjoint sibling",
+                "created_by_type": "agent",
+                "created_by_id": "planner",
+                "isolation_mode": "shared_lock",
+                "approval_policy": "none",
+                "write_scope": [scope],
+                "preferred_provider": "antigravity",
+                "metadata": {
+                    "shared_context_group": sg_parent_id,
+                    "conversation_title": "stale-sibling-title",
+                    "force_conversation_title": true
+                }
+            })),
+        )
+        .await;
+        assert_eq!(sub.status, 201, "{}", sub.text());
+    }
+
+    // Run short task + shared group siblings via live dispatch
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [short_task_id, sg_parent_id],
+            "max_parallel": 4
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    let disp_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/runs/{run_id}/dispatch-live"),
+        Some(json!({ "provider": "antigravity" })),
+    )
+    .await;
+    assert_eq!(disp_res.status, 200, "{}", disp_res.text());
+
+    // Wait for run completion, approving bottom-up leaf reviews along the way
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        let st = detail["run"]["status"].as_str().unwrap_or("");
+        if st == "completed" {
+            break;
+        }
+        if st == "waiting_approval" {
+            let apprs = http_request(
+                addr,
+                "GET",
+                &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+                None,
+            )
+            .await
+            .json();
+            if let Some(arr) = apprs.as_array() {
+                for ap in arr {
+                    if let Some(aid) = ap["id"].as_str() {
+                        let res = http_request(
+                            addr,
+                            "POST",
+                            &format!("/api/v1/approvals/{aid}/resolve"),
+                            Some(json!({
+                                "decision": "approved",
+                                "decided_by": "human_director",
+                                "decision_note": "Verified"
+                            })),
+                        )
+                        .await;
+                        assert_eq!(res.status, 200, "{}", res.text());
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for live run completion: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify short task title was NOT overwritten, while generated title was recorded in metadata
+    let short_after = http_request(addr, "GET", &format!("/api/v1/tasks/{short_task_id}"), None)
+        .await
+        .json();
+    assert_eq!(short_after["title"], "Short Title");
+    assert_eq!(
+        short_after["metadata"]["conversation_generated_title"],
+        "Alternate Generated Title"
+    );
+
+    // Verify shared group parent title was backfilled with generated title
+    let sg_parent_after = http_request(addr, "GET", &format!("/api/v1/tasks/{sg_parent_id}"), None)
+        .await
+        .json();
+    assert_eq!(sg_parent_after["title"], "共享组原生生成标题");
+    assert!(
+        sg_parent_after["metadata"]["original_title"]
+            .as_str()
+            .unwrap()
+            .contains("这个共享父任务本身有一个非常非常长")
+    );
+
+    // Verify NONE of the CreateConversation payloads injected `title` (neither single nor shared group)
+    let creates = recorded_creates.lock().unwrap();
+    assert!(
+        creates.len() >= 4,
+        "expected live generate-title + decompose + single + shared CreateConversation calls, got {}",
+        creates.len()
+    );
+    let mut saw_shared_tag = false;
+    for req in creates.iter() {
+        assert!(
+            req.get("title").is_none(),
+            "CreateConversation must omit title so Antigravity generates it natively, got {req}"
+        );
+        if let Some(tags) = req.get("tags").and_then(Value::as_array)
+            && tags.iter().any(|t| t.as_str() == Some("shared-context"))
+        {
+            saw_shared_tag = true;
+        }
+    }
+    assert!(
+        saw_shared_tag,
+        "expected shared-group CreateConversation to retain 'shared-context' tag"
+    );
+
+    ls_handle.abort();
+}

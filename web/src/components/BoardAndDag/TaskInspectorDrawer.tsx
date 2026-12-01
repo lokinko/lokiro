@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
   ChevronDown,
+  Loader2,
   Lock,
   Play,
   Plus,
@@ -24,6 +25,10 @@ import {
 } from "../../types";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
 import { countCascadeDescendants } from "../../utils/taskHierarchy";
+import {
+  isOverlyLongTaskTitle,
+  resolveReadableTaskTitle,
+} from "../../utils/taskTitle";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
 import {
   AuthorBadge,
@@ -43,8 +48,15 @@ interface TaskInspectorDrawerProps {
 }
 
 export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawerProps) {
-  const { t, edgeKindLabel, taskStatusLabel, isolationLabel, approvalPolicyLabel, discoveryModeLabel } =
-    useI18n();
+  const {
+    t,
+    locale,
+    edgeKindLabel,
+    taskStatusLabel,
+    isolationLabel,
+    approvalPolicyLabel,
+    discoveryModeLabel,
+  } = useI18n();
   const [drawerTab, setDrawerTab] = useState<"overview" | "settings">("overview");
 
   const [title, setTitle] = useState(task.title);
@@ -97,6 +109,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const [subDesc, setSubDesc] = useState("");
   const [subScope, setSubScope] = useState("");
   const [subCreating, setSubCreating] = useState(false);
+  const [generatingTitle, setGeneratingTitle] = useState(false);
+  const [generatingSubTitle, setGeneratingSubTitle] = useState(false);
   const activity = store.taskActivityById[task.id] as LiveActivityView | undefined;
   const decomposing =
     Boolean(store.decomposingTaskIds[task.id]) ||
@@ -248,8 +262,10 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
           ...(groupId.trim() ? [`group:${groupId.trim()}`] : []),
         ])
       );
+      const nextTitle = title.trim() || task.title;
+      const titleWasEdited = nextTitle !== task.title;
       await store.updateTask(task.id, {
-        title: title.trim() || task.title,
+        title: nextTitle,
         description,
         status,
         kanban_column: status,
@@ -277,6 +293,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
           effort: effortOverride || undefined,
           group_id: groupId.trim() || undefined,
           allowed_roles: allowedRoles,
+          ...(titleWasEdited ? { title_manually_edited: true } : {}),
         },
         expected_version: task.version,
       });
@@ -342,7 +359,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
         <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
-            title={t("从此处编译并运行", "Compile & Run from Here")}
+            title={t("从此任务开始运行", "Run from this task")}
             onClick={() => store.setCompileModalEntryIds([task.id])}
             className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-indigo-500"
           >
@@ -423,16 +440,59 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                 </div>
               )}
 
-              <div>
-                <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                  {t("标题", "Title")}
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    {t("标题", "Title")}
+                  </label>
+                  {isOverlyLongTaskTitle(title) && (
+                    <button
+                      type="button"
+                      disabled={generatingTitle}
+                      onClick={async () => {
+                        setGeneratingTitle(true);
+                        try {
+                          const res = await store.generateTaskTitle({
+                            text: title,
+                            description,
+                            language: locale,
+                          });
+                          setTitle(res.title);
+                          setDescription(res.description);
+                        } finally {
+                          setGeneratingTitle(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {generatingTitle ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3" />
+                      )}
+                      {t("精简标题", "Auto-title")}
+                    </button>
+                  )}
+                </div>
                 <input
                   required
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 />
+                {typeof task.metadata?.original_title === "string" &&
+                  task.metadata.original_title.trim() &&
+                  task.metadata.original_title.trim() !== title.trim() && (
+                    <p
+                      title={task.metadata.original_title}
+                      className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 px-2.5 py-1.5 text-[11px] leading-relaxed text-zinc-500 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400"
+                    >
+                      <span className="font-medium text-zinc-600 dark:text-zinc-300">
+                        {t("原始需求：", "Original: ")}
+                      </span>
+                      {task.metadata.original_title}
+                    </p>
+                  )}
               </div>
 
               <div>
@@ -524,15 +584,19 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                       </span>
                     )}
                   </div>
-                  {parentTask && (
-                    <button
-                      type="button"
-                      onClick={() => store.setSelectedTaskId(parentTask.id)}
-                      className="truncate text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                    >
-                      ↑ {parentTask.title}
-                    </button>
-                  )}
+                  {parentTask && (() => {
+                    const parentResolved = resolveReadableTaskTitle(parentTask);
+                    return (
+                      <button
+                        type="button"
+                        title={parentResolved.fullTitle}
+                        onClick={() => store.setSelectedTaskId(parentTask.id)}
+                        className="truncate text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                      >
+                        ↑ {parentResolved.displayTitle}
+                      </button>
+                    );
+                  })()}
                 </div>
 
                 {childTasks.length > 0 && (
@@ -542,6 +606,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                       const ctConflict = store.worktreeConflicts.find(
                         (c) => c.status !== "resolved" && c.incoming_task_id === ct.id
                       );
+                      const ctResolved = resolveReadableTaskTitle(ct);
                       return (
                         <button
                           key={ct.id}
@@ -550,8 +615,11 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                           className="flex w-full items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/10"
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="truncate text-[11px] font-medium text-zinc-800 dark:text-zinc-100">
-                              {ct.title}
+                            <div
+                              title={ctResolved.fullTitle}
+                              className="truncate text-[11px] font-medium text-zinc-800 dark:text-zinc-100"
+                            >
+                              {ctResolved.displayTitle}
                             </div>
                             {ctConflict && (
                               <div className="truncate text-[10px] text-amber-600 dark:text-amber-300">
@@ -651,12 +719,47 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
 
                     {showAddSubtask && remainingSlots > 0 && (
                       <div className="space-y-2 rounded-xl border border-zinc-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-900">
-                        <input
-                          value={subTitle}
-                          onChange={(e) => setSubTitle(e.target.value)}
-                          placeholder={t("子任务标题...", "Subtask title...")}
-                          className={fieldCls}
-                        />
+                        <div className="space-y-1">
+                          <input
+                            value={subTitle}
+                            onChange={(e) => setSubTitle(e.target.value)}
+                            placeholder={t("子任务标题...", "Subtask title...")}
+                            className={fieldCls}
+                          />
+                          {isOverlyLongTaskTitle(subTitle) && (
+                            <div className="flex items-center justify-between gap-2 rounded-md bg-indigo-50/80 px-2 py-1 text-[10px] text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-200">
+                              <span>
+                                {t("标题偏长，可一键精简", "Title is long — auto-distill")}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={generatingSubTitle}
+                                onClick={async () => {
+                                  setGeneratingSubTitle(true);
+                                  try {
+                                    const res = await store.generateTaskTitle({
+                                      text: subTitle,
+                                      description: subDesc,
+                                      language: locale,
+                                    });
+                                    setSubTitle(res.title);
+                                    setSubDesc(res.description);
+                                  } finally {
+                                    setGeneratingSubTitle(false);
+                                  }
+                                }}
+                                className="inline-flex shrink-0 items-center gap-1 rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                              >
+                                {generatingSubTitle ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-2.5 w-2.5" />
+                                )}
+                                {t("精简标题", "Auto-title")}
+                              </button>
+                            </div>
+                          )}
+                        </div>
                         <textarea
                           rows={2}
                           value={subDesc}

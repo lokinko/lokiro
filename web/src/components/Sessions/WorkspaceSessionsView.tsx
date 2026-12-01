@@ -47,6 +47,10 @@ import {
   findWorkspaceByWorkingPath,
   normalizeWorkingPath,
 } from "../../utils/workspacePath";
+import {
+  isOverlyLongTaskTitle,
+  resolveReadableTaskTitle,
+} from "../../utils/taskTitle";
 import { TaskInspectorDrawer } from "../BoardAndDag/TaskInspectorDrawer";
 import {
   AuthorBadge,
@@ -262,7 +266,7 @@ function describeAuditEvent(
 }
 
 export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [searchQuery, setSearchQuery] = useState("");
   const [includeDone, setIncludeDone] = useState(true);
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
@@ -290,6 +294,7 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
   const [taskProviderInput, setTaskProviderInput] = useState<AgentProvider | "">("antigravity");
   const [taskWriteScopeInput, setTaskWriteScopeInput] = useState("");
   const [creatingByPath, setCreatingByPath] = useState(false);
+  const [generatingSessionTitle, setGeneratingSessionTitle] = useState(false);
 
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -825,9 +830,17 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                                         className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
                                       />
                                       <div className="min-w-0">
-                                        <p className="line-clamp-2 text-xs font-medium leading-snug text-zinc-900 dark:text-zinc-100">
-                                          {item.task.title}
-                                        </p>
+                                        {(() => {
+                                          const itemTitle = resolveReadableTaskTitle(item.task);
+                                          return (
+                                            <p
+                                              title={itemTitle.fullTitle}
+                                              className="line-clamp-2 text-xs font-medium leading-snug text-zinc-900 dark:text-zinc-100"
+                                            >
+                                              {itemTitle.displayTitle}
+                                            </p>
+                                          );
+                                        })()}
                                       </div>
                                     </div>
                                     <span className="shrink-0 text-[10px] text-zinc-400">
@@ -942,9 +955,17 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
 
                   {/* Title & Badges */}
                   <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                    <h1 className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
-                      {focusedTask.title}
-                    </h1>
+                    {(() => {
+                      const focusedTitle = resolveReadableTaskTitle(focusedTask);
+                      return (
+                        <h1
+                          title={focusedTitle.fullTitle}
+                          className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100"
+                        >
+                          {focusedTitle.displayTitle}
+                        </h1>
+                      );
+                    })()}
                     <TaskStatusPill status={focusedTask.status} />
                     <IsolationBadge mode={focusedTask.isolation_mode} />
                     <ProviderBadge provider={focusedTask.preferred_provider} />
@@ -976,11 +997,12 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
 
                   <button
                     type="button"
+                    title={t("确认步骤并运行当前任务", "Review steps and run this task")}
                     onClick={() => store.setCompileModalEntryIds([focusedTask.id])}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500"
                   >
                     <Play className="h-3 w-3 fill-current" />
-                    {t("编译并运行", "Compile & Run")}
+                    {t("运行任务", "Run")}
                   </button>
 
                   <button
@@ -1517,10 +1539,43 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                 </div>
               )}
 
-              <div>
-                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">
-                  {t("任务标题", "Task Title")}
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block font-medium text-zinc-700 dark:text-zinc-300">
+                    {t("任务标题", "Task Title")}
+                  </label>
+                  {isOverlyLongTaskTitle(taskTitleInput) && (
+                    <button
+                      type="button"
+                      disabled={generatingSessionTitle}
+                      onClick={async () => {
+                        setGeneratingSessionTitle(true);
+                        try {
+                          const res = await store.generateTaskTitle(
+                            {
+                              text: taskTitleInput,
+                              description: taskDescInput,
+                              language: locale,
+                            },
+                            matchedExistingWorkspace?.id
+                          );
+                          setTaskTitleInput(res.title);
+                          setTaskDescInput(res.description);
+                        } finally {
+                          setGeneratingSessionTitle(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {generatingSessionTitle ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3" />
+                      )}
+                      {t("精简标题", "Auto-title")}
+                    </button>
+                  )}
+                </div>
                 <input
                   required
                   autoFocus

@@ -26,6 +26,8 @@ import type {
   DiscussionChannel,
   DiscussionMessage,
   FileLease,
+  GenerateTaskTitleRequest,
+  GenerateTaskTitleResponse,
   HealthResponse,
   InitConnectorsRequest,
   InitConnectorsResponse,
@@ -297,6 +299,16 @@ export const lokiroApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  generateTaskTitle: (workspaceId: string, payload: GenerateTaskTitleRequest) =>
+    request<GenerateTaskTitleResponse>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tasks/generate-title`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      45_000
+    ),
 
   createSubtask: (parentTaskId: string, payload: CreateSubtaskRequest) =>
     request<CreateSubtaskResponse>(

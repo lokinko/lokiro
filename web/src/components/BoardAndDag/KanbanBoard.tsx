@@ -3,6 +3,7 @@ import { Play, Plus, ShieldCheck } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { MAX_CHILDREN_PER_PARENT, type TaskNode, type TaskStatus } from "../../types";
+import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import {
   TASK_STATUS_META,
   TaskPhasePill,
@@ -256,9 +257,17 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <span className="text-[13px] font-medium leading-snug text-zinc-900 dark:text-zinc-100">
-                        {task.title}
-                      </span>
+                      {(() => {
+                        const resolved = resolveReadableTaskTitle(task);
+                        return (
+                          <span
+                            title={resolved.fullTitle}
+                            className="line-clamp-2 text-[13px] font-medium leading-snug text-zinc-900 dark:text-zinc-100"
+                          >
+                            {resolved.displayTitle}
+                          </span>
+                        );
+                      })()}
                       <div className="flex shrink-0 items-center gap-1.5">
                         {showDistinctStatus && (
                           <span
@@ -330,7 +339,7 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
 
                       <button
                         type="button"
-                        title={t("从此处编译并运行", "Compile & Run from Here")}
+                        title={t("从此任务开始运行", "Run from this task")}
                         onClick={(e) => {
                           e.stopPropagation();
                           store.setCompileModalEntryIds([task.id]);

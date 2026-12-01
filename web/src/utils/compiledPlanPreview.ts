@@ -1,6 +1,7 @@
 import type {
   AgentProvider,
   CompiledPlan,
+  CompilerDiagnostic,
   ConnectorProfile,
   DiagnosticSeverity,
   DiscoveryMode,
@@ -16,6 +17,11 @@ import type {
 import { DEFAULT_PROVIDER_PRESETS, findProviderPreset, readStr } from "./modelPresets";
 
 export type PreviewLocale = "zh" | "en";
+
+export type DiagnosticVisibilityBucket =
+  | "blocking_error"
+  | "actionable_warning"
+  | "background_info";
 
 export type LaneExecutionAction =
   | "execute"
@@ -109,6 +115,13 @@ export interface WavePreviewItem {
   lanes: LanePreviewItem[];
 }
 
+export interface FriendlyDiagnosticCopy {
+  bucket: DiagnosticVisibilityBucket;
+  friendlyTitle: string;
+  friendlyMessage: string;
+  actionHint: string | null;
+}
+
 export interface DiagnosticPreviewItem {
   code: string;
   severity: DiagnosticSeverity;
@@ -116,6 +129,29 @@ export interface DiagnosticPreviewItem {
   formattedMessage: string;
   taskIds: string[];
   tasks: TaskRefSummary[];
+  bucket: DiagnosticVisibilityBucket;
+  friendlyTitle: string;
+  friendlyMessage: string;
+  actionHint: string | null;
+}
+
+export interface GroupedDiagnosticsPreview {
+  blockingErrors: DiagnosticPreviewItem[];
+  actionableWarnings: DiagnosticPreviewItem[];
+  backgroundInfos: DiagnosticPreviewItem[];
+}
+
+export interface DefaultModelSummaryInput {
+  profiles?: ConnectorProfile[];
+  presets?: ProviderModelPreset[];
+  orchestratorOverride?: OrchestratorOverrideInput;
+  locale?: PreviewLocale;
+}
+
+export interface DefaultModelSummary {
+  label: string;
+  isCustomOverride: boolean;
+  effective: EffectiveModelConfig;
 }
 
 export interface ContextPlanPreviewItem {
@@ -187,6 +223,8 @@ export interface CompiledPlanPreviewModel {
   resettableTasksCount: number;
   unexpandedHumanLeafIds: string[];
   diagnostics: DiagnosticPreviewItem[];
+  groupedDiagnostics: GroupedDiagnosticsPreview;
+  defaultModelSummary: DefaultModelSummary;
   waves: WavePreviewItem[];
   contextPlanRows: ContextPlanPreviewItem[];
   channels: ChannelPreviewItem[];
@@ -502,6 +540,364 @@ export function resolveEffectiveModelConfig(
   };
 }
 
+const PROVIDER_SHORT_LABELS: Record<AgentProvider, string> = {
+  antigravity: "Antigravity",
+  codex: "Codex",
+  gemini: "Gemini",
+  claude: "Claude",
+  custom: "Custom",
+  mock: "Mock",
+};
+
+export function classifyDiagnostic(
+  diag: Pick<CompilerDiagnostic, "code" | "severity">
+): DiagnosticVisibilityBucket {
+  if (diag.severity === "error") {
+    return "blocking_error";
+  }
+  if (diag.severity === "warning") {
+    return "actionable_warning";
+  }
+  return "background_info";
+}
+
+function firstQuotedLabel(text: string): string | null {
+  const m = text.match(/'([^']+)'/);
+  return m?.[1]?.trim() || null;
+}
+
+export function formatFriendlyDiagnostic(
+  diag: Pick<CompilerDiagnostic, "code" | "severity" | "message" | "task_ids">,
+  taskMap: Map<string, TaskNode>,
+  locale: PreviewLocale = "zh"
+): FriendlyDiagnosticCopy {
+  const bucket = classifyDiagnostic(diag);
+  const formatted = formatTextWithTaskTitles(diag.message, taskMap);
+  const taskLabels = (diag.task_ids ?? []).map((id) =>
+    formatTaskDisplayLabel(id, taskMap, false)
+  );
+  const primaryTask = taskLabels[0] ?? firstQuotedLabel(formatted);
+  const secondaryTask = taskLabels[1] ?? null;
+
+  switch (diag.code) {
+    case "DIRTY_WORKSPACE_REPO": {
+      const dirtyMatch = diag.message.match(
+        /has\s+(\d+)\s+uncommitted\/untracked\s+path\(s\):\s*\[([^\]]*)\]/i
+      );
+      const count = dirtyMatch?.[1] ?? null;
+      const paths = dirtyMatch?.[2]?.trim() || null;
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "工作区存在未提交的 Git 改动",
+          friendlyMessage:
+            count && paths
+              ? `当前仓库有 ${count} 处未提交/未跟踪改动（${paths}）。独立分支任务会基于当前 HEAD 启动，不会包含这些本地修改。`
+              : "当前仓库存在未提交或未跟踪的本地改动。独立分支任务会基于当前 HEAD 启动，不会包含这些本地修改。",
+          actionHint: "建议先提交或暂存本地改动，或知晓运行完成后合并分支时可能出现冲突。",
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Uncommitted Git changes in workspace",
+        friendlyMessage:
+          count && paths
+            ? `Repository has ${count} uncommitted/untracked path(s) (${paths}). Isolated branch tasks start from HEAD and will not include these local edits.`
+            : "Repository has uncommitted or untracked local changes. Isolated branch tasks start from HEAD and will not include these local edits.",
+        actionHint:
+          "Commit or stash local edits first, or expect potential merge conflicts when merging results back.",
+      };
+    }
+
+    case "EMPTY_WRITE_SCOPE_WILDCARD": {
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "共享锁任务未限定写入范围",
+          friendlyMessage: primaryTask
+            ? `「${primaryTask}」采用共享锁模式且未限定写入范围，系统将串行执行以防止文件冲突。`
+            : "存在共享锁任务未限定写入范围，系统将串行执行以防止文件冲突。",
+          actionHint: "如需并行加速，可在任务抽屉中补充写入路径或改用独立分支隔离。",
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Shared-lock task has no write scope",
+        friendlyMessage: primaryTask
+          ? `"${primaryTask}" uses shared-lock mode with an empty write scope and will run serially to avoid file conflicts.`
+          : "A shared-lock task has an empty write scope and will run serially to avoid file conflicts.",
+        actionHint:
+          "Specify write paths in the task inspector or switch to branch isolation to enable parallel execution.",
+      };
+    }
+
+    case "WORKTREE_MERGE_OVERLAP": {
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "并行分支存在修改范围重叠",
+          friendlyMessage:
+            primaryTask && secondaryTask
+              ? `「${primaryTask}」与「${secondaryTask}」的写入范围存在重叠，将在各自独立分支中并行运行，完成后合并时可能需要处理冲突。`
+              : "多个并行分支任务的写入范围存在重叠，完成后合并时可能需要处理冲突。",
+          actionHint: "可直接运行并在完成后合并，也可提前细化各任务的写入范围以降低冲突概率。",
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Overlapping write scopes across parallel branches",
+        friendlyMessage:
+          primaryTask && secondaryTask
+            ? `"${primaryTask}" and "${secondaryTask}" have overlapping write scopes; they will run in parallel branches and may require merge reconciliation afterward.`
+            : "Parallel branch tasks have overlapping write scopes and may require merge reconciliation afterward.",
+        actionHint:
+          "You can run as-is and reconcile during merge, or narrow each task's write scope beforehand.",
+      };
+    }
+
+    case "HIERARCHY_MAX_CHILDREN_EXCEEDED": {
+      const countMatch = diag.message.match(/has\s+(\d+)\s+child\s+nodes/i);
+      const childCount =
+        countMatch?.[1] ??
+        (diag.task_ids.length > 1 ? String(diag.task_ids.length - 1) : null);
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "子任务数量超出每层上限",
+          friendlyMessage:
+            primaryTask && childCount
+              ? `「${primaryTask}」下有 ${childCount} 个直接子任务，超过了每层最多 3 个子任务的限制。`
+              : "存在父任务包含超过 3 个直接子任务，超出了每层最多 3 个子任务的限制。",
+          actionHint: "请合并或分组整理多余子任务，使每个父任务下不超过 3 个子任务后再启动。",
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Too many direct subtasks in one layer",
+        friendlyMessage:
+          primaryTask && childCount
+            ? `"${primaryTask}" has ${childCount} direct subtasks, exceeding the maximum of 3 per layer.`
+            : "A parent task exceeds the maximum of 3 direct subtasks per layer.",
+        actionHint:
+          "Merge or regroup extra subtasks so each parent has at most 3 direct children, then try again.",
+      };
+    }
+
+    case "AGENT_SUBTASK_DEPTH_EXCEEDED": {
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "智能体拆解层级超出限制",
+          friendlyMessage:
+            primaryTask && secondaryTask
+              ? `智能体创建的任务「${primaryTask}」不能继续包含智能体子任务「${secondaryTask}」（智能体仅允许在人工任务下向下拆解 1 层）。`
+              : "检测到智能体连续向下拆解超过 1 层（智能体仅允许在人工任务下创建 1 层子任务）。",
+          actionHint: "请移除多余的嵌套智能体子任务，或将中间节点调整为人工任务后再启动。",
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Agent subtask depth limit exceeded",
+        friendlyMessage:
+          primaryTask && secondaryTask
+            ? `Agent-created task "${primaryTask}" cannot contain agent-created child "${secondaryTask}" (agents may only decompose 1 layer beneath human tasks).`
+            : "Agent-created subtasks exceed 1 layer beneath a human task.",
+        actionHint:
+          "Remove the nested agent subtask or promote the intermediate task to a human task before starting.",
+      };
+    }
+
+    case "DAG_CYCLE_DETECTED": {
+      const cycleDetail = formatted.replace(/^Cycle detected in DAG:\s*/i, "");
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "任务之间存在循环依赖",
+          friendlyMessage: `检测到循环依赖链路：${cycleDetail}，无法确定执行先后顺序。`,
+          actionHint: "请断开环路中的至少一条依赖连线后再运行。",
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Circular task dependency detected",
+        friendlyMessage: `Tasks form a dependency cycle (${cycleDetail}) and cannot be ordered.`,
+        actionHint: "Remove at least one link in the cycle before launching.",
+      };
+    }
+
+    case "LEAF_HUMAN_CONFIRMATION_ENABLED": {
+      const countMatch = diag.message.match(/^(\d+)\s+bottom\s+leaf/i);
+      const count = countMatch?.[1] ?? String(diag.task_ids.length);
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "叶子任务完成后需人工验收",
+          friendlyMessage: `共 ${count} 个最底层子任务会优先执行，完成后需人工确认才会解锁上层汇总步骤。`,
+          actionHint: null,
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Leaf tasks require human confirmation",
+        friendlyMessage: `${count} bottom leaf task(s) will run first and wait for human confirmation before unlocking parent steps.`,
+        actionHint: null,
+      };
+    }
+
+    case "DONE_TASK_SATISFIED": {
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "已完成任务将自动跳过",
+          friendlyMessage: primaryTask
+            ? `「${primaryTask}」已完成，本次运行将直接复用其结果。`
+            : "存在已完成的下游任务，本次运行将直接跳过。",
+          actionHint: "如需重新执行，可勾选上方的重置重跑选项。",
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Completed task will be skipped",
+        friendlyMessage: primaryTask
+          ? `"${primaryTask}" is already done and will be reused without re-running.`
+          : "A downstream task is already done and will be skipped.",
+        actionHint: "Check the reset-and-rerun option above if you want to run it again.",
+      };
+    }
+
+    case "CANCELLED_DOWNSTREAM_SKIPPED": {
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "已取消的下游任务已排除",
+          friendlyMessage: primaryTask
+            ? `已取消的任务「${primaryTask}」不会包含在本次运行中。`
+            : "已取消的下游任务已自动从本次运行中排除。",
+          actionHint: null,
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Cancelled downstream task excluded",
+        friendlyMessage: primaryTask
+          ? `Cancelled task "${primaryTask}" has been excluded from this run.`
+          : "A cancelled downstream task has been excluded from this run.",
+        actionHint: null,
+      };
+    }
+
+    case "SERIAL_BARRIER_INSERTED": {
+      const limitMatch = diag.message.match(/max_parallel_per_wave\s+limit\s+\((\d+)\)/i);
+      if (locale === "zh") {
+        return {
+          bucket,
+          friendlyTitle: "已插入串行等待步骤",
+          friendlyMessage: limitMatch
+            ? primaryTask
+              ? `受每步最大并行数（${limitMatch[1]}）限制，「${primaryTask}」已顺延至后续步骤执行。`
+              : `受每步最大并行数（${limitMatch[1]}）限制，部分任务已顺延至后续步骤执行。`
+            : primaryTask
+            ? `因写入范围冲突，「${primaryTask}」将等待前置任务完成后再串行执行。`
+            : formatted,
+          actionHint: null,
+        };
+      }
+      return {
+        bucket,
+        friendlyTitle: "Serial wait step inserted",
+        friendlyMessage: limitMatch
+          ? primaryTask
+            ? `Deferred "${primaryTask}" to a later step due to the max-parallel limit (${limitMatch[1]}).`
+            : `Deferred task(s) to a later step due to the max-parallel limit (${limitMatch[1]}).`
+          : primaryTask
+          ? `"${primaryTask}" will wait for conflicting tasks to finish before running serially.`
+          : formatted,
+        actionHint: null,
+      };
+    }
+
+    default: {
+      const fallbackTitle =
+        bucket === "blocking_error"
+          ? locale === "zh"
+            ? "计划检查错误"
+            : "Plan check error"
+          : bucket === "actionable_warning"
+          ? locale === "zh"
+            ? "运行前注意事项"
+            : "Pre-run warning"
+          : locale === "zh"
+          ? "计划说明"
+          : "Plan note";
+      return {
+        bucket,
+        friendlyTitle: fallbackTitle,
+        friendlyMessage: formatted,
+        actionHint: null,
+      };
+    }
+  }
+}
+
+export function summarizeDefaultModelConfig(
+  input: DefaultModelSummaryInput
+): DefaultModelSummary {
+  const {
+    profiles = [],
+    presets = DEFAULT_PROVIDER_PRESETS,
+    orchestratorOverride,
+    locale = "zh",
+  } = input;
+
+  const isCustomOverride = Boolean(
+    readStr(orchestratorOverride?.provider) ||
+      readStr(orchestratorOverride?.model) ||
+      readStr(orchestratorOverride?.effort)
+  );
+
+  const effective = resolveEffectiveModelConfig(
+    undefined,
+    orchestratorOverride,
+    profiles,
+    presets
+  );
+
+  if (!effective.provider && !effective.model && !effective.effort) {
+    return {
+      label: locale === "zh" ? "自动选择" : "Auto",
+      isCustomOverride,
+      effective,
+    };
+  }
+
+  const providerLabel = effective.provider
+    ? PROVIDER_SHORT_LABELS[effective.provider] ?? effective.provider
+    : null;
+  const mainPart = [providerLabel, effective.model].filter(Boolean).join(" / ");
+  const effortSuffix = effective.effort ? ` (${effective.effort})` : "";
+  const detail = mainPart
+    ? `${mainPart}${effortSuffix}`
+    : `${locale === "zh" ? "自动" : "Auto"}${effortSuffix}`;
+
+  const prefix = isCustomOverride
+    ? locale === "zh"
+      ? "自定义覆盖"
+      : "Custom override"
+    : effective.providerSource === "profile" || effective.modelSource === "profile"
+    ? locale === "zh"
+      ? "跟随配置"
+      : "From profile"
+    : locale === "zh"
+    ? "默认预设"
+    : "Default preset";
+
+  return {
+    label: `${prefix} · ${detail}`,
+    isCustomOverride,
+    effective,
+  };
+}
+
 export function buildCompiledPlanPreview(
   input: CompiledPlanPreviewInput
 ): CompiledPlanPreviewModel {
@@ -563,6 +959,11 @@ export function buildCompiledPlanPreview(
   const contextByTask = new Map(plan.context_plan.map((entry) => [entry.task_id, entry]));
 
   const diagnosticSeveritiesByTask = new Map<string, Set<DiagnosticSeverity>>();
+  const groupedDiagnostics: GroupedDiagnosticsPreview = {
+    blockingErrors: [],
+    actionableWarnings: [],
+    backgroundInfos: [],
+  };
   const diagnostics: DiagnosticPreviewItem[] = plan.diagnostics.map((d) => {
     for (const tid of d.task_ids) {
       let set = diagnosticSeveritiesByTask.get(tid);
@@ -572,14 +973,34 @@ export function buildCompiledPlanPreview(
       }
       set.add(d.severity);
     }
-    return {
+    const friendly = formatFriendlyDiagnostic(d, taskMap, locale);
+    const item: DiagnosticPreviewItem = {
       code: d.code,
       severity: d.severity,
       rawMessage: d.message,
       formattedMessage: formatTextWithTaskTitles(d.message, taskMap),
       taskIds: d.task_ids,
       tasks: d.task_ids.map(toTaskRef),
+      bucket: friendly.bucket,
+      friendlyTitle: friendly.friendlyTitle,
+      friendlyMessage: friendly.friendlyMessage,
+      actionHint: friendly.actionHint,
     };
+    if (friendly.bucket === "blocking_error") {
+      groupedDiagnostics.blockingErrors.push(item);
+    } else if (friendly.bucket === "actionable_warning") {
+      groupedDiagnostics.actionableWarnings.push(item);
+    } else {
+      groupedDiagnostics.backgroundInfos.push(item);
+    }
+    return item;
+  });
+
+  const defaultModelSummary = summarizeDefaultModelConfig({
+    profiles,
+    presets,
+    orchestratorOverride,
+    locale,
   });
 
   let directExecuteCount = 0;
@@ -773,6 +1194,8 @@ export function buildCompiledPlanPreview(
     resettableTasksCount,
     unexpandedHumanLeafIds,
     diagnostics,
+    groupedDiagnostics,
+    defaultModelSummary,
     waves,
     contextPlanRows,
     channels,

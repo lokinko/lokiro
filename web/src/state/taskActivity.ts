@@ -135,7 +135,9 @@ export function applyAuditEventToTasks(tasks: TaskNode[], ev: AuditEvent): TaskN
     case "task.updated": {
       const nextStatus = parseTaskStatus(payload.status);
       const nextTitle = readStr(payload.title);
-      if (!nextStatus && !nextTitle) return tasks;
+      const nextDescription =
+        typeof payload.description === "string" ? payload.description : undefined;
+      if (!nextStatus && !nextTitle && nextDescription === undefined) return tasks;
       const status = nextStatus ?? cur.status;
       const clearAgent =
         status === "backlog" ||
@@ -144,6 +146,7 @@ export function applyAuditEventToTasks(tasks: TaskNode[], ev: AuditEvent): TaskN
         status === "cancelled";
       return patchTask({
         title: nextTitle ?? cur.title,
+        ...(nextDescription !== undefined ? { description: nextDescription } : {}),
         status,
         kanban_column: status,
         assigned_agent_id: clearAgent ? null : cur.assigned_agent_id,

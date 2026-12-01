@@ -3479,6 +3479,7 @@ async fn antigravity_conversation_injects_workspace_tag_and_title_prefix() {
                 json!({
                     "conversation": {
                         "id": "conv-ws-tag-1",
+                        "title": "Fix Payment Retry Flow",
                         "state": {
                             "runState": "RUN_STATE_IDLE",
                             "updateTime": "2026-12-01T00:00:02Z",
@@ -3501,13 +3502,36 @@ async fn antigravity_conversation_injects_workspace_tag_and_title_prefix() {
         AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-ws", None)
             .with_poll_interval(Duration::from_millis(20));
 
-    let task = sample_task("t-ws-tag", vec!["src/**"], IsolationMode::SharedLock);
+    let mut task = sample_task("t-ws-tag", vec!["src/**"], IsolationMode::SharedLock);
+    task.title = "Very verbose raw user requirement sentence that should never override native Antigravity auto-titling".to_string();
     let mut ctx = sample_ctx(PathBuf::from("/tmp/atlas-payments"), task);
     ctx.workspace_id = "abcdef12-9999-4444-8888-000000000001".to_string();
 
-    let (tx, _rx) = mpsc::channel(32);
+    let (tx, mut rx) = mpsc::channel(32);
     let outcome = adapter.execute(ctx, tx).await.unwrap();
     assert_eq!(outcome.summary, "Done");
+    assert_eq!(
+        outcome
+            .raw_output
+            .as_ref()
+            .and_then(|v| v.get("generated_title"))
+            .and_then(Value::as_str),
+        Some("Fix Payment Retry Flow"),
+        "expected native generated_title extracted into raw_output"
+    );
+
+    let mut progress_msgs = Vec::new();
+    while let Ok(evt) = rx.try_recv() {
+        if let AdapterEvent::Progress { message, .. } = evt {
+            progress_msgs.push(message);
+        }
+    }
+    assert!(
+        progress_msgs
+            .iter()
+            .all(|m| !m.contains("Very verbose raw user requirement")),
+        "progress log should stay concise and not embed raw long task title: {progress_msgs:?}"
+    );
 
     let create_req = captured_create
         .lock()
@@ -3524,13 +3548,275 @@ async fn antigravity_conversation_injects_workspace_tag_and_title_prefix() {
         tags.contains(&"workspace:abcdef12"),
         "expected workspace:<short_id> tag, got {tags:?}"
     );
-    let title = create_req["title"].as_str().unwrap();
     assert!(
-        title.starts_with("[atlas-payments] "),
-        "expected workspace title prefix, got '{title}'"
+        create_req.get("title").is_none(),
+        "default CreateConversation must omit title to let Antigravity generate it natively, got {create_req}"
     );
 
     srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_conversation_title_required_fallback_and_force_override() {
+    use lokiro_runtime::antigravity::{
+        compact_fallback_conversation_title, extract_generated_conversation_title,
+    };
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Unit checks for title extraction & compaction helpers
+    assert_eq!(
+        extract_generated_conversation_title(&json!({
+            "title": "精简任务标题",
+            "state": { "title": "Secondary", "summary": "New Conversation" }
+        }))
+        .as_deref(),
+        Some("精简任务标题")
+    );
+    assert_eq!(
+        extract_generated_conversation_title(&json!({
+            "title": "[atlas] Lokiro: raw prompt",
+            "state": { "title": "State Title Wins", "summary": "Fallback Summary" }
+        }))
+        .as_deref(),
+        Some("State Title Wins")
+    );
+    assert_eq!(
+        extract_generated_conversation_title(&json!({
+            "state": { "summary": "Optimize DAG Scheduler" }
+        }))
+        .as_deref(),
+        Some("Optimize DAG Scheduler")
+    );
+    assert_eq!(
+        extract_generated_conversation_title(&json!({
+            "state": { "summary": "[atlas] Lokiro: noisy" }
+        })),
+        None
+    );
+    assert_eq!(
+        extract_generated_conversation_title(&json!({
+            "state": { "summary": "Lokiro: noisy" }
+        })),
+        None
+    );
+    assert_eq!(
+        extract_generated_conversation_title(&json!({
+            "state": { "summary": "Done" }
+        })),
+        None
+    );
+    let compacted = compact_fallback_conversation_title(
+        "[atlas-payments] Lokiro: [atlas-payments] Lokiro Shared (3 subtasks): 当前发起的任务和子任务标题过长且难读，希望复用原有的原生自动标题生成能力并且不要覆盖",
+    );
+    assert!(
+        !compacted.contains("Lokiro") && !compacted.contains("[atlas-payments]"),
+        "expected redundant prefixes stripped, got '{compacted}'"
+    );
+    assert!(
+        compacted.chars().count() <= 24,
+        "expected compact Chinese fallback title, got '{compacted}'"
+    );
+
+    // 2. Server requires `title` on CreateConversation -> 400 retry injects compact fallback title once
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_reqs = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let captured_srv = Arc::clone(&captured_reqs);
+
+    let srv = tokio::spawn(async move {
+        // Expect 3 requests for Case A (Create->400 missing title, Create->200 with compact title, Get->200)
+        // + 2 requests for Case B (Create with force_conversation_title->200, Get->200)
+        for req_idx in 0..5 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    break;
+                }
+            }
+            let body_start = header_end.unwrap();
+            let headers = String::from_utf8_lossy(&raw[..body_start]).to_string();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < body_start + content_len {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body_json: Value =
+                serde_json::from_slice(&raw[body_start..body_start + content_len])
+                    .unwrap_or(Value::Null);
+
+            let (status_line, resp_body) = match req_idx {
+                0 => {
+                    captured_srv.lock().unwrap().push(body_json);
+                    (
+                        "HTTP/1.1 400 Bad Request",
+                        json!({ "code": "invalid_argument", "message": "title is required" }),
+                    )
+                }
+                1 => {
+                    captured_srv.lock().unwrap().push(body_json);
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "conversation": {
+                                "id": "conv-fallback-1",
+                                "state": {
+                                    "runState": "RUN_STATE_RUNNING",
+                                    "updateTime": "2026-12-01T00:00:00Z",
+                                    "summary": ""
+                                }
+                            }
+                        }),
+                    )
+                }
+                2 => (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "conversation": {
+                            "id": "conv-fallback-1",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-12-01T00:00:02Z",
+                                "title": "优化任务标题展示",
+                                "summary": "Completed task"
+                            }
+                        }
+                    }),
+                ),
+                3 => {
+                    captured_srv.lock().unwrap().push(body_json);
+                    (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "conversation": {
+                                "id": "conv-forced-1",
+                                "state": {
+                                    "runState": "RUN_STATE_RUNNING",
+                                    "updateTime": "2026-12-01T00:00:00Z",
+                                    "summary": ""
+                                }
+                            }
+                        }),
+                    )
+                }
+                _ => (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "conversation": {
+                            "id": "conv-forced-1",
+                            "title": "Explicit Override Title",
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-12-01T00:00:03Z",
+                                "summary": "Finished"
+                            }
+                        }
+                    }),
+                ),
+            };
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter =
+        AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-fb", None)
+            .with_poll_interval(Duration::from_millis(15));
+
+    // Case A: default omit -> 400 title required -> compact fallback retry
+    let mut task_a = sample_task("t-fb-title", vec!["src/**"], IsolationMode::SharedLock);
+    task_a.title = "[atlas] Lokiro: Refactor authentication middleware and normalize error payloads across every API gateway handler".to_string();
+    let ctx_a = sample_ctx(PathBuf::from("/tmp/atlas"), task_a);
+    let (tx_a, _rx_a) = mpsc::channel(16);
+    let outcome_a = adapter.execute(ctx_a, tx_a).await.unwrap();
+    assert_eq!(
+        outcome_a
+            .raw_output
+            .as_ref()
+            .and_then(|v| v.get("generated_title"))
+            .and_then(Value::as_str),
+        Some("优化任务标题展示")
+    );
+    assert_eq!(
+        outcome_a
+            .raw_output
+            .as_ref()
+            .and_then(|v| v.get("fallback_used"))
+            .and_then(Value::as_bool),
+        Some(false),
+        "title-only retry should not mark model fallback_used=true"
+    );
+
+    // Case B: force_conversation_title=true sends cleaned title without `[ws] Lokiro:` prefix
+    let task_b = sample_task("t-force-title", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx_b = sample_ctx(PathBuf::from("/tmp/atlas"), task_b);
+    ctx_b.metadata = json!({
+        "force_conversation_title": true,
+        "conversation_title": "[atlas] Lokiro: Explicit Override Title"
+    });
+    let (tx_b, _rx_b) = mpsc::channel(16);
+    let outcome_b = adapter.execute(ctx_b, tx_b).await.unwrap();
+    assert_eq!(
+        outcome_b
+            .raw_output
+            .as_ref()
+            .and_then(|v| v.get("generated_title"))
+            .and_then(Value::as_str),
+        Some("Explicit Override Title")
+    );
+
+    srv.await.unwrap();
+
+    let reqs = captured_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs[0].get("title").is_none(),
+        "initial CreateConversation should omit title"
+    );
+    let retry_title = reqs[1]["title"]
+        .as_str()
+        .expect("retry after 400 title-required must include compact fallback title");
+    assert!(
+        !retry_title.starts_with("[atlas]") && !retry_title.contains("Lokiro:"),
+        "fallback title must strip redundant prefixes, got '{retry_title}'"
+    );
+    assert!(
+        retry_title.len() <= 50,
+        "fallback title must be compacted, got '{retry_title}'"
+    );
+    assert_eq!(
+        reqs[2]["title"].as_str(),
+        Some("Explicit Override Title"),
+        "force_conversation_title=true should send cleaned title without workspace prefix"
+    );
 }
 
 #[tokio::test]

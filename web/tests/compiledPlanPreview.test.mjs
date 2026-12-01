@@ -25,10 +25,13 @@ registerHooks({
 
 const {
   buildCompiledPlanPreview,
+  classifyDiagnostic,
   formatChannelName,
+  formatFriendlyDiagnostic,
   formatTextWithTaskTitles,
   resolveEffectiveModelConfig,
   resolveLaneExecutionAction,
+  summarizeDefaultModelConfig,
 } = await import("../src/utils/compiledPlanPreview.ts");
 
 function makeTask(id, overrides = {}) {
@@ -543,4 +546,298 @@ test("formatTextWithTaskTitles & formatChannelName: formats UUIDs, avoids double
     formatChannelName("workspace:run", taskMap, "en").displayName,
     "Workspace Run"
   );
+});
+
+test("classifyDiagnostic: maps blocking errors, actionable warnings, and background info buckets", () => {
+  assert.equal(
+    classifyDiagnostic({ code: "HIERARCHY_MAX_CHILDREN_EXCEEDED", severity: "error" }),
+    "blocking_error"
+  );
+  assert.equal(
+    classifyDiagnostic({ code: "AGENT_SUBTASK_DEPTH_EXCEEDED", severity: "error" }),
+    "blocking_error"
+  );
+  assert.equal(
+    classifyDiagnostic({ code: "DAG_CYCLE_DETECTED", severity: "error" }),
+    "blocking_error"
+  );
+  assert.equal(
+    classifyDiagnostic({ code: "DIRTY_WORKSPACE_REPO", severity: "warning" }),
+    "actionable_warning"
+  );
+  assert.equal(
+    classifyDiagnostic({ code: "EMPTY_WRITE_SCOPE_WILDCARD", severity: "warning" }),
+    "actionable_warning"
+  );
+  assert.equal(
+    classifyDiagnostic({ code: "WORKTREE_MERGE_OVERLAP", severity: "warning" }),
+    "actionable_warning"
+  );
+  assert.equal(
+    classifyDiagnostic({ code: "LEAF_HUMAN_CONFIRMATION_ENABLED", severity: "info" }),
+    "background_info"
+  );
+  assert.equal(
+    classifyDiagnostic({ code: "DONE_TASK_SATISFIED", severity: "info" }),
+    "background_info"
+  );
+  assert.equal(
+    classifyDiagnostic({ code: "CANCELLED_DOWNSTREAM_SKIPPED", severity: "info" }),
+    "background_info"
+  );
+  assert.equal(
+    classifyDiagnostic({ code: "SERIAL_BARRIER_INSERTED", severity: "info" }),
+    "background_info"
+  );
+});
+
+test("formatFriendlyDiagnostic: produces bilingual natural-language copy for known codes and safe fallback for unknown codes", () => {
+  const tParent = "11111111-1111-4111-8111-111111111111";
+  const tChildA = "22222222-2222-4222-8222-222222222222";
+  const tChildB = "33333333-3333-4333-8333-333333333333";
+  const taskMap = new Map([
+    [tParent, makeTask(tParent, { title: "UX Polish" })],
+    [tChildA, makeTask(tChildA, { title: "Modal Cleanup" })],
+    [tChildB, makeTask(tChildB, { title: "Entry Copy" })],
+  ]);
+
+  // DIRTY_WORKSPACE_REPO (zh & en)
+  const dirtyDiag = {
+    code: "DIRTY_WORKSPACE_REPO",
+    severity: "warning",
+    message:
+      "Workspace 'lokiro' (/repo/lokiro) Git repository has 3 uncommitted/untracked path(s): [web/a.tsx, web/b.ts, README.md]; git_worktree lanes branch from HEAD and will not include uncommitted edits (merge back may conflict).",
+    task_ids: [tChildA],
+  };
+  const dirtyZh = formatFriendlyDiagnostic(dirtyDiag, taskMap, "zh");
+  assert.equal(dirtyZh.bucket, "actionable_warning");
+  assert.match(dirtyZh.friendlyTitle, /未提交/);
+  assert.match(dirtyZh.friendlyMessage, /3 处.*web\/a\.tsx/);
+  assert.ok(dirtyZh.actionHint && dirtyZh.actionHint.includes("提交"));
+
+  const dirtyEn = formatFriendlyDiagnostic(dirtyDiag, taskMap, "en");
+  assert.equal(dirtyEn.bucket, "actionable_warning");
+  assert.match(dirtyEn.friendlyTitle, /Uncommitted Git changes/i);
+  assert.match(dirtyEn.friendlyMessage, /3 uncommitted\/untracked.*web\/a\.tsx/i);
+  assert.ok(dirtyEn.actionHint && /commit or stash/i.test(dirtyEn.actionHint));
+
+  // WORKTREE_MERGE_OVERLAP (zh & en)
+  const overlapDiag = {
+    code: "WORKTREE_MERGE_OVERLAP",
+    severity: "warning",
+    message: `git_worktree tasks '${tChildA}' and '${tChildB}' have overlapping write_scope; plan merge reconciliation`,
+    task_ids: [tChildA, tChildB],
+  };
+  const overlapZh = formatFriendlyDiagnostic(overlapDiag, taskMap, "zh");
+  assert.equal(overlapZh.bucket, "actionable_warning");
+  assert.match(overlapZh.friendlyMessage, /Modal Cleanup.*Entry Copy/);
+  assert.ok(overlapZh.actionHint);
+
+  const overlapEn = formatFriendlyDiagnostic(overlapDiag, taskMap, "en");
+  assert.match(overlapEn.friendlyMessage, /"Modal Cleanup" and "Entry Copy"/);
+
+  // HIERARCHY_MAX_CHILDREN_EXCEEDED (zh & en)
+  const maxChildrenDiag = {
+    code: "HIERARCHY_MAX_CHILDREN_EXCEEDED",
+    severity: "error",
+    message: `task 'UX Polish (11111111)' has 4 child nodes, exceeding max 3 per layer`,
+    task_ids: [tParent, tChildA, tChildB],
+  };
+  const maxChildrenZh = formatFriendlyDiagnostic(maxChildrenDiag, taskMap, "zh");
+  assert.equal(maxChildrenZh.bucket, "blocking_error");
+  assert.match(maxChildrenZh.friendlyMessage, /UX Polish.*4 个.*3 个/);
+  assert.ok(maxChildrenZh.actionHint);
+
+  const maxChildrenEn = formatFriendlyDiagnostic(maxChildrenDiag, taskMap, "en");
+  assert.equal(maxChildrenEn.bucket, "blocking_error");
+  assert.match(maxChildrenEn.friendlyMessage, /"UX Polish" has 4 direct subtasks.*3 per layer/);
+
+  // AGENT_SUBTASK_DEPTH_EXCEEDED
+  const depthDiag = {
+    code: "AGENT_SUBTASK_DEPTH_EXCEEDED",
+    severity: "error",
+    message: `agent-created task '${tChildA}' cannot have agent-created child '${tChildB}'`,
+    task_ids: [tChildA, tChildB],
+  };
+  const depthZh = formatFriendlyDiagnostic(depthDiag, taskMap, "zh");
+  assert.equal(depthZh.bucket, "blocking_error");
+  assert.match(depthZh.friendlyMessage, /Modal Cleanup.*Entry Copy.*1 层/);
+
+  // LEAF_HUMAN_CONFIRMATION_ENABLED (background_info)
+  const leafDiag = {
+    code: "LEAF_HUMAN_CONFIRMATION_ENABLED",
+    severity: "info",
+    message:
+      "2 bottom leaf case(s) scheduled first (Wave 0+) and require explicit human confirmation before parent waves unlock",
+    task_ids: [tChildA, tChildB],
+  };
+  const leafZh = formatFriendlyDiagnostic(leafDiag, taskMap, "zh");
+  assert.equal(leafZh.bucket, "background_info");
+  assert.match(leafZh.friendlyMessage, /2 个.*人工确认/);
+
+  const leafEn = formatFriendlyDiagnostic(leafDiag, taskMap, "en");
+  assert.equal(leafEn.bucket, "background_info");
+  assert.match(leafEn.friendlyMessage, /2 bottom leaf task\(s\)/);
+
+  // SERIAL_BARRIER_INSERTED (max_parallel variant)
+  const serialDiag = {
+    code: "SERIAL_BARRIER_INSERTED",
+    severity: "info",
+    message: `max_parallel_per_wave limit (2) reached; deferred '${tChildB}'`,
+    task_ids: [tChildB],
+  };
+  const serialZh = formatFriendlyDiagnostic(serialDiag, taskMap, "zh");
+  assert.equal(serialZh.bucket, "background_info");
+  assert.match(serialZh.friendlyMessage, /2.*Entry Copy/);
+
+  // Unknown diagnostic code safely falls back to formatTextWithTaskTitles
+  const unknownDiag = {
+    code: "CUSTOM_FUTURE_CHECK",
+    severity: "warning",
+    message: `custom check flagged '${tChildA}'`,
+    task_ids: [tChildA],
+  };
+  const unknownZh = formatFriendlyDiagnostic(unknownDiag, taskMap, "zh");
+  assert.equal(unknownZh.bucket, "actionable_warning");
+  assert.equal(unknownZh.friendlyMessage, "custom check flagged 'Modal Cleanup (22222222)'");
+  assert.equal(unknownZh.actionHint, null);
+});
+
+test("summarizeDefaultModelConfig: covers auto, profile, and custom orchestrator overrides in zh/en", () => {
+  const agyProfile = makeProfile("prof-agy", {
+    name: "Antigravity Main",
+    provider: "antigravity",
+    model: "gemini-pro-orchestrator-neon",
+    effort: null,
+    enabled: true,
+  });
+
+  // 1. Empty config -> Auto
+  const autoZh = summarizeDefaultModelConfig({ profiles: [], orchestratorOverride: {}, locale: "zh" });
+  assert.equal(autoZh.isCustomOverride, false);
+  assert.equal(autoZh.label, "自动选择");
+
+  const autoEn = summarizeDefaultModelConfig({ profiles: [], orchestratorOverride: {}, locale: "en" });
+  assert.equal(autoEn.isCustomOverride, false);
+  assert.equal(autoEn.label, "Auto");
+
+  // 2. Enabled connector profile -> From profile
+  const profZh = summarizeDefaultModelConfig({
+    profiles: [agyProfile],
+    orchestratorOverride: {},
+    locale: "zh",
+  });
+  assert.equal(profZh.isCustomOverride, false);
+  assert.equal(profZh.label, "跟随配置 · Antigravity / gemini-pro-orchestrator-neon (high)");
+
+  const profEn = summarizeDefaultModelConfig({
+    profiles: [agyProfile],
+    orchestratorOverride: {},
+    locale: "en",
+  });
+  assert.equal(profEn.isCustomOverride, false);
+  assert.equal(profEn.label, "From profile · Antigravity / gemini-pro-orchestrator-neon (high)");
+
+  // 3. Custom orchestrator override -> Custom override
+  const customZh = summarizeDefaultModelConfig({
+    profiles: [agyProfile],
+    orchestratorOverride: {
+      provider: "codex",
+      model: "codex/gpt-6.2-sol",
+      effort: "high",
+    },
+    locale: "zh",
+  });
+  assert.equal(customZh.isCustomOverride, true);
+  assert.equal(customZh.label, "自定义覆盖 · Codex / codex/gpt-6.2-sol (high)");
+
+  const customEn = summarizeDefaultModelConfig({
+    profiles: [agyProfile],
+    orchestratorOverride: {
+      provider: "codex",
+      model: "codex/gpt-6.2-sol",
+      effort: "high",
+    },
+    locale: "en",
+  });
+  assert.equal(customEn.isCustomOverride, true);
+  assert.equal(customEn.label, "Custom override · Codex / codex/gpt-6.2-sol (high)");
+
+  // 4. Effort-only override without profiles
+  const effortOnlyEn = summarizeDefaultModelConfig({
+    profiles: [],
+    orchestratorOverride: { effort: "xhigh" },
+    locale: "en",
+  });
+  assert.equal(effortOnlyEn.isCustomOverride, true);
+  assert.equal(effortOnlyEn.label, "Custom override · Auto (xhigh)");
+});
+
+test("buildCompiledPlanPreview: populates groupedDiagnostics and defaultModelSummary alongside legacy fields", () => {
+  const t1 = "aaaa1111-1111-4111-8111-111111111111";
+  const t2 = "bbbb2222-2222-4222-8222-222222222222";
+  const tasks = [
+    makeTask(t1, { title: "Root Task" }),
+    makeTask(t2, { title: "Leaf Task" }),
+  ];
+  const plan = {
+    plan_hash: "sha256:grouped",
+    workspace_id: "ws-alpha",
+    entry_task_ids: [t1],
+    included_task_ids: [t1, t2],
+    leaf_task_ids: [t2],
+    human_confirm_task_ids: [t2],
+    waves: [],
+    channels: [],
+    visibility_matrix: [],
+    context_plan: [],
+    diagnostics: [
+      {
+        code: "HIERARCHY_MAX_CHILDREN_EXCEEDED",
+        severity: "error",
+        message: `task '${t1}' has 4 child nodes, exceeding max 3 per layer`,
+        task_ids: [t1],
+      },
+      {
+        code: "DIRTY_WORKSPACE_REPO",
+        severity: "warning",
+        message:
+          "Workspace 'alpha' (/repo) Git repository has 1 uncommitted/untracked path(s): [src/app.ts]; git_worktree lanes branch from HEAD and will not include uncommitted edits (merge back may conflict).",
+        task_ids: [t2],
+      },
+      {
+        code: "LEAF_HUMAN_CONFIRMATION_ENABLED",
+        severity: "info",
+        message: "1 bottom leaf case(s) scheduled first (Wave 0+)",
+        task_ids: [t2],
+      },
+    ],
+    has_errors: true,
+    compiled_at: "2026-12-01T00:00:00Z",
+  };
+
+  const preview = buildCompiledPlanPreview({
+    plan,
+    tasks,
+    docs: [],
+    profiles: [
+      makeProfile("p-1", {
+        provider: "codex",
+        model: "codex/gpt-6.2-sol",
+        effort: "high",
+      }),
+    ],
+    resetDoneTasks: false,
+    locale: "zh",
+  });
+
+  assert.equal(preview.diagnostics.length, 3);
+  assert.equal(preview.groupedDiagnostics.blockingErrors.length, 1);
+  assert.equal(preview.groupedDiagnostics.actionableWarnings.length, 1);
+  assert.equal(preview.groupedDiagnostics.backgroundInfos.length, 1);
+  assert.equal(preview.groupedDiagnostics.blockingErrors[0].code, "HIERARCHY_MAX_CHILDREN_EXCEEDED");
+  assert.equal(preview.groupedDiagnostics.actionableWarnings[0].code, "DIRTY_WORKSPACE_REPO");
+  assert.equal(preview.groupedDiagnostics.backgroundInfos[0].code, "LEAF_HUMAN_CONFIRMATION_ENABLED");
+  assert.equal(preview.defaultModelSummary.isCustomOverride, false);
+  assert.equal(preview.defaultModelSummary.label, "跟随配置 · Codex / codex/gpt-6.2-sol (high)");
 });
