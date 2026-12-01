@@ -29,9 +29,23 @@ const { deriveTaskActivities, reconcileTaskActivity } = await import(
 const { createInitialReplaySnapshot, applyAuditEventToSnapshot } = await import(
   "../src/state/auditReducer.ts"
 );
-const { WorkspaceSwitchCoordinator, mergeWorkspaceAuditEvents } = await import(
-  "../src/state/workspaceSync.ts"
-);
+const {
+  ACTIVE_WORKSPACE_STORAGE_KEY,
+  WORKSPACE_ACCENTS,
+  WorkspaceSwitchCoordinator,
+  buildWorkspaceUrl,
+  computeWorkspaceSummary,
+  createWorkspaceSwitchResetState,
+  formatWorkspacePathSummary,
+  getWorkspaceAccent,
+  getWorkspaceInitials,
+  mergeWorkspaceAuditEvents,
+  persistActiveWorkspaceId,
+  pruneWorkspaceSummaries,
+  readPersistedWorkspaceId,
+  readWorkspaceIdFromSearch,
+  resolveInitialWorkspaceId,
+} = await import("../src/state/workspaceSync.ts");
 
 function makeEvent(seq, event_type, overrides = {}) {
   return {
@@ -374,4 +388,181 @@ test("auditReducer: worktree conflict lifecycle events update task progress clea
     })
   );
   assert.equal(snap.tasks["task-b"].last_progress, "Conflict markers remained after 2 rounds");
+});
+
+test("workspace selection persistence & URL sync: prefers URL ?workspace, then current, then localStorage, then first workspace", () => {
+  const backing = new Map();
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  };
+
+  assert.equal(readPersistedWorkspaceId(storage), null);
+  persistActiveWorkspaceId("ws-beta", storage);
+  assert.equal(backing.get(ACTIVE_WORKSPACE_STORAGE_KEY), "ws-beta");
+  assert.equal(readPersistedWorkspaceId(storage), "ws-beta");
+
+  const workspaces = [{ id: "ws-alpha" }, { id: "ws-beta" }, { id: "ws-gamma" }];
+
+  // URL ?workspace=<id> takes highest priority over localStorage & in-memory current
+  assert.equal(
+    readWorkspaceIdFromSearch("?tab=board&workspace=ws-gamma"),
+    "ws-gamma"
+  );
+  assert.equal(
+    resolveInitialWorkspaceId(workspaces, {
+      urlWorkspaceId: "ws-gamma",
+      currentId: "ws-alpha",
+      storedWorkspaceId: readPersistedWorkspaceId(storage),
+    }),
+    "ws-gamma"
+  );
+
+  // Stale/unknown URL workspace falls back to stored workspace before first workspace
+  assert.equal(
+    resolveInitialWorkspaceId(workspaces, {
+      urlWorkspaceId: "ws-deleted",
+      currentId: "",
+      storedWorkspaceId: readPersistedWorkspaceId(storage),
+    }),
+    "ws-beta"
+  );
+
+  // Empty URL and missing stored workspace falls back to first workspace
+  persistActiveWorkspaceId("", storage);
+  assert.equal(readPersistedWorkspaceId(storage), null);
+  assert.equal(
+    resolveInitialWorkspaceId(workspaces, {
+      urlWorkspaceId: null,
+      currentId: "ws-missing",
+      storedWorkspaceId: readPersistedWorkspaceId(storage),
+    }),
+    "ws-alpha"
+  );
+
+  // URL builder preserves existing query params & hash while updating ?workspace
+  assert.equal(
+    buildWorkspaceUrl("http://127.0.0.1:7420/?tab=board#section-1", "ws-beta"),
+    "/?tab=board&workspace=ws-beta#section-1"
+  );
+  assert.equal(
+    buildWorkspaceUrl("http://127.0.0.1:7420/?workspace=ws-alpha&tab=board", "ws-gamma"),
+    "/?workspace=ws-gamma&tab=board"
+  );
+  assert.equal(
+    buildWorkspaceUrl("http://127.0.0.1:7420/?workspace=ws-alpha&tab=board", ""),
+    "/?tab=board"
+  );
+});
+
+test("computeWorkspaceSummary & pruneWorkspaceSummaries: computes per-workspace counts and filters cross-workspace records", () => {
+  const tasks = [
+    { workspace_id: "ws-A", status: "ready" },
+    { workspace_id: "ws-A", status: "running" },
+    { workspace_id: "ws-A", status: "claimed" },
+    { workspace_id: "ws-A", status: "in_review" },
+    { workspace_id: "ws-A", status: "done" },
+    { workspace_id: "ws-B", status: "running" }, // must be ignored for ws-A
+  ];
+  const runs = [
+    { workspace_id: "ws-A", status: "running" },
+    { workspace_id: "ws-A", status: "waiting_approval" },
+    { workspace_id: "ws-A", status: "completed" },
+    { workspace_id: "ws-B", status: "running" }, // must be ignored for ws-A
+  ];
+  const approvals = [
+    { workspace_id: "ws-A", status: "pending" },
+    { workspace_id: "ws-A", status: "approved" },
+    { workspace_id: "ws-A", status: "pending" },
+    { workspace_id: "ws-B", status: "pending" }, // must be ignored for ws-A
+  ];
+
+  const summaryA = computeWorkspaceSummary(
+    "ws-A",
+    tasks,
+    runs,
+    approvals,
+    "2026-11-30T12:00:00Z"
+  );
+  assert.deepEqual(summaryA, {
+    workspaceId: "ws-A",
+    totalTasks: 5,
+    runningTasks: 2,
+    inReviewTasks: 1,
+    doneTasks: 1,
+    activeRuns: 2,
+    pendingApprovals: 2,
+    updatedAt: "2026-11-30T12:00:00Z",
+  });
+
+  const summaryB = computeWorkspaceSummary("ws-B", tasks, runs, approvals);
+  assert.equal(summaryB.totalTasks, 1);
+  assert.equal(summaryB.runningTasks, 1);
+  assert.equal(summaryB.activeRuns, 1);
+  assert.equal(summaryB.pendingApprovals, 1);
+
+  const pruned = pruneWorkspaceSummaries(
+    { "ws-A": summaryA, "ws-B": summaryB },
+    ["ws-A"]
+  );
+  assert.deepEqual(Object.keys(pruned), ["ws-A"]);
+});
+
+test("workspace identity helpers: deterministic accent color, initials, and root_path summary formatting", () => {
+  const a1 = getWorkspaceAccent("a22f8360-43f3-454e-83ac-7bb0b067fa7d");
+  const a2 = getWorkspaceAccent("a22f8360-43f3-454e-83ac-7bb0b067fa7d");
+  assert.deepEqual(a1, a2);
+  assert.ok(WORKSPACE_ACCENTS.some((entry) => entry.key === a1.key));
+  assert.ok(a1.dotClass.startsWith("bg-"));
+
+  assert.equal(getWorkspaceInitials("lokiro-core"), "LC");
+  assert.equal(getWorkspaceInitials("backend"), "BA");
+  assert.equal(getWorkspaceInitials(""), "W");
+
+  assert.equal(formatWorkspacePathSummary("/Users/lokinko/code_repo/lokiro"), "…/code_repo/lokiro");
+  assert.equal(formatWorkspacePathSummary("D:\\workspace\\client\\web-app"), "…/client/web-app");
+  assert.equal(formatWorkspacePathSummary("."), ".");
+  assert.equal(formatWorkspacePathSummary("/srv/app"), "/srv/app");
+});
+
+test("createWorkspaceSwitchResetState: clears all workspace-local UI and data state without cross-space leakage", () => {
+  const resetA = createWorkspaceSwitchResetState();
+  const resetB = createWorkspaceSwitchResetState();
+
+  assert.equal(resetA.hydratedWorkspaceId, "");
+  assert.deepEqual(resetA.tasks, []);
+  assert.deepEqual(resetA.edges, []);
+  assert.deepEqual(resetA.worktreeConflicts, []);
+  assert.equal(resetA.compileModalEntryIds, null);
+  assert.equal(resetA.selectedTaskId, null);
+  assert.equal(resetA.lastCompiledPlan, null);
+  assert.deepEqual(resetA.decomposingTaskIds, {});
+  assert.deepEqual(resetA.summarizingApprovalIds, {});
+  assert.equal(resetA.summarizingAllApprovals, false);
+  assert.equal(resetA.connectors, null);
+  assert.equal(resetA.liveDashboard, null);
+  assert.equal(resetA.dashboardLoading, false);
+  assert.equal(resetA.dashboardError, null);
+
+  // Fresh container instances prevent accidental mutation sharing across switches
+  assert.notEqual(resetA.worktreeConflicts, resetB.worktreeConflicts);
+  assert.notEqual(resetA.summarizingApprovalIds, resetB.summarizingApprovalIds);
+  assert.notEqual(resetA.decomposingTaskIds, resetB.decomposingTaskIds);
+
+  // Regression guard: ensure useLokiroStore.beginWorkspaceSwitch applies the reset for modal/conflict/summarizer states
+  const storeSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/state/useLokiroStore.ts"),
+    "utf8"
+  );
+  const beginSwitchMatch = storeSource.match(
+    /const beginWorkspaceSwitch = useCallback\([\s\S]*?\n  \);/
+  );
+  assert.ok(beginSwitchMatch, "beginWorkspaceSwitch should exist in useLokiroStore.ts");
+  const body = beginSwitchMatch[0];
+  assert.ok(body.includes("createWorkspaceSwitchResetState()"));
+  assert.ok(body.includes("setCompileModalEntryIds(reset.compileModalEntryIds)"));
+  assert.ok(body.includes("setWorktreeConflicts(reset.worktreeConflicts)"));
+  assert.ok(body.includes("setSummarizingApprovalIds(reset.summarizingApprovalIds)"));
+  assert.ok(body.includes("setSummarizingAllApprovals(reset.summarizingAllApprovals)"));
 });

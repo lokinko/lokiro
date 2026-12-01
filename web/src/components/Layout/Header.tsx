@@ -1,12 +1,16 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   BookOpen,
+  Check,
   CheckSquare,
   ChevronDown,
+  Folder,
+  FolderKanban,
   GitBranch,
   History,
   Layers,
+  ListTodo,
   MessageSquare,
   Moon,
   Plug,
@@ -18,6 +22,10 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
+import {
+  formatWorkspacePathSummary,
+  getWorkspaceAccent,
+} from "../../state/workspaceSync";
 import type { ConsoleTab, IsolationMode } from "../../types";
 
 interface HeaderProps {
@@ -25,7 +33,9 @@ interface HeaderProps {
 }
 
 export function Header({ store }: HeaderProps) {
-  const { locale, toggleLocale, t, wsStateLabel } = useI18n();
+  const { locale, toggleLocale, t, wsStateLabel, isolationLabel } = useI18n();
+  const [wsMenuOpen, setWsMenuOpen] = useState(false);
+  const wsMenuRef = useRef<HTMLDivElement | null>(null);
   const [showNewWs, setShowNewWs] = useState(false);
   const [showAdvancedWs, setShowAdvancedWs] = useState(false);
   const [wsName, setWsName] = useState("");
@@ -33,6 +43,9 @@ export function Header({ store }: HeaderProps) {
   const [wsDesc, setWsDesc] = useState("");
   const [wsIso, setWsIso] = useState<IsolationMode>("git_worktree");
   const [creating, setCreating] = useState(false);
+
+  const activeAccent = getWorkspaceAccent(store.activeWorkspace?.id ?? store.activeWorkspaceId);
+  const activePathSummary = formatWorkspacePathSummary(store.activeWorkspace?.root_path, 2);
 
   const lastSeq =
     store.auditEvents.length > 0
@@ -64,6 +77,27 @@ export function Header({ store }: HeaderProps) {
     { id: "connectors", label: t("连接器", "Connectors"), Icon: Plug },
     { id: "replay", label: t("回放", "Replay"), Icon: History },
   ];
+
+  useEffect(() => {
+    if (!wsMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (wsMenuRef.current && !wsMenuRef.current.contains(e.target as Node)) {
+        setWsMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setWsMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [wsMenuOpen]);
 
   useEffect(() => {
     if (!showNewWs) return;
@@ -128,23 +162,150 @@ export function Header({ store }: HeaderProps) {
 
             <span className="text-zinc-300 dark:text-zinc-700">/</span>
 
-            <div className="flex min-w-0 items-center gap-1">
-              <div className="relative flex items-center">
-                <select
-                  aria-label={t("当前工作区", "Active Workspace")}
-                  title={store.activeWorkspace?.root_path ?? t("选择工作区", "Select workspace")}
-                  value={store.activeWorkspaceId}
-                  onChange={(e) => void store.selectWorkspace(e.target.value)}
-                  className="max-w-[120px] appearance-none truncate rounded-lg border border-transparent bg-transparent py-1 pl-2 pr-6 text-xs font-medium text-zinc-700 outline-none transition hover:bg-zinc-100 focus:border-zinc-300 sm:max-w-[170px] dark:text-zinc-200 dark:hover:bg-zinc-900 dark:focus:border-zinc-700"
+            <div ref={wsMenuRef} className="relative flex min-w-0 items-center gap-1">
+              <button
+                type="button"
+                aria-label={t("当前工作区", "Active Workspace")}
+                aria-haspopup="listbox"
+                aria-expanded={wsMenuOpen}
+                title={
+                  store.activeWorkspace
+                    ? `${store.activeWorkspace.name} · ${store.activeWorkspace.root_path} (${isolationLabel(store.activeWorkspace.default_isolation)})`
+                    : t("选择工作区", "Select workspace")
+                }
+                onClick={() => setWsMenuOpen((open) => !open)}
+                className={`inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-medium text-zinc-800 outline-none transition sm:max-w-[230px] 2xl:max-w-[320px] dark:text-zinc-100 ${
+                  wsMenuOpen
+                    ? `${activeAccent.activeCardClass} shadow-2xs`
+                    : `${activeAccent.borderClass} bg-white/80 hover:bg-zinc-100/80 dark:bg-zinc-900/70 dark:hover:bg-zinc-900`
+                }`}
+              >
+                <span className={`h-2 w-2 shrink-0 rounded-full ${activeAccent.dotClass}`} />
+                <span className="truncate">
+                  {store.activeWorkspace?.name ?? t("选择工作区", "Select workspace")}
+                </span>
+                {store.activeWorkspace && (
+                  <span className="hidden max-w-[110px] shrink-0 truncate font-mono text-[10px] font-normal text-zinc-400 2xl:inline dark:text-zinc-500">
+                    {activePathSummary}
+                  </span>
+                )}
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform ${
+                    wsMenuOpen ? "rotate-180" : ""
+                  }`}
+                />
+              </button>
+
+              {wsMenuOpen && (
+                <div
+                  role="listbox"
+                  aria-label={t("项目空间列表", "Project Spaces")}
+                  className="absolute left-0 top-full z-40 mt-1.5 w-72 max-w-[calc(100vw-6rem)] overflow-hidden rounded-xl border border-zinc-200/90 bg-white/98 shadow-xl backdrop-blur-md sm:w-76 dark:border-zinc-800 dark:bg-zinc-900/98"
                 >
-                  {store.workspaces.map((ws) => (
-                    <option key={ws.id} value={ws.id} className="bg-white dark:bg-zinc-900">
-                      {ws.name}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-1.5 h-3.5 w-3.5 text-zinc-400" />
-              </div>
+                  <div className="flex items-center justify-between border-b border-zinc-200/70 px-3 py-2 text-[11px] font-medium text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+                    <span className="inline-flex items-center gap-1.5">
+                      <FolderKanban className="h-3.5 w-3.5" />
+                      {t("切换项目空间", "Switch Project Space")}
+                    </span>
+                    <span className="font-mono text-[10px]">{store.workspaces.length}</span>
+                  </div>
+
+                  <div className="max-h-72 space-y-1 overflow-y-auto p-1.5">
+                    {store.workspaces.map((ws) => {
+                      const isActive = ws.id === store.activeWorkspaceId;
+                      const accent = getWorkspaceAccent(ws.id);
+                      const summary = store.workspaceSummaries[ws.id];
+                      const pathSummary = formatWorkspacePathSummary(ws.root_path, 2);
+                      const hasActivity = Boolean(
+                        summary && (summary.activeRuns > 0 || summary.runningTasks > 0)
+                      );
+                      const pendingCount = summary?.pendingApprovals ?? 0;
+
+                      return (
+                        <button
+                          key={ws.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          title={`${ws.name}\n${ws.root_path}\n${isolationLabel(ws.default_isolation)}`}
+                          onClick={() => {
+                            setWsMenuOpen(false);
+                            void store.selectWorkspace(ws.id);
+                          }}
+                          className={`group relative flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition ${
+                            isActive
+                              ? accent.activeCardClass
+                              : "border-transparent hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className={`h-2 w-2 shrink-0 rounded-full ${accent.dotClass}`} />
+                              <span
+                                className={`truncate text-xs ${
+                                  isActive
+                                    ? "font-semibold text-zinc-900 dark:text-zinc-50"
+                                    : "font-medium text-zinc-700 dark:text-zinc-200"
+                                }`}
+                              >
+                                {ws.name}
+                              </span>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {hasActivity && (
+                                <span
+                                  className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500"
+                                  title={t("运行中", "Active")}
+                                />
+                              )}
+                              {summary && (
+                                <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                                  <ListTodo className="h-2.5 w-2.5 opacity-70" />
+                                  {summary.totalTasks}
+                                </span>
+                              )}
+                              {pendingCount > 0 && (
+                                <span className="inline-flex items-center rounded-full bg-violet-500/15 px-1.5 py-0.25 font-mono text-[10px] font-semibold text-violet-700 dark:bg-violet-500/25 dark:text-violet-300">
+                                  {pendingCount}
+                                </span>
+                              )}
+                              {isActive && (
+                                <Check className={`h-3.5 w-3.5 ${accent.textClass}`} />
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 pl-3.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+                            <span className="inline-flex min-w-0 items-center gap-1 font-mono">
+                              <Folder className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                              <span className="truncate">{pathSummary}</span>
+                            </span>
+                            <span className="shrink-0 text-[10px] opacity-80">
+                              {isolationLabel(ws.default_isolation)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="border-t border-zinc-200/70 p-1.5 dark:border-zinc-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWsMenuOpen(false);
+                        setShowNewWs(true);
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-indigo-600 transition hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-500/10"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      {t("新建项目空间", "New Project Space")}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => setShowNewWs(true)}
