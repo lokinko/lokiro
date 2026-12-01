@@ -16,7 +16,8 @@ use uuid::Uuid;
 use lokiro_core::{
     AgentInfo, AgentProvider, AgentStatus, AgentTransport, AncestorContextSlice, ApprovalKind,
     ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan,
-    DiscussionChannel, EdgeKind, IsolationMode, LlmUsageRecord, LlmUsageStats, LokiroError,
+    DiscussionChannel, DiscussionMessage, EdgeKind, IsolationMode, LlmUsageRecord, LlmUsageStats,
+    LokiroError,
     LokiroResult, MAX_CHILDREN_PER_PARENT, PatchStatus, ReasoningEffort, SenderType,
     SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, UpstreamHandoffSlice,
     build_context_packet, compile_workflow_with_docs, compiler::scopes_overlap,
@@ -956,6 +957,7 @@ pub fn spawn_orchestrator(
                     }
                     let _ = state.lease_mgr.sweep_expired(Utc::now());
                     state.reconcile_all_leases().await;
+                    state.prune_idle_caches().await;
                     run_watchdog_tick(&state).await;
                     if reaper_ticks.is_multiple_of(20) {
                         state.store.compact_memory().await;
@@ -2104,9 +2106,9 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
         .await
         .unwrap_or_default()
     {
-        if rec.status == WorktreeConflictStatus::Resolving
-            && !state.in_flight_conflicts.lock().await.contains(&rec.id)
-        {
+        let guard_key = AppState::conflict_guard_key(&rec.run_id, &rec.incoming_task_id);
+        let is_in_flight = state.in_flight_conflicts.lock().await.contains(&guard_key);
+        if rec.status == WorktreeConflictStatus::Resolving && !is_in_flight {
             let _ = state
                 .store
                 .update_worktree_merge_conflict_status(
@@ -2757,11 +2759,8 @@ async fn handle_approval_resolved(
     continue_with_supplement: bool,
     auto_redispatch: bool,
 ) {
-    if !continue_with_supplement {
-        let mut handled = state.handled_approvals.lock().await;
-        if !handled.insert(approval_id.to_string()) {
-            return;
-        }
+    if !continue_with_supplement && !state.mark_approval_handled(approval_id).await {
+        return;
     }
 
     // 1. Relay to any CodexAppServerAdapter waiting on a oneshot channel.
@@ -3452,6 +3451,20 @@ async fn maybe_propose_mock_context_patch(
 }
 
 const MAX_CONFLICT_RESOLUTION_ROUNDS: u32 = 2;
+const CONFLICT_TRANSCRIPT_MAX_MESSAGES: usize = 12;
+const CONFLICT_TRANSCRIPT_MAX_TOTAL_BYTES: usize = 12 * 1024;
+const CONFLICT_TRANSCRIPT_MAX_MSG_BYTES: usize = 2 * 1024;
+const CONFLICT_STEP_CONTEXT_MAX_BYTES: usize = 2 * 1024;
+const CONFLICT_TIMELINE_RUN_WINDOW: usize = 32;
+const CONFLICT_TIMELINE_WS_WINDOW: usize = 64;
+
+struct ConflictMemoryTrimGuard;
+
+impl Drop for ConflictMemoryTrimGuard {
+    fn drop(&mut self) {
+        trim_process_memory(false);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MergeFinalization {
@@ -3469,6 +3482,21 @@ enum ConflictRoundOutcome {
     ReadyToMerge { summary: String },
     RetryNeeded { reason: String },
     Escalate { reason: String },
+}
+
+fn extract_task_agent_from_timeline(events: Vec<AuditEvent>, task_id: &str) -> Option<String> {
+    for ev in events.into_iter().rev() {
+        if ev.task_id.as_deref() == Some(task_id)
+            && matches!(
+                ev.event_type.as_str(),
+                "task.handoff" | "orchestrator.step_dispatched" | "task.claimed"
+            )
+            && let Some(aid) = ev.agent_id.filter(|s| !s.trim().is_empty())
+        {
+            return Some(aid);
+        }
+    }
+    None
 }
 
 async fn resolve_task_agent_id(
@@ -3496,19 +3524,84 @@ async fn resolve_task_agent_id(
         return Some(aid);
     }
     if let Ok(events) = store
-        .list_timeline(workspace_id, Some(run_id), Some(0), None, Some(300))
+        .list_latest_timeline(
+            workspace_id,
+            Some(run_id),
+            Some(0),
+            None,
+            Some(CONFLICT_TIMELINE_RUN_WINDOW),
+        )
         .await
+        && let Some(aid) = extract_task_agent_from_timeline(events, task_id)
     {
-        for ev in events.into_iter().rev() {
-            if ev.task_id.as_deref() == Some(task_id)
-                && matches!(
-                    ev.event_type.as_str(),
-                    "task.handoff" | "orchestrator.step_dispatched" | "task.claimed"
-                )
-                && let Some(aid) = ev.agent_id.filter(|s| !s.trim().is_empty())
-            {
-                return Some(aid);
-            }
+        return Some(aid);
+    }
+    if let Ok(events) = store
+        .list_latest_timeline(
+            workspace_id,
+            None,
+            Some(0),
+            None,
+            Some(CONFLICT_TIMELINE_WS_WINDOW),
+        )
+        .await
+        && let Some(aid) = extract_task_agent_from_timeline(events, task_id)
+    {
+        return Some(aid);
+    }
+    None
+}
+
+async fn match_merged_events_to_counterparty(
+    store: &lokiro_store::Store,
+    workspace_id: &str,
+    run_id: &str,
+    incoming_task_id: &str,
+    target_commits: &HashSet<&str>,
+    conflicted_paths: &[String],
+    events: Vec<AuditEvent>,
+) -> Option<(String, Option<String>, Option<String>)> {
+    // `list_latest_timeline` returns ascending `seq`, so iterate in reverse for newest-first.
+    for ev in events.into_iter().rev() {
+        let Some(cp_task_id) = ev.task_id.as_deref().filter(|id| *id != incoming_task_id) else {
+            continue;
+        };
+        let merge_sha = ev
+            .payload
+            .get("merge_sha")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let head_sha = ev
+            .payload
+            .get("head_sha")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let sha_match = merge_sha
+            .as_deref()
+            .is_some_and(|s| target_commits.contains(s))
+            || head_sha
+                .as_deref()
+                .is_some_and(|s| target_commits.contains(s));
+        let file_match = ev
+            .payload
+            .get("changed_files")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|p| conflicted_paths.iter().any(|cp| cp == p))
+            });
+        if sha_match || file_match {
+            let cp_agent = ev
+                .payload
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(ev.agent_id.clone());
+            let resolved_agent =
+                resolve_task_agent_id(store, workspace_id, run_id, cp_task_id, cp_agent.as_deref())
+                    .await;
+            return Some((cp_task_id.to_string(), resolved_agent, merge_sha));
         }
     }
     None
@@ -3532,58 +3625,52 @@ async fn identify_conflicting_counterparty(
         .map(|f| f.path.clone())
         .collect();
 
-    if let Ok(mut events) = store
-        .list_timeline(workspace_id, None, Some(0), Some("worktree.merged"), Some(300))
+    // Stage 1: Prefer most recent `worktree.merged` events within the same run.
+    if let Ok(events) = store
+        .list_latest_timeline(
+            workspace_id,
+            Some(run_id),
+            Some(0),
+            Some("worktree.merged"),
+            Some(CONFLICT_TIMELINE_RUN_WINDOW),
+        )
+        .await
+        && let Some(found) = match_merged_events_to_counterparty(
+            store,
+            workspace_id,
+            run_id,
+            incoming_task_id,
+            &target_commits,
+            &conflicted_paths,
+            events,
+        )
         .await
     {
-        // Prefer same-run events first, then most recent across workspace.
-        events.sort_by(|a, b| {
-            let a_same = a.run_id.as_deref() == Some(run_id);
-            let b_same = b.run_id.as_deref() == Some(run_id);
-            b_same.cmp(&a_same).then_with(|| b.seq.cmp(&a.seq))
-        });
-        for ev in events {
-            let Some(cp_task_id) = ev.task_id.as_deref().filter(|id| *id != incoming_task_id) else {
-                continue;
-            };
-            let merge_sha = ev
-                .payload
-                .get("merge_sha")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let head_sha = ev
-                .payload
-                .get("head_sha")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let sha_match = merge_sha
-                .as_deref()
-                .is_some_and(|s| target_commits.contains(s))
-                || head_sha
-                    .as_deref()
-                    .is_some_and(|s| target_commits.contains(s));
-            let file_match = ev
-                .payload
-                .get("changed_files")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter().filter_map(Value::as_str).any(|p| {
-                        conflicted_paths.iter().any(|cp| cp == p)
-                    })
-                });
-            if sha_match || file_match {
-                let cp_agent = ev
-                    .payload
-                    .get("agent_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or(ev.agent_id.clone());
-                let resolved_agent =
-                    resolve_task_agent_id(store, workspace_id, run_id, cp_task_id, cp_agent.as_deref())
-                        .await;
-                return Some((cp_task_id.to_string(), resolved_agent, merge_sha));
-            }
-        }
+        return Some(found);
+    }
+
+    // Stage 2: Fall back to most recent workspace-wide `worktree.merged` events.
+    if let Ok(events) = store
+        .list_latest_timeline(
+            workspace_id,
+            None,
+            Some(0),
+            Some("worktree.merged"),
+            Some(CONFLICT_TIMELINE_WS_WINDOW),
+        )
+        .await
+        && let Some(found) = match_merged_events_to_counterparty(
+            store,
+            workspace_id,
+            run_id,
+            incoming_task_id,
+            &target_commits,
+            &conflicted_paths,
+            events,
+        )
+        .await
+    {
+        return Some(found);
     }
 
     // Fallback: match completed tasks in this run whose write_scope overlaps any conflicted file.
@@ -3696,6 +3783,178 @@ async fn emit_conflict_party_event(
         .await;
 }
 
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    const SUFFIX: &str = "... [truncated]";
+    if max_bytes <= SUFFIX.len() {
+        let mut end = max_bytes.min(input.len());
+        while end > 0 && !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        return input[..end].to_string();
+    }
+    let budget = max_bytes - SUFFIX.len();
+    let mut end = budget.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&input[..end]);
+    out.push_str(SUFFIX);
+    out
+}
+
+fn format_bounded_conflict_transcript(
+    messages: &[DiscussionMessage],
+    max_messages: usize,
+    max_total_bytes: usize,
+    max_per_msg_bytes: usize,
+) -> String {
+    if messages.is_empty() || max_messages == 0 || max_total_bytes == 0 {
+        return String::new();
+    }
+
+    let start = messages.len().saturating_sub(max_messages);
+    let tail = &messages[start..];
+
+    let mut selected_rev: Vec<String> = Vec::with_capacity(tail.len());
+    let mut used_bytes: usize = 0;
+
+    for msg in tail.iter().rev() {
+        let content = truncate_utf8_bytes(&msg.content, max_per_msg_bytes);
+        let formatted = format!("- [{}]: {}", msg.sender_name, content);
+        let sep_bytes = usize::from(!selected_rev.is_empty());
+
+        if used_bytes + sep_bytes + formatted.len() <= max_total_bytes {
+            used_bytes += sep_bytes + formatted.len();
+            selected_rev.push(formatted);
+        } else if selected_rev.is_empty() {
+            // Always retain at least the newest message (safely clipped to total budget).
+            selected_rev.push(truncate_utf8_bytes(&formatted, max_total_bytes));
+            break;
+        } else {
+            break;
+        }
+    }
+
+    selected_rev.reverse();
+    selected_rev.join("\n")
+}
+
+fn synthesize_counterparty_advisory_from_step(
+    cp_task: &TaskNode,
+    cp_agent: &str,
+    conflicted_paths: &[String],
+    handoff_summary: Option<&str>,
+    diff_summary: Option<&str>,
+    human_guidance: Option<&str>,
+) -> Option<String> {
+    let handoff = handoff_summary.map(str::trim).filter(|s| !s.is_empty());
+    let diff = diff_summary.map(str::trim).filter(|s| !s.is_empty());
+    if handoff.is_none() && diff.is_none() {
+        return None;
+    }
+
+    let mut sections = vec![format!(
+        "[Structured Preservation Constraints] Counterparty task `{}` ('{}', agent `{}`) already merged changes affecting [{}]. Preserve its contracts and edits when integrating.",
+        cp_task.id,
+        cp_task.title,
+        cp_agent,
+        conflicted_paths.join(", ")
+    )];
+
+    if let Some(h) = handoff {
+        sections.push(format!(
+            "Handoff Summary:\n{}",
+            truncate_utf8_bytes(h, CONFLICT_STEP_CONTEXT_MAX_BYTES)
+        ));
+    }
+    if let Some(d) = diff {
+        sections.push(format!(
+            "Merged Diff Context:\n{}",
+            truncate_utf8_bytes(d, CONFLICT_STEP_CONTEXT_MAX_BYTES)
+        ));
+    }
+    if let Some(g) = human_guidance.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!(
+            "Human Guidance:\n{}",
+            truncate_utf8_bytes(g, CONFLICT_STEP_CONTEXT_MAX_BYTES)
+        ));
+    }
+
+    Some(sections.join("\n\n"))
+}
+
+struct LiveConflictPartyContext {
+    binding: ResolvedLiveBinding,
+    session_id: Option<String>,
+    cache_key: Option<String>,
+}
+
+async fn resolve_conflict_session_and_cache_key(
+    state: &AppState,
+    workspace_id: &str,
+    run_id: &str,
+    task: &TaskNode,
+    binding: &ResolvedLiveBinding,
+) -> (Option<String>, Option<String>) {
+    let session_key = task
+        .parent_task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&task.id);
+    let cache_key = Some(format!("lokiro:{workspace_id}:{session_key}"));
+
+    if !is_resumable_transport(binding.transport) || !shared_conversation_enabled(task) {
+        return (None, cache_key);
+    }
+
+    let mut prior_session = match load_shared_session(&state.store, run_id, session_key).await {
+        Some(s) => Some(s),
+        None => load_shared_session(&state.store, &format!("ws:{workspace_id}"), session_key).await,
+    };
+    if prior_session.is_none() && session_key != task.id {
+        prior_session = load_shared_session(&state.store, run_id, &task.id).await;
+    }
+
+    if let Some(session) = prior_session
+        && session.provider == binding.provider
+        && is_resumable_transport(session.transport)
+        && session.transport == binding.transport
+        && !session.conversation_id.trim().is_empty()
+    {
+        return (Some(session.conversation_id), cache_key);
+    }
+
+    if let Some(meta_conv_id) = task
+        .metadata
+        .get("shared_conversation_id")
+        .or_else(|| task.metadata.get("parent_conversation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let meta_provider_ok = task
+            .metadata
+            .get("shared_conversation_provider")
+            .and_then(Value::as_str)
+            .is_none_or(|p| p == binding.provider.as_str());
+        let meta_transport_ok = task
+            .metadata
+            .get("shared_conversation_transport")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t == binding.transport.as_str());
+        if meta_provider_ok && meta_transport_ok {
+            return (Some(meta_conv_id.to_string()), cache_key);
+        }
+    }
+
+    (None, cache_key)
+}
+
 fn resolve_conflict_markers_combined(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
     let mut lines = raw.lines().peekable();
@@ -3709,9 +3968,17 @@ fn resolve_conflict_markers_combined(raw: &str) -> Option<String> {
             let mut in_theirs = false;
             let mut closed = false;
             for inner in lines.by_ref() {
-                if inner.starts_with("=======") {
+                if inner.starts_with("<<<<<<<") {
+                    return None;
+                } else if inner.starts_with("=======") {
+                    if in_theirs {
+                        return None;
+                    }
                     in_theirs = true;
                 } else if inner.starts_with(">>>>>>>") {
+                    if !in_theirs {
+                        return None;
+                    }
                     closed = true;
                     break;
                 } else if in_theirs {
@@ -3723,17 +3990,22 @@ fn resolve_conflict_markers_combined(raw: &str) -> Option<String> {
             if !closed {
                 return None;
             }
-            // Emit target_branch (theirs during worktree merge) first, then incoming (ours), preserving both sides cleanly.
+            // Emit target_branch (theirs during worktree merge) first, then incoming (ours),
+            // deduplicating only against the current conflict block's `theirs` in O(1).
+            let mut theirs_set: HashSet<&str> = HashSet::with_capacity(theirs.len());
             for l in theirs {
+                theirs_set.insert(l);
                 out.push_str(l);
                 out.push('\n');
             }
             for l in ours {
-                if !out.lines().any(|existing| existing == l) || l.trim().is_empty() {
+                if l.trim().is_empty() || !theirs_set.contains(l) {
                     out.push_str(l);
                     out.push('\n');
                 }
             }
+        } else if line.starts_with("=======") || line.starts_with(">>>>>>>") {
+            return None;
         } else {
             out.push_str(line);
             out.push('\n');
@@ -3772,9 +4044,20 @@ fn parse_conflict_signoff_verdict(summary: &str) -> (bool, String) {
     }
 }
 
+fn extract_outcome_conversation_id(outcome: &lokiro_runtime::ExecutionOutcome) -> Option<String> {
+    let raw = outcome.raw_output.as_ref()?;
+    clean_non_empty_str(
+        raw.get("conversation_id")
+            .or_else(|| raw.get("thread_id"))
+            .or_else(|| raw.get("response_id"))
+            .and_then(Value::as_str),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_conflict_turn(
     state: &AppState,
-    adapter: Box<dyn RuntimeAdapter>,
+    adapter: &dyn RuntimeAdapter,
     workspace_id: &str,
     workspace_root: &Path,
     working_dir: &Path,
@@ -3785,6 +4068,8 @@ async fn execute_conflict_turn(
     model: Option<String>,
     effort: Option<ReasoningEffort>,
     prompt: String,
+    session_continuation: Option<SessionContinuation>,
+    cache_key: Option<String>,
 ) -> LokiroResult<lokiro_runtime::ExecutionOutcome> {
     let (events_tx, mut events_rx) = mpsc::channel(32);
     let drain_handle = tokio::spawn(async move {
@@ -3801,8 +4086,8 @@ async fn execute_conflict_turn(
         mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
         prompt,
         system_prompt: None,
-        session_continuation: None,
-        cache_key: None,
+        session_continuation,
+        cache_key,
         conversation_history: Vec::new(),
         model,
         effort,
@@ -3904,6 +4189,8 @@ async fn run_mock_joint_conflict_resolution(
         let raw = tokio::fs::read_to_string(&full).await.map_err(|e| {
             LokiroError::Runtime(format!("failed to read conflicted file {}: {e}", full.display()))
         })?;
+        // `resolve_conflict_markers_combined` guarantees zero conflict markers in `resolved`,
+        // avoiding a redundant full-file re-read after writing to disk.
         let Some(resolved) = resolve_conflict_markers_combined(&raw) else {
             return Ok(ConflictRoundOutcome::RetryNeeded {
                 reason: format!("malformed conflict markers in {rel}"),
@@ -3912,16 +4199,6 @@ async fn run_mock_joint_conflict_resolution(
         tokio::fs::write(&full, resolved).await.map_err(|e| {
             LokiroError::Runtime(format!("failed to write resolved file {}: {e}", full.display()))
         })?;
-    }
-
-    let remaining = state
-        .worktree_mgr
-        .find_remaining_conflict_markers(&item.worktree.worktree_path, conflicted_paths)
-        .await?;
-    if !remaining.is_empty() {
-        return Ok(ConflictRoundOutcome::RetryNeeded {
-            reason: format!("conflict markers remain in {}", remaining.join(", ")),
-        });
     }
 
     let resolution_note = format!(
@@ -4008,31 +4285,18 @@ async fn run_live_joint_conflict_resolution(
     incoming_agent_id: &str,
     counterparty_task: Option<&TaskNode>,
     counterparty_agent_id: Option<&str>,
+    in_party: &mut LiveConflictPartyContext,
+    cp_party: Option<&mut LiveConflictPartyContext>,
     details: &MergeConflictDetails,
     conflicted_paths: &[String],
     round: u32,
     human_guidance: Option<&str>,
     prior_feedback: Option<&str>,
 ) -> LokiroResult<ConflictRoundOutcome> {
-    let run_override = run_model_override(&state.store, &item.run_id).await;
-    let in_binding = resolve_live_binding(
-        state,
-        ws_id,
-        workspace_root,
-        incoming_task,
-        run_override.as_ref(),
-    )
-    .await;
-    let cp_binding = if let Some(cp_task) = counterparty_task {
-        Some(resolve_live_binding(state, ws_id, workspace_root, cp_task, run_override.as_ref()).await)
-    } else {
-        None
-    };
-
-    if in_binding.provider == AgentProvider::Mock
-        && cp_binding
-            .as_ref()
-            .is_none_or(|b| b.provider == AgentProvider::Mock)
+    if in_party.binding.provider == AgentProvider::Mock
+        && cp_party
+            .as_deref()
+            .is_none_or(|b| b.binding.provider == AgentProvider::Mock)
     {
         return run_mock_joint_conflict_resolution(
             state,
@@ -4051,30 +4315,75 @@ async fn run_live_joint_conflict_resolution(
         .await;
     }
 
-    let Some(in_adapter) = in_binding.adapter else {
+    let Some(in_adapter) = in_party.binding.adapter.as_deref() else {
         return Ok(ConflictRoundOutcome::Escalate {
-            reason: in_binding
+            reason: in_party
+                .binding
                 .fallback_reason
-                .unwrap_or_else(|| "No live adapter available for incoming conflicting task".to_string()),
+                .clone()
+                .unwrap_or_else(|| {
+                    "No live adapter available for incoming conflicting task".to_string()
+                }),
         });
     };
 
-    let excerpts = details
-        .conflicted_files
-        .iter()
-        .map(|f| format!("### {}\n{}", f.path, f.conflict_excerpt))
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let mut cp_party = cp_party;
 
-    // Phase 1: Counterparty Agent A advisory proposal (round 1)
+    // Phase 1: Counterparty Agent A advisory proposal (round 1).
+    // Fast-path: reuse persisted `handoff_summary` / `diff_summary` from `run_steps` to avoid
+    // an unnecessary cold-start read-only LLM turn whenever handoff context is already available.
     if round == 1
-        && let (Some(cp_task), Some(cp_agent), Some(cp_b)) = (counterparty_task, counterparty_agent_id, cp_binding.as_ref())
-        && let Some(ref cp_adapter_check) = cp_b.adapter
+        && let (Some(cp_task), Some(cp_agent)) = (counterparty_task, counterparty_agent_id)
     {
-        let _ = cp_adapter_check;
-        let cp_binding_fresh =
-            resolve_live_binding(state, ws_id, workspace_root, cp_task, run_override.as_ref()).await;
-        if let Some(cp_adapter) = cp_binding_fresh.adapter {
+        let synthesized_advisory = if let Ok(steps) = state.store.list_run_steps(&item.run_id).await
+            && let Some(cp_step) = steps.into_iter().find(|s| s.task_id == cp_task.id)
+        {
+            synthesize_counterparty_advisory_from_step(
+                cp_task,
+                cp_agent,
+                conflicted_paths,
+                cp_step.handoff_summary.as_deref(),
+                cp_step.diff_summary.as_deref(),
+                human_guidance,
+            )
+        } else {
+            None
+        };
+
+        if let Some(advisory) = synthesized_advisory {
+            post_conflict_channel_msg(
+                &state.store,
+                channel_id,
+                cp_agent,
+                cp_agent,
+                SenderType::Agent,
+                Some(&cp_task.id),
+                &advisory,
+            )
+            .await;
+            emit_conflict_party_event(
+                &state.store,
+                ws_id,
+                &item.run_id,
+                conflict_id,
+                channel_id,
+                Some(&cp_task.id),
+                Some(cp_agent),
+                "counterparty",
+                "proposal",
+                round,
+                &advisory,
+            )
+            .await;
+        } else if let Some(cp_ctx) = cp_party.as_deref_mut()
+            && let Some(cp_adapter) = cp_ctx.binding.adapter.as_deref()
+        {
+            let excerpts = details
+                .conflicted_files
+                .iter()
+                .map(|f| format!("### {}\n{}", f.path, f.conflict_excerpt))
+                .collect::<Vec<_>>()
+                .join("\n\n");
             let proposal_prompt = format!(
                 "You are Counterparty Agent `{cp_agent}` for already-merged task `{cp_id}` ('{cp_title}').\n\
                  Incoming task `{in_id}` ('{in_title}', agent `{incoming_agent_id}`) hit a Git merge conflict on branch `{branch}` -> `{target}`.\n\
@@ -4098,6 +4407,12 @@ async fn run_live_joint_conflict_resolution(
                 ws_root = workspace_root.display(),
             );
             let step_id = format!("conflict-cp-prop-{}-r{round}", short_id(&cp_task.id));
+            let cp_cont = cp_ctx
+                .session_id
+                .as_ref()
+                .map(|sid| SessionContinuation::Resume {
+                    session_id: sid.clone(),
+                });
             match execute_conflict_turn(
                 state,
                 cp_adapter,
@@ -4108,15 +4423,26 @@ async fn run_live_joint_conflict_resolution(
                 &step_id,
                 cp_agent,
                 cp_task,
-                cp_binding_fresh.telemetry.adapter_model.clone(),
-                cp_binding_fresh.effort,
+                cp_ctx.binding.telemetry.adapter_model.clone(),
+                cp_ctx.binding.effort,
                 proposal_prompt,
+                cp_cont,
+                cp_ctx.cache_key.clone(),
             )
             .await
             {
                 Ok(out) => {
+                    if is_resumable_transport(cp_ctx.binding.transport)
+                        && let Some(cid) = extract_outcome_conversation_id(&out)
+                    {
+                        cp_ctx.session_id = Some(cid);
+                    }
                     let msg = if out.summary.trim().is_empty() {
-                        format!("Counterparty '{}' provided merge invariants for [{}].", cp_task.title, conflicted_paths.join(", "))
+                        format!(
+                            "Counterparty '{}' provided merge invariants for [{}].",
+                            cp_task.title,
+                            conflicted_paths.join(", ")
+                        )
                     } else {
                         out.summary
                     };
@@ -4152,17 +4478,18 @@ async fn run_live_joint_conflict_resolution(
         }
     }
 
-    // Phase 2: Incoming Agent B edits files inside isolated worktree
+    // Phase 2: Incoming Agent B edits files inside isolated worktree with bounded transcript context.
     let transcript_msgs = state
         .store
         .list_discussion_messages(channel_id, None, Some(50))
         .await
         .unwrap_or_default();
-    let transcript = transcript_msgs
-        .iter()
-        .map(|m| format!("- [{}]: {}", m.sender_name, m.content))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let transcript = format_bounded_conflict_transcript(
+        &transcript_msgs,
+        CONFLICT_TRANSCRIPT_MAX_MESSAGES,
+        CONFLICT_TRANSCRIPT_MAX_TOTAL_BYTES,
+        CONFLICT_TRANSCRIPT_MAX_MSG_BYTES,
+    );
 
     let resolve_prompt = format!(
         "You are Incoming Agent `{incoming_agent_id}` for task `{in_id}` ('{in_title}').\n\
@@ -4188,6 +4515,12 @@ async fn run_live_joint_conflict_resolution(
     );
 
     let in_step_id = format!("conflict-in-res-{}-r{round}", short_id(&incoming_task.id));
+    let in_cont = in_party
+        .session_id
+        .as_ref()
+        .map(|sid| SessionContinuation::Resume {
+            session_id: sid.clone(),
+        });
     let in_outcome = match execute_conflict_turn(
         state,
         in_adapter,
@@ -4198,9 +4531,11 @@ async fn run_live_joint_conflict_resolution(
         &in_step_id,
         incoming_agent_id,
         incoming_task,
-        in_binding.telemetry.adapter_model.clone(),
-        in_binding.effort,
+        in_party.binding.telemetry.adapter_model.clone(),
+        in_party.binding.effort,
         resolve_prompt,
+        in_cont,
+        in_party.cache_key.clone(),
     )
     .await
     {
@@ -4212,8 +4547,17 @@ async fn run_live_joint_conflict_resolution(
         }
     };
 
+    if is_resumable_transport(in_party.binding.transport)
+        && let Some(cid) = extract_outcome_conversation_id(&in_outcome)
+    {
+        in_party.session_id = Some(cid);
+    }
+
     let in_summary = if in_outcome.summary.trim().is_empty() {
-        format!("Incoming agent resolved conflicts in [{}].", conflicted_paths.join(", "))
+        format!(
+            "Incoming agent resolved conflicts in [{}].",
+            conflicted_paths.join(", ")
+        )
     } else {
         in_outcome.summary
     };
@@ -4264,87 +4608,102 @@ async fn run_live_joint_conflict_resolution(
         return Ok(ConflictRoundOutcome::RetryNeeded { reason });
     }
 
-    // Phase 3: Counterparty Agent A joint sign-off
-    if let (Some(cp_task), Some(cp_agent)) = (counterparty_task, counterparty_agent_id) {
-        let cp_binding_signoff =
-            resolve_live_binding(state, ws_id, workspace_root, cp_task, run_override.as_ref()).await;
-        if let Some(cp_adapter) = cp_binding_signoff.adapter {
-            let diff_text = state
-                .worktree_mgr
-                .capture_conflict_resolution_diff(
-                    &item.worktree.worktree_path,
-                    &item.target_branch,
-                    conflicted_paths,
-                )
-                .await
-                .unwrap_or_default();
-            let signoff_prompt = format!(
-                "You are Counterparty Agent `{cp_agent}` for task `{cp_id}` ('{cp_title}').\n\
-                 Incoming Agent `{incoming_agent_id}` ('{in_title}') resolved the conflict in [{}].\n\
-                 ## Proposed Resolution Diff against `{target}`\n```diff\n{diff_text}\n```\n\n\
-                 ## Instructions\n\
-                 Verify that task '{cp_title}' changes and invariants are preserved without regressions. Do NOT modify files.\n\
-                 Respond with JSON: {{\"approved\": true, \"feedback\": \"...\"}} or {{\"approved\": false, \"feedback\": \"...\"}}.",
-                conflicted_paths.join(", "),
-                cp_id = cp_task.id,
-                cp_title = cp_task.title,
-                in_title = incoming_task.title,
-                target = item.target_branch,
-            );
-            let step_id = format!("conflict-cp-sign-{}-r{round}", short_id(&cp_task.id));
-            let signoff_out = match execute_conflict_turn(
-                state,
-                cp_adapter,
-                ws_id,
-                workspace_root,
-                workspace_root,
-                &item.run_id,
-                &step_id,
-                cp_agent,
-                cp_task,
-                cp_binding_signoff.telemetry.adapter_model.clone(),
-                cp_binding_signoff.effort,
-                signoff_prompt,
+    // Phase 3: Counterparty Agent A joint sign-off (reuses binding, session, and cache_key).
+    if let (Some(cp_task), Some(cp_agent), Some(cp_ctx)) = (
+        counterparty_task,
+        counterparty_agent_id,
+        cp_party.as_deref_mut(),
+    ) && let Some(cp_adapter) = cp_ctx.binding.adapter.as_deref()
+    {
+        let diff_text = state
+            .worktree_mgr
+            .capture_conflict_resolution_diff(
+                &item.worktree.worktree_path,
+                &item.target_branch,
+                conflicted_paths,
             )
             .await
-            {
-                Ok(out) => out,
-                Err(err) => {
-                    return Ok(ConflictRoundOutcome::RetryNeeded {
-                        reason: format!("Counterparty sign-off turn failed: {err}"),
-                    });
-                }
-            };
-
-            let (approved, feedback) = parse_conflict_signoff_verdict(&signoff_out.summary);
-            post_conflict_channel_msg(
-                &state.store,
-                channel_id,
-                cp_agent,
-                cp_agent,
-                SenderType::Agent,
-                Some(&cp_task.id),
-                &signoff_out.summary,
-            )
-            .await;
-            emit_conflict_party_event(
-                &state.store,
-                ws_id,
-                &item.run_id,
-                conflict_id,
-                channel_id,
-                Some(&cp_task.id),
-                Some(cp_agent),
-                "counterparty",
-                "signoff",
-                round,
-                &signoff_out.summary,
-            )
-            .await;
-
-            if !approved {
-                return Ok(ConflictRoundOutcome::RetryNeeded { reason: feedback });
+            .unwrap_or_default();
+        let signoff_prompt = format!(
+            "You are Counterparty Agent `{cp_agent}` for task `{cp_id}` ('{cp_title}').\n\
+             Incoming Agent `{incoming_agent_id}` ('{in_title}') resolved the conflict in [{}].\n\
+             ## Proposed Resolution Diff against `{target}`\n```diff\n{diff_text}\n```\n\n\
+             ## Instructions\n\
+             Verify that task '{cp_title}' changes and invariants are preserved without regressions. Do NOT modify files.\n\
+             Respond with JSON: {{\"approved\": true, \"feedback\": \"...\"}} or {{\"approved\": false, \"feedback\": \"...\"}}.",
+            conflicted_paths.join(", "),
+            cp_id = cp_task.id,
+            cp_title = cp_task.title,
+            in_title = incoming_task.title,
+            target = item.target_branch,
+        );
+        let step_id = format!("conflict-cp-sign-{}-r{round}", short_id(&cp_task.id));
+        let cp_cont = cp_ctx
+            .session_id
+            .as_ref()
+            .map(|sid| SessionContinuation::Resume {
+                session_id: sid.clone(),
+            });
+        let signoff_out = match execute_conflict_turn(
+            state,
+            cp_adapter,
+            ws_id,
+            workspace_root,
+            workspace_root,
+            &item.run_id,
+            &step_id,
+            cp_agent,
+            cp_task,
+            cp_ctx.binding.telemetry.adapter_model.clone(),
+            cp_ctx.binding.effort,
+            signoff_prompt,
+            cp_cont,
+            cp_ctx.cache_key.clone(),
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                return Ok(ConflictRoundOutcome::RetryNeeded {
+                    reason: format!("Counterparty sign-off turn failed: {err}"),
+                });
             }
+        };
+
+        if is_resumable_transport(cp_ctx.binding.transport)
+            && let Some(cid) = extract_outcome_conversation_id(&signoff_out)
+        {
+            cp_ctx.session_id = Some(cid);
+        }
+
+        let (approved, feedback) = parse_conflict_signoff_verdict(&signoff_out.summary);
+        post_conflict_channel_msg(
+            &state.store,
+            channel_id,
+            cp_agent,
+            cp_agent,
+            SenderType::Agent,
+            Some(&cp_task.id),
+            &signoff_out.summary,
+        )
+        .await;
+        emit_conflict_party_event(
+            &state.store,
+            ws_id,
+            &item.run_id,
+            conflict_id,
+            channel_id,
+            Some(&cp_task.id),
+            Some(cp_agent),
+            "counterparty",
+            "signoff",
+            round,
+            &signoff_out.summary,
+        )
+        .await;
+
+        if !approved {
+            return Ok(ConflictRoundOutcome::RetryNeeded { reason: feedback });
         }
     }
 
@@ -4362,7 +4721,7 @@ async fn finalize_worktree_merge_or_resolve_conflict(
     approval: Option<&ApprovalRequest>,
     human_guidance: Option<&str>,
 ) -> LokiroResult<MergeFinalization> {
-    let guard_key = format!("{}:{}", item.run_id, item.task_id);
+    let guard_key = AppState::conflict_guard_key(&item.run_id, &item.task_id);
     {
         let mut guard = state.in_flight_conflicts.lock().await;
         if !guard.insert(guard_key.clone()) {
@@ -4502,6 +4861,13 @@ async fn finalize_worktree_merge_inner(
     };
 
     // Repo lock is NOT held across conflict resolution or agent turns.
+    // Bound concurrent conflict resolutions to avoid subprocess/memory spikes and trim heap on exit.
+    let _conflict_permit = state
+        .conflict_resolution_semaphore
+        .acquire()
+        .await
+        .map_err(|_| LokiroError::Internal("conflict resolution semaphore closed".to_string()))?;
+    let _trim_guard = ConflictMemoryTrimGuard;
 
     let cp_info = identify_conflicting_counterparty(
         &state.store,
@@ -4651,6 +5017,11 @@ async fn finalize_worktree_merge_inner(
     let mut total_rounds = prior_rounds;
     let mut last_failure_reason = String::from("Joint conflict resolution did not complete");
     let mut prior_feedback: Option<String> = None;
+    let mut worktree_merge_prepared = false;
+    let mut prepared_target_head: Option<String> = None;
+    let mut active_unmerged_paths: Vec<String> = Vec::new();
+    let mut live_parties: Option<(LiveConflictPartyContext, Option<LiveConflictPartyContext>)> =
+        None;
 
     for round in 1..=MAX_CONFLICT_RESOLUTION_ROUNDS {
         total_rounds += 1;
@@ -4660,19 +5031,28 @@ async fn finalize_worktree_merge_inner(
             .map(|f| f.path.clone())
             .collect();
 
-        let unmerged_in_wt = {
-            let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
-            let _guard = lock.lock().await;
-            state
+        let current_target_head =
+            resolve_git_branch_head_sha(&item.worktree.repo_root, &item.target_branch).await;
+        let can_reuse_prepared_wt = worktree_merge_prepared
+            && prepared_target_head.is_some()
+            && prepared_target_head == current_target_head
+            && !active_unmerged_paths.is_empty();
+
+        if !can_reuse_prepared_wt {
+            // Operates exclusively inside the task's isolated worktree; no shared repo_lock needed.
+            active_unmerged_paths = state
                 .worktree_mgr
                 .prepare_conflict_resolution_worktree(
                     &item.worktree.worktree_path,
                     &item.target_branch,
                 )
-                .await?
-        };
+                .await?;
+            prepared_target_head =
+                resolve_git_branch_head_sha(&item.worktree.repo_root, &item.target_branch).await;
+            worktree_merge_prepared = true;
+        }
 
-        let round_outcome = if unmerged_in_wt.is_empty() {
+        let round_outcome = if active_unmerged_paths.is_empty() {
             ConflictRoundOutcome::ReadyToMerge {
                 summary: format!(
                     "Merged '{}' cleanly inside worktree during round {round}",
@@ -4690,7 +5070,7 @@ async fn finalize_worktree_merge_inner(
                 &incoming_agent_id,
                 cp_task.as_ref(),
                 cp_agent_id.as_deref(),
-                &unmerged_in_wt,
+                &active_unmerged_paths,
                 round,
                 human_guidance,
             )
@@ -4702,6 +5082,57 @@ async fn finalize_worktree_merge_inner(
                 },
             }
         } else {
+            if live_parties.is_none() {
+                let run_override = run_model_override(&state.store, &item.run_id).await;
+                let in_binding = resolve_live_binding(
+                    state,
+                    &ws_id,
+                    &item.worktree.repo_root,
+                    &incoming_task,
+                    run_override.as_ref(),
+                )
+                .await;
+                let (in_session_id, in_cache_key) = resolve_conflict_session_and_cache_key(
+                    state,
+                    &ws_id,
+                    &item.run_id,
+                    &incoming_task,
+                    &in_binding,
+                )
+                .await;
+                let in_ctx = LiveConflictPartyContext {
+                    binding: in_binding,
+                    session_id: in_session_id,
+                    cache_key: in_cache_key,
+                };
+                let cp_ctx = if let Some(cp_t) = cp_task.as_ref() {
+                    let cp_binding = resolve_live_binding(
+                        state,
+                        &ws_id,
+                        &item.worktree.repo_root,
+                        cp_t,
+                        run_override.as_ref(),
+                    )
+                    .await;
+                    let (cp_session_id, cp_cache_key) = resolve_conflict_session_and_cache_key(
+                        state,
+                        &ws_id,
+                        &item.run_id,
+                        cp_t,
+                        &cp_binding,
+                    )
+                    .await;
+                    Some(LiveConflictPartyContext {
+                        binding: cp_binding,
+                        session_id: cp_session_id,
+                        cache_key: cp_cache_key,
+                    })
+                } else {
+                    None
+                };
+                live_parties = Some((in_ctx, cp_ctx));
+            }
+            let (in_party, cp_party) = live_parties.as_mut().expect("initialized above");
             match run_live_joint_conflict_resolution(
                 state,
                 &ws_id,
@@ -4714,8 +5145,10 @@ async fn finalize_worktree_merge_inner(
                 &incoming_agent_id,
                 cp_task.as_ref(),
                 cp_agent_id.as_deref(),
+                in_party,
+                cp_party.as_mut(),
                 &details,
-                &unmerged_in_wt,
+                &active_unmerged_paths,
                 round,
                 human_guidance,
                 prior_feedback.as_deref(),
@@ -4743,6 +5176,8 @@ async fn finalize_worktree_merge_inner(
                         .worktree_mgr
                         .commit_conflict_resolution(&item.worktree.worktree_path, &commit_msg)
                         .await?;
+                    worktree_merge_prepared = false;
+                    prepared_target_head = None;
                     state
                         .worktree_mgr
                         .merge_worktree_to_base_detailed(
@@ -4822,22 +5257,19 @@ async fn finalize_worktree_merge_inner(
                 }
             }
             ConflictRoundOutcome::RetryNeeded { reason } => {
-                let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
-                let _guard = lock.lock().await;
-                let _ = state
-                    .worktree_mgr
-                    .abort_worktree_merge(&item.worktree.worktree_path)
-                    .await;
+                // Preserve in-progress worktree edits so the next round can apply incremental
+                // fixes when `target_branch` HEAD has not moved.
                 last_failure_reason = reason.clone();
                 prior_feedback = Some(reason);
             }
             ConflictRoundOutcome::Escalate { reason } => {
-                let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
-                let _guard = lock.lock().await;
-                let _ = state
-                    .worktree_mgr
-                    .abort_worktree_merge(&item.worktree.worktree_path)
-                    .await;
+                if worktree_merge_prepared {
+                    let _ = state
+                        .worktree_mgr
+                        .abort_worktree_merge(&item.worktree.worktree_path)
+                        .await;
+                    worktree_merge_prepared = false;
+                }
                 last_failure_reason = reason;
                 break;
             }
@@ -4845,9 +5277,7 @@ async fn finalize_worktree_merge_inner(
     }
 
     // Escalate to HITL FileConflictOverride while preserving worktree & pending merge for retry.
-    {
-        let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
-        let _guard = lock.lock().await;
+    if worktree_merge_prepared {
         let _ = state
             .worktree_mgr
             .abort_worktree_merge(&item.worktree.worktree_path)
@@ -5162,6 +5592,27 @@ async fn current_git_branch(dir: &Path) -> Option<String> {
     } else {
         Some(name)
     }
+}
+
+async fn resolve_git_branch_head_sha(repo_root: &Path, branch: &str) -> Option<String> {
+    let loose_ref = repo_root.join(".git").join("refs").join("heads").join(branch);
+    if let Ok(raw) = tokio::fs::read_to_string(&loose_ref).await {
+        let sha = raw.trim();
+        if (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(sha.to_string());
+        }
+    }
+    let out = Command::new(resolve_git_binary())
+        .args(["rev-parse", "--verify", branch])
+        .current_dir(repo_root)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
 }
 
 // =============================================================================
@@ -10617,4 +11068,470 @@ pub async fn summarize_approval_with_model(
         )
         .await?;
     Ok((updated, summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{MAX_CONCURRENT_CONFLICT_RESOLUTIONS, MAX_HANDLED_APPROVALS};
+    use lokiro_core::{Workspace, compile_workflow};
+    use lokiro_runtime::ConflictedFileInfo;
+    use std::path::PathBuf;
+
+    fn sample_task_node(id: &str, ws_id: &str, title: &str) -> TaskNode {
+        let now = Utc::now();
+        TaskNode {
+            id: id.to_string(),
+            workspace_id: ws_id.to_string(),
+            title: title.to_string(),
+            description: "unit test task".to_string(),
+            status: TaskStatus::Ready,
+            priority: 10,
+            isolation_mode: IsolationMode::GitWorktree,
+            approval_policy: ApprovalPolicy::None,
+            discovery_policy: Default::default(),
+            write_scope: vec!["src/**".to_string()],
+            read_scope: vec![],
+            context_doc_ids: vec![],
+            assigned_agent_id: None,
+            preferred_provider: None,
+            created_by_type: TaskAuthorType::Human,
+            created_by_id: "human_director".to_string(),
+            parent_task_id: None,
+            kanban_column: "ready".to_string(),
+            position_x: 0.0,
+            position_y: 0.0,
+            version: 1,
+            metadata: json!({}),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn resolve_conflict_markers_combined_dedup_semantics_and_linear_perf() {
+        // 1. Cross-block preservation: lines appearing before the conflict (e.g. `return Ok(());`
+        //    and `earlier_only();`) must NOT be falsely dropped from `ours`; only lines identical
+        //    to current `theirs` within the same conflict block are deduplicated.
+        let raw = "\
+fn earlier() -> Result<(), ()> {
+    earlier_only();
+    return Ok(());
+}
+<<<<<<< HEAD
+    shared_in_block();
+    earlier_only();
+    return Ok(());
+=======
+    shared_in_block();
+    theirs_only();
+>>>>>>> main
+";
+        let resolved = resolve_conflict_markers_combined(raw).expect("valid conflict markers");
+        assert!(resolved.contains("theirs_only();"));
+        assert_eq!(
+            resolved.matches("shared_in_block();").count(),
+            1,
+            "duplicate line inside the same conflict block should be deduplicated once"
+        );
+        assert_eq!(
+            resolved.matches("return Ok(());").count(),
+            2,
+            "line appearing in an earlier unrelated block must NOT be dropped from ours: {resolved}"
+        );
+        assert_eq!(
+            resolved.matches("earlier_only();").count(),
+            2,
+            "lines from earlier blocks must not suppress matching lines in ours: {resolved}"
+        );
+        assert!(!resolved.contains("<<<<<<<"));
+        assert!(!resolved.contains("======="));
+        assert!(!resolved.contains(">>>>>>>"));
+
+        // 2. Malformed markers are rejected cleanly.
+        assert!(resolve_conflict_markers_combined("<<<<<<< HEAD\nno closing").is_none());
+        assert!(resolve_conflict_markers_combined("stray\n=======\nline\n").is_none());
+        assert!(resolve_conflict_markers_combined("<<<<<<< A\n<<<<<<< B\n=======\n>>>>>>> C\n").is_none());
+
+        // 3. Large input performance check (20,000+ lines with a 10,000-line conflict block).
+        let mut big = String::with_capacity(600_000);
+        for i in 0..10_000 {
+            big.push_str(&format!("prefix_line_{i}\n"));
+        }
+        big.push_str("<<<<<<< HEAD\n");
+        for i in 0..5_000 {
+            big.push_str(&format!("ours_line_{i}\n"));
+        }
+        big.push_str("shared_hunk_line\n");
+        big.push_str("=======\n");
+        for i in 0..5_000 {
+            big.push_str(&format!("theirs_line_{i}\n"));
+        }
+        big.push_str("shared_hunk_line\n");
+        big.push_str(">>>>>>> main\n");
+
+        let started = std::time::Instant::now();
+        let big_resolved = resolve_conflict_markers_combined(&big).expect("resolve big conflict");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "O(N) conflict merge took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(big_resolved.matches("shared_hunk_line").count(), 1);
+        assert!(big_resolved.contains("ours_line_4999"));
+        assert!(big_resolved.contains("theirs_line_4999"));
+        assert!(!big_resolved.contains("<<<<<<<"));
+    }
+
+    #[test]
+    fn bounded_conflict_transcript_caps_messages_bytes_and_preserves_utf8() {
+        let now = Utc::now();
+        let mut msgs = Vec::new();
+        for i in 1..=30 {
+            msgs.push(DiscussionMessage {
+                id: format!("m-{i}"),
+                channel_id: "ch-1".to_string(),
+                workspace_id: "ws-1".to_string(),
+                sender_id: format!("agent-{i}"),
+                sender_name: format!("Agent{i}"),
+                sender_type: SenderType::Agent,
+                task_id: None,
+                content: format!("消息{i:02}-{}", "中文约束内容测试".repeat(200)),
+                reply_to_id: None,
+                created_at: now,
+            });
+        }
+
+        let transcript = format_bounded_conflict_transcript(
+            &msgs,
+            CONFLICT_TRANSCRIPT_MAX_MESSAGES,
+            CONFLICT_TRANSCRIPT_MAX_TOTAL_BYTES,
+            CONFLICT_TRANSCRIPT_MAX_MSG_BYTES,
+        );
+        assert!(
+            transcript.len() <= CONFLICT_TRANSCRIPT_MAX_TOTAL_BYTES,
+            "transcript exceeded 12 KiB: {} bytes",
+            transcript.len()
+        );
+        assert!(transcript.contains("消息30-"), "must keep newest message");
+        assert!(!transcript.contains("消息01-"), "must drop oldest messages");
+        assert!(transcript.contains("... [truncated]"));
+        assert!(transcript.lines().count() <= CONFLICT_TRANSCRIPT_MAX_MESSAGES);
+
+        // Single huge message exceeding total budget still fits cleanly within max_total_bytes.
+        let single_huge = vec![DiscussionMessage {
+            id: "huge".to_string(),
+            channel_id: "ch-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            sender_id: "ag".to_string(),
+            sender_name: "HugeAgent".to_string(),
+            sender_type: SenderType::Agent,
+            task_id: None,
+            content: "超大消息内容".repeat(5000),
+            reply_to_id: None,
+            created_at: now,
+        }];
+        let clipped = format_bounded_conflict_transcript(&single_huge, 12, 1024, 2048);
+        assert!(clipped.len() <= 1024);
+        assert!(clipped.ends_with("... [truncated]"));
+    }
+
+    #[test]
+    fn synthesize_counterparty_advisory_uses_handoff_or_diff_only_when_present() {
+        let task = sample_task_node("t-cp", "ws-1", "Counterparty Task");
+        let files = vec!["src/lib.rs".to_string()];
+
+        assert!(
+            synthesize_counterparty_advisory_from_step(&task, "ag-cp", &files, None, None, None)
+                .is_none()
+        );
+        assert!(
+            synthesize_counterparty_advisory_from_step(
+                &task,
+                "ag-cp",
+                &files,
+                Some("   "),
+                Some("\n"),
+                Some("human hint")
+            )
+            .is_none()
+        );
+
+        let advisory = synthesize_counterparty_advisory_from_step(
+            &task,
+            "ag-cp",
+            &files,
+            Some("Keep validation check in parse()"),
+            Some("diff --git a/src/lib.rs b/src/lib.rs"),
+            Some("Prefer strict validation"),
+        )
+        .expect("should synthesize structured advisory");
+        assert!(advisory.contains("Structured Preservation Constraints"));
+        assert!(advisory.contains("Keep validation check in parse()"));
+        assert!(advisory.contains("diff --git a/src/lib.rs"));
+        assert!(advisory.contains("Prefer strict validation"));
+    }
+
+    #[tokio::test]
+    async fn identify_counterparty_and_agent_find_latest_events_past_oldest_300() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let now = Utc::now();
+        store
+            .create_workspace(Workspace {
+                id: "ws-tl".to_string(),
+                name: "Timeline WS".to_string(),
+                root_path: "/tmp/ws-tl".to_string(),
+                description: None,
+                default_isolation: IsolationMode::GitWorktree,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let t_old = store
+            .create_task(sample_task_node("t-old", "ws-tl", "Old Task"))
+            .await
+            .unwrap();
+        let t_latest = store
+            .create_task(sample_task_node("t-latest", "ws-tl", "Latest CP Task"))
+            .await
+            .unwrap();
+        let t_inc = store
+            .create_task(sample_task_node("t-inc", "ws-tl", "Incoming Task"))
+            .await
+            .unwrap();
+
+        let plan = compile_workflow(
+            &[t_old.clone(), t_latest.clone(), t_inc.clone()],
+            &[],
+            &[t_old.id.clone(), t_latest.id.clone(), t_inc.id.clone()],
+            &CompileOptions {
+                entry_task_ids: vec![t_old.id.clone(), t_latest.id.clone(), t_inc.id.clone()],
+                max_parallel_per_wave: None,
+                include_pinned_context: true,
+            },
+        )
+        .unwrap();
+        let (run, _, _) = store
+            .start_run("ws-tl", plan, "human_director")
+            .await
+            .unwrap();
+
+        // Emit 310 older `worktree.merged` events so naive `list_timeline(..., Some(300))` ASC would miss #311.
+        for i in 0..310 {
+            store
+                .append_audit_event(
+                    "ws-tl",
+                    Some(&run.id),
+                    Some(&t_old.id),
+                    Some("ag-old"),
+                    "worktree.merged",
+                    "system",
+                    json!({
+                        "merge_sha": format!("old-sha-{i:04}"),
+                        "changed_files": ["unrelated.rs"],
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Emit latest task.claimed + worktree.merged past event #310.
+        store
+            .append_audit_event(
+                "ws-tl",
+                Some(&run.id),
+                Some(&t_latest.id),
+                Some("ag-latest-cp"),
+                "task.claimed",
+                "agent:ag-latest-cp",
+                json!({}),
+            )
+            .await
+            .unwrap();
+        store
+            .append_audit_event(
+                "ws-tl",
+                Some(&run.id),
+                Some(&t_latest.id),
+                None,
+                "worktree.merged",
+                "system",
+                json!({
+                    "merge_sha": "sha-latest-311",
+                    "changed_files": ["src/shared.rs"],
+                }),
+            )
+            .await
+            .unwrap();
+
+        let details = MergeConflictDetails {
+            branch: "lokiro/r/inc".to_string(),
+            target_branch: "main".to_string(),
+            merge_base_sha: None,
+            target_head_sha: Some("sha-latest-311".to_string()),
+            branch_head_sha: None,
+            conflicted_files: vec![ConflictedFileInfo {
+                path: "src/shared.rs".to_string(),
+                target_commits: vec!["sha-latest-311".to_string()],
+                conflict_excerpt: String::new(),
+            }],
+            raw_output: String::new(),
+        };
+
+        let found = identify_conflicting_counterparty(
+            &store,
+            "ws-tl",
+            &run.id,
+            &t_inc.id,
+            &details,
+        )
+        .await
+        .expect("should identify latest counterparty beyond 300 older events");
+
+        assert_eq!(found.0, t_latest.id);
+        assert_eq!(found.1.as_deref(), Some("ag-latest-cp"));
+        assert_eq!(found.2.as_deref(), Some("sha-latest-311"));
+    }
+
+    #[tokio::test]
+    async fn in_flight_conflict_guard_key_matches_recover_run_and_caches_prune() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, _rx) = AppState::new(store);
+        assert_eq!(
+            state.conflict_resolution_semaphore.available_permits(),
+            MAX_CONCURRENT_CONFLICT_RESOLUTIONS
+        );
+
+        let now = Utc::now();
+        state
+            .store
+            .create_workspace(Workspace {
+                id: "ws-rec".to_string(),
+                name: "Recovery WS".to_string(),
+                root_path: "/tmp/ws-rec".to_string(),
+                description: None,
+                default_isolation: IsolationMode::GitWorktree,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let task = state
+            .store
+            .create_task(sample_task_node("t-rec", "ws-rec", "Conflict Task"))
+            .await
+            .unwrap();
+        let plan = compile_workflow(
+            std::slice::from_ref(&task),
+            &[],
+            std::slice::from_ref(&task.id),
+            &CompileOptions {
+                entry_task_ids: vec![task.id.clone()],
+                max_parallel_per_wave: None,
+                include_pinned_context: true,
+            },
+        )
+        .unwrap();
+        let (run, _, _) = state
+            .store
+            .start_run("ws-rec", plan, "human_director")
+            .await
+            .unwrap();
+
+        let conflict_id = "conf-active-1".to_string();
+        state
+            .store
+            .upsert_worktree_merge_conflict(WorktreeMergeConflictRecord {
+                id: conflict_id.clone(),
+                workspace_id: "ws-rec".to_string(),
+                run_id: run.id.clone(),
+                incoming_task_id: task.id.clone(),
+                incoming_agent_id: Some("ag-1".to_string()),
+                counterparty_task_id: None,
+                counterparty_agent_id: None,
+                branch: "lokiro/r/t".to_string(),
+                target_branch: "main".to_string(),
+                worktree_path: "/tmp/wt/t".to_string(),
+                conflicted_files: vec!["src/lib.rs".to_string()],
+                conflict_channel_id: None,
+                status: WorktreeConflictStatus::Resolving,
+                rounds_attempted: 1,
+                resolved_merge_sha: None,
+                resolution_summary: None,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+                resolved_at: None,
+            })
+            .await
+            .unwrap();
+
+        // Mark conflict as actively in flight using canonical guard key.
+        let guard_key = AppState::conflict_guard_key(&run.id, &task.id);
+        state
+            .in_flight_conflicts
+            .lock()
+            .await
+            .insert(guard_key.clone());
+
+        recover_run(&state, &run.id).await.unwrap();
+        let still_resolving = state
+            .store
+            .get_worktree_merge_conflict(&conflict_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            still_resolving.status,
+            WorktreeConflictStatus::Resolving,
+            "active in-flight conflict must NOT be downgraded to Escalated by recover_run"
+        );
+
+        // Once no longer in flight, recover_run escalates the interrupted conflict for retry.
+        state.in_flight_conflicts.lock().await.remove(&guard_key);
+        recover_run(&state, &run.id).await.unwrap();
+        let escalated = state
+            .store
+            .get_worktree_merge_conflict(&conflict_id)
+            .await
+            .unwrap();
+        assert_eq!(escalated.status, WorktreeConflictStatus::Escalated);
+
+        // Verify AppState cache pruning cleans idle locks while keeping active ones and caps handled_approvals.
+        let active_repo_lock = state.repo_lock(PathBuf::from("/tmp/active-repo")).await;
+        let _idle_repo_lock = state.repo_lock(PathBuf::from("/tmp/idle-repo")).await;
+        drop(_idle_repo_lock);
+
+        let active_sess_lock = state
+            .parent_session_lock("run-1".to_string(), "p-active".to_string())
+            .await;
+        let _idle_sess_lock = state
+            .parent_session_lock("run-1".to_string(), "p-idle".to_string())
+            .await;
+        drop(_idle_sess_lock);
+
+        for i in 0..(MAX_HANDLED_APPROVALS + 50) {
+            assert!(state.mark_approval_handled(&format!("app-{i}")).await);
+        }
+        state.prune_idle_caches().await;
+
+        assert_eq!(state.git_repo_locks.lock().await.len(), 1);
+        assert_eq!(state.parent_session_locks.lock().await.len(), 1);
+        assert_eq!(
+            state.handled_approvals.lock().await.len(),
+            MAX_HANDLED_APPROVALS
+        );
+        // Oldest approvals evicted; newest retained.
+        assert!(!state.handled_approvals.lock().await.contains("app-0"));
+        assert!(
+            state
+                .handled_approvals
+                .lock()
+                .await
+                .contains(&format!("app-{}", MAX_HANDLED_APPROVALS + 49))
+        );
+        drop(active_repo_lock);
+        drop(active_sess_lock);
+    }
 }

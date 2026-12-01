@@ -1,10 +1,10 @@
 //! Shared application state for the Lokiro HTTP/WebSocket control plane and orchestrator.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use lokiro_runtime::{
@@ -12,6 +12,12 @@ use lokiro_runtime::{
     WorktreeManager,
 };
 use lokiro_store::Store;
+
+/// Maximum number of concurrent two-party merge conflict resolutions to bound subprocess/memory spikes.
+pub const MAX_CONCURRENT_CONFLICT_RESOLUTIONS: usize = 2;
+
+/// Maximum number of resolved approval IDs retained in memory for idempotency deduplication.
+pub const MAX_HANDLED_APPROVALS: usize = 2048;
 
 /// Commands sent from REST/MCP handlers to the background orchestrator loop.
 #[derive(Debug, Clone)]
@@ -85,12 +91,19 @@ pub struct AppState {
     pub parent_session_locks: Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>,
     pub in_flight_steps: Arc<Mutex<HashSet<(String, String)>>>,
     pub in_flight_conflicts: Arc<Mutex<HashSet<String>>>,
+    pub conflict_resolution_semaphore: Arc<Semaphore>,
     pub handled_approvals: Arc<Mutex<HashSet<String>>>,
+    handled_approval_order: Arc<Mutex<VecDeque<String>>>,
     pub pending_runtime_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     pub git_repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
 }
 
 impl AppState {
+    /// Canonical key used in `in_flight_conflicts` across merge orchestration and crash recovery.
+    pub fn conflict_guard_key(run_id: &str, task_id: &str) -> String {
+        format!("{run_id}:{task_id}")
+    }
+
     /// Creates a new `AppState` and returns the `(AppState, mpsc::Receiver<OrchestratorCommand>)` pair.
     pub fn new(store: Store) -> (Self, mpsc::Receiver<OrchestratorCommand>) {
         Self::with_port(store, 7420)
@@ -113,11 +126,81 @@ impl AppState {
             parent_session_locks: Arc::new(Mutex::new(HashMap::new())),
             in_flight_steps: Arc::new(Mutex::new(HashSet::new())),
             in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),
+            conflict_resolution_semaphore: Arc::new(Semaphore::new(
+                MAX_CONCURRENT_CONFLICT_RESOLUTIONS,
+            )),
             handled_approvals: Arc::new(Mutex::new(HashSet::new())),
+            handled_approval_order: Arc::new(Mutex::new(VecDeque::new())),
             pending_runtime_approvals: Arc::new(Mutex::new(HashMap::new())),
             git_repo_locks: Arc::new(Mutex::new(HashMap::new())),
         };
         (state, orchestrator_rx)
+    }
+
+    /// Records `approval_id` as handled and enforces `MAX_HANDLED_APPROVALS` FIFO cap.
+    /// Returns `true` if `approval_id` was newly recorded, or `false` if already handled.
+    pub async fn mark_approval_handled(&self, approval_id: &str) -> bool {
+        let mut handled = self.handled_approvals.lock().await;
+        if !handled.insert(approval_id.to_string()) {
+            return false;
+        }
+        let mut order = self.handled_approval_order.lock().await;
+        order.push_back(approval_id.to_string());
+        Self::trim_handled_approvals_locked(&mut handled, &mut order, MAX_HANDLED_APPROVALS);
+        true
+    }
+
+    /// Prunes idle `git_repo_locks`, `parent_session_locks`, and caps `handled_approvals`
+    /// to prevent unbounded resident memory growth across long-lived server runs.
+    pub async fn prune_idle_caches(&self) {
+        {
+            let mut locks = self.git_repo_locks.lock().await;
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1 || lock.try_lock().is_err());
+            if locks.capacity() > 64 && locks.capacity() > locks.len().saturating_mul(4) {
+                locks.shrink_to_fit();
+            }
+        }
+        {
+            let mut locks = self.parent_session_locks.lock().await;
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1 || lock.try_lock().is_err());
+            if locks.capacity() > 64 && locks.capacity() > locks.len().saturating_mul(4) {
+                locks.shrink_to_fit();
+            }
+        }
+        {
+            let mut handled = self.handled_approvals.lock().await;
+            let mut order = self.handled_approval_order.lock().await;
+            Self::trim_handled_approvals_locked(&mut handled, &mut order, MAX_HANDLED_APPROVALS);
+        }
+    }
+
+    fn trim_handled_approvals_locked(
+        handled: &mut HashSet<String>,
+        order: &mut VecDeque<String>,
+        max_entries: usize,
+    ) {
+        while handled.len() > max_entries {
+            if let Some(oldest) = order.pop_front() {
+                handled.remove(&oldest);
+            } else if let Some(any_key) = handled.iter().next().cloned() {
+                handled.remove(&any_key);
+            } else {
+                break;
+            }
+        }
+        while order.len() > max_entries.saturating_mul(2) {
+            order.pop_front();
+        }
+        if handled.capacity() > max_entries.saturating_mul(2)
+            && handled.capacity() > handled.len().saturating_mul(4)
+        {
+            handled.shrink_to_fit();
+        }
+        if order.capacity() > max_entries.saturating_mul(2)
+            && order.capacity() > order.len().saturating_mul(4)
+        {
+            order.shrink_to_fit();
+        }
     }
 
     /// Registers a `oneshot::Sender<ApprovalDecision>` for a runtime approval bridged to
