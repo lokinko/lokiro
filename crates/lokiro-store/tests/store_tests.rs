@@ -3268,3 +3268,328 @@ async fn create_subtask_enforces_git_worktree_and_conflict_records_crud() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].conflicted_files, vec!["src/shared.rs".to_string()]);
 }
+
+#[tokio::test]
+async fn resolve_or_create_workspace_by_path_groups_same_path_and_splits_distinct_paths() {
+    let store = Store::in_memory().await.unwrap();
+
+    // First resolution creates the workspace with normalized path & basename default name.
+    let (ws_a1, created_a1) = store
+        .resolve_or_create_workspace_by_path(
+            r"D:\Projects\Alpha-Repo\",
+            None,
+            Some("Alpha backend"),
+            Some(IsolationMode::GitWorktree),
+        )
+        .await
+        .unwrap();
+    assert!(created_a1);
+    assert_eq!(ws_a1.name, "Alpha-Repo");
+    assert_eq!(ws_a1.root_path, "D:/Projects/Alpha-Repo");
+
+    // Same working path expressed with lowercase drive, forward slashes, and \\?\ prefix reuses ws_a1.
+    let (ws_a2, created_a2) = store
+        .resolve_or_create_workspace_by_path(
+            r"\\?\d:\projects\.\sub\..\alpha-repo/",
+            Some("Ignored Rename"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!created_a2);
+    assert_eq!(ws_a2.id, ws_a1.id);
+
+    // get_workspace_by_root also matches normalized and Windows case-insensitive forms.
+    let found = store
+        .get_workspace_by_root("d:/PROJECTS/alpha-repo/")
+        .await
+        .unwrap()
+        .expect("workspace should match case-insensitively");
+    assert_eq!(found.id, ws_a1.id);
+
+    // create_workspace rejects equivalent path key with Conflict.
+    let dup_err = store
+        .create_workspace(make_workspace("ws-dup", "d:/projects/alpha-repo"))
+        .await
+        .unwrap_err();
+    assert!(matches!(dup_err, LokiroError::Conflict(_)));
+
+    // A distinct working path creates a separate workspace bucket.
+    let (ws_b, created_b) = store
+        .resolve_or_create_workspace_by_path("/tmp/beta-service/", Some("Beta"), None, None)
+        .await
+        .unwrap();
+    assert!(created_b);
+    assert_ne!(ws_b.id, ws_a1.id);
+    assert_eq!(ws_b.root_path, "/tmp/beta-service");
+    assert_eq!(ws_b.name, "Beta");
+
+    // Tasks across multiple workspaces are retrieved in a single query via list_all_workspace_tasks.
+    store
+        .create_task(make_task(
+            "t-a1",
+            &ws_a1.id,
+            TaskStatus::Ready,
+            IsolationMode::GitWorktree,
+            &["src/**"],
+        ))
+        .await
+        .unwrap();
+    store
+        .create_task(make_task(
+            "t-b1",
+            &ws_b.id,
+            TaskStatus::Running,
+            IsolationMode::GitWorktree,
+            &["api/**"],
+        ))
+        .await
+        .unwrap();
+
+    let all_tasks = store.list_all_workspace_tasks().await.unwrap();
+    assert_eq!(all_tasks.len(), 2);
+    assert!(all_tasks.iter().any(|t| t.id == "t-a1" && t.workspace_id == ws_a1.id));
+    assert!(all_tasks.iter().any(|t| t.id == "t-b1" && t.workspace_id == ws_b.id));
+}
+
+#[tokio::test]
+async fn consolidate_duplicate_path_workspaces_migrates_tasks_and_sessions() {
+    use lokiro_store::SharedSessionRecord;
+
+    let store = Store::in_memory().await.unwrap();
+    let t1 = "2026-01-01T00:00:00Z";
+    let t2 = "2026-01-02T00:00:00Z";
+
+    // Simulate two historical unnormalized workspace rows pointing to the same Windows path.
+    sqlx::query(
+        "INSERT INTO workspaces (id, name, root_path, description, default_isolation, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind("ws-legacy-1")
+    .bind("Legacy Primary")
+    .bind(r"D:\Workspace\DemoRepo\")
+    .bind(Some("first"))
+    .bind("git_worktree")
+    .bind(t1)
+    .bind(t1)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO workspaces (id, name, root_path, description, default_isolation, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind("ws-legacy-2")
+    .bind("Legacy Duplicate")
+    .bind("d:/workspace/demorepo")
+    .bind(Some("second"))
+    .bind("git_worktree")
+    .bind(t2)
+    .bind(t2)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    store
+        .create_task(make_task(
+            "task-primary",
+            "ws-legacy-1",
+            TaskStatus::Ready,
+            IsolationMode::GitWorktree,
+            &[],
+        ))
+        .await
+        .unwrap();
+    store
+        .create_task(make_task(
+            "task-dup",
+            "ws-legacy-2",
+            TaskStatus::InReview,
+            IsolationMode::GitWorktree,
+            &[],
+        ))
+        .await
+        .unwrap();
+
+    // Create colliding context doc slugs on both workspaces to verify collision-safe migration.
+    let now = Utc::now();
+    for (doc_id, ws_id) in [("doc-p", "ws-legacy-1"), ("doc-d", "ws-legacy-2")] {
+        store
+            .create_context_doc(
+                MasterContextDoc {
+                    id: doc_id.to_string(),
+                    workspace_id: ws_id.to_string(),
+                    slug: "architecture".to_string(),
+                    title: format!("Doc {doc_id}"),
+                    content: "content".to_string(),
+                    version: 1,
+                    pinned: true,
+                    tags: vec![],
+                    updated_by: "human".to_string(),
+                    created_at: now,
+                    updated_at: now,
+                },
+                "init",
+            )
+            .await
+            .unwrap();
+    }
+
+    // Attach shared sessions to the duplicate workspace.
+    store
+        .upsert_shared_session(SharedSessionRecord {
+            scope_key: "ws:ws-legacy-2".to_string(),
+            parent_task_id: "task-dup".to_string(),
+            conversation_id: "conv-dup-1".to_string(),
+            provider: AgentProvider::Antigravity,
+            transport: AgentTransport::AntigravityConversation,
+            model: Some("gemini-pro-orchestrator-neon".to_string()),
+            turns_json: json!([]),
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let consolidated = store.consolidate_duplicate_path_workspaces().await.unwrap();
+    assert_eq!(consolidated, 1);
+
+    // Only canonical primary workspace remains, with normalized root_path.
+    let workspaces = store.list_workspaces().await.unwrap();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].id, "ws-legacy-1");
+    assert_eq!(workspaces[0].root_path, "D:/Workspace/DemoRepo");
+
+    // Both tasks now belong to ws-legacy-1.
+    let tasks = store.list_tasks("ws-legacy-1", None).await.unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().any(|t| t.id == "task-primary"));
+    assert!(tasks.iter().any(|t| t.id == "task-dup"));
+
+    // Both context docs preserved without slug collision.
+    let docs = store.list_context_docs("ws-legacy-1").await.unwrap();
+    assert_eq!(docs.len(), 2);
+
+    // Shared session migrated to primary workspace scope.
+    let ws_sessions = store
+        .list_shared_sessions_for_workspace("ws-legacy-1")
+        .await
+        .unwrap();
+    assert_eq!(ws_sessions.len(), 1);
+    assert_eq!(ws_sessions[0].scope_key, "ws:ws-legacy-1");
+    assert_eq!(ws_sessions[0].conversation_id, "conv-dup-1");
+
+    // Re-running consolidation is idempotent (0 duplicates left).
+    assert_eq!(
+        store.consolidate_duplicate_path_workspaces().await.unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn shared_sessions_queries_filter_strictly_by_scope_and_workspace() {
+    use lokiro_store::SharedSessionRecord;
+
+    let store = Store::in_memory().await.unwrap();
+    let ws1 = store
+        .create_workspace(make_workspace("ws-sess-1", "/tmp/ws-sess-1"))
+        .await
+        .unwrap();
+    let ws2 = store
+        .create_workspace(make_workspace("ws-sess-2", "/tmp/ws-sess-2"))
+        .await
+        .unwrap();
+
+    let t1 = store
+        .create_task(make_task(
+            "t-s1",
+            &ws1.id,
+            TaskStatus::Ready,
+            IsolationMode::GitWorktree,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let t2 = store
+        .create_task(make_task(
+            "t-s2",
+            &ws2.id,
+            TaskStatus::Ready,
+            IsolationMode::GitWorktree,
+            &[],
+        ))
+        .await
+        .unwrap();
+
+    let plan1 = compile_workflow(
+        std::slice::from_ref(&t1),
+        &[],
+        &[],
+        &CompileOptions {
+            entry_task_ids: vec![t1.id.clone()],
+            max_parallel_per_wave: None,
+            include_pinned_context: false,
+        },
+    )
+    .unwrap();
+    let (run1, _, _) = store.start_run(&ws1.id, plan1, "tester").await.unwrap();
+
+    let plan2 = compile_workflow(
+        std::slice::from_ref(&t2),
+        &[],
+        &[],
+        &CompileOptions {
+            entry_task_ids: vec![t2.id.clone()],
+            max_parallel_per_wave: None,
+            include_pinned_context: false,
+        },
+    )
+    .unwrap();
+    let (run2, _, _) = store.start_run(&ws2.id, plan2, "tester").await.unwrap();
+
+    let now = Utc::now();
+    // Workspace 1 has ws-level, ws+run-level, and legacy run-level shared sessions.
+    for (scope, parent, cid) in [
+        (format!("ws:{}", ws1.id), "t-s1", "conv-ws1-base"),
+        (format!("ws:{}:run:{}", ws1.id, run1.id), "t-s1", "conv-ws1-nsrun"),
+        (run1.id.clone(), "t-s1", "conv-ws1-run"),
+        (format!("ws:{}", ws2.id), "t-s2", "conv-ws2-base"),
+        (run2.id.clone(), "t-s2", "conv-ws2-run"),
+    ] {
+        store
+            .upsert_shared_session(SharedSessionRecord {
+                scope_key: scope,
+                parent_task_id: parent.to_string(),
+                conversation_id: cid.to_string(),
+                provider: AgentProvider::Antigravity,
+                transport: AgentTransport::AntigravityConversation,
+                model: Some("gemini-pro-orchestrator-neon".to_string()),
+                turns_json: json!([]),
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    let scope_only = store
+        .list_shared_sessions_for_scope(&format!("ws:{}", ws1.id))
+        .await
+        .unwrap();
+    assert_eq!(scope_only.len(), 1);
+    assert_eq!(scope_only[0].conversation_id, "conv-ws1-base");
+
+    let ws1_sessions = store.list_shared_sessions_for_workspace(&ws1.id).await.unwrap();
+    let ws1_cids: Vec<&str> = ws1_sessions
+        .iter()
+        .map(|r| r.conversation_id.as_str())
+        .collect();
+    assert_eq!(ws1_sessions.len(), 3);
+    assert!(ws1_cids.contains(&"conv-ws1-base"));
+    assert!(ws1_cids.contains(&"conv-ws1-nsrun"));
+    assert!(ws1_cids.contains(&"conv-ws1-run"));
+    assert!(!ws1_cids.contains(&"conv-ws2-base"));
+    assert!(!ws1_cids.contains(&"conv-ws2-run"));
+
+    let ws2_sessions = store.list_shared_sessions_for_workspace(&ws2.id).await.unwrap();
+    assert_eq!(ws2_sessions.len(), 2);
+    assert!(ws2_sessions.iter().all(|r| r.parent_task_id == "t-s2"));
+}
