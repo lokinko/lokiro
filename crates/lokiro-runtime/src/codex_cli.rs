@@ -47,6 +47,41 @@ impl CodexExecAdapter {
         }
     }
 
+    /// Composes the CLI prompt argument for fresh vs `resume`/`fork` sessions:
+    /// - Fresh (`session_continuation.is_none()`): idempotently prepends `system_prompt`
+    ///   without duplicating it if `ctx.prompt` already starts with the same prefix.
+    /// - Continuation (`Resume`/`Fork`): omits `system_prompt` and strips any duplicated
+    ///   leading `system_prompt` so only the minimal incremental `delta_prompt` is sent.
+    pub fn compose_prompt(ctx: &ExecutionContext) -> String {
+        let sys = ctx
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match (&ctx.session_continuation, sys) {
+            (None, Some(prefix)) => {
+                if ctx.prompt.trim_start().starts_with(prefix) {
+                    ctx.prompt.clone()
+                } else if ctx.prompt.trim().is_empty() {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix}\n\n{}", ctx.prompt)
+                }
+            }
+            (Some(_), Some(prefix)) => {
+                if let Some(rest) = ctx.prompt.trim_start().strip_prefix(prefix) {
+                    let delta = rest.trim_start_matches(['\r', '\n', ' ', '\t']);
+                    if !delta.is_empty() {
+                        return delta.to_string();
+                    }
+                }
+                ctx.prompt.clone()
+            }
+            (_, None) => ctx.prompt.clone(),
+        }
+    }
+
     /// Builds CLI arguments for `codex exec` (or `codex exec resume` / `fork` when continuing a session).
     pub fn build_args(ctx: &ExecutionContext) -> Vec<String> {
         let mut args = vec!["exec".to_string()];
@@ -96,7 +131,7 @@ impl CodexExecAdapter {
             args.push(sid.clone());
         }
 
-        args.push(ctx.prompt.clone());
+        args.push(Self::compose_prompt(ctx));
         args
     }
 
@@ -785,7 +820,17 @@ impl CodexAppServerAdapter {
                 thread_params["threadId"] = json!(session_id);
                 "thread/fork"
             }
-            None => "thread/start",
+            None => {
+                if let Some(sys) = ctx
+                    .system_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    thread_params["developerInstructions"] = json!(sys);
+                }
+                "thread/start"
+            }
         };
 
         let thread_start = json!({
@@ -796,6 +841,24 @@ impl CodexAppServerAdapter {
         });
 
         (init, initialized, thread_start)
+    }
+
+    /// Returns the turn prompt for `turn/start`, stripping any leading `system_prompt`
+    /// already pinned via `developerInstructions` on `thread/start` or inherited on resume/fork.
+    pub fn effective_turn_prompt(ctx: &ExecutionContext) -> String {
+        if let Some(sys) = ctx
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(rest) = ctx.prompt.trim_start().strip_prefix(sys)
+        {
+            let delta = rest.trim_start_matches(['\r', '\n', ' ', '\t']);
+            if !delta.is_empty() {
+                return delta.to_string();
+            }
+        }
+        ctx.prompt.clone()
     }
 
     pub fn build_turn_start_request(thread_id: &str, prompt: &str) -> Value {
@@ -899,8 +962,9 @@ impl CodexAppServerAdapter {
             })
             .await;
 
+        let turn_prompt = Self::effective_turn_prompt(ctx);
         let turn_req =
-            Self::build_turn_start_request_with_effort(&thread_id, &ctx.prompt, ctx.effort);
+            Self::build_turn_start_request_with_effort(&thread_id, &turn_prompt, ctx.effort);
         let started_at = Instant::now();
         write_jsonrpc_line(&mut stdin, &turn_req).await?;
 

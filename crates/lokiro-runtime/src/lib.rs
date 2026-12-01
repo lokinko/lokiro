@@ -20,12 +20,15 @@ pub use antigravity::{
     ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityCliAdapter,
     AntigravityConnector, AntigravityConversationAdapter, AntigravityModelPreset,
     AntigravityModelResolution, AntigravityModelTier, DEFAULT_ANTIGRAVITY_EFFORT,
-    DEFAULT_ANTIGRAVITY_MODEL, antigravity_default_effort_for_model, antigravity_model_presets,
-    antigravity_preset_model_ids, antigravity_tier_for_effort, find_antigravity_model_preset,
+    DEFAULT_ANTIGRAVITY_MODEL, FALLBACK_ANTIGRAVITY_NEON_MODEL,
+    antigravity_default_effort_for_model, antigravity_model_presets, antigravity_preset_model_ids,
+    antigravity_tier_for_effort, find_antigravity_model_preset,
 };
 pub use api_clients::{
-    CodexApiAdapter, DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL,
-    DEFAULT_OPENAI_RESPONSES_URL, GeminiApiAdapter, MAX_CODEX_API_CONCURRENCY,
+    CodexApiAdapter, DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_BASE_URL,
+    DEFAULT_GEMINI_HISTORY_TOKEN_BUDGET, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_RESPONSES_URL,
+    GeminiApiAdapter, MAX_CODEX_API_CONCURRENCY, MAX_PROMPT_CACHE_KEY_LEN,
+    compact_gemini_conversation_history, normalize_prompt_cache_key,
 };
 pub use codex_cli::{
     CodexAppServerAdapter, CodexExecAdapter, JsonRpcFrame, format_codex_approval_response,

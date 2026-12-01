@@ -784,6 +784,12 @@ pub struct AntigravityModelPreset {
     /// Concrete Antigravity IDE model IDs (`gemini-4-neon-high`, `claude-sonnet-4`, etc.)
     /// keep `false` so they are sent directly first and fall back to `tier` only if rejected.
     pub map_to_tier_on_create: bool,
+    /// `true` when this model/tier performs server-side dynamic model switching across turns
+    /// (e.g. `gemini-pro-orchestrator-neon` or abstract `pro`/`flash` tiers), which can trigger
+    /// mid-session KV-cache invalidation.
+    pub dynamic_model_routing: bool,
+    /// Single-model concrete target ID used when cache-stable model locking is enabled.
+    pub cache_stable_model_id: Option<&'static str>,
     pub aliases: &'static [&'static str],
 }
 
@@ -801,6 +807,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: true,
+        cache_stable_model_id: Some("gemini-4-neon-high"),
         aliases: &[
             "orchestrator-neon",
             "orchestrator_neon",
@@ -821,6 +829,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("gemini-4-neon-high"),
         aliases: &[
             "gemini 4 neon high",
             "gemini 4 neon (high)",
@@ -836,6 +846,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::XHigh,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("gemini-4-neon-xhigh"),
         aliases: &[
             "antigravity/gemini-4-neon-xhigh",
             "models/gemini-4-neon-xhigh",
@@ -848,6 +860,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::Medium,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("gemini-4-neon-medium"),
         aliases: &[
             "antigravity/gemini-4-neon-medium",
             "models/gemini-4-neon-medium",
@@ -860,6 +874,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: true,
+        cache_stable_model_id: Some("gemini-4-carbon-high"),
         aliases: &[
             "orchestrator-carbon",
             "orchestrator (carbon)",
@@ -874,6 +890,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: true,
+        cache_stable_model_id: Some("gemini-4-argon-high"),
         aliases: &[
             "orchestrator-argon",
             "orchestrator (argon)",
@@ -888,6 +906,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("gemini-4-hydrogen-high"),
         aliases: &[
             "antigravity/gemini-4-hydrogen-high",
             "models/gemini-4-hydrogen-high",
@@ -900,6 +920,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::XHigh,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("gemini-4-hydrogen-xhigh"),
         aliases: &[
             "antigravity/gemini-4-hydrogen-xhigh",
             "models/gemini-4-hydrogen-xhigh",
@@ -912,6 +934,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("gemini-4-carbon-high"),
         aliases: &[
             "antigravity/gemini-4-carbon-high",
             "models/gemini-4-carbon-high",
@@ -924,6 +948,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("gemini-3.8-flash-high"),
         aliases: &[
             "antigravity/gemini-3.8-flash-high",
             "models/gemini-3.8-flash-high",
@@ -936,6 +962,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("claude-opus-5-5-high"),
         aliases: &["antigravity/claude-opus-5-5-high"],
     },
     AntigravityModelPreset {
@@ -945,6 +973,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: false,
         map_to_tier_on_create: false,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("claude-sonnet-5-5-high"),
         aliases: &["antigravity/claude-sonnet-5-5-high"],
     },
     AntigravityModelPreset {
@@ -954,6 +984,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::High,
         is_abstract_tier: true,
         map_to_tier_on_create: true,
+        dynamic_model_routing: true,
+        cache_stable_model_id: Some("gemini-4-neon-high"),
         aliases: &["antigravity/pro", "antigravity:pro"],
     },
     AntigravityModelPreset {
@@ -963,6 +995,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::Medium,
         is_abstract_tier: true,
         map_to_tier_on_create: true,
+        dynamic_model_routing: true,
+        cache_stable_model_id: Some("gemini-3.8-flash-high"),
         aliases: &["antigravity/flash", "antigravity:flash"],
     },
     AntigravityModelPreset {
@@ -972,6 +1006,8 @@ pub const ANTIGRAVITY_MODEL_PRESETS: &[AntigravityModelPreset] = &[
         default_effort: ReasoningEffort::Minimal,
         is_abstract_tier: true,
         map_to_tier_on_create: true,
+        dynamic_model_routing: false,
+        cache_stable_model_id: Some("flash_lite"),
         aliases: &[
             "flash-lite",
             "flashlite",
@@ -1162,6 +1198,7 @@ pub struct AntigravityConversationAdapter {
     project_id: Option<String>,
     poll_interval: Duration,
     brain_dir: Option<PathBuf>,
+    prefer_cache_stable_model: bool,
     client: reqwest::Client,
     cancellations: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
 }
@@ -1193,6 +1230,7 @@ impl AntigravityConversationAdapter {
             project_id,
             poll_interval: Duration::from_secs(2),
             brain_dir: None,
+            prefer_cache_stable_model: false,
             client: crate::shared_http_client(),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -1210,6 +1248,7 @@ impl AntigravityConversationAdapter {
             project_id,
             poll_interval: Duration::from_secs(2),
             brain_dir: None,
+            prefer_cache_stable_model: false,
             client: crate::shared_http_client(),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -1226,6 +1265,18 @@ impl AntigravityConversationAdapter {
     pub fn with_brain_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.brain_dir = Some(dir.into());
         self
+    }
+
+    /// Enables or disables single-model locking to avoid mid-session KV-cache invalidation
+    /// from server-side dynamic orchestrator model switching.
+    pub fn with_prefer_cache_stable_model(mut self, prefer: bool) -> Self {
+        self.prefer_cache_stable_model = prefer;
+        self
+    }
+
+    /// Returns whether cache-stable single-model locking is enabled on this adapter.
+    pub fn prefers_cache_stable_model(&self) -> bool {
+        self.prefer_cache_stable_model
     }
 
     /// Returns `true` when official Antigravity `ConversationService` env vars are available.
@@ -1332,6 +1383,61 @@ impl AntigravityConversationAdapter {
             effective_effort: effort.unwrap_or_else(|| tier.default_effort()),
             preset,
         }
+    }
+
+    /// Resolves a model string and optional reasoning effort to a KV-cache-stable single model
+    /// when the resolved preset or alias uses server-side dynamic model routing (e.g.
+    /// `gemini-pro-orchestrator-neon` / `pro` -> `gemini-4-neon-high`,
+    /// `gemini-pro-orchestrator` -> `gemini-4-carbon-high`, `flash` -> `gemini-3.8-flash-high`).
+    pub fn resolve_cache_stable_model(
+        model: Option<&str>,
+        effort: Option<ReasoningEffort>,
+    ) -> AntigravityModelResolution {
+        let mut res = Self::resolve_model_with_effort(model, effort);
+        if let Some(preset) = res.preset {
+            if preset.dynamic_model_routing
+                && let Some(stable_id) = preset.cache_stable_model_id
+            {
+                res.request_model = stable_id.to_string();
+                if let Some(stable_preset) = find_antigravity_model_preset(stable_id) {
+                    res.preset = Some(stable_preset);
+                }
+            }
+            return res;
+        }
+
+        let lower = res.request_model.to_ascii_lowercase();
+        if has_model_segment(&lower, "orchestrator") {
+            let stable_id = if has_model_segment(&lower, "carbon") {
+                "gemini-4-carbon-high"
+            } else if has_model_segment(&lower, "argon") {
+                "gemini-4-argon-high"
+            } else {
+                FALLBACK_ANTIGRAVITY_NEON_MODEL
+            };
+            res.request_model = stable_id.to_string();
+            res.preset = find_antigravity_model_preset(stable_id);
+        }
+        res
+    }
+
+    /// Idempotently composes an optional stable `system_prompt` with `prompt` without
+    /// duplicating the prefix or perturbing its byte boundary.
+    pub fn compose_prompt_with_system_prefix(system_prompt: Option<&str>, prompt: &str) -> String {
+        let Some(sys) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
+            return prompt.to_string();
+        };
+        if prompt == sys {
+            return prompt.to_string();
+        }
+        let trimmed_prompt = prompt.trim_start();
+        if trimmed_prompt.starts_with(sys) {
+            return prompt.to_string();
+        }
+        if prompt.trim().is_empty() {
+            return sys.to_string();
+        }
+        format!("{sys}\n\n{prompt}")
     }
 
     /// Maps a model string and optional reasoning effort into an Antigravity `ConversationService` tier/ID.
@@ -1849,7 +1955,17 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("Lokiro: {}", ctx.task.title));
-            let resolution = Self::resolve_model_with_effort(ctx.model.as_deref(), ctx.effort);
+            let prefer_cache_stable = adapter.prefer_cache_stable_model
+                || ctx
+                    .metadata
+                    .get("prefer_cache_stable_model")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let resolution = if prefer_cache_stable {
+                Self::resolve_cache_stable_model(ctx.model.as_deref(), ctx.effort)
+            } else {
+                Self::resolve_model_with_effort(ctx.model.as_deref(), ctx.effort)
+            };
             let requested_model = resolution.request_model.clone();
             let fallback_tier = resolution.fallback_tier.as_str().to_string();
 
@@ -1867,15 +1983,8 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 }
             }
 
-            let effective_prompt = match ctx
-                .system_prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(sys) if !ctx.prompt.starts_with(sys) => format!("{sys}\n\n{}", ctx.prompt),
-                _ => ctx.prompt.clone(),
-            };
+            let effective_prompt =
+                Self::compose_prompt_with_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt);
 
             let mut create_body = json!({
                 "title": title,
