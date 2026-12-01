@@ -8572,3 +8572,892 @@ async fn e2e_workspace_path_resolution_tasks_by_path_and_isolated_sessions() {
         "expected discussion.message_posted audit event in task session detail"
     );
 }
+
+#[tokio::test]
+async fn e2e_parent_rollup_after_child_conflict_auto_completes_both_handoff_paths() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDirGuard::new("lokiro-e2e-parent-rollup");
+    let repo_dir = tmp.path.clone();
+    init_git_repo(&repo_dir);
+    std::fs::write(repo_dir.join("shared.txt"), "base\n").unwrap();
+    Command::new(resolve_git_binary())
+        .args(["add", "-A"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    Command::new(resolve_git_binary())
+        .args(["commit", "-m", "initial shared.txt"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "parent-rollup-ws",
+            "root_path": repo_dir.to_string_lossy(),
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+    let seq = Arc::new(AtomicUsize::new(0));
+    let conv_summaries: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let captured_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store_for_stub = srv.state.store.clone();
+    let ws_id_for_stub = ws_id.clone();
+
+    let seq_srv = Arc::clone(&seq);
+    let sum_srv = Arc::clone(&conv_summaries);
+    let prompts_srv = Arc::clone(&captured_prompts);
+
+    let ls_handle = tokio::spawn(async move {
+        fn extract_backtick_after(haystack: &str, prefix: &str) -> Option<String> {
+            let start = haystack.find(prefix)?;
+            let rest = &haystack[start + prefix.len()..];
+            let end = rest.find('`')?;
+            Some(rest[..end].to_string())
+        }
+
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let seq_ref = Arc::clone(&seq_srv);
+            let sum_ref = Arc::clone(&sum_srv);
+            let prompts_ref = Arc::clone(&prompts_srv);
+            let store_ref = store_for_stub.clone();
+            let ws_ref = ws_id_for_stub.clone();
+
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else { return; };
+                    if n == 0 { return; }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let req_headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len = req_headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            val.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = sock.read(&mut chunk).await else { return; };
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let body_raw = &raw[header_end..(header_end + content_len).min(raw.len())];
+                let body_json: Value = serde_json::from_slice(body_raw).unwrap_or(Value::Null);
+
+                let resp_body = if req_headers.contains("CreateConversation") {
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let cid = format!("conv-rollup-{idx}");
+                    let prompt_text = body_json["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    prompts_ref.lock().unwrap().push(prompt_text.clone());
+
+                    let summary = if prompt_text.contains("Incoming Agent")
+                        && prompt_text.contains("Your worktree `")
+                    {
+                        if let Some(wt_str) =
+                            extract_backtick_after(&prompt_text, "Your worktree `")
+                        {
+                            std::fs::write(
+                                PathBuf::from(&wt_str).join("shared.txt"),
+                                "base\nalpha\nbeta\n",
+                            )
+                            .unwrap();
+                        }
+                        "Resolved shared.txt preserving alpha and beta.".to_string()
+                    } else if prompt_text.contains("Counterparty Agent")
+                        && prompt_text.contains("Proposed Resolution Diff")
+                    {
+                        r#"{"approved": true, "feedback": "Both alpha and beta preserved cleanly."}"#
+                            .to_string()
+                    } else if prompt_text.contains("Title: Child Alpha") {
+                        if let Some(wd) =
+                            extract_backtick_after(&prompt_text, "Working directory: `")
+                        {
+                            std::fs::write(PathBuf::from(wd).join("shared.txt"), "base\nalpha\n")
+                                .unwrap();
+                        }
+                        "Child Alpha wrote alpha.".to_string()
+                    } else if prompt_text.contains("Title: Child Beta") {
+                        if let Some(wd) =
+                            extract_backtick_after(&prompt_text, "Working directory: `")
+                        {
+                            std::fs::write(PathBuf::from(wd).join("shared.txt"), "base\nbeta\n")
+                                .unwrap();
+                        }
+                        "Child Beta wrote beta.".to_string()
+                    } else if prompt_text.contains("Title: Parent Auto Non-Self") {
+                        if let Some(wd) =
+                            extract_backtick_after(&prompt_text, "Working directory: `")
+                        {
+                            let p = PathBuf::from(wd);
+                            let existing =
+                                std::fs::read_to_string(p.join("shared.txt")).unwrap_or_default();
+                            std::fs::write(
+                                p.join("shared.txt"),
+                                format!("{existing}parent_verified\n"),
+                            )
+                            .unwrap();
+                            std::fs::write(p.join("integration.txt"), "parent_rollup_ok\n")
+                                .unwrap();
+                        }
+                        "Parent verified child conflict integration and committed fixes."
+                            .to_string()
+                    } else if prompt_text.contains("Title: Child Gamma") {
+                        if let Some(wd) =
+                            extract_backtick_after(&prompt_text, "Working directory: `")
+                        {
+                            std::fs::write(PathBuf::from(wd).join("gamma.txt"), "gamma\n")
+                                .unwrap();
+                        }
+                        "Child Gamma completed.".to_string()
+                    } else if prompt_text.contains("Title: Parent Auto Self-Handoff") {
+                        if let Some(wd) =
+                            extract_backtick_after(&prompt_text, "Working directory: `")
+                        {
+                            std::fs::write(
+                                PathBuf::from(wd).join("parent_self_fix.txt"),
+                                "self-handoff commit\n",
+                            )
+                            .unwrap();
+                        }
+                        // Simulate agent calling MCP `task_submit_handoff` mid-turn BEFORE
+                        // `GetConversation` reaches `RUN_STATE_IDLE`!
+                        if let (Some(tid), Some(rid), Some(aid)) = (
+                            extract_backtick_after(&prompt_text, "Lokiro workflow task `"),
+                            extract_backtick_after(&prompt_text, "(Run `"),
+                            extract_backtick_after(&prompt_text, ", Agent `"),
+                        ) {
+                            let _ = store_ref
+                                .submit_task_handoff(
+                                    &ws_ref,
+                                    Some(&rid),
+                                    &tid,
+                                    &aid,
+                                    "Parent self-handoff summary",
+                                    None,
+                                    false,
+                                )
+                                .await;
+                        }
+                        "Parent self-handoff completed.".to_string()
+                    } else {
+                        "Completed.".to_string()
+                    };
+
+                    sum_ref.lock().unwrap().insert(cid.clone(), summary);
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "updateTime": "2026-12-01T00:00:00Z",
+                                "summary": ""
+                            }
+                        }
+                    })
+                } else {
+                    let cid = body_json["conversationId"].as_str().unwrap_or("unknown");
+                    let summary = sum_ref
+                        .lock()
+                        .unwrap()
+                        .get(cid)
+                        .cloned()
+                        .unwrap_or_else(|| "Idle".to_string());
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-12-01T00:00:05Z",
+                                "summary": summary
+                            }
+                        }
+                    })
+                };
+
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "csrf-parent-rollup",
+            None,
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    // --- Path A: Non-self-handoff parent roll-up after two conflicting children ---
+    let parent1_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Parent Auto Non-Self",
+            "description": "Integrate conflicting child edits and verify",
+            "status": "ready",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "none",
+            "preferred_provider": "antigravity",
+            "metadata": { "shared_conversation": false }
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (title, scope) in [("Child Alpha", "shared.txt"), ("Child Beta", "shared.txt")] {
+        let res = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/tasks/{parent1_id}/subtasks"),
+            Some(json!({
+                "title": title,
+                "description": format!("Implement {title}"),
+                "created_by_type": "agent",
+                "created_by_id": "planner",
+                "isolation_mode": "git_worktree",
+                "approval_policy": "on_complete",
+                "preferred_provider": "antigravity",
+                "write_scope": [scope],
+                "metadata": { "shared_conversation": false }
+            })),
+        )
+        .await;
+        assert_eq!(res.status, 201, "{}", res.text());
+    }
+
+    let run1_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [parent1_id],
+            "dispatch_live_agents": true
+        })),
+    )
+    .await
+    .json()["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait until both Wave 0 children reach pending task_completion approvals.
+    let deadline_w0 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let leaf_apps: Vec<Value> = loop {
+        let apps = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        let matching: Vec<Value> = apps
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| {
+                a["kind"] == "task_completion" && a["run_id"].as_str() == Some(run1_id.as_str())
+            })
+            .cloned()
+            .collect();
+        if matching.len() == 2 {
+            break matching;
+        }
+        assert!(
+            Instant::now() < deadline_w0,
+            "timed out waiting for 2 leaf approvals, got {matching:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    // Approve first child and wait for it to merge to main so second child deterministically conflicts.
+    let first_app_id = leaf_apps[0]["id"].as_str().unwrap();
+    let res_a1 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{first_app_id}/resolve"),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(res_a1.status, 200, "{}", res_a1.text());
+
+    let deadline_m1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+        if content.contains("alpha") || content.contains("beta") {
+            break;
+        }
+        assert!(Instant::now() < deadline_m1, "timed out waiting for child 1 merge");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Approve second child -> triggers live joint conflict resolution -> unlocks Parent 1 -> auto-completes!
+    let second_app_id = leaf_apps[1]["id"].as_str().unwrap();
+    let res_a2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{second_app_id}/resolve"),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(res_a2.status, 200, "{}", res_a2.text());
+
+    let deadline_r1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let run = http_request(addr, "GET", &format!("/api/v1/runs/{run1_id}"), None)
+            .await
+            .json();
+        if run["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_r1,
+            "timed out waiting for run1 auto-completion, status={}",
+            run["status"]
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let p1 = srv.state.store.get_task(&parent1_id).await.unwrap();
+    assert_eq!(p1.status, TaskStatus::Done);
+    let shared_after_r1 = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+    assert!(shared_after_r1.contains("alpha"), "got: {shared_after_r1}");
+    assert!(shared_after_r1.contains("beta"), "got: {shared_after_r1}");
+    assert!(
+        shared_after_r1.contains("parent_verified"),
+        "expected parent integration commit on main, got: {shared_after_r1}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("integration.txt")).unwrap(),
+        "parent_rollup_ok\n"
+    );
+
+    // Verify Parent 1 prompt included roll-up & conflict integration context and autonomous contract,
+    // and conflict Phase 2 prompt included explicit full worktree path & single-turn instruction.
+    {
+        let prompts = captured_prompts.lock().unwrap();
+        let parent_prompt = prompts
+            .iter()
+            .find(|p| p.contains("Title: Parent Auto Non-Self"))
+            .expect("parent1 prompt captured");
+        assert!(parent_prompt.contains("## Parent Roll-Up & Conflict Integration Context"));
+        assert!(parent_prompt.contains("Child Alpha"));
+        assert!(parent_prompt.contains("Child Beta"));
+        assert!(parent_prompt.contains("Child Worktree Merge Conflicts"));
+        assert!(parent_prompt.contains("DO NOT pause to ask the user questions"));
+        assert!(parent_prompt.contains("ALWAYS call `task_submit_handoff"));
+
+        let conflict_prompt = prompts
+            .iter()
+            .find(|p| p.contains("Incoming Agent") && p.contains("Your worktree `"))
+            .expect("conflict phase 2 prompt captured");
+        assert!(conflict_prompt.contains("Conflicted File Paths"));
+        assert!(conflict_prompt.contains("shared.txt"));
+        assert!(conflict_prompt.contains("autonomously in a single turn"));
+    }
+
+    // Verify conflict turn relayed conversation state / progress events to audit timeline.
+    let timeline_r1 = srv
+        .state
+        .store
+        .list_timeline(&ws_id, Some(&run1_id), None, None, Some(200))
+        .await
+        .unwrap();
+    assert!(
+        timeline_r1.iter().any(|ev| {
+            ev.event_type == "task.conversation_state"
+                && ev.payload.get("phase").and_then(Value::as_str) == Some("conflict_resolution")
+        }),
+        "expected conflict_resolution task.conversation_state audit event"
+    );
+
+    // --- Path B: Self-handoff parent roll-up (calls task_submit_handoff mid-turn) ---
+    let parent2_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Parent Auto Self-Handoff",
+            "description": "Self-handoff parent with worktree commit",
+            "status": "ready",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "none",
+            "preferred_provider": "antigravity",
+            "metadata": { "shared_conversation": false }
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let gamma_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{parent2_id}/subtasks"),
+        Some(json!({
+            "title": "Child Gamma",
+            "description": "Single leaf child",
+            "created_by_type": "agent",
+            "created_by_id": "planner",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "preferred_provider": "antigravity",
+            "write_scope": ["gamma.txt"],
+            "metadata": { "shared_conversation": false }
+        })),
+    )
+    .await;
+    assert_eq!(gamma_res.status, 201, "{}", gamma_res.text());
+
+    let run2_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [parent2_id],
+            "dispatch_live_agents": true
+        })),
+    )
+    .await
+    .json()["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let deadline_g = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let gamma_app_id = loop {
+        let apps = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(a) = apps.as_array().unwrap().iter().find(|a| {
+            a["kind"] == "task_completion" && a["run_id"].as_str() == Some(run2_id.as_str())
+        }) {
+            break a["id"].as_str().unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline_g, "timed out waiting for gamma approval");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    let res_g = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{gamma_app_id}/resolve"),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(res_g.status, 200, "{}", res_g.text());
+
+    let deadline_r2 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let run = http_request(addr, "GET", &format!("/api/v1/runs/{run2_id}"), None)
+            .await
+            .json();
+        if run["status"] == "completed"
+            && repo_dir.join("parent_self_fix.txt").exists()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_r2,
+            "timed out waiting for run2 self-handoff completion & merge, status={}",
+            run["status"]
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    assert_eq!(
+        srv.state.store.get_task(&parent2_id).await.unwrap().status,
+        TaskStatus::Done
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("parent_self_fix.txt")).unwrap(),
+        "self-handoff commit\n"
+    );
+
+    ls_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_retry_worktree_conflict_endpoint_settles_override_approval_and_unlocks_parent_once() {
+    let tmp = TempDirGuard::new("lokiro-e2e-retry-settles");
+    let repo_dir = tmp.path.clone();
+    init_git_repo(&repo_dir);
+    std::fs::write(repo_dir.join("shared.txt"), "base\n").unwrap();
+    Command::new(resolve_git_binary())
+        .args(["add", "-A"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    Command::new(resolve_git_binary())
+        .args(["commit", "-m", "initial shared.txt"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "retry-settle-ws",
+            "root_path": repo_dir.to_string_lossy(),
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let root_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Root Retry Settle",
+            "status": "ready",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "none"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t_a_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{root_id}/subtasks"),
+        Some(json!({
+            "title": "Retry Child A",
+            "created_by_type": "agent",
+            "created_by_id": "planner",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "write_scope": ["shared.txt"],
+            "metadata": {
+                "mock_conflict_fail": true,
+                "mock_write_file": { "relative_path": "shared.txt", "content": "base\nchild_a\n" }
+            }
+        })),
+    )
+    .await
+    .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t_b_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{root_id}/subtasks"),
+        Some(json!({
+            "title": "Retry Child B",
+            "created_by_type": "agent",
+            "created_by_id": "planner",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "write_scope": ["shared.txt"],
+            "metadata": {
+                "mock_conflict_fail": true,
+                "mock_write_file": { "relative_path": "shared.txt", "content": "base\nchild_b\n" }
+            }
+        })),
+    )
+    .await
+    .json()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let run_id = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [root_id],
+            "dispatch_mock_agents": true
+        })),
+    )
+    .await
+    .json()["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Approve first child -> merges cleanly.
+    let deadline_1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let app_1 = loop {
+        let list = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(first) = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "task_completion")
+        {
+            break first.clone();
+        }
+        assert!(Instant::now() < deadline_1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    let app_1_id = app_1["id"].as_str().unwrap().to_string();
+    let first_task_id = app_1["task_id"].as_str().unwrap().to_string();
+    let second_task_id = if first_task_id == t_a_id {
+        t_b_id.clone()
+    } else {
+        t_a_id.clone()
+    };
+    let expected_first_marker = if first_task_id == t_a_id {
+        "child_a"
+    } else {
+        "child_b"
+    };
+
+    http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_1_id}/resolve"),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+
+    let deadline_m1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+        if content.contains(expected_first_marker) {
+            break;
+        }
+        assert!(Instant::now() < deadline_m1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Approve second child -> escalates conflict & creates pending FileConflictOverride approval.
+    let deadline_2 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let app_2_id = loop {
+        let list = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(second) = list.as_array().unwrap().iter().find(|a| {
+            a["kind"] == "task_completion" && a["task_id"].as_str() == Some(second_task_id.as_str())
+        }) {
+            break second["id"].as_str().unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline_2);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_2_id}/resolve"),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+
+    let deadline_esc = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let (override_app_id, conflict_id) = loop {
+        let apps = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        let conflicts = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/worktree-conflicts?run_id={run_id}"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(ov) = apps
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "file_conflict_override")
+            && let Some(c) = conflicts.as_array().unwrap().first()
+            && c["status"] == "escalated"
+        {
+            break (
+                ov["id"].as_str().unwrap().to_string(),
+                c["id"].as_str().unwrap().to_string(),
+            );
+        }
+        assert!(Instant::now() < deadline_esc, "timed out waiting for escalation");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    // Parent must remain Blocked while conflict is escalated.
+    assert_eq!(
+        srv.state.store.get_task(&root_id).await.unwrap().status,
+        TaskStatus::Blocked
+    );
+
+    // Clear mock_conflict_fail and retry directly via `/api/v1/worktree-conflicts/{id}/retry`.
+    let task_in = srv.state.store.get_task(&second_task_id).await.unwrap();
+    srv.state
+        .store
+        .update_task(
+            &second_task_id,
+            lokiro_store::TaskUpdatePatch {
+                metadata: Some(json!({})),
+                expected_version: Some(task_in.version),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let retry_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/worktree-conflicts/{conflict_id}/retry"),
+        Some(json!({ "guidance": "Combine child_a and child_b" })),
+    )
+    .await;
+    assert_eq!(retry_res.status, 200, "{}", retry_res.text());
+
+    // Wait for workflow run to auto-complete through Parent roll-up!
+    let deadline_done = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let run = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if run["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_done,
+            "timed out waiting for run completion after conflict retry, status={}",
+            run["status"]
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // 1. Conflict record is resolved.
+    let conf = srv
+        .state
+        .store
+        .get_worktree_merge_conflict(&conflict_id)
+        .await
+        .unwrap();
+    assert_eq!(conf.status, lokiro_store::WorktreeConflictStatus::Resolved);
+
+    // 2. Pending FileConflictOverride approval was auto-settled!
+    let settled_app = srv.state.store.get_approval(&override_app_id).await.unwrap();
+    assert_eq!(settled_app.status, ApprovalStatus::Approved);
+    let remaining_pending = srv
+        .state
+        .store
+        .list_approvals(&ws_id, Some(ApprovalStatus::Pending))
+        .await
+        .unwrap();
+    assert!(
+        remaining_pending.is_empty(),
+        "expected zero pending approvals after conflict retry, got {remaining_pending:?}"
+    );
+
+    // 3. Parent task executed exactly once and reached Done (zero duplicate dispatch).
+    assert_eq!(
+        srv.state.store.get_task(&root_id).await.unwrap().status,
+        TaskStatus::Done
+    );
+    let timeline = srv
+        .state
+        .store
+        .list_timeline(&ws_id, Some(&run_id), None, None, Some(200))
+        .await
+        .unwrap();
+    let parent_handoffs = timeline
+        .iter()
+        .filter(|ev| {
+            ev.event_type == "task.handoff" && ev.task_id.as_deref() == Some(root_id.as_str())
+        })
+        .count();
+    assert_eq!(
+        parent_handoffs, 1,
+        "parent roll-up must execute and hand off exactly once"
+    );
+
+    // 4. Merged main repo contains both children's edits cleanly.
+    let final_text = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+    assert!(
+        final_text.contains("child_a") && final_text.contains("child_b"),
+        "got: {final_text}"
+    );
+    assert!(!final_text.contains("<<<<<<<"));
+}

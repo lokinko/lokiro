@@ -2476,6 +2476,53 @@ async fn run_watchdog_tick(state: &AppState) {
             if let Err(err) = recover_run(state, &run.id).await {
                 tracing::debug!(run_id = %run.id, error = %err, "watchdog run recovery skipped/failed");
             }
+            continue;
+        }
+
+        // Self-healing safeguard: if an active run (`Running` or `WaitingApproval`) has all
+        // current-wave steps in `Done`/`Cancelled` with zero in-flight workers, zero active
+        // conflicts, and zero pending approvals, advance and dispatch the next wave (or complete).
+        if matches!(
+            run.status,
+            lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval
+        ) {
+            let wave_steps: Vec<&lokiro_core::RunStep> = steps
+                .iter()
+                .filter(|s| s.wave_index == run.current_wave)
+                .collect();
+            let wave_all_done = !wave_steps.is_empty()
+                && wave_steps
+                    .iter()
+                    .all(|s| matches!(s.status, TaskStatus::Done | TaskStatus::Cancelled));
+            if wave_all_done {
+                let any_in_flight = {
+                    let in_flight = state.in_flight_steps.lock().await;
+                    wave_steps
+                        .iter()
+                        .any(|s| in_flight.contains(&(run.id.clone(), s.task_id.clone())))
+                };
+                if !any_in_flight
+                    && !run_has_merge_or_conflict_blockers(state, &run.workspace_id, &run.id).await
+                {
+                    let has_pending_run_approval = state
+                        .store
+                        .list_approvals(&run.workspace_id, Some(ApprovalStatus::Pending))
+                        .await
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|a| {
+                            a.run_id.as_deref() == Some(run.id.as_str())
+                                && matches!(
+                                    a.kind,
+                                    ApprovalKind::TaskCompletion
+                                        | ApprovalKind::FileConflictOverride
+                                )
+                        });
+                    if !has_pending_run_approval {
+                        advance_and_dispatch_run(state, &run.workspace_id, &run.id).await;
+                    }
+                }
+            }
         }
     }
 }
@@ -2741,11 +2788,118 @@ async fn handle_worker_step_error(
     state.reconcile_workspace_leases(workspace_id).await;
 }
 
+fn is_merge_already_in_flight_err(err: &LokiroError) -> bool {
+    matches!(err, LokiroError::Conflict(msg) if msg.contains("already in flight"))
+}
+
+async fn run_has_merge_or_conflict_blockers(
+    state: &AppState,
+    workspace_id: &str,
+    run_id: &str,
+) -> bool {
+    let Ok(run) = state.store.get_run(run_id).await else {
+        return false;
+    };
+    let steps = state.store.list_run_steps(run_id).await.unwrap_or_default();
+    let wave_task_ids: std::collections::HashSet<&str> = steps
+        .iter()
+        .filter(|s| s.wave_index == run.current_wave)
+        .map(|s| s.task_id.as_str())
+        .collect();
+    {
+        let in_flight_conf = state.in_flight_conflicts.lock().await;
+        if wave_task_ids
+            .iter()
+            .any(|tid| in_flight_conf.contains(&AppState::conflict_guard_key(run_id, tid)))
+        {
+            return true;
+        }
+    }
+    if let Ok(conflicts) = state
+        .store
+        .list_worktree_merge_conflicts(workspace_id, Some(run_id))
+        .await
+        && conflicts.iter().any(|c| {
+            wave_task_ids.contains(c.incoming_task_id.as_str())
+                && matches!(
+                    c.status,
+                    WorktreeConflictStatus::Resolving | WorktreeConflictStatus::Escalated
+                )
+        })
+    {
+        return true;
+    }
+    if let Ok(approvals) = state
+        .store
+        .list_approvals(workspace_id, Some(ApprovalStatus::Pending))
+        .await
+        && approvals.iter().any(|a| {
+            a.run_id.as_deref() == Some(run_id) && a.kind == ApprovalKind::FileConflictOverride
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn advance_and_dispatch_run<'a>(
+    state: &'a AppState,
+    workspace_id: &'a str,
+    run_id: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        if is_run_decomposing(&state.store, run_id).await {
+            return;
+        }
+        if let Err(err) = state.store.advance_run_waves(run_id).await {
+            tracing::debug!(run_id = %run_id, error = %err, "advance_run_waves after merge/cleanup failed");
+        }
+        state.reconcile_workspace_leases(workspace_id).await;
+        match run_dispatch_mode(&state.store, run_id).await {
+            RunDispatchMode::Mock => {
+                if let Err(err) = dispatch_mock_wave(state, run_id).await {
+                    tracing::warn!(run_id = %run_id, error = %err, "dispatch_mock_wave after merge/cleanup failed");
+                }
+            }
+            RunDispatchMode::Live => {
+                if let Err(err) = dispatch_live_wave(state, run_id).await {
+                    tracing::warn!(run_id = %run_id, error = %err, "dispatch_live_wave after merge/cleanup failed");
+                }
+            }
+            RunDispatchMode::None => {}
+        }
+    })
+}
+
 async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
     match ev.event_type.as_str() {
         "task.handoff" | "run.step_completed" => {
             if let Some(ref rid) = ev.run_id {
                 let is_decomposing = is_run_decomposing(&state.store, rid).await;
+                let is_in_review = ev
+                    .payload
+                    .get("task_status")
+                    .and_then(Value::as_str)
+                    == Some("in_review");
+                let defer_to_in_flight_worker = if !is_in_review
+                    && let Some(ref tid) = ev.task_id
+                {
+                    state
+                        .in_flight_steps
+                        .lock()
+                        .await
+                        .contains(&(rid.clone(), tid.clone()))
+                } else {
+                    false
+                };
+                if defer_to_in_flight_worker {
+                    return;
+                }
+                let blocked_by_conflict = !is_in_review
+                    && run_has_merge_or_conflict_blockers(state, &ev.workspace_id, rid).await;
+                if blocked_by_conflict {
+                    return;
+                }
                 if !is_decomposing
                     && let Err(err) = state.store.advance_run_waves(rid).await
                 {
@@ -2913,22 +3067,45 @@ async fn handle_approval_resolved(
         let pending = take_pending_worktree_merge_item(&state.store, rid, tid).await;
         if let Some(merge_item) = pending {
             if approved {
-                match finalize_worktree_merge_or_resolve_conflict(
+                let task_title = state
+                    .store
+                    .get_task(tid)
+                    .await
+                    .map(|t| t.title)
+                    .unwrap_or_else(|_| tid.to_string());
+                let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(
                     state,
-                    &merge_item,
-                    approval.agent_id.as_deref(),
-                    Some(&approval),
-                    None,
+                    &merge_item.worktree,
+                    &merge_item.target_branch,
+                    tid,
+                    &task_title,
                 )
-                .await
-                {
-                    Ok(MergeFinalization::Escalated { .. }) => {
-                        // Hold wave advancement until the escalated conflict override is resolved.
-                        return;
-                    }
-                    Ok(MergeFinalization::Merged { .. }) => {}
-                    Err(err) => {
-                        tracing::warn!(run_id = %rid, task_id = %tid, error = %err, "deferred worktree merge failed");
+                .await;
+                if !has_commits {
+                    let _ = cleanup_worktree_only(state, &merge_item).await;
+                } else {
+                    match finalize_worktree_merge_or_resolve_conflict(
+                        state,
+                        &merge_item,
+                        approval.agent_id.as_deref(),
+                        Some(&approval),
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(MergeFinalization::Escalated { .. }) => {
+                            // Hold wave advancement until the escalated conflict override is resolved.
+                            return;
+                        }
+                        Ok(MergeFinalization::Merged { .. }) => {}
+                        Err(err) => {
+                            if !is_merge_already_in_flight_err(&err) {
+                                let _ = persist_pending_worktree_merge(&state.store, &merge_item)
+                                    .await;
+                            }
+                            tracing::warn!(run_id = %rid, task_id = %tid, error = %err, "deferred worktree merge failed");
+                            return;
+                        }
                     }
                 }
             } else {
@@ -2959,33 +3136,18 @@ async fn handle_approval_resolved(
     } else if approval.kind == ApprovalKind::FileConflictOverride
         && let Some(conflict_id) = approval.payload.get("conflict_id").and_then(Value::as_str)
     {
-        if approved {
-            match retry_conflict_resolution(state, conflict_id, approval.decision_note.as_deref())
-                .await
+        if approved || continue_with_supplement {
+            // `retry_conflict_resolution` handles settling any remaining pending approvals for
+            // `conflict_id`, advancing waves, reconciling leases, and dispatching the next wave once.
+            if let Err(err) =
+                retry_conflict_resolution(state, conflict_id, approval.decision_note.as_deref())
+                    .await
             {
-                Ok(Some(MergeFinalization::Merged { .. })) => {
-                    if let Some(ref rid) = approval.run_id {
-                        let _ = state.store.advance_run_waves(rid).await;
-                        state.reconcile_workspace_leases(&approval.workspace_id).await;
-                        match run_dispatch_mode(&state.store, rid).await {
-                            RunDispatchMode::Mock => {
-                                let _ = dispatch_mock_wave(state, rid).await;
-                            }
-                            RunDispatchMode::Live => {
-                                let _ = dispatch_live_wave(state, rid).await;
-                            }
-                            RunDispatchMode::None => {}
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        %conflict_id,
-                        error = %err,
-                        "retry_conflict_resolution on FileConflictOverride failed"
-                    );
-                }
+                tracing::warn!(
+                    %conflict_id,
+                    error = %err,
+                    "retry_conflict_resolution on FileConflictOverride failed"
+                );
             }
         } else {
             let _ = state
@@ -3244,6 +3406,14 @@ async fn execute_mock_step(
 
     let exec_res = adapter.execute(ctx, events_tx).await;
     let _ = events_handle.await;
+    if exec_res.is_err() {
+        let task_status = state.store.get_task(task_id).await.ok().map(|t| t.status);
+        if !matches!(task_status, Some(TaskStatus::InReview | TaskStatus::Done))
+            && let Some(item) = take_pending_worktree_merge_item(&state.store, run_id, task_id).await
+        {
+            let _ = cleanup_worktree_only(state, &item).await;
+        }
+    }
     if let Ok(ref outcome) = exec_res {
         record_step_usage(
             state,
@@ -3418,7 +3588,7 @@ impl MockRuntimeCallbacks for StoreMockCallbacks {
             let mut diff_summary: Option<String> = None;
             let mut has_commit = false;
 
-            if let Some((ref wt_info, _)) = worktree {
+            if let Some((ref wt_info, ref target_branch)) = worktree {
                 let captured = state
                     .worktree_mgr
                     .capture_diff_summary(&wt_info.worktree_path)
@@ -3434,6 +3604,10 @@ impl MockRuntimeCallbacks for StoreMockCallbacks {
                     .commit_worktree_changes(&wt_info.worktree_path, &commit_msg)
                     .await?
                     .is_some()
+                    || state
+                        .worktree_mgr
+                        .has_commits_ahead(&wt_info.repo_root, &wt_info.branch, target_branch)
+                        .await
                 {
                     has_commit = true;
                 }
@@ -3449,7 +3623,9 @@ impl MockRuntimeCallbacks for StoreMockCallbacks {
                     task_id: task_id.clone(),
                 }
             });
-            if let Some(ref merge_item) = pre_registered_merge {
+            if has_commit
+                && let Some(ref merge_item) = pre_registered_merge
+            {
                 let _ = persist_pending_worktree_merge(&state.store, merge_item).await;
             }
 
@@ -3477,22 +3653,55 @@ impl MockRuntimeCallbacks for StoreMockCallbacks {
             let _ = state.lease_mgr.release_for_task(&task_id);
             state.reconcile_workspace_leases(&workspace_id).await;
 
-            if pre_registered_merge.is_some() && handoff.task_status == TaskStatus::Done {
+            if handoff.task_status == TaskStatus::InReview {
+                if !has_commit
+                    && let Some(merge_item) =
+                        take_pending_worktree_merge_item(&state.store, &run_id, &task_id)
+                            .await
+                            .or(pre_registered_merge)
+                {
+                    let _ = cleanup_worktree_only(&state, &merge_item).await;
+                }
+                let _ = state.store.advance_run_waves(&run_id).await;
+            } else if handoff.task_status == TaskStatus::Done {
                 if let Some(merge_item) =
-                    take_pending_worktree_merge_item(&state.store, &run_id, &task_id).await
+                    take_pending_worktree_merge_item(&state.store, &run_id, &task_id)
+                        .await
+                        .or(pre_registered_merge)
                 {
                     if has_commit {
-                        let _ = finalize_worktree_merge_or_resolve_conflict(
+                        match finalize_worktree_merge_or_resolve_conflict(
                             &state,
                             &merge_item,
                             Some(&agent_id),
                             None,
                             None,
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(MergeFinalization::Merged { .. }) => {
+                                advance_and_dispatch_run(&state, &workspace_id, &run_id).await;
+                            }
+                            Ok(MergeFinalization::Escalated { .. }) => {
+                                // Hold wave advancement until FileConflictOverride resolves.
+                            }
+                            Err(err) => {
+                                if !is_merge_already_in_flight_err(&err) {
+                                    let _ = persist_pending_worktree_merge(
+                                        &state.store,
+                                        &merge_item,
+                                    )
+                                    .await;
+                                }
+                                return Err(err);
+                            }
+                        }
                     } else {
                         cleanup_worktree_only(&state, &merge_item).await?;
+                        advance_and_dispatch_run(&state, &workspace_id, &run_id).await;
                     }
+                } else {
+                    advance_and_dispatch_run(&state, &workspace_id, &run_id).await;
                 }
             }
 
@@ -4153,6 +4362,17 @@ fn extract_outcome_conversation_id(outcome: &lokiro_runtime::ExecutionOutcome) -
     )
 }
 
+fn extract_outcome_preferred_text(outcome: &lokiro_runtime::ExecutionOutcome) -> &str {
+    outcome
+        .raw_output
+        .as_ref()
+        .and_then(|v| v.get("assistant_text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| outcome.summary.trim())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_conflict_turn(
     state: &AppState,
@@ -4171,8 +4391,67 @@ async fn execute_conflict_turn(
     cache_key: Option<String>,
 ) -> LokiroResult<lokiro_runtime::ExecutionOutcome> {
     let (events_tx, mut events_rx) = mpsc::channel(32);
-    let drain_handle = tokio::spawn(async move {
-        while events_rx.recv().await.is_some() {}
+    let store_c = state.store.clone();
+    let ws_c = workspace_id.to_string();
+    let rid_c = run_id.to_string();
+    let tid_c = task.id.clone();
+    let aid_c = agent_id.to_string();
+    let step_c = step_id.to_string();
+    let relay_handle = tokio::spawn(async move {
+        let actor = format!("agent:{aid_c}");
+        while let Some(evt) = events_rx.recv().await {
+            match evt {
+                AdapterEvent::Progress {
+                    percent, message, ..
+                } => {
+                    let _ = store_c
+                        .append_audit_event(
+                            &ws_c,
+                            Some(&rid_c),
+                            Some(&tid_c),
+                            Some(&aid_c),
+                            "task.progress",
+                            &actor,
+                            json!({
+                                "phase": "conflict_resolution",
+                                "step_id": step_c,
+                                "percent": percent,
+                                "message": message,
+                            }),
+                        )
+                        .await;
+                }
+                AdapterEvent::ConversationState {
+                    conversation_id,
+                    provider,
+                    model,
+                    run_state,
+                    summary,
+                    ..
+                } => {
+                    let _ = store_c
+                        .append_audit_event(
+                            &ws_c,
+                            Some(&rid_c),
+                            Some(&tid_c),
+                            Some(&aid_c),
+                            "task.conversation_state",
+                            &actor,
+                            json!({
+                                "phase": "conflict_resolution",
+                                "step_id": step_c,
+                                "conversation_id": conversation_id,
+                                "provider": provider,
+                                "model": model,
+                                "run_state": run_state,
+                                "summary": summary,
+                            }),
+                        )
+                        .await;
+                }
+                _ => {}
+            }
+        }
     });
     let mut conflict_meta = task.metadata.clone();
     enrich_workspace_exec_metadata(&mut conflict_meta, workspace_id, workspace_root);
@@ -4197,7 +4476,7 @@ async fn execute_conflict_turn(
         metadata: conflict_meta,
     };
     let res = adapter.execute(ctx, events_tx).await;
-    let _ = drain_handle.await;
+    let _ = relay_handle.await;
     res
 }
 
@@ -4539,14 +4818,15 @@ async fn run_live_joint_conflict_resolution(
                     {
                         cp_ctx.session_id = Some(cid);
                     }
-                    let msg = if out.summary.trim().is_empty() {
+                    let preferred = extract_outcome_preferred_text(&out);
+                    let msg = if preferred.is_empty() {
                         format!(
                             "Counterparty '{}' provided merge invariants for [{}].",
                             cp_task.title,
                             conflicted_paths.join(", ")
                         )
                     } else {
-                        out.summary
+                        preferred.to_string()
                     };
                     post_conflict_channel_msg(
                         &state.store,
@@ -4593,19 +4873,28 @@ async fn run_live_joint_conflict_resolution(
         CONFLICT_TRANSCRIPT_MAX_MSG_BYTES,
     );
 
+    let full_file_paths = conflicted_paths
+        .iter()
+        .map(|f| format!("- `{}`", item.worktree.worktree_path.join(f).display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+
     let resolve_prompt = format!(
         "You are Incoming Agent `{incoming_agent_id}` for task `{in_id}` ('{in_title}').\n\
          Your worktree `{wt_dir}` has an active merge from `{target}` with conflicts in: {files}.\n\
          Conflict Channel: `{channel_name}` (id `{channel_id}`)\n\
          {feedback_line}{guidance_line}\n\n\
+         ## Conflicted File Paths (Edit ONLY inside `{wt_dir}`)\n{full_file_paths}\n\n\
          ## Joint Conflict Channel Transcript\n{transcript}\n\n\
          ## Instructions\n\
-         1. Edit ONLY the conflicted files inside `{wt_dir}` to resolve every `<<<<<<<`, `=======`, and `>>>>>>>` marker while preserving BOTH parties' changes.\n\
+         1. Edit ONLY the conflicted files listed above inside `{wt_dir}` to resolve every `<<<<<<<`, `=======`, and `>>>>>>>` marker while preserving BOTH parties' changes. Do NOT edit files in `{ws_root}`.\n\
          2. Do NOT run `git commit` or `git merge --abort` — Lokiro will verify markers, run counterparty sign-off, commit, and merge.\n\
-         3. Summarize the exact resolution applied.",
+         3. Complete the entire conflict resolution autonomously in a single turn. Do NOT pause to ask the user questions, request clarification, or wait for follow-up in chat.\n\
+         4. Summarize the exact resolution applied.",
         in_id = incoming_task.id,
         in_title = incoming_task.title,
         wt_dir = item.worktree.worktree_path.display(),
+        ws_root = workspace_root.display(),
         target = item.target_branch,
         files = conflicted_paths.join(", "),
         feedback_line = prior_feedback
@@ -4655,13 +4944,14 @@ async fn run_live_joint_conflict_resolution(
         in_party.session_id = Some(cid);
     }
 
-    let in_summary = if in_outcome.summary.trim().is_empty() {
+    let in_preferred = extract_outcome_preferred_text(&in_outcome);
+    let in_summary = if in_preferred.is_empty() {
         format!(
             "Incoming agent resolved conflicts in [{}].",
             conflicted_paths.join(", ")
         )
     } else {
-        in_outcome.summary
+        in_preferred.to_string()
     };
     post_conflict_channel_msg(
         &state.store,
@@ -4778,7 +5068,8 @@ async fn run_live_joint_conflict_resolution(
             cp_ctx.session_id = Some(cid);
         }
 
-        let (approved, feedback) = parse_conflict_signoff_verdict(&signoff_out.summary);
+        let signoff_text = extract_outcome_preferred_text(&signoff_out);
+        let (approved, feedback) = parse_conflict_signoff_verdict(signoff_text);
         post_conflict_channel_msg(
             &state.store,
             channel_id,
@@ -4786,7 +5077,7 @@ async fn run_live_joint_conflict_resolution(
             cp_agent,
             SenderType::Agent,
             Some(&cp_task.id),
-            &signoff_out.summary,
+            signoff_text,
         )
         .await;
         emit_conflict_party_event(
@@ -4800,7 +5091,7 @@ async fn run_live_joint_conflict_resolution(
             "counterparty",
             "signoff",
             round,
-            &signoff_out.summary,
+            signoff_text,
         )
         .await;
 
@@ -5559,27 +5850,57 @@ async fn retry_conflict_resolution(
             task_id: rec.incoming_task_id.clone(),
         });
 
-    let outcome = finalize_worktree_merge_or_resolve_conflict(
+    let outcome = match finalize_worktree_merge_or_resolve_conflict(
         state,
         &pending,
         rec.incoming_agent_id.as_deref(),
         None,
         human_guidance,
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if !is_merge_already_in_flight_err(&err) {
+                let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+            }
+            return Err(err);
+        }
+    };
 
     if matches!(outcome, MergeFinalization::Merged { .. }) {
-        let _ = state.store.advance_run_waves(&rec.run_id).await;
-        state.reconcile_workspace_leases(&rec.workspace_id).await;
-        match run_dispatch_mode(&state.store, &rec.run_id).await {
-            RunDispatchMode::Mock => {
-                let _ = dispatch_mock_wave(state, &rec.run_id).await;
+        // Auto-resolve any still-pending FileConflictOverride approvals tied to this conflict so
+        // manual retry via `/api/v1/worktree-conflicts/{id}/retry` settles the approval gate
+        // without triggering a duplicate retry or duplicate wave dispatch.
+        if let Ok(pending_approvals) = state
+            .store
+            .list_approvals(&rec.workspace_id, Some(ApprovalStatus::Pending))
+            .await
+        {
+            for app in pending_approvals {
+                if app.kind == ApprovalKind::FileConflictOverride
+                    && app
+                        .payload
+                        .get("conflict_id")
+                        .and_then(Value::as_str)
+                        == Some(conflict_id)
+                {
+                    let _ = state.mark_approval_handled(&app.id).await;
+                    let _ = state
+                        .store
+                        .resolve_approval_with_options(
+                            &app.id,
+                            true,
+                            "system:conflict_retry",
+                            human_guidance
+                                .or(Some("Auto-resolved after worktree conflict merge succeeded")),
+                            false,
+                        )
+                        .await;
+                }
             }
-            RunDispatchMode::Live => {
-                let _ = dispatch_live_wave(state, &rec.run_id).await;
-            }
-            RunDispatchMode::None => {}
         }
+        advance_and_dispatch_run(state, &rec.workspace_id, &rec.run_id).await;
     }
 
     Ok(Some(outcome))
@@ -5589,6 +5910,7 @@ async fn cleanup_worktree_only(
     state: &AppState,
     item: &PendingWorktreeMerge,
 ) -> LokiroResult<()> {
+    let _ = take_pending_worktree_merge_item(&state.store, &item.run_id, &item.task_id).await;
     let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
     let _guard = lock.lock().await;
 
@@ -7047,6 +7369,9 @@ async fn provision_step_worktree(
         if let Some(pending) = take_pending_worktree_merge_item(&state.store, run_id, &task.id).await
             && pending.worktree.worktree_path.exists()
         {
+            // Keep `pending_worktree_merges` persisted immediately on reuse so a mid-turn MCP
+            // self-handoff cannot race ahead of worktree commit & merge.
+            let _ = persist_pending_worktree_merge(&state.store, &pending).await;
             let dir = pending.worktree.worktree_path.clone();
             return Ok((dir, Some((pending.worktree, pending.target_branch))));
         }
@@ -7075,6 +7400,13 @@ async fn provision_step_worktree(
                 .store
                 .update_run_step_worktree(run_id, &task.id, &existing_wt_path.to_string_lossy())
                 .await;
+            let pending = PendingWorktreeMerge {
+                worktree: wt_info.clone(),
+                target_branch: target_branch.clone(),
+                run_id: run_id.to_string(),
+                task_id: task.id.clone(),
+            };
+            let _ = persist_pending_worktree_merge(&state.store, &pending).await;
             return Ok((existing_wt_path, Some((wt_info, target_branch))));
         }
 
@@ -7086,6 +7418,13 @@ async fn provision_step_worktree(
             .store
             .update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy())
             .await?;
+        let pending = PendingWorktreeMerge {
+            worktree: wt_info.clone(),
+            target_branch: target_branch.clone(),
+            run_id: run_id.to_string(),
+            task_id: task.id.clone(),
+        };
+        let _ = persist_pending_worktree_merge(&state.store, &pending).await;
         let _ = state
             .store
             .append_audit_event(
@@ -7146,70 +7485,175 @@ async fn reconcile_task_outcome(
                     task.approval_policy,
                     ApprovalPolicy::OnComplete | ApprovalPolicy::Always
                 );
-            // Register pending worktree merge BEFORE submit_task_handoff so an immediate
-            // human approval cannot race ahead of pending_worktree_merges registration.
             let pending_item = worktree_pair.map(|(wt_info, target_branch)| PendingWorktreeMerge {
                 worktree: wt_info,
                 target_branch,
                 run_id: run_id.to_string(),
                 task_id: task_id.to_string(),
             });
-            if has_worktree_commits
-                && let Some(ref item) = pending_item
-            {
-                let _ = persist_pending_worktree_merge(&state.store, item).await;
-            }
 
-            let handoff = match state
-                .store
-                .submit_task_handoff(
-                    workspace_id,
-                    Some(run_id),
-                    task_id,
-                    agent_id,
-                    outcome_summary,
-                    diff_summary.as_deref(),
-                    requires_approval,
-                )
-                .await
-            {
-                Ok(h) => h,
-                Err(err) => {
-                    if has_worktree_commits && pending_item.is_some() {
-                        let _ = take_pending_worktree_merge_item(&state.store, run_id, task_id).await;
-                    }
-                    return Err(err);
-                }
-            };
-            let _ = state.lease_mgr.release_for_task(task_id);
-            state.reconcile_workspace_leases(workspace_id).await;
-
-            if let Some(pending) = pending_item {
-                if handoff.task_status == TaskStatus::InReview {
-                    if !has_worktree_commits {
+            if !requires_approval {
+                // Non-approval tasks (e.g. parent roll-up nodes): merge/cleanup FIRST, then
+                // submit handoff and advance waves so Wave N+1 / run completion always sees
+                // merged commits and never races ahead of conflict escalation.
+                let mut hold_wave_advancement = false;
+                if let Some(pending) = pending_item {
+                    if has_worktree_commits {
+                        let item = take_pending_worktree_merge_item(&state.store, run_id, task_id)
+                            .await
+                            .unwrap_or(pending);
+                        match finalize_worktree_merge_or_resolve_conflict(
+                            state,
+                            &item,
+                            Some(agent_id),
+                            None,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(MergeFinalization::Merged { .. }) => {
+                                let _ = take_pending_worktree_merge_item(
+                                    &state.store,
+                                    run_id,
+                                    task_id,
+                                )
+                                .await;
+                            }
+                            Ok(MergeFinalization::Escalated { .. }) => {
+                                // `finalize_worktree_merge_inner` keeps `pending_worktree_merge`
+                                // persisted; submit handoff so task is Done while holding waves
+                                // until FileConflictOverride resolves.
+                                hold_wave_advancement = true;
+                            }
+                            Err(err) => {
+                                if !is_merge_already_in_flight_err(&err) {
+                                    let _ = persist_pending_worktree_merge(&state.store, &item)
+                                        .await;
+                                }
+                                tracing::warn!(
+                                    run_id = %run_id,
+                                    task_id = %task_id,
+                                    error = %err,
+                                    "worktree merge failed"
+                                );
+                                return Err(err);
+                            }
+                        }
+                    } else {
                         let _ = cleanup_worktree_only(state, &pending).await;
                     }
-                } else if has_worktree_commits {
-                    let item = take_pending_worktree_merge_item(&state.store, run_id, task_id)
-                        .await
-                        .unwrap_or(pending);
-                    if let Err(err) = finalize_worktree_merge_or_resolve_conflict(
-                        state,
-                        &item,
-                        Some(agent_id),
-                        None,
-                        None,
+                }
+
+                let handoff = state
+                    .store
+                    .submit_task_handoff(
+                        workspace_id,
+                        Some(run_id),
+                        task_id,
+                        agent_id,
+                        outcome_summary,
+                        diff_summary.as_deref(),
+                        false,
+                    )
+                    .await?;
+                let _ = state.lease_mgr.release_for_task(task_id);
+                state.reconcile_workspace_leases(workspace_id).await;
+
+                if !hold_wave_advancement {
+                    if handoff.task_status == TaskStatus::Done {
+                        advance_and_dispatch_run(state, workspace_id, run_id).await;
+                    } else {
+                        let _ = state.store.advance_run_waves(run_id).await;
+                    }
+                }
+            } else {
+                // Approval-gated tasks (e.g. leaf cases): register pending worktree merge BEFORE
+                // `submit_task_handoff` so an immediate human approval cannot race ahead.
+                if has_worktree_commits
+                    && let Some(ref item) = pending_item
+                {
+                    let _ = persist_pending_worktree_merge(&state.store, item).await;
+                } else if !has_worktree_commits && pending_item.is_some() {
+                    let _ = take_pending_worktree_merge_item(&state.store, run_id, task_id).await;
+                }
+
+                let handoff = match state
+                    .store
+                    .submit_task_handoff(
+                        workspace_id,
+                        Some(run_id),
+                        task_id,
+                        agent_id,
+                        outcome_summary,
+                        diff_summary.as_deref(),
+                        true,
                     )
                     .await
+                {
+                    Ok(h) => h,
+                    Err(err) => {
+                        if has_worktree_commits && pending_item.is_some() {
+                            let _ =
+                                take_pending_worktree_merge_item(&state.store, run_id, task_id)
+                                    .await;
+                        }
+                        return Err(err);
+                    }
+                };
+                let _ = state.lease_mgr.release_for_task(task_id);
+                state.reconcile_workspace_leases(workspace_id).await;
+
+                if handoff.task_status == TaskStatus::InReview {
+                    if !has_worktree_commits
+                        && let Some(pending) = pending_item
                     {
-                        tracing::warn!(run_id = %run_id, task_id = %task_id, error = %err, "worktree merge failed");
+                        let _ = cleanup_worktree_only(state, &pending).await;
+                    }
+                    let _ = state.store.advance_run_waves(run_id).await;
+                } else if let Some(pending) = pending_item {
+                    if has_worktree_commits {
+                        let item = take_pending_worktree_merge_item(&state.store, run_id, task_id)
+                            .await
+                            .unwrap_or(pending);
+                        match finalize_worktree_merge_or_resolve_conflict(
+                            state,
+                            &item,
+                            Some(agent_id),
+                            None,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(MergeFinalization::Merged { .. }) => {
+                                advance_and_dispatch_run(state, workspace_id, run_id).await;
+                            }
+                            Ok(MergeFinalization::Escalated { .. }) => {}
+                            Err(err) => {
+                                if !is_merge_already_in_flight_err(&err) {
+                                    let _ = persist_pending_worktree_merge(&state.store, &item)
+                                        .await;
+                                }
+                                tracing::warn!(
+                                    run_id = %run_id,
+                                    task_id = %task_id,
+                                    error = %err,
+                                    "worktree merge failed"
+                                );
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        let _ = cleanup_worktree_only(state, &pending).await;
+                        advance_and_dispatch_run(state, workspace_id, run_id).await;
                     }
                 } else {
-                    let _ = cleanup_worktree_only(state, &pending).await;
+                    advance_and_dispatch_run(state, workspace_id, run_id).await;
                 }
             }
         }
         TaskStatus::Done => {
+            let _ = state.lease_mgr.release_for_task(task_id);
+            state.reconcile_workspace_leases(workspace_id).await;
             if let Some((wt_info, target_branch)) = worktree_pair {
                 let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(
                     state,
@@ -7226,23 +7670,51 @@ async fn reconcile_task_outcome(
                     task_id: task_id.to_string(),
                 };
                 if has_commits {
-                    if let Err(err) = finalize_worktree_merge_or_resolve_conflict(
+                    let item = take_pending_worktree_merge_item(&state.store, run_id, task_id)
+                        .await
+                        .unwrap_or(pending);
+                    match finalize_worktree_merge_or_resolve_conflict(
                         state,
-                        &pending,
+                        &item,
                         Some(agent_id),
                         None,
                         None,
                     )
                     .await
                     {
-                        tracing::warn!(run_id = %run_id, task_id = %task_id, error = %err, "self-handoff worktree merge failed");
+                        Ok(MergeFinalization::Merged { .. }) => {
+                            let _ =
+                                take_pending_worktree_merge_item(&state.store, run_id, task_id)
+                                    .await;
+                            advance_and_dispatch_run(state, workspace_id, run_id).await;
+                        }
+                        Ok(MergeFinalization::Escalated { .. }) => {
+                            // Keep pending_worktree_merge persisted and hold wave advancement.
+                        }
+                        Err(err) => {
+                            if !is_merge_already_in_flight_err(&err) {
+                                let _ = persist_pending_worktree_merge(&state.store, &item).await;
+                            }
+                            tracing::warn!(
+                                run_id = %run_id,
+                                task_id = %task_id,
+                                error = %err,
+                                "self-handoff worktree merge failed"
+                            );
+                            return Err(err);
+                        }
                     }
                 } else {
                     let _ = cleanup_worktree_only(state, &pending).await;
+                    advance_and_dispatch_run(state, workspace_id, run_id).await;
                 }
+            } else {
+                advance_and_dispatch_run(state, workspace_id, run_id).await;
             }
         }
         TaskStatus::InReview => {
+            let _ = state.lease_mgr.release_for_task(task_id);
+            state.reconcile_workspace_leases(workspace_id).await;
             if let Some((wt_info, target_branch)) = worktree_pair {
                 let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(
                     state,
@@ -7262,22 +7734,45 @@ async fn reconcile_task_outcome(
                     let _ = persist_pending_worktree_merge(&state.store, &pending).await;
                     if let Ok(latest) = state.store.get_task(task_id).await
                         && latest.status == TaskStatus::Done
-                        && take_pending_worktree_merge_item(&state.store, run_id, task_id)
-                            .await
-                            .is_some()
+                        && let Some(item) =
+                            take_pending_worktree_merge_item(&state.store, run_id, task_id).await
                     {
-                        let _ = finalize_worktree_merge_or_resolve_conflict(
+                        match finalize_worktree_merge_or_resolve_conflict(
                             state,
-                            &pending,
+                            &item,
                             Some(agent_id),
                             None,
                             None,
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(MergeFinalization::Merged { .. }) => {
+                                advance_and_dispatch_run(state, workspace_id, run_id).await;
+                            }
+                            Ok(MergeFinalization::Escalated { .. }) => {}
+                            Err(err) => {
+                                if !is_merge_already_in_flight_err(&err) {
+                                    let _ =
+                                        persist_pending_worktree_merge(&state.store, &item).await;
+                                }
+                                tracing::warn!(
+                                    run_id = %run_id,
+                                    task_id = %task_id,
+                                    error = %err,
+                                    "late-approval self-handoff worktree merge failed"
+                                );
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        let _ = state.store.advance_run_waves(run_id).await;
                     }
                 } else {
                     let _ = cleanup_worktree_only(state, &pending).await;
+                    let _ = state.store.advance_run_waves(run_id).await;
                 }
+            } else {
+                let _ = state.store.advance_run_waves(run_id).await;
             }
         }
         TaskStatus::Failed
@@ -8589,6 +9084,15 @@ async fn build_live_task_prompt_parts(
         .find(|entry| entry.task_id == task.id)
         .map(|entry| entry.upstream_handoff_task_ids.clone())
         .unwrap_or_default();
+    let child_tasks: Vec<&TaskNode> = all_tasks
+        .iter()
+        .filter(|t| {
+            t.parent_task_id.as_deref() == Some(task.id.as_str())
+                && t.status != TaskStatus::Cancelled
+        })
+        .collect();
+    let is_parent_rollup = !child_tasks.is_empty();
+
     let mut handoff_lookup_ids = upstream_ids.clone();
     if let Some(ref pid) = task.parent_task_id {
         for t in &all_tasks {
@@ -8597,6 +9101,11 @@ async fn build_live_task_prompt_parts(
             {
                 handoff_lookup_ids.push(t.id.clone());
             }
+        }
+    }
+    for child in &child_tasks {
+        if !handoff_lookup_ids.contains(&child.id) {
+            handoff_lookup_ids.push(child.id.clone());
         }
     }
     let fallback_handoffs = state
@@ -8794,6 +9303,116 @@ async fn build_live_task_prompt_parts(
         )
     };
 
+    let parent_rollup_section = if is_parent_rollup {
+        let child_id_set: std::collections::HashSet<&str> =
+            child_tasks.iter().map(|c| c.id.as_str()).collect();
+        let child_lines: Vec<String> = child_tasks
+            .iter()
+            .map(|c| {
+                let step = step_map.get(c.id.as_str()).copied();
+                let fallback = fallback_handoffs.get(&c.id);
+                let handoff = step
+                    .and_then(|s| s.handoff_summary.as_deref())
+                    .or_else(|| fallback.and_then(|f| f.0.as_deref()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let diff = step
+                    .and_then(|s| s.diff_summary.as_deref())
+                    .or_else(|| fallback.and_then(|f| f.1.as_deref()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let scope = if c.write_scope.is_empty() {
+                    "unrestricted".to_string()
+                } else {
+                    c.write_scope.join(", ")
+                };
+                let mut details = vec![format!("status: {:?}", c.status), format!("scope: {scope}")];
+                if let Some(h) = handoff {
+                    details.push(format!("handoff: {h}"));
+                }
+                if let Some(d) = diff {
+                    details.push(format!("diff: {d}"));
+                }
+                format!("- `{}` **{}** ({})", c.id, c.title, details.join(" | "))
+            })
+            .collect();
+
+        let run_conflicts = state
+            .store
+            .list_worktree_merge_conflicts(workspace_id, Some(run_id))
+            .await
+            .unwrap_or_default();
+        let conflict_lines: Vec<String> = run_conflicts
+            .iter()
+            .filter(|c| {
+                child_id_set.contains(c.incoming_task_id.as_str())
+                    || c.counterparty_task_id
+                        .as_deref()
+                        .is_some_and(|cid| child_id_set.contains(cid))
+            })
+            .map(|c| {
+                let mut parts = vec![
+                    format!("status: {:?}", c.status),
+                    format!("incoming: `{}`", c.incoming_task_id),
+                ];
+                if let Some(ref cp) = c.counterparty_task_id {
+                    parts.push(format!("counterparty: `{cp}`"));
+                }
+                if !c.conflicted_files.is_empty() {
+                    parts.push(format!("files: [{}]", c.conflicted_files.join(", ")));
+                }
+                if let Some(ref sha) = c.resolved_merge_sha {
+                    parts.push(format!("merge_sha: `{sha}`"));
+                }
+                if let Some(ref summary) = c.resolution_summary {
+                    parts.push(format!("resolution: {summary}"));
+                }
+                if let Some(ref err) = c.last_error {
+                    parts.push(format!("last_error: {err}"));
+                }
+                format!("- Conflict `{}` ({})", c.id, parts.join(" | "))
+            })
+            .collect();
+
+        let conflicts_block = if conflict_lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n### Child Worktree Merge Conflicts\n{}",
+                conflict_lines.join("\n")
+            )
+        };
+        format!(
+            "\n\n## Parent Roll-Up & Conflict Integration Context\nAll child subtasks below have completed and been merged into the base branch for this roll-up pass:\n{}{conflicts_block}",
+            child_lines.join("\n")
+        )
+    } else {
+        String::new()
+    };
+
+    let instructions_section = if is_parent_rollup {
+        format!(
+            "## Instructions\n\
+             1. This is a **Parent Roll-Up & Conflict Integration** step. Verify that all child changes integrate cleanly and directly resolve any remaining cross-child merge, conflict, compile, or test issues inside `{workdir}` in a single autonomous pass (respecting your Write Scope).\n\
+             2. **DO NOT pause to ask the user questions, request confirmation, or wait for follow-up in chat.** Complete verification and any needed conflict fixes autonomously in this turn.\n\
+             3. **ALWAYS call `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)`** before finishing — even when all child changes already integrated cleanly and zero additional code edits are required.{confirm_note}\n\
+             4. Summarize integration verification, any conflict fixes applied, and test results in your final response.",
+            workdir = working_dir.display(),
+            task_id = task.id,
+            confirm_note = confirm_note,
+        )
+    } else {
+        format!(
+            "## Instructions\n\
+             1. Complete this task within `{workdir}` respecting your Write Scope.\n\
+             2. If the `lokiro` MCP tools are available in this session, you may use `peer_discover`, `discussion_read`/`discussion_post`, `context_propose_patch`, and call `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)` when finished.{confirm_note}\n\
+             3. Summarize concrete changes and test results in your final response.",
+            workdir = working_dir.display(),
+            task_id = task.id,
+            confirm_note = confirm_note,
+        )
+    };
+
     let delta_prompt = format!(
         "{dynamic_preamble}You are executing Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
          Working directory: `{workdir}`\n\
@@ -8804,16 +9423,12 @@ async fn build_live_task_prompt_parts(
          Write Scope: {write_scope}\n\
          Visible Peers: {peers}\n\
          Visible Channels: {chans}\n\
-         {upstream_section}{revision_section}\n\n\
-         ## Instructions\n\
-         1. Complete this task within `{workdir}` respecting your Write Scope.\n\
-         2. If the `lokiro` MCP tools are available in this session, you may use `peer_discover`, `discussion_read`/`discussion_post`, `context_propose_patch`, and call `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)` when finished.{confirm_note}\n\
-         3. Summarize concrete changes and test results in your final response.{recent_messages_section}",
+         {upstream_section}{parent_rollup_section}{revision_section}\n\n\
+         {instructions_section}{recent_messages_section}",
         dynamic_preamble = dynamic_preamble,
         task_id = task.id,
         workdir = working_dir.display(),
         port = state.http_port,
-        confirm_note = confirm_note,
         title = task.title,
         desc = task.description,
         write_scope = if task.write_scope.is_empty() {
@@ -8836,6 +9451,8 @@ async fn build_live_task_prompt_parts(
         } else {
             format!("\n## Upstream Handoffs\n{upstream_text}")
         },
+        parent_rollup_section = parent_rollup_section,
+        instructions_section = instructions_section,
         recent_messages_section = recent_messages_section,
         revision_section = revision_section,
     );

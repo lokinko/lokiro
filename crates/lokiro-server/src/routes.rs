@@ -2097,17 +2097,19 @@ async fn retry_worktree_conflict(
     body: Option<Json<RetryWorktreeConflictRequest>>,
 ) -> ApiResult<Json<WorktreeMergeConflictRecord>> {
     let rec = state.store.get_worktree_merge_conflict(&conflict_id).await?;
-    let guidance = body
-        .and_then(|Json(r)| r.guidance)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let _ = state
-        .orchestrator_tx
-        .send(OrchestratorCommand::RetryConflictResolution {
-            conflict_id: conflict_id.clone(),
-            human_guidance: guidance,
-        })
-        .await;
+    if rec.status != lokiro_store::WorktreeConflictStatus::Resolved {
+        let guidance = body
+            .and_then(|Json(r)| r.guidance)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let _ = state
+            .orchestrator_tx
+            .send(OrchestratorCommand::RetryConflictResolution {
+                conflict_id: conflict_id.clone(),
+                human_guidance: guidance,
+            })
+            .await;
+    }
     Ok(Json(rec))
 }
 
