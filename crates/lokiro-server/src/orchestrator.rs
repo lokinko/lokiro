@@ -3238,6 +3238,35 @@ async fn handle_approval_resolved(
                     error = %err,
                     "retry_conflict_resolution on FileConflictOverride failed"
                 );
+                if let Ok(rec) = state.store.get_worktree_merge_conflict(conflict_id).await {
+                    let progress = resolve_parent_merge_progress(
+                        &state.store,
+                        &rec.workspace_id,
+                        &rec.run_id,
+                        &rec.incoming_task_id,
+                        false,
+                    )
+                    .await;
+                    let _ = state
+                        .store
+                        .append_audit_event(
+                            &rec.workspace_id,
+                            Some(&rec.run_id),
+                            Some(&rec.incoming_task_id),
+                            rec.incoming_agent_id.as_deref(),
+                            "worktree.merge_failed",
+                            "system",
+                            json!({
+                                "branch": rec.branch,
+                                "target_branch": rec.target_branch,
+                                "parent_task_id": progress.parent_task_id,
+                                "merged_child_count": progress.merged_child_count,
+                                "total_child_count": progress.total_child_count,
+                                "error": err.to_string(),
+                            }),
+                        )
+                        .await;
+                }
             }
         } else {
             let _ = state
