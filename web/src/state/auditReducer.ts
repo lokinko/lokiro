@@ -3,6 +3,8 @@ import type {
   ApprovalStatus,
   AuditEvent,
   RunStatus,
+  TaskActivityPhase,
+  TaskMergeStage,
   TaskStatus,
 } from "../types";
 import {
@@ -17,6 +19,8 @@ export interface ReplayTaskSnapshot {
   status: TaskStatus;
   assigned_agent_id?: string | null;
   last_progress?: string;
+  phase?: TaskActivityPhase;
+  merge_status?: TaskMergeStage;
   provider?: string;
   transport?: string;
   requestedModel?: string;
@@ -253,9 +257,17 @@ export function applyAuditEventToSnapshot(
       if (taskId) {
         const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "running" };
         const requestedModel = tel.requestedModel;
+        const rawPhase = readStr(payload.phase);
+        const stepPhase: TaskActivityPhase =
+          ev.event_type === "task.decompose_dispatched"
+            ? "decomposing"
+            : rawPhase === "optimizing" || readStr(payload.step_role) === "parent_rollup"
+            ? "optimizing"
+            : "executing";
         next.tasks[taskId] = {
           ...cur,
           status: ev.event_type === "orchestrator.step_dispatched" ? "running" : cur.status,
+          phase: stepPhase,
           assigned_agent_id:
             ev.agent_id ?? (payload.agent_id as string | undefined) ?? cur.assigned_agent_id,
           provider: tel.provider ?? cur.provider,
@@ -425,25 +437,70 @@ export function applyAuditEventToSnapshot(
         next.agents[ev.agent_id] = { id: ev.agent_id, status: "offline" };
       }
       break;
+    case "worktree.merge_started":
+    case "worktree.merged":
+    case "worktree.merge_failed":
     case "worktree.merge_conflict":
     case "worktree.conflict_party_responded":
     case "worktree.merge_conflict_resolved":
     case "worktree.merge_conflict_escalated": {
       const targetTaskId =
         taskId ?? readStr(payload.incoming_task_id) ?? readStr(payload.counterparty_task_id);
+      const parentTaskId = readStr(payload.parent_task_id);
+      const branch = readStr(payload.branch);
+      const targetBranch = readStr(payload.target_branch);
+      const mergeStage: TaskMergeStage =
+        ev.event_type === "worktree.merge_started"
+          ? "merging"
+          : ev.event_type === "worktree.merged" || ev.event_type === "worktree.merge_conflict_resolved"
+          ? "merged"
+          : ev.event_type === "worktree.merge_conflict_escalated"
+          ? "escalated"
+          : ev.event_type === "worktree.merge_failed"
+          ? "failed"
+          : "conflict_resolving";
+      const msg =
+        readStr(payload.summary) ??
+        readStr(payload.error) ??
+        (ev.event_type === "worktree.merge_started"
+          ? branch && targetBranch
+            ? `Merging ${branch} -> ${targetBranch}`
+            : "Merging worktree branch"
+          : ev.event_type === "worktree.merged"
+          ? branch && targetBranch
+            ? `Merged ${branch} -> ${targetBranch}`
+            : "Worktree branch merged"
+          : ev.event_type === "worktree.merge_failed"
+          ? "Worktree merge failed"
+          : ev.event_type === "worktree.merge_conflict_resolved"
+          ? "Worktree conflict resolved jointly"
+          : ev.event_type === "worktree.merge_conflict_escalated"
+          ? "Worktree conflict escalated for review"
+          : "Resolving worktree merge conflict");
       if (targetTaskId && next.tasks[targetTaskId]) {
         const cur = next.tasks[targetTaskId];
-        const msg =
-          readStr(payload.summary) ??
-          readStr(payload.error) ??
-          (ev.event_type === "worktree.merge_conflict_resolved"
-            ? "Worktree conflict resolved jointly"
-            : ev.event_type === "worktree.merge_conflict_escalated"
-            ? "Worktree conflict escalated for review"
-            : "Resolving worktree merge conflict");
         next.tasks[targetTaskId] = {
           ...cur,
+          phase: "merging",
+          merge_status: mergeStage,
           last_progress: msg,
+        };
+      }
+      if (parentTaskId && parentTaskId !== targetTaskId && next.tasks[parentTaskId]) {
+        const curParent = next.tasks[parentTaskId];
+        const mergedCount =
+          typeof payload.merged_child_count === "number" ? payload.merged_child_count : undefined;
+        const totalCount =
+          typeof payload.total_child_count === "number" ? payload.total_child_count : undefined;
+        const parentMsg =
+          mergedCount !== undefined && totalCount !== undefined && totalCount > 0
+            ? `${msg} (${mergedCount}/${totalCount})`
+            : msg;
+        next.tasks[parentTaskId] = {
+          ...curParent,
+          phase: "merging",
+          merge_status: mergeStage,
+          last_progress: parentMsg,
         };
       }
       break;

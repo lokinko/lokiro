@@ -6,6 +6,7 @@ import type {
   ConversationRunState,
   DiscussionChannel,
   DiscussionMessage,
+  TaskActivityPhase,
   TaskLiveActivity,
   TaskNode,
   TaskSessionDetail,
@@ -14,6 +15,7 @@ import type {
   Workspace,
   WorkspaceSessionGroup,
   WorkspaceTaskCounts,
+  WorktreeMergeConflict,
 } from "../types";
 import { deriveTaskActivities } from "../state/taskActivity";
 import { normalizeWorkingPath } from "./workspacePath";
@@ -41,6 +43,7 @@ export interface WorkspaceSessionSourceData {
   approvals: ApprovalRequest[];
   auditEvents: AuditEvent[];
   decomposingTaskIds?: Record<string, boolean>;
+  worktreeConflicts?: WorktreeMergeConflict[];
 }
 
 function asNonEmptyString(val: unknown): string | null {
@@ -81,7 +84,8 @@ export function buildFallbackWorkspaceSessionGroups(
       src.auditEvents,
       src.decomposingTaskIds ?? {},
       src.tasks,
-      src.runs
+      src.runs,
+      src.worktreeConflicts ?? []
     );
 
     const activeRun =
@@ -351,14 +355,37 @@ export function summaryToLiveActivity(
       model: localActivity.model ?? summary.model ?? undefined,
     };
   }
-  if (!summary.conversation_id && !summary.active && !summary.model && !summary.conversation_state) {
+  if (
+    !summary.conversation_id &&
+    !summary.active &&
+    !summary.model &&
+    !summary.conversation_state &&
+    summary.phase !== "merging" &&
+    summary.phase !== "optimizing"
+  ) {
     return null;
   }
   const convState = summary.conversation_state as ConversationRunState | undefined;
+  const phase: TaskActivityPhase =
+    summary.phase === "decomposing" ||
+    summary.phase === "merging" ||
+    summary.phase === "optimizing" ||
+    summary.phase === "executing"
+      ? summary.phase
+      : "executing";
   return {
     taskId: summary.task.id,
-    phase: summary.phase === "decomposing" ? "decomposing" : "executing",
+    phase,
     active: summary.active,
+    stepRole: phase === "optimizing" ? "parent_rollup" : undefined,
+    mergeStatus:
+      phase === "merging"
+        ? summary.active
+          ? "merging"
+          : convState === "failed"
+          ? "failed"
+          : "merged"
+        : undefined,
     provider: summary.provider ?? undefined,
     transport: summary.transport ?? undefined,
     model: summary.model ?? undefined,
