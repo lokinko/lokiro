@@ -8954,13 +8954,13 @@ async fn e2e_parent_rollup_after_child_conflict_auto_completes_both_handoff_path
         let run = http_request(addr, "GET", &format!("/api/v1/runs/{run1_id}"), None)
             .await
             .json();
-        if run["status"] == "completed" {
+        if run["run"]["status"] == "completed" {
             break;
         }
         assert!(
             Instant::now() < deadline_r1,
             "timed out waiting for run1 auto-completion, status={}",
-            run["status"]
+            run["run"]["status"]
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -9106,7 +9106,7 @@ async fn e2e_parent_rollup_after_child_conflict_auto_completes_both_handoff_path
         let run = http_request(addr, "GET", &format!("/api/v1/runs/{run2_id}"), None)
             .await
             .json();
-        if run["status"] == "completed"
+        if run["run"]["status"] == "completed"
             && repo_dir.join("parent_self_fix.txt").exists()
         {
             break;
@@ -9114,7 +9114,7 @@ async fn e2e_parent_rollup_after_child_conflict_auto_completes_both_handoff_path
         assert!(
             Instant::now() < deadline_r2,
             "timed out waiting for run2 self-handoff completion & merge, status={}",
-            run["status"]
+            run["run"]["status"]
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -9397,13 +9397,13 @@ async fn e2e_retry_worktree_conflict_endpoint_settles_override_approval_and_unlo
         let run = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
             .await
             .json();
-        if run["status"] == "completed" {
+        if run["run"]["status"] == "completed" {
             break;
         }
         assert!(
             Instant::now() < deadline_done,
             "timed out waiting for run completion after conflict retry, status={}",
-            run["status"]
+            run["run"]["status"]
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
     }

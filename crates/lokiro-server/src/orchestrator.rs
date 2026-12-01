@@ -2788,6 +2788,31 @@ async fn handle_worker_step_error(
     state.reconcile_workspace_leases(workspace_id).await;
 }
 
+fn in_flight_approval_merges() -> &'static tokio::sync::Mutex<HashMap<(String, String), usize>> {
+    static MAP: std::sync::OnceLock<tokio::sync::Mutex<HashMap<(String, String), usize>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+pub(crate) async fn mark_approval_merge_pending(run_id: &str, task_id: &str) {
+    let mut guard = in_flight_approval_merges().lock().await;
+    *guard
+        .entry((run_id.to_string(), task_id.to_string()))
+        .or_insert(0) += 1;
+}
+
+pub(crate) async fn clear_approval_merge_pending(run_id: &str, task_id: &str) {
+    let mut guard = in_flight_approval_merges().lock().await;
+    let key = (run_id.to_string(), task_id.to_string());
+    if let Some(count) = guard.get_mut(&key) {
+        if *count <= 1 {
+            guard.remove(&key);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
 fn is_merge_already_in_flight_err(err: &LokiroError) -> bool {
     matches!(err, LokiroError::Conflict(msg) if msg.contains("already in flight"))
 }
@@ -2806,6 +2831,15 @@ async fn run_has_merge_or_conflict_blockers(
         .filter(|s| s.wave_index == run.current_wave)
         .map(|s| s.task_id.as_str())
         .collect();
+    {
+        let pending_approvals = in_flight_approval_merges().lock().await;
+        if wave_task_ids
+            .iter()
+            .any(|tid| pending_approvals.contains_key(&(run_id.to_string(), (*tid).to_string())))
+        {
+            return true;
+        }
+    }
     {
         let in_flight_conf = state.in_flight_conflicts.lock().await;
         if wave_task_ids
@@ -2842,6 +2876,23 @@ async fn run_has_merge_or_conflict_blockers(
     false
 }
 
+async fn advance_run_waves_for_in_review_task(
+    state: &AppState,
+    workspace_id: &str,
+    run_id: &str,
+    task_id: &str,
+) {
+    // Only synchronize `Running -> WaitingApproval` if the task is STILL `InReview`.
+    // If a human already approved it, `handle_approval_resolved` owns advancing waves strictly
+    // AFTER the deferred worktree merge / conflict resolution finishes.
+    if let Ok(latest) = state.store.get_task(task_id).await
+        && latest.status == TaskStatus::InReview
+        && !run_has_merge_or_conflict_blockers(state, workspace_id, run_id).await
+    {
+        let _ = state.store.advance_run_waves(run_id).await;
+    }
+}
+
 fn advance_and_dispatch_run<'a>(
     state: &'a AppState,
     workspace_id: &'a str,
@@ -2849,6 +2900,9 @@ fn advance_and_dispatch_run<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
         if is_run_decomposing(&state.store, run_id).await {
+            return;
+        }
+        if run_has_merge_or_conflict_blockers(state, workspace_id, run_id).await {
             return;
         }
         if let Err(err) = state.store.advance_run_waves(run_id).await {
@@ -2881,9 +2935,16 @@ async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                     .get("task_status")
                     .and_then(Value::as_str)
                     == Some("in_review");
-                let defer_to_in_flight_worker = if !is_in_review
-                    && let Some(ref tid) = ev.task_id
-                {
+                if is_in_review {
+                    if !is_decomposing
+                        && let Some(ref tid) = ev.task_id
+                    {
+                        advance_run_waves_for_in_review_task(state, &ev.workspace_id, rid, tid)
+                            .await;
+                    }
+                    return;
+                }
+                let defer_to_in_flight_worker = if let Some(ref tid) = ev.task_id {
                     state
                         .in_flight_steps
                         .lock()
@@ -2895,9 +2956,7 @@ async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                 if defer_to_in_flight_worker {
                     return;
                 }
-                let blocked_by_conflict = !is_in_review
-                    && run_has_merge_or_conflict_blockers(state, &ev.workspace_id, rid).await;
-                if blocked_by_conflict {
+                if run_has_merge_or_conflict_blockers(state, &ev.workspace_id, rid).await {
                     return;
                 }
                 if !is_decomposing
@@ -3095,6 +3154,7 @@ async fn handle_approval_resolved(
                     {
                         Ok(MergeFinalization::Escalated { .. }) => {
                             // Hold wave advancement until the escalated conflict override is resolved.
+                            clear_approval_merge_pending(rid, tid).await;
                             return;
                         }
                         Ok(MergeFinalization::Merged { .. }) => {}
@@ -3103,6 +3163,7 @@ async fn handle_approval_resolved(
                                 let _ = persist_pending_worktree_merge(&state.store, &merge_item)
                                     .await;
                             }
+                            clear_approval_merge_pending(rid, tid).await;
                             tracing::warn!(run_id = %rid, task_id = %tid, error = %err, "deferred worktree merge failed");
                             return;
                         }
@@ -3113,25 +3174,33 @@ async fn handle_approval_resolved(
             }
         }
 
+        if approved {
+            clear_approval_merge_pending(rid, tid).await;
+        }
+
         // Advance waves strictly AFTER deferred worktree merge/cleanup so Wave N+1 sees merged commits
         // and rejected approvals transition the run out of waiting_approval cleanly.
-        let _ = state.store.advance_run_waves(rid).await;
-        state.reconcile_workspace_leases(&approval.workspace_id).await;
+        if !run_has_merge_or_conflict_blockers(state, &approval.workspace_id, rid).await {
+            let _ = state.store.advance_run_waves(rid).await;
+            state.reconcile_workspace_leases(&approval.workspace_id).await;
 
-        if approved {
-            match run_dispatch_mode(&state.store, rid).await {
-                RunDispatchMode::Mock => {
-                    if let Err(err) = dispatch_mock_wave(state, rid).await {
-                        tracing::warn!(run_id = %rid, error = %err, "dispatch_mock_wave after approval failed");
+            if approved {
+                match run_dispatch_mode(&state.store, rid).await {
+                    RunDispatchMode::Mock => {
+                        if let Err(err) = dispatch_mock_wave(state, rid).await {
+                            tracing::warn!(run_id = %rid, error = %err, "dispatch_mock_wave after approval failed");
+                        }
                     }
-                }
-                RunDispatchMode::Live => {
-                    if let Err(err) = dispatch_live_wave(state, rid).await {
-                        tracing::warn!(run_id = %rid, error = %err, "dispatch_live_wave after approval failed");
+                    RunDispatchMode::Live => {
+                        if let Err(err) = dispatch_live_wave(state, rid).await {
+                            tracing::warn!(run_id = %rid, error = %err, "dispatch_live_wave after approval failed");
+                        }
                     }
+                    RunDispatchMode::None => {}
                 }
-                RunDispatchMode::None => {}
             }
+        } else {
+            state.reconcile_workspace_leases(&approval.workspace_id).await;
         }
     } else if approval.kind == ApprovalKind::FileConflictOverride
         && let Some(conflict_id) = approval.payload.get("conflict_id").and_then(Value::as_str)
@@ -3662,7 +3731,8 @@ impl MockRuntimeCallbacks for StoreMockCallbacks {
                 {
                     let _ = cleanup_worktree_only(&state, &merge_item).await;
                 }
-                let _ = state.store.advance_run_waves(&run_id).await;
+                advance_run_waves_for_in_review_task(&state, &workspace_id, &run_id, &task_id)
+                    .await;
             } else if handoff.task_status == TaskStatus::Done {
                 if let Some(merge_item) =
                     take_pending_worktree_merge_item(&state.store, &run_id, &task_id)
@@ -7563,7 +7633,8 @@ async fn reconcile_task_outcome(
                     if handoff.task_status == TaskStatus::Done {
                         advance_and_dispatch_run(state, workspace_id, run_id).await;
                     } else {
-                        let _ = state.store.advance_run_waves(run_id).await;
+                        advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id)
+                            .await;
                     }
                 }
             } else {
@@ -7609,7 +7680,8 @@ async fn reconcile_task_outcome(
                     {
                         let _ = cleanup_worktree_only(state, &pending).await;
                     }
-                    let _ = state.store.advance_run_waves(run_id).await;
+                    advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id)
+                        .await;
                 } else if let Some(pending) = pending_item {
                     if has_worktree_commits {
                         let item = take_pending_worktree_merge_item(&state.store, run_id, task_id)
@@ -7765,14 +7837,16 @@ async fn reconcile_task_outcome(
                             }
                         }
                     } else {
-                        let _ = state.store.advance_run_waves(run_id).await;
+                        advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id)
+                            .await;
                     }
                 } else {
                     let _ = cleanup_worktree_only(state, &pending).await;
-                    let _ = state.store.advance_run_waves(run_id).await;
+                    advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id)
+                        .await;
                 }
             } else {
-                let _ = state.store.advance_run_waves(run_id).await;
+                advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await;
             }
         }
         TaskStatus::Failed
