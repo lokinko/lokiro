@@ -44,6 +44,16 @@ type RunInitTxResult = (
     Vec<AuditEvent>,
 );
 
+/// Patch payload for updating an existing [`Workspace`].
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceUpdatePatch {
+    pub name: Option<String>,
+    pub root_path: Option<String>,
+    pub description: Option<Option<String>>,
+    pub default_isolation: Option<IsolationMode>,
+    pub antigravity_project_id: Option<Option<String>>,
+}
+
 /// Patch payload for updating an existing [`ConnectorProfile`].
 #[derive(Debug, Clone, Default)]
 pub struct ConnectorProfilePatch {
@@ -445,6 +455,12 @@ impl Store {
         }
         let target_key = workspace_path_key(&normalized_root);
         ws.root_path = normalized_root;
+        ws.antigravity_project_id = ws
+            .antigravity_project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         let mut conn = begin_immediate(&self.pool).await?;
         let res: LokiroResult<Workspace> = async {
@@ -464,8 +480,8 @@ impl Store {
 
             sqlx::query(
                 r#"
-                INSERT INTO workspaces (id, name, root_path, description, default_isolation, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO workspaces (id, name, root_path, description, default_isolation, antigravity_project_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(&ws.id)
@@ -473,6 +489,7 @@ impl Store {
             .bind(&ws.root_path)
             .bind(&ws.description)
             .bind(ws.default_isolation.as_str())
+            .bind(&ws.antigravity_project_id)
             .bind(fmt_dt(ws.created_at))
             .bind(fmt_dt(ws.updated_at))
             .execute(&mut *conn)
@@ -493,6 +510,127 @@ impl Store {
                 Err(err)
             }
         }
+    }
+
+    pub async fn update_workspace(
+        &self,
+        workspace_id: &str,
+        patch: WorkspaceUpdatePatch,
+    ) -> LokiroResult<Workspace> {
+        let mut conn = begin_immediate(&self.pool).await?;
+        let res: LokiroResult<Workspace> = async {
+            let existing_row = sqlx::query("SELECT * FROM workspaces WHERE id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?
+                .ok_or_else(|| LokiroError::NotFound(format!("workspace '{workspace_id}'")))?;
+            let mut ws = row_to_workspace(&existing_row)?;
+
+            if let Some(raw_name) = patch.name {
+                let trimmed = raw_name.trim();
+                if trimmed.is_empty() {
+                    return Err(LokiroError::Validation(
+                        "workspace name must not be empty".to_string(),
+                    ));
+                }
+                ws.name = trimmed.to_string();
+            }
+
+            if let Some(raw_root) = patch.root_path {
+                let normalized_root = normalize_workspace_root_path(&raw_root);
+                if normalized_root.is_empty() {
+                    return Err(LokiroError::Validation(
+                        "workspace root_path must not be empty".to_string(),
+                    ));
+                }
+                let target_key = workspace_path_key(&normalized_root);
+                let all_rows = sqlx::query("SELECT * FROM workspaces WHERE id != ?")
+                    .bind(workspace_id)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                for row in &all_rows {
+                    let other = row_to_workspace(row)?;
+                    if workspace_path_key(&other.root_path) == target_key {
+                        return Err(LokiroError::Conflict(format!(
+                            "workspace already exists for root_path '{}' (existing id '{}')",
+                            normalized_root, other.id
+                        )));
+                    }
+                }
+                ws.root_path = normalized_root;
+            }
+
+            if let Some(desc_opt) = patch.description {
+                ws.description = desc_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
+
+            if let Some(iso) = patch.default_isolation {
+                ws.default_isolation = iso;
+            }
+
+            if let Some(pid_opt) = patch.antigravity_project_id {
+                ws.antigravity_project_id = pid_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
+
+            ws.updated_at = Utc::now();
+
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET name = ?, root_path = ?, description = ?, default_isolation = ?, antigravity_project_id = ?, updated_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(&ws.name)
+            .bind(&ws.root_path)
+            .bind(&ws.description)
+            .bind(ws.default_isolation.as_str())
+            .bind(&ws.antigravity_project_id)
+            .bind(fmt_dt(ws.updated_at))
+            .bind(&ws.id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            Ok(ws)
+        }
+        .await;
+
+        match res {
+            Ok(updated) => {
+                commit_tx(conn).await?;
+                Ok(updated)
+            }
+            Err(err) => {
+                rollback_tx(conn).await;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn set_workspace_antigravity_project_id(
+        &self,
+        workspace_id: &str,
+        antigravity_project_id: Option<&str>,
+    ) -> LokiroResult<Workspace> {
+        self.update_workspace(
+            workspace_id,
+            WorkspaceUpdatePatch {
+                antigravity_project_id: Some(antigravity_project_id.map(ToString::to_string)),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     pub async fn get_workspace(&self, workspace_id: &str) -> LokiroResult<Workspace> {
@@ -586,14 +724,15 @@ impl Store {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string),
                 default_isolation: default_isolation.unwrap_or(IsolationMode::GitWorktree),
+                antigravity_project_id: None,
                 created_at: now,
                 updated_at: now,
             };
 
             sqlx::query(
                 r#"
-                INSERT INTO workspaces (id, name, root_path, description, default_isolation, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO workspaces (id, name, root_path, description, default_isolation, antigravity_project_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(&ws.id)
@@ -601,6 +740,7 @@ impl Store {
             .bind(&ws.root_path)
             .bind(&ws.description)
             .bind(ws.default_isolation.as_str())
+            .bind(&ws.antigravity_project_id)
             .bind(fmt_dt(ws.created_at))
             .bind(fmt_dt(ws.updated_at))
             .execute(&mut *conn)
@@ -664,8 +804,22 @@ impl Store {
 
                 let primary = &group[0];
                 let normalized_primary_root = normalize_workspace_root_path(&primary.root_path);
+                let mut preserved_project_id = primary
+                    .antigravity_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
 
                 for dup in &group[1..] {
+                    if preserved_project_id.is_none() {
+                        preserved_project_id = dup
+                            .antigravity_project_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                    }
                     // 1. Master Context docs: avoid UNIQUE(workspace_id, slug) collisions
                     let existing_slugs: HashSet<String> = sqlx::query_scalar(
                         "SELECT slug FROM master_context_docs WHERE workspace_id = ?",
@@ -875,15 +1029,20 @@ impl Store {
                     consolidated_count += 1;
                 }
 
-                // 6. Normalize the canonical primary workspace root_path once duplicates are removed
-                if primary.root_path != normalized_primary_root {
-                    sqlx::query("UPDATE workspaces SET root_path = ?, updated_at = ? WHERE id = ?")
-                        .bind(&normalized_primary_root)
-                        .bind(&now_str)
-                        .bind(&primary.id)
-                        .execute(&mut *conn)
-                        .await
-                        .map_err(map_sqlx_err)?;
+                // 6. Normalize the canonical primary workspace root_path and preserve any non-empty
+                //    `antigravity_project_id` once duplicates are removed.
+                let project_id_changed = primary.antigravity_project_id != preserved_project_id;
+                if primary.root_path != normalized_primary_root || project_id_changed {
+                    sqlx::query(
+                        "UPDATE workspaces SET root_path = ?, antigravity_project_id = ?, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&normalized_primary_root)
+                    .bind(&preserved_project_id)
+                    .bind(&now_str)
+                    .bind(&primary.id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
                 }
             }
 
@@ -8886,6 +9045,12 @@ fn parse_json_field<T: serde::de::DeserializeOwned>(raw: &str, field: &str) -> L
 }
 
 fn row_to_workspace(row: &SqliteRow) -> LokiroResult<Workspace> {
+    let antigravity_project_id = row
+        .try_get::<Option<String>, _>("antigravity_project_id")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Ok(Workspace {
         id: row.get("id"),
         name: row.get("name"),
@@ -8894,6 +9059,7 @@ fn row_to_workspace(row: &SqliteRow) -> LokiroResult<Workspace> {
         default_isolation: IsolationMode::from_str(
             row.get::<String, _>("default_isolation").as_str(),
         )?,
+        antigravity_project_id,
         created_at: parse_dt(&row.get::<String, _>("created_at"))?,
         updated_at: parse_dt(&row.get::<String, _>("updated_at"))?,
     })

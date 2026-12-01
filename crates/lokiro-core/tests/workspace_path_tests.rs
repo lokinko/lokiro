@@ -1,7 +1,8 @@
 use chrono::Utc;
 use lokiro_core::{
-    AgentProvider, AgentTransport, ApprovalPolicy, DiscoveryPolicy, IsolationMode,
-    ResolveWorkspaceResult, TaskAuthorType, TaskNode, TaskSessionSummary, TaskStatus, Workspace,
+    AgentProvider, AgentTransport, AntigravityProjectDescriptor, ApprovalPolicy, DiscoveryPolicy,
+    IsolationMode, ResolveWorkspaceResult, TaskAuthorType, TaskNode, TaskSessionSummary,
+    TaskStatus, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus,
     WorkspaceSessionGroup, WorkspaceTaskCounts, default_workspace_name_from_path,
     normalize_workspace_root_path, workspace_path_key,
 };
@@ -100,6 +101,7 @@ fn workspace_session_dtos_roundtrip_json_and_schema() {
         root_path: "D:/workspace/lokiro".to_string(),
         description: None,
         default_isolation: IsolationMode::GitWorktree,
+        antigravity_project_id: Some("proj-lokiro".to_string()),
         created_at: now,
         updated_at: now,
     };
@@ -141,6 +143,11 @@ fn workspace_session_dtos_roundtrip_json_and_schema() {
             blocked: 0,
         },
         active_run_id: Some("run-1".to_string()),
+        antigravity_project_id: Some("proj-lokiro".to_string()),
+        host_antigravity_project_id: Some("proj-lokiro".to_string()),
+        host_workspace_root: Some("D:/workspace/lokiro".to_string()),
+        project_binding_status: Some(WorkspaceProjectBindingStatus::Bound),
+        project_binding_warning: None,
         tasks: vec![TaskSessionSummary {
             task,
             conversation_id: Some("conv-123".to_string()),
@@ -175,4 +182,7 @@ fn workspace_session_dtos_roundtrip_json_and_schema() {
     // Ensure JsonSchema generation works cleanly for all new DTOs.
     let _ = schemars::schema_for!(WorkspaceSessionGroup);
     let _ = schemars::schema_for!(ResolveWorkspaceResult);
+    let _ = schemars::schema_for!(AntigravityProjectDescriptor);
+    let _ = schemars::schema_for!(WorkspaceAntigravityBinding);
+    let _ = schemars::schema_for!(WorkspaceProjectBindingStatus);
 }

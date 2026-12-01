@@ -17,6 +17,7 @@ lokiro-core.workspace = true
 lokiro-mcp.workspace = true
 lokiro-runtime.workspace = true
 lokiro-store.workspace = true
+reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

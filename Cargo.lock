@@ -1470,6 +1470,7 @@ dependencies = [
  "lokiro-mcp",
  "lokiro-runtime",
  "lokiro-store",
+ "reqwest",
  "rmcp",
  "serde",
  "serde_json",
