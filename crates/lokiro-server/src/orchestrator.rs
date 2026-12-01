@@ -1,9 +1,9 @@
 //! Background orchestrator loop, lease TTL reaper, approval bridge relay, and mock worker dispatcher.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -223,13 +223,578 @@ async fn load_shared_session(
     })
 }
 
+/// Default number of most-recent turns preserved verbatim during shared session compaction.
+pub const DEFAULT_SHARED_SESSION_RECENT_TURNS: usize = 6;
+
+/// Default total token ceiling enforced on persisted `SharedConversationSession.turns`.
+pub const DEFAULT_SHARED_SESSION_MAX_TOKENS: usize = 4_096;
+
+/// Maximum tokens kept for the auto-cached Workspace Architecture & Hot-File Map.
+pub const WORKSPACE_ARCH_MAP_MAX_TOKENS: usize = 1_050;
+
+/// Truncates `text` safely along UTF-8 boundaries so `estimate_tokens(&result) <= max_tokens`.
+fn truncate_to_token_cap(text: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 || text.is_empty() {
+        return String::new();
+    }
+    let max_bytes = max_tokens.saturating_mul(4);
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_string();
+    }
+    let mut end = (max_bytes - 3).min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = text[..end].trim_end();
+    if prefix.is_empty() {
+        text[..end].to_string()
+    } else {
+        format!("{prefix}...")
+    }
+}
+
+/// Standard FIPS 180-4 SHA-256 lowercase hex digest (zero external crate change to keep Cargo.lock untouched).
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let b = i * 4;
+            *word = u32::from_be_bytes([chunk[b], chunk[b + 1], chunk[b + 2], chunk[b + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+/// Derives a deterministic `<= 64`-character KV-cache routing key (`lokiro:<ws8>:<prefix16>`)
+/// from `(workspace_id, sha256(system_prefix))`.
+pub fn derive_prefix_cache_key(workspace_id: &str, system_prefix: &str) -> String {
+    let ws8: String = workspace_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(8)
+        .collect();
+    let ws_tag = if ws8.is_empty() { "ws" } else { ws8.as_str() };
+    let hex = sha256_hex(format!("{workspace_id}\n{system_prefix}").as_bytes());
+    let prefix16 = &hex[..16];
+    format!("lokiro:{ws_tag}:{prefix16}")
+}
+
+fn is_echo_boilerplate_line(lower: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "lokiro workspace ",
+        "you are executing lokiro",
+        "you are performing top-down planning",
+        "you are collaborating inside lokiro",
+        "workflow execution order:",
+        "lokiro mcp server url:",
+        "mcp server url:",
+        "working directory:",
+        "required handoff call:",
+        "inherited parent understanding: lokiro workspace",
+        "- inherited parent understanding: lokiro workspace",
+        "inherited parent understanding: you are executing lokiro",
+        "- inherited parent understanding: you are executing lokiro",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn is_echo_boilerplate_heading(lower: &str) -> bool {
+    const HEADINGS: &[&str] = &[
+        "## master context",
+        "## inherited ancestor",
+        "## shared sibling plan",
+        "## shared sibling execution batch",
+        "## shared batch instructions",
+        "## workspace architecture",
+        "## task",
+        "## task-scoped context",
+        "## instructions",
+        "## upstream handoffs",
+        "## recent visible channel messages",
+        "### sibling subtask",
+    ];
+    HEADINGS.iter().any(|h| lower.starts_with(h))
+}
+
+/// Filters echoed Lokiro prompt headers/sections from summaries and bounds output to `max_tokens`.
+pub fn sanitize_context_summary(raw: &str, max_tokens: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || max_tokens == 0 {
+        return String::new();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping_section = false;
+    let mut prev_blank = false;
+
+    for line in trimmed.lines() {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        if t.is_empty() {
+            if !skipping_section && !kept.is_empty() && !prev_blank {
+                kept.push("");
+                prev_blank = true;
+            }
+            continue;
+        }
+        if is_echo_boilerplate_line(&lower) {
+            continue;
+        }
+        if is_echo_boilerplate_heading(&lower) {
+            skipping_section = true;
+            continue;
+        }
+        if skipping_section {
+            if t.starts_with("## ") {
+                skipping_section = false;
+            } else {
+                continue;
+            }
+        }
+        kept.push(t);
+        prev_blank = false;
+    }
+
+    while kept.last().is_some_and(|l| l.is_empty()) {
+        kept.pop();
+    }
+    let cleaned = kept.join("\n");
+    if cleaned.trim().is_empty() {
+        return String::new();
+    }
+    truncate_to_token_cap(cleaned.trim(), max_tokens)
+}
+
+/// Cleans a Planner `decomposition_summary`, falling back to a compact structured overview
+/// of created subtasks when the runtime summary only echoed the initial Lokiro prompt.
+pub fn sanitize_decomposition_summary(
+    raw_summary: &str,
+    parent_title: &str,
+    created_tasks: &[TaskNode],
+) -> String {
+    let cleaned = sanitize_context_summary(raw_summary, 256);
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    if created_tasks.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = created_tasks
+        .iter()
+        .map(|t| {
+            let scope = if t.write_scope.is_empty() {
+                "unrestricted".to_string()
+            } else {
+                t.write_scope.join(", ")
+            };
+            format!("{} [{}]", t.title, scope)
+        })
+        .collect();
+    let fallback = format!(
+        "Decomposed '{}' into {} subtask(s): {}",
+        parent_title,
+        created_tasks.len(),
+        items.join("; ")
+    );
+    truncate_to_token_cap(&fallback, 256)
+}
+
+/// Deterministically compacts `SharedConversationSession.turns` before persistence so
+/// multi-turn session recovery stays bounded (retaining the latest `max_recent_turns`
+/// and summarizing older turns within `max_total_tokens`).
+pub fn compact_shared_session_turns(
+    turns: &[ConversationTurn],
+    max_recent_turns: usize,
+    max_total_tokens: usize,
+) -> Vec<ConversationTurn> {
+    if turns.is_empty() || max_total_tokens == 0 {
+        return Vec::new();
+    }
+    let total_tokens: usize = turns.iter().map(|t| estimate_tokens(&t.text)).sum();
+    if turns.len() <= max_recent_turns && total_tokens <= max_total_tokens {
+        return turns.to_vec();
+    }
+
+    let split_idx = turns.len().saturating_sub(max_recent_turns.max(1));
+    let older = &turns[..split_idx];
+    let recent = &turns[split_idx..];
+
+    let mut remaining = max_total_tokens;
+    let mut compacted_older_turn: Option<ConversationTurn> = None;
+
+    if !older.is_empty() && max_total_tokens >= 64 {
+        let summary_budget = (max_total_tokens / 4).clamp(48, (max_total_tokens / 2).max(48));
+        let per_turn_cap = (summary_budget / older.len().max(1)).clamp(12, 48);
+        let mut digest_lines = vec![format!(
+            "[Compacted {} earlier session turn(s)]:",
+            older.len()
+        )];
+        for (idx, t) in older.iter().enumerate() {
+            let first_line = t
+                .text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            let snippet = truncate_to_token_cap(first_line, per_turn_cap);
+            if !snippet.is_empty() {
+                digest_lines.push(format!("- #{}: [{}] {}", idx + 1, t.role, snippet));
+            }
+        }
+        let summary_text = truncate_to_token_cap(&digest_lines.join("\n"), summary_budget);
+        let used = estimate_tokens(&summary_text);
+        if used > 0 && used < remaining {
+            remaining -= used;
+            compacted_older_turn = Some(ConversationTurn {
+                role: "user".to_string(),
+                text: summary_text,
+            });
+        }
+    }
+
+    let mut kept_recent_rev: Vec<ConversationTurn> = Vec::with_capacity(recent.len());
+    let per_recent_soft_cap = (remaining / recent.len().max(1)).max(64);
+    for turn in recent.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let tok = estimate_tokens(&turn.text);
+        if tok <= remaining {
+            remaining -= tok;
+            kept_recent_rev.push(turn.clone());
+        } else {
+            let cap = remaining.min(per_recent_soft_cap.max(remaining));
+            let truncated = truncate_to_token_cap(&turn.text, cap);
+            let used = estimate_tokens(&truncated);
+            if used > 0 && used <= remaining {
+                kept_recent_rev.push(ConversationTurn {
+                    role: turn.role.clone(),
+                    text: truncated,
+                });
+            }
+            break;
+        }
+    }
+    kept_recent_rev.reverse();
+
+    let mut out = Vec::with_capacity(kept_recent_rev.len() + 1);
+    if let Some(summary_turn) = compacted_older_turn {
+        out.push(summary_turn);
+    }
+    out.extend(kept_recent_rev);
+    out
+}
+
+fn workspace_arch_map_cache() -> &'static StdMutex<HashMap<PathBuf, (String, String)>> {
+    static CACHE: OnceLock<StdMutex<HashMap<PathBuf, (String, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn path_mtime_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn compute_workspace_arch_fingerprint(workspace_root: &Path) -> String {
+    let mut parts = Vec::new();
+    if let Some((len, mt)) = path_mtime_stamp(workspace_root) {
+        parts.push(format!("root:{len}:{mt}"));
+    }
+    for rel in [
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "crates",
+        "src",
+        "web",
+        "web/src",
+        "packages",
+        "apps",
+    ] {
+        let p = workspace_root.join(rel);
+        if let Some((len, mt)) = path_mtime_stamp(&p) {
+            parts.push(format!("{rel}:{len}:{mt}"));
+        }
+    }
+    let crates_dir = workspace_root.join("crates");
+    if let Ok(entries) = std::fs::read_dir(&crates_dir) {
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        for name in names {
+            let cdir = crates_dir.join(&name);
+            if let Some((len, mt)) = path_mtime_stamp(&cdir.join("Cargo.toml")) {
+                parts.push(format!("c/{name}/Cargo.toml:{len}:{mt}"));
+            }
+            if let Some((len, mt)) = path_mtime_stamp(&cdir.join("src")) {
+                parts.push(format!("c/{name}/src:{len}:{mt}"));
+            }
+        }
+    }
+    sha256_hex(parts.join("|").as_bytes())
+}
+
+fn read_first_rust_doc_line(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    for line in raw.lines().take(8) {
+        let trimmed = line.trim();
+        if let Some(doc) = trimmed.strip_prefix("//!") {
+            let clean = doc.trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn collect_hot_source_files(
+    workspace_root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, usize)>,
+) {
+    if depth > 5 || out.len() >= 256 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if matches!(
+            name,
+            "target" | "node_modules" | ".git" | ".lokiro" | "dist" | "build" | ".next" | ".agents"
+        ) || name.starts_with('.')
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_hot_source_files(workspace_root, &path, depth + 1, out);
+        } else if path.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "sql")
+                && let Ok(meta) = std::fs::metadata(&path)
+                && meta.len() <= 2 * 1024 * 1024
+                && let Ok(content) = std::fs::read_to_string(&path)
+            {
+                let line_count = content.lines().count();
+                let rel = path
+                    .strip_prefix(workspace_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, line_count));
+            }
+        }
+    }
+}
+
+/// Builds and caches (by directory/manifest mtime fingerprint) a compact, deterministic
+/// Workspace Architecture & Hot-File Map + `lokiro` MCP tool signature quick-reference
+/// bounded to `WORKSPACE_ARCH_MAP_MAX_TOKENS` (~800-1,050 tokens).
+pub fn build_or_get_workspace_arch_map(workspace_root: &Path) -> String {
+    if !workspace_root.is_dir() {
+        return String::new();
+    }
+    let key = workspace_root.to_path_buf();
+    let fingerprint = compute_workspace_arch_fingerprint(workspace_root);
+
+    if let Ok(guard) = workspace_arch_map_cache().lock()
+        && let Some((cached_fp, cached_map)) = guard.get(&key)
+        && cached_fp == &fingerprint
+    {
+        return cached_map.clone();
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    sections.push("### Workspace Architecture & Hot-File Map (Auto-Cached)".to_string());
+
+    // 1. Crate / module responsibilities
+    let mut module_lines: Vec<String> = Vec::new();
+    let crates_dir = workspace_root.join("crates");
+    if crates_dir.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&crates_dir)
+    {
+        let mut crate_names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        crate_names.sort();
+        for cname in crate_names {
+            let cdir = crates_dir.join(&cname);
+            let doc = read_first_rust_doc_line(&cdir.join("src/lib.rs"))
+                .or_else(|| read_first_rust_doc_line(&cdir.join("src/main.rs")))
+                .unwrap_or_else(|| "Workspace crate".to_string());
+            module_lines.push(format!("- `crates/{cname}`: {}", truncate_to_token_cap(&doc, 24)));
+        }
+    }
+    let web_pkg = workspace_root.join("web/package.json");
+    if web_pkg.is_file() {
+        let desc = std::fs::read_to_string(&web_pkg)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| {
+                v.get("description")
+                    .or_else(|| v.get("name"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| "Web frontend".to_string());
+        module_lines.push(format!("- `web/`: {}", truncate_to_token_cap(&desc, 20)));
+    }
+    if module_lines.is_empty() && workspace_root.join("src").is_dir() {
+        let doc = read_first_rust_doc_line(&workspace_root.join("src/lib.rs"))
+            .or_else(|| read_first_rust_doc_line(&workspace_root.join("src/main.rs")))
+            .unwrap_or_else(|| "Primary source directory".to_string());
+        module_lines.push(format!("- `src/`: {}", truncate_to_token_cap(&doc, 24)));
+    }
+    if !module_lines.is_empty() {
+        sections.push(format!("Modules:\n{}", module_lines.join("\n")));
+    }
+
+    // 2. Hot source files with line counts (helps agents target line ranges instead of blind full-file scans)
+    let mut files = Vec::new();
+    collect_hot_source_files(workspace_root, workspace_root, 0, &mut files);
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if !files.is_empty() {
+        let hot_lines: Vec<String> = files
+            .into_iter()
+            .take(16)
+            .map(|(rel, lines)| format!("- `{rel}` ({lines} lines)"))
+            .collect();
+        sections.push(format!(
+            "Hot Files (prefer targeted line-range reads):\n{}",
+            hot_lines.join("\n")
+        ));
+    }
+
+    // 3. Compact `lokiro` MCP tool quick-reference (avoids repeatedly reading schema JSONs)
+    sections.push(
+        "Lokiro MCP Quick-Ref:\n\
+         - `task_create_subtask(workspace_id, parent_task_id, title, description, agent_id, write_scope?, read_scope?, isolation_mode?)`\n\
+         - `task_report_progress(workspace_id, task_id, agent_id, percent?, message, run_id?)`\n\
+         - `task_submit_handoff(workspace_id, task_id, agent_id, handoff_summary, run_id?, diff_summary?)`\n\
+         - `context_get_packet(workspace_id, task_id, run_id?)` | `context_propose_patch(workspace_id, doc_id, proposed_content, rationale, agent_id)`\n\
+         - `peer_discover(workspace_id, task_id, run_id?)` | `discussion_read(channel_id)` | `discussion_post(channel_id, sender_id, content)`"
+            .to_string(),
+    );
+
+    let rendered = truncate_to_token_cap(&sections.join("\n\n"), WORKSPACE_ARCH_MAP_MAX_TOKENS);
+
+    if let Ok(mut guard) = workspace_arch_map_cache().lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, (fingerprint, rendered.clone()));
+    }
+
+    rendered
+}
+
 async fn save_shared_session(
     store: &lokiro_store::Store,
     scope_key: &str,
     parent_task_id: &str,
     session: &SharedConversationSession,
 ) {
-    let turns_json = serde_json::to_value(&session.turns).unwrap_or_else(|_| json!([]));
+    let compacted_turns = compact_shared_session_turns(
+        &session.turns,
+        DEFAULT_SHARED_SESSION_RECENT_TURNS,
+        DEFAULT_SHARED_SESSION_MAX_TOKENS,
+    );
+    let turns_json = serde_json::to_value(&compacted_turns).unwrap_or_else(|_| json!([]));
     let _ = store
         .upsert_shared_session(SharedSessionRecord {
             scope_key: scope_key.to_string(),
@@ -6466,6 +7031,7 @@ async fn execute_live_step_with_session(
     let (system_prefix, full_prompt, delta_prompt) = build_live_task_prompt_parts(
         state,
         workspace_id,
+        workspace_root,
         run_id,
         &agent_id,
         &task,
@@ -6483,6 +7049,11 @@ async fn execute_live_step_with_session(
                 .map(|s| s.turns.clone())
                 .unwrap_or_default(),
         ),
+        AgentTransport::AntigravityConversation => (
+            delta_prompt.clone(),
+            Some(system_prefix.clone()),
+            Vec::new(),
+        ),
         AgentTransport::CodexExec | AgentTransport::CodexAppServer => {
             if session_continuation.is_some() {
                 (delta_prompt.clone(), Some(system_prefix.clone()), Vec::new())
@@ -6490,7 +7061,7 @@ async fn execute_live_step_with_session(
                 (full_prompt.clone(), Some(system_prefix.clone()), Vec::new())
             }
         }
-        _ => (full_prompt.clone(), None, Vec::new()),
+        _ => (full_prompt.clone(), Some(system_prefix.clone()), Vec::new()),
     };
 
     let mut exec_metadata = task.metadata.clone();
@@ -6498,11 +7069,7 @@ async fn execute_live_step_with_session(
         obj.insert("fallback_full_prompt".to_string(), json!(full_prompt));
     }
 
-    let cache_key = Some(format!(
-        "lokiro:{}:{}",
-        workspace_id,
-        session_key.as_deref().unwrap_or(&task.id)
-    ));
+    let cache_key = Some(derive_prefix_cache_key(workspace_id, &system_prefix));
 
     let approval_callback = if binding.transport == AgentTransport::CodexAppServer {
         Some(
@@ -6913,9 +7480,10 @@ async fn execute_live_shared_group(
         .iter()
         .map(|p| (&p.task, p.agent_id.as_str(), p.working_dir.as_path()))
         .collect();
-    let group_prompt = build_shared_group_prompt(
+    let (system_prefix, full_group_prompt, delta_group_prompt) = build_shared_group_prompt(
         state,
         workspace_id,
+        workspace_root,
         run_id,
         parent_task_id,
         &parent_title,
@@ -6960,6 +7528,7 @@ async fn execute_live_shared_group(
             "conversation_tags".to_string(),
             json!(["shared-context", format!("parent:{parent_task_id}")]),
         );
+        obj.insert("fallback_full_prompt".to_string(), json!(full_group_prompt));
     }
 
     let mut group_anchor_task = parent_task.unwrap_or_else(|| lead.task.clone());
@@ -6967,7 +7536,16 @@ async fn execute_live_shared_group(
         group_anchor_task.isolation_mode = lead.task.isolation_mode;
     }
 
-    let prompt_for_usage = group_prompt.clone();
+    let (effective_group_prompt, effective_group_sys_prompt) = match binding.transport {
+        AgentTransport::CodexApi
+        | AgentTransport::GeminiApi
+        | AgentTransport::AntigravityConversation => {
+            (delta_group_prompt.clone(), Some(system_prefix.clone()))
+        }
+        _ => (full_group_prompt.clone(), Some(system_prefix.clone())),
+    };
+
+    let prompt_for_usage = full_group_prompt;
     let step_id_for_usage = format!("shared-{}", short_id(parent_task_id));
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(),
@@ -6978,10 +7556,10 @@ async fn execute_live_shared_group(
         workspace_root: workspace_root.to_path_buf(),
         working_dir: workspace_root.to_path_buf(),
         mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
-        prompt: group_prompt,
-        system_prompt: None,
+        prompt: effective_group_prompt,
+        system_prompt: effective_group_sys_prompt,
         session_continuation: None,
-        cache_key: Some(format!("lokiro:{workspace_id}:{parent_task_id}")),
+        cache_key: Some(derive_prefix_cache_key(workspace_id, &system_prefix)),
         conversation_history: Vec::new(),
         model: binding.telemetry.adapter_model.clone(),
         effort: binding.effort,
@@ -7227,101 +7805,89 @@ fn collect_sibling_slices(
     siblings
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_cacheable_context_prefix(
+fn has_pinned_architecture_doc(pinned_docs: &[&lokiro_core::MasterContextDoc]) -> bool {
+    pinned_docs.iter().any(|d| {
+        let slug = d.slug.to_ascii_lowercase();
+        let title = d.title.to_ascii_lowercase();
+        slug.contains("arch")
+            || slug.contains("map")
+            || slug.contains("index")
+            || slug.contains("overview")
+            || title.contains("architecture")
+            || title.contains("hot-file")
+            || title.contains("codebase map")
+    })
+}
+
+/// Builds the strictly static, byte-stable KV-cache prefix shared across sibling tasks and waves.
+///
+/// Includes ONLY:
+/// - Workspace header & MCP URL & execution order
+/// - Sorted pinned Master Context docs (+ auto-cached Workspace Architecture & Hot-File Map when missing)
+/// - Immutable ancestor goal chain & sanitized parent decomposition understanding
+///
+/// Strictly EXCLUDES volatile runtime state (`Shared Sibling Plan` statuses/handoffs,
+/// task-specific `scoped_docs`, single-call `extra_parent_hint`, and `Recent Visible Channel Messages`).
+pub fn build_cacheable_context_prefix(
     workspace_id: &str,
     port: u16,
+    workspace_root: Option<&Path>,
     docs: &[lokiro_core::MasterContextDoc],
     anchor_task: &TaskNode,
     all_tasks: &[TaskNode],
     all_edges: &[TaskEdge],
-    step_map: &HashMap<&str, &lokiro_core::RunStep>,
-    fallback_handoffs: &HashMap<String, (Option<String>, Option<String>)>,
-    extra_parent_hint: Option<&str>,
-    include_siblings_for_parent: Option<&str>,
 ) -> String {
-    let packet = build_context_packet(
-        anchor_task,
-        None,
-        docs,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        None,
-    );
-    let ctx_text = packet
-        .pinned_docs
+    let mut pinned_docs: Vec<&lokiro_core::MasterContextDoc> =
+        docs.iter().filter(|d| d.pinned).collect();
+    pinned_docs.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
+
+    let mut master_blocks: Vec<String> = pinned_docs
         .iter()
-        .chain(packet.scoped_docs.iter())
         .map(|d| format!("### {} ({})\n{}", d.title, d.slug, d.content))
-        .collect::<Vec<_>>()
-        .join("\n\n");
+        .collect();
+
+    if !has_pinned_architecture_doc(&pinned_docs)
+        && let Some(root) = workspace_root
+    {
+        let arch_map = build_or_get_workspace_arch_map(root);
+        if !arch_map.is_empty() {
+            master_blocks.push(arch_map);
+        }
+    }
 
     let ancestors = collect_ancestor_chain(anchor_task, all_tasks, all_edges);
     let mut ancestor_lines = Vec::new();
+    let mut seen_summaries: HashSet<String> = HashSet::new();
     for anc in &ancestors {
         let mut line = format!("- `{}` **{}**: {}", anc.task_id, anc.title, anc.description);
-        if let Some(ref sum) = anc.decomposition_summary {
-            line.push_str(&format!("\n  - Decomposition Understanding: {sum}"));
+        if let Some(ref raw_sum) = anc.decomposition_summary {
+            let clean = sanitize_context_summary(raw_sum, 256);
+            if !clean.is_empty() {
+                seen_summaries.insert(clean.clone());
+                line.push_str(&format!("\n  - Decomposition Understanding: {clean}"));
+            }
         }
         ancestor_lines.push(line);
     }
-    if let Some(self_sum) = anchor_task
+    if let Some(raw_self_sum) = anchor_task
         .metadata
         .get("decomposition_summary")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let already_in_ancestors = ancestors
-            .iter()
-            .any(|a| a.decomposition_summary.as_deref() == Some(self_sum));
-        if !already_in_ancestors {
-            ancestor_lines.push(format!("- Inherited Parent Understanding: {self_sum}"));
+        let clean_self = sanitize_context_summary(raw_self_sum, 256);
+        if !clean_self.is_empty() && !seen_summaries.contains(&clean_self) {
+            ancestor_lines.push(format!("- Inherited Parent Understanding: {clean_self}"));
         }
     }
-    if let Some(hint) = extra_parent_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        ancestor_lines.push(format!("- Director / Parent Hint: {hint}"));
-    }
-
-    let sibling_section = if let Some(pid) = include_siblings_for_parent {
-        let siblings = collect_sibling_slices(pid, None, all_tasks, step_map, fallback_handoffs);
-        if siblings.is_empty() {
-            String::new()
-        } else {
-            let lines: Vec<String> = siblings
-                .iter()
-                .map(|s| {
-                    let scope = if s.write_scope.is_empty() {
-                        "unrestricted".to_string()
-                    } else {
-                        s.write_scope.join(", ")
-                    };
-                    let mut line = format!(
-                        "- `{}` **{}** [{:?}] (scope: {})",
-                        s.task_id, s.title, s.status, scope
-                    );
-                    if let Some(ref h) = s.handoff_summary {
-                        line.push_str(&format!(" — Handoff: {h}"));
-                    }
-                    line
-                })
-                .collect();
-            format!(
-                "\n\n## Shared Sibling Plan (Parent `{pid}`)\n{}",
-                lines.join("\n")
-            )
-        }
-    } else {
-        String::new()
-    };
 
     let execution_order_label =
         "Unified Bottom-Up (Leaf cases implemented & human-verified first, then parent roll-up)";
-    let ctx_section = if ctx_text.is_empty() {
+    let ctx_section = if master_blocks.is_empty() {
         "(No pinned context docs)".to_string()
     } else {
-        ctx_text
+        master_blocks.join("\n\n")
     };
     let ancestor_section = if ancestor_lines.is_empty() {
         String::new()
@@ -7336,13 +7902,64 @@ fn build_cacheable_context_prefix(
         "Lokiro Workspace `{workspace_id}` | MCP Server URL: `http://127.0.0.1:{port}/mcp`\n\
          Workflow Execution Order: {execution_order_label}\n\n\
          ## Master Context\n\
-         {ctx_section}{ancestor_section}{sibling_section}"
+         {ctx_section}{ancestor_section}"
     )
 }
 
+fn render_scoped_docs_section(scoped_docs: &[lokiro_core::MasterContextDoc]) -> String {
+    if scoped_docs.is_empty() {
+        return String::new();
+    }
+    let body = scoped_docs
+        .iter()
+        .map(|d| format!("### {} ({})\n{}", d.title, d.slug, d.content))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    format!("## Task-Scoped Context\n{body}")
+}
+
+fn render_sibling_plan_section(
+    parent_id: &str,
+    all_tasks: &[TaskNode],
+    step_map: &HashMap<&str, &lokiro_core::RunStep>,
+    fallback_handoffs: &HashMap<String, (Option<String>, Option<String>)>,
+) -> String {
+    let siblings = collect_sibling_slices(parent_id, None, all_tasks, step_map, fallback_handoffs);
+    if siblings.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = siblings
+        .iter()
+        .map(|s| {
+            let scope = if s.write_scope.is_empty() {
+                "unrestricted".to_string()
+            } else {
+                s.write_scope.join(", ")
+            };
+            let mut line = format!(
+                "- `{}` **{}** [{:?}] (scope: {})",
+                s.task_id, s.title, s.status, scope
+            );
+            if let Some(ref raw_h) = s.handoff_summary {
+                let clean = sanitize_context_summary(raw_h, 128);
+                if !clean.is_empty() {
+                    line.push_str(&format!(" — Handoff: {clean}"));
+                }
+            }
+            line
+        })
+        .collect();
+    format!(
+        "## Shared Sibling Plan (Parent `{parent_id}`)\n{}",
+        lines.join("\n")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn build_live_task_prompt_parts(
     state: &AppState,
     workspace_id: &str,
+    workspace_root: &Path,
     run_id: &str,
     agent_id: &str,
     task: &TaskNode,
@@ -7459,15 +8076,29 @@ async fn build_live_task_prompt_parts(
     let system_prefix = build_cacheable_context_prefix(
         workspace_id,
         state.http_port,
+        Some(workspace_root),
         &docs,
         task,
         &all_tasks,
         &all_edges,
-        &step_map,
-        &fallback_handoffs,
-        None,
-        task.parent_task_id.as_deref(),
     );
+
+    let mut dynamic_preamble_parts = Vec::new();
+    let scoped_section = render_scoped_docs_section(&packet.scoped_docs);
+    if !scoped_section.is_empty() {
+        dynamic_preamble_parts.push(scoped_section);
+    }
+    if let Some(pid) = task.parent_task_id.as_deref() {
+        let sib_section = render_sibling_plan_section(pid, &all_tasks, &step_map, &fallback_handoffs);
+        if !sib_section.is_empty() {
+            dynamic_preamble_parts.push(sib_section);
+        }
+    }
+    let dynamic_preamble = if dynamic_preamble_parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", dynamic_preamble_parts.join("\n\n"))
+    };
 
     let upstream_text = packet
         .upstream_handoffs
@@ -7583,7 +8214,7 @@ async fn build_live_task_prompt_parts(
     };
 
     let delta_prompt = format!(
-        "You are executing Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
+        "{dynamic_preamble}You are executing Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
          Working directory: `{workdir}`\n\
          Lokiro MCP Server URL: `http://127.0.0.1:{port}/mcp`\n\n\
          ## Task\n\
@@ -7592,11 +8223,12 @@ async fn build_live_task_prompt_parts(
          Write Scope: {write_scope}\n\
          Visible Peers: {peers}\n\
          Visible Channels: {chans}\n\
-         {upstream_section}{recent_messages_section}{revision_section}\n\n\
+         {upstream_section}{revision_section}\n\n\
          ## Instructions\n\
          1. Complete this task within `{workdir}` respecting your Write Scope.\n\
          2. If the `lokiro` MCP tools are available in this session, you may use `peer_discover`, `discussion_read`/`discussion_post`, `context_propose_patch`, and call `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)` when finished.{confirm_note}\n\
-         3. Summarize concrete changes and test results in your final response.",
+         3. Summarize concrete changes and test results in your final response.{recent_messages_section}",
+        dynamic_preamble = dynamic_preamble,
         task_id = task.id,
         workdir = working_dir.display(),
         port = state.http_port,
@@ -7631,15 +8263,17 @@ async fn build_live_task_prompt_parts(
     (system_prefix, full_prompt, delta_prompt)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_shared_group_prompt(
     state: &AppState,
     workspace_id: &str,
+    workspace_root: &Path,
     run_id: &str,
     parent_task_id: &str,
     parent_title: &str,
     compiled_plan: &CompiledPlan,
     entries: &[(&TaskNode, &str, &Path)],
-) -> String {
+) -> (String, String, String) {
     let docs = state
         .store
         .list_context_docs(workspace_id)
@@ -7700,15 +8334,41 @@ async fn build_shared_group_prompt(
     let system_prefix = build_cacheable_context_prefix(
         workspace_id,
         state.http_port,
+        Some(workspace_root),
         &docs,
         anchor,
         &all_tasks,
         &all_edges,
-        &step_map,
-        &fallback_handoffs,
-        None,
-        Some(parent_task_id),
     );
+
+    // Collect deduplicated task-scoped docs for this sibling batch (placed in delta_prompt, NOT system_prefix)
+    let mut seen_scoped_ids: HashSet<String> = HashSet::new();
+    let mut batch_scoped_docs: Vec<lokiro_core::MasterContextDoc> = Vec::new();
+    for (task, _, _) in entries {
+        let pkt = build_context_packet(task, None, &docs, Vec::new(), Vec::new(), Vec::new(), None);
+        for d in pkt.scoped_docs {
+            if seen_scoped_ids.insert(d.id.clone()) {
+                batch_scoped_docs.push(d);
+            }
+        }
+    }
+    batch_scoped_docs.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
+
+    let mut dynamic_preamble_parts = Vec::new();
+    let scoped_section = render_scoped_docs_section(&batch_scoped_docs);
+    if !scoped_section.is_empty() {
+        dynamic_preamble_parts.push(scoped_section);
+    }
+    let sibling_plan_section =
+        render_sibling_plan_section(parent_task_id, &all_tasks, &step_map, &fallback_handoffs);
+    if !sibling_plan_section.is_empty() {
+        dynamic_preamble_parts.push(sibling_plan_section);
+    }
+    let dynamic_preamble = if dynamic_preamble_parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", dynamic_preamble_parts.join("\n\n"))
+    };
 
     let mut visible_ch_union: BTreeSet<String> = BTreeSet::new();
     for (task, _, _) in entries {
@@ -7838,18 +8498,21 @@ async fn build_shared_group_prompt(
         ));
     }
 
-    format!(
-        "{system_prefix}{recent_messages_section}\n\n\
-         ## Shared Sibling Execution Batch (Parent `{parent_task_id}`: {parent_title})\n\
+    let delta_prompt = format!(
+        "{dynamic_preamble}## Shared Sibling Execution Batch (Parent `{parent_task_id}`: {parent_title})\n\
          You are executing {count} sibling subtasks of parent `{parent_task_id}` inside ONE shared conversation context to maximize cache sharing and cross-subtask consistency.\n\n\
          {subtasks}\n\n\
          ## Shared Batch Instructions\n\
          1. Execute EACH sibling subtask above within its own `Working directory` and declared `Write Scope`.\n\
          2. Call `task_submit_handoff` separately for EACH `task_id` using its matching `agent_id` once its changes are verified.\n\
-         3. Summarize concrete changes and test results for every sibling subtask in your final response.",
+         3. Summarize concrete changes and test results for every sibling subtask in your final response.{recent_messages_section}",
+        dynamic_preamble = dynamic_preamble,
         count = entries.len(),
         subtasks = subtask_blocks.join("\n\n"),
-    )
+        recent_messages_section = recent_messages_section,
+    );
+    let full_prompt = format!("{system_prefix}\n\n{delta_prompt}");
+    (system_prefix, full_prompt, delta_prompt)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -8749,8 +9412,6 @@ async fn decompose_task_top_down_inner(
     let all_tasks_before = state.store.list_tasks(workspace_id, None).await?;
     let all_edges_before = state.store.list_edges(workspace_id).await?;
     let docs = state.store.list_context_docs(workspace_id).await?;
-    let empty_steps = HashMap::new();
-    let empty_handoffs = HashMap::new();
 
     let existing_children_ids: HashSet<String> = all_tasks_before
         .iter()
@@ -8761,19 +9422,34 @@ async fn decompose_task_top_down_inner(
     let system_prefix = build_cacheable_context_prefix(
         workspace_id,
         state.http_port,
+        Some(workspace_root),
         &docs,
         &parent,
         &all_tasks_before,
         &all_edges_before,
-        &empty_steps,
-        &empty_handoffs,
-        hint,
+    );
+
+    let parent_packet = build_context_packet(
+        &parent,
+        run_id,
+        &docs,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
         None,
     );
+    let scoped_preamble = {
+        let sec = render_scoped_docs_section(&parent_packet.scoped_docs);
+        if sec.is_empty() {
+            String::new()
+        } else {
+            format!("{sec}\n\n")
+        }
+    };
 
     let antigravity_mcp_note = if binding.transport == AgentTransport::AntigravityConversation {
         format!(
-            "\n5. IMPORTANT (Antigravity Conversation Mode): `ConversationService` only returns a short summary, so you MUST register every child task via MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` using the `lokiro` MCP endpoint `http://127.0.0.1:{}/mcp`.",
+            "\n6. IMPORTANT (Antigravity Conversation Mode): `ConversationService` only returns a short summary, so you MUST register every child task via MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` using the `lokiro` MCP endpoint `http://127.0.0.1:{}/mcp`.",
             state.http_port
         )
     } else {
@@ -8781,7 +9457,7 @@ async fn decompose_task_top_down_inner(
     };
 
     let delta_prompt = format!(
-        "You are performing Top-Down planning & decomposition in Lokiro for human-created task `{parent_task_id}` (Workspace `{workspace_id}`).\n\
+        "{scoped_preamble}You are performing Top-Down planning & decomposition in Lokiro for human-created task `{parent_task_id}` (Workspace `{workspace_id}`).\n\
          Parent Title: {title}\n\
          Parent Description: {desc}\n\
          Existing children: {existing_count} / {MAX_CHILDREN_PER_PARENT} (you may create at most {target_count} more).\n\
@@ -8790,7 +9466,9 @@ async fn decompose_task_top_down_inner(
          1. Do NOT implement code edits yet — only decompose into concrete bottom-level optimization cases that can later run Bottom-Up.\n\
          2. Maximum {MAX_CHILDREN_PER_PARENT} total children per layer; create at most {target_count} child case(s), strictly one layer under `{parent_task_id}`.\n\
          3. All implementation subtasks MUST use `isolation_mode=\"git_worktree\"` (each subtask runs inside its own isolated Git worktree; any merge conflicts on integration will be resolved jointly by both conflicting agents). Assign disjoint `write_scope` globs across siblings when possible so they schedule in the same wave and share a single conversation context.\n\
-         4. Either call MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` for each case, OR return JSON strictly matching: {{\"subtasks\": [{{\"title\": \"...\", \"description\": \"...\", \"write_scope\": [\"...\"]}}]}}.{antigravity_mcp_note}",
+         4. Use the Workspace Architecture & Hot-File Map above to name the exact target file paths, key functions/structs, and `write_scope`/`read_scope` globs inside each subtask's description so downstream workers jump straight to target code instead of re-scanning the repository.\n\
+         5. Either call MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` for each case, OR return JSON strictly matching: {{\"subtasks\": [{{\"title\": \"...\", \"description\": \"...\", \"write_scope\": [\"...\"]}}]}}.{antigravity_mcp_note}",
+        scoped_preamble = scoped_preamble,
         title = parent.title,
         desc = parent.description,
         hint_line = hint.map(|h| format!("Director Hint: {h}\n")).unwrap_or_default(),
@@ -8799,13 +9477,15 @@ async fn decompose_task_top_down_inner(
 
     let full_prompt = format!("{system_prefix}\n\n{delta_prompt}");
     let (effective_prompt, effective_sys_prompt) = match binding.transport {
-        AgentTransport::CodexApi | AgentTransport::GeminiApi => {
+        AgentTransport::CodexApi
+        | AgentTransport::GeminiApi
+        | AgentTransport::AntigravityConversation => {
             (delta_prompt.clone(), Some(system_prefix.clone()))
         }
         AgentTransport::CodexExec | AgentTransport::CodexAppServer => {
             (full_prompt.clone(), Some(system_prefix.clone()))
         }
-        _ => (full_prompt.clone(), None),
+        _ => (full_prompt.clone(), Some(system_prefix.clone())),
     };
 
     let mut live_dispatch_payload = json!({
@@ -8848,7 +9528,7 @@ async fn decompose_task_top_down_inner(
         false,
         events_rx,
     );
-    let prompt_for_usage = effective_prompt.clone();
+    let prompt_for_usage = full_prompt;
     let step_id_for_usage = format!("decompose-{}", short_id(parent_task_id));
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(),
@@ -8862,7 +9542,7 @@ async fn decompose_task_top_down_inner(
         prompt: effective_prompt.clone(),
         system_prompt: effective_sys_prompt,
         session_continuation: None,
-        cache_key: Some(format!("lokiro:{workspace_id}:{parent_task_id}")),
+        cache_key: Some(derive_prefix_cache_key(workspace_id, &system_prefix)),
         conversation_history: Vec::new(),
         model: binding.telemetry.adapter_model.clone(),
         effort: binding.effort,
@@ -9084,25 +9764,33 @@ async fn finalize_decompose_outcome(
         }
     }
 
-    // Persist decomposition understanding & conversation ID onto parent and all newly created subtasks.
-    let mut parent_patch = vec![("decomposition_summary", json!(summary))];
+    // Persist sanitized decomposition understanding & conversation ID onto parent and all newly created subtasks.
+    let clean_summary = sanitize_decomposition_summary(&summary, &parent.title, &created_tasks);
+    let mut parent_patch = Vec::new();
+    if !clean_summary.is_empty() {
+        parent_patch.push(("decomposition_summary", json!(clean_summary)));
+    }
     if let Some(ref cid) = conversation_id {
         parent_patch.push(("decomposition_conversation_id", json!(cid)));
         parent_patch.push(("shared_conversation_id", json!(cid)));
         parent_patch.push(("shared_conversation_provider", json!(provider.as_str())));
         parent_patch.push(("shared_conversation_transport", json!(transport.as_str())));
     }
-    merge_task_metadata(state, parent_task_id, &parent_patch).await;
+    if !parent_patch.is_empty() {
+        merge_task_metadata(state, parent_task_id, &parent_patch).await;
+    }
 
     let sibling_ids: Vec<String> = created_tasks.iter().map(|t| t.id.clone()).collect();
     for ct in &mut created_tasks {
         let mut child_patch = vec![
-            ("decomposition_summary", json!(summary)),
             ("inherited_parent_title", json!(parent.title)),
             ("inherited_parent_description", json!(parent.description)),
             ("shared_context_group", json!(parent_task_id)),
             ("sibling_task_ids", json!(sibling_ids)),
         ];
+        if !clean_summary.is_empty() {
+            child_patch.push(("decomposition_summary", json!(clean_summary)));
+        }
         for key in ["model", "effort", "connector_profile_id", "runtime_hint"] {
             if !ct.metadata.get(key).is_some_and(|v| !v.is_null())
                 && let Some(val) = parent.metadata.get(key)
@@ -9131,7 +9819,11 @@ async fn finalize_decompose_outcome(
             });
             turns.push(ConversationTurn {
                 role: "assistant".to_string(),
-                text: summary.clone(),
+                text: if clean_summary.is_empty() {
+                    summary.clone()
+                } else {
+                    clean_summary.clone()
+                },
             });
         }
         let session = SharedConversationSession {
@@ -9154,13 +9846,19 @@ async fn finalize_decompose_outcome(
         .await?;
     let remaining_child_slots = MAX_CHILDREN_PER_PARENT.saturating_sub(final_count);
 
+    let outcome_summary = if clean_summary.is_empty() {
+        summary
+    } else {
+        clean_summary
+    };
+
     let mut completed_payload = json!({
         "provider": provider,
         "transport": transport,
         "conversation_id": conversation_id,
         "created_count": created_tasks.len(),
         "remaining_child_slots": remaining_child_slots,
-        "summary": summary,
+        "summary": outcome_summary,
         "recovered": recovered,
     });
     if let Some(obj) = completed_payload.as_object_mut() {
@@ -9184,7 +9882,7 @@ async fn finalize_decompose_outcome(
         created_tasks,
         created_edges,
         remaining_child_slots,
-        summary,
+        summary: outcome_summary,
     })
 }
 

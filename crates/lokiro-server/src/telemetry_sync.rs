@@ -268,7 +268,11 @@ async fn parse_conversation_transcript_if_changed(
     records
 }
 
-async fn parse_conversation_transcript(
+/// Idle gap threshold (in seconds) above which a mid-session KV-cache drop is annotated
+/// as `idle_ttl_gap` in `LlmUsageRecord.metadata`.
+pub const TRANSCRIPT_IDLE_TTL_GAP_SECONDS: i64 = 240;
+
+pub async fn parse_conversation_transcript(
     transcript_path: &Path,
     conv_id: &str,
     binding: &ConversationBinding,
@@ -283,6 +287,9 @@ async fn parse_conversation_transcript(
     let mut seen_steps = HashSet::new();
     let mut pending_record: Option<(LlmUsageRecord, Option<DateTime<Utc>>)> = None;
     let mut parsed_idx: u64 = 0;
+    let mut prev_turn_model: Option<String> = None;
+    let mut prev_turn_ts: Option<DateTime<Utc>> = None;
+    let mut prev_turn_total_input: u64 = 0;
 
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
@@ -395,6 +402,49 @@ async fn parse_conversation_transcript(
         let context_window = Some(default_context_window(&model));
         let context_used_tokens = Some(total_input.saturating_add(output_tokens));
 
+        let prev_turn_gap_sec = match (prev_turn_ts, line_ts) {
+            (Some(t0), Some(t1)) => Some((t1 - t0).num_seconds().max(0)),
+            _ => None,
+        };
+        let model_switched = prev_turn_model
+            .as_deref()
+            .is_some_and(|pm| !pm.eq_ignore_ascii_case(&model));
+        let delta_in = total_input.saturating_sub(prev_turn_total_input);
+        let recomputed_prefix = input_tokens.saturating_sub(delta_in);
+        let is_cache_drop = prev_turn_total_input > 0
+            && recomputed_prefix >= 500
+            && (cache_read_tokens == 0
+                || recomputed_prefix.saturating_mul(5) >= prev_turn_total_input);
+        let cache_drop_reason = if is_cache_drop {
+            if model_switched {
+                Some("model_switch")
+            } else if prev_turn_gap_sec.is_some_and(|gap| gap > TRANSCRIPT_IDLE_TTL_GAP_SECONDS) {
+                Some("idle_ttl_gap")
+            } else {
+                Some("prefix_invalidation")
+            }
+        } else {
+            None
+        };
+
+        let mut metadata = json!({
+            "source": "antigravity_transcript",
+            "conversation_id": conv_id,
+            "step_index": step_index,
+            "tool_names": tool_names,
+            "model_switched": model_switched,
+        });
+        if let Some(gap) = prev_turn_gap_sec {
+            metadata["prev_turn_gap_sec"] = json!(gap);
+        }
+        if let Some(reason) = cache_drop_reason {
+            metadata["cache_drop_reason"] = json!(reason);
+        }
+
+        prev_turn_model = Some(model.clone());
+        prev_turn_ts = line_ts;
+        prev_turn_total_input = total_input;
+
         pending_record = Some((
             LlmUsageRecord {
                 id: format!("agy-transcript:{conv_id}:{step_index}"),
@@ -422,12 +472,7 @@ async fn parse_conversation_transcript(
                 cost_usd: None,
                 cache_savings_usd: None,
                 estimated: false,
-                metadata: json!({
-                    "source": "antigravity_transcript",
-                    "conversation_id": conv_id,
-                    "step_index": step_index,
-                    "tool_names": tool_names,
-                }),
+                metadata,
                 created_at,
             },
             line_ts,
