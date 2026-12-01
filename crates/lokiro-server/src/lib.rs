@@ -6,4 +6,5 @@ pub mod orchestrator;
 pub mod routes;
 pub mod state;
 pub mod telemetry_sync;
+pub mod workspace_path;
 pub mod ws;

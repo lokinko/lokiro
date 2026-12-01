@@ -1841,7 +1841,35 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 })
                 .await;
 
-            let title = ctx
+            let ws_short: String = ctx
+                .workspace_id
+                .trim()
+                .chars()
+                .take(8)
+                .collect();
+            let ws_short = if ws_short.is_empty() {
+                "default".to_string()
+            } else {
+                ws_short
+            };
+            let ws_label = ctx
+                .metadata
+                .get("workspace_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    ctx.workspace_root
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| ws_short.clone());
+
+            let raw_title = ctx
                 .metadata
                 .get("conversation_title")
                 .and_then(Value::as_str)
@@ -1849,11 +1877,22 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("Lokiro: {}", ctx.task.title));
+            let ws_prefix = format!("[{ws_label}]");
+            let title = if raw_title.starts_with(&ws_prefix) {
+                raw_title
+            } else {
+                format!("{ws_prefix} {raw_title}")
+            };
+
             let resolution = Self::resolve_model_with_effort(ctx.model.as_deref(), ctx.effort);
             let requested_model = resolution.request_model.clone();
             let fallback_tier = resolution.fallback_tier.as_str().to_string();
 
-            let mut tags = vec!["lokiro".to_string(), "automated".to_string()];
+            let mut tags = vec![
+                "lokiro".to_string(),
+                "automated".to_string(),
+                format!("workspace:{ws_short}"),
+            ];
             if let Some(extra_tags) = ctx
                 .metadata
                 .get("conversation_tags")

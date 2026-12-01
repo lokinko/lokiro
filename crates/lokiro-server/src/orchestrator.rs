@@ -203,6 +203,98 @@ async fn take_all_pending_worktree_merges_items(
         .collect()
 }
 
+fn workspace_shared_scope(workspace_id: &str, run_id: Option<&str>) -> String {
+    AppState::workspace_session_scope(workspace_id, run_id)
+}
+
+async fn load_workspace_shared_session(
+    store: &lokiro_store::Store,
+    workspace_id: &str,
+    run_id: Option<&str>,
+    parent_task_id: &str,
+) -> Option<SharedConversationSession> {
+    if let Some(rid) = run_id {
+        let namespaced = workspace_shared_scope(workspace_id, Some(rid));
+        if let Some(session) = load_shared_session(store, &namespaced, parent_task_id).await {
+            return Some(session);
+        }
+        // Backward compatibility for runs persisted under un-namespaced `run_id`
+        if let Some(session) = load_shared_session(store, rid, parent_task_id).await {
+            return Some(session);
+        }
+    }
+    load_shared_session(store, &workspace_shared_scope(workspace_id, None), parent_task_id).await
+}
+
+async fn has_workspace_shared_session(
+    store: &lokiro_store::Store,
+    workspace_id: &str,
+    run_id: &str,
+    parent_task_id: &str,
+) -> bool {
+    let namespaced = workspace_shared_scope(workspace_id, Some(run_id));
+    if store
+        .has_shared_session(&namespaced, parent_task_id)
+        .await
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if store
+        .has_shared_session(run_id, parent_task_id)
+        .await
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    store
+        .has_shared_session(&workspace_shared_scope(workspace_id, None), parent_task_id)
+        .await
+        .unwrap_or(false)
+}
+
+async fn save_workspace_shared_session(
+    store: &lokiro_store::Store,
+    workspace_id: &str,
+    run_id: Option<&str>,
+    parent_task_id: &str,
+    session: &SharedConversationSession,
+) {
+    let ws_scope = workspace_shared_scope(workspace_id, None);
+    save_shared_session(store, &ws_scope, parent_task_id, session).await;
+    if let Some(rid) = run_id {
+        let run_scope = workspace_shared_scope(workspace_id, Some(rid));
+        save_shared_session(store, &run_scope, parent_task_id, session).await;
+    }
+}
+
+fn enrich_workspace_exec_metadata(
+    meta: &mut Value,
+    workspace_id: &str,
+    workspace_root: &Path,
+) {
+    if !meta.is_object() {
+        *meta = json!({});
+    }
+    let normalized_root =
+        crate::workspace_path::normalize_workspace_root_path(&workspace_root.to_string_lossy());
+    let ws_tag = format!("workspace:{}", short_id(workspace_id));
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("workspace_id".to_string(), json!(workspace_id));
+        obj.insert("workspace_root".to_string(), json!(normalized_root));
+        let entry = obj
+            .entry("conversation_tags".to_string())
+            .or_insert_with(|| json!([]));
+        if let Some(arr) = entry.as_array_mut() {
+            if !arr.iter().any(|v| v.as_str() == Some(ws_tag.as_str())) {
+                arr.push(json!(ws_tag));
+            }
+        } else {
+            *entry = json!([ws_tag]);
+        }
+    }
+}
+
 async fn load_shared_session(
     store: &lokiro_store::Store,
     scope_key: &str,
@@ -1961,6 +2053,11 @@ async fn cleanup_run_orchestrator_state(
     let _ = state.store.delete_shared_sessions_for_scope(run_id).await;
     let _ = state.lease_mgr.release_for_run(run_id);
     if let Ok(run) = state.store.get_run(run_id).await {
+        let ws_run_scope = workspace_shared_scope(&run.workspace_id, Some(run_id));
+        let _ = state
+            .store
+            .delete_shared_sessions_for_scope(&ws_run_scope)
+            .await;
         state.reconcile_workspace_leases(&run.workspace_id).await;
     }
     if abort_workers {
@@ -2559,6 +2656,8 @@ async fn execute_mock_step(
     let model_hint = task_model.clone();
     let agent_id_for_usage = agent_id.clone();
 
+    let mut mock_meta = task.metadata.clone();
+    enrich_workspace_exec_metadata(&mut mock_meta, workspace_id, workspace_root);
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(),
         run_id: Some(run_id.to_string()),
@@ -2571,12 +2670,12 @@ async fn execute_mock_step(
         prompt: prompt.clone(),
         system_prompt: None,
         session_continuation: None,
-        cache_key: None,
+        cache_key: Some(format!("lokiro:{workspace_id}:{task_id}")),
         conversation_history: Vec::new(),
         model: task_model,
         effort: task_effort,
         approval_handler: None,
-        metadata: task.metadata.clone(),
+        metadata: mock_meta,
     };
 
     let exec_res = adapter.execute(ctx, events_tx).await;
@@ -3225,6 +3324,8 @@ async fn execute_conflict_turn(
     let drain_handle = tokio::spawn(async move {
         while events_rx.recv().await.is_some() {}
     });
+    let mut conflict_meta = task.metadata.clone();
+    enrich_workspace_exec_metadata(&mut conflict_meta, workspace_id, workspace_root);
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(),
         run_id: Some(run_id.to_string()),
@@ -3237,12 +3338,12 @@ async fn execute_conflict_turn(
         prompt,
         system_prompt: None,
         session_continuation: None,
-        cache_key: None,
+        cache_key: Some(format!("lokiro:{workspace_id}:conflict:{}", task.id)),
         conversation_history: Vec::new(),
         model,
         effort,
         approval_handler: None,
-        metadata: task.metadata.clone(),
+        metadata: conflict_meta,
     };
     let res = adapter.execute(ctx, events_tx).await;
     let _ = drain_handle.await;
@@ -4869,7 +4970,7 @@ async fn dispatch_live_wave(state: &AppState, run_id: &str) -> LokiroResult<()> 
 
         tokio::spawn(async move {
             let lock = state_c
-                .parent_session_lock(run_id_c.clone(), parent_id_c.clone())
+                .workspace_parent_session_lock(&workspace_c.id, Some(&run_id_c), &parent_id_c)
                 .await;
             let _guard = lock.lock().await;
 
@@ -6251,23 +6352,20 @@ async fn execute_live_step_with_session(
         if task.created_by_type == TaskAuthorType::Agent {
             task.parent_task_id.clone()
         } else {
-            let has_child_session = state
-                .store
-                .has_shared_session(run_id, &task.id)
-                .await
-                .unwrap_or(false);
+            let has_child_session =
+                has_workspace_shared_session(&state.store, workspace_id, run_id, &task.id).await;
             has_child_session.then(|| task.id.clone())
         }
     } else {
         None
     };
 
-    // Acquire per-parent session lock if caller does not already hold it.
+    // Acquire per-workspace, per-parent session lock if caller does not already hold it.
     let _session_guard = if session_parent_override.is_none()
         && let Some(ref sk) = session_key
     {
         let lock = state
-            .parent_session_lock(run_id.to_string(), sk.clone())
+            .workspace_parent_session_lock(workspace_id, Some(run_id), sk)
             .await;
         Some(lock.lock_owned().await)
     } else {
@@ -6275,10 +6373,7 @@ async fn execute_live_step_with_session(
     };
 
     let mut prior_session = if let Some(ref sk) = session_key {
-        match load_shared_session(&state.store, run_id, sk).await {
-            Some(s) => Some(s),
-            None => load_shared_session(&state.store, &format!("ws:{workspace_id}"), sk).await,
-        }
+        load_workspace_shared_session(&state.store, workspace_id, Some(run_id), sk).await
     } else {
         None
     };
@@ -6418,6 +6513,13 @@ async fn execute_live_step_with_session(
     });
     if let Some(obj) = dispatch_payload.as_object_mut() {
         binding.telemetry.write_to_json_object(obj, None);
+        obj.insert("workspace_id".to_string(), json!(workspace_id));
+        obj.insert(
+            "workspace_root".to_string(),
+            json!(crate::workspace_path::normalize_workspace_root_path(
+                &workspace_root.to_string_lossy()
+            )),
+        );
     }
     let _ = state
         .store
@@ -6494,6 +6596,7 @@ async fn execute_live_step_with_session(
     };
 
     let mut exec_metadata = task.metadata.clone();
+    enrich_workspace_exec_metadata(&mut exec_metadata, workspace_id, workspace_root);
     if let Some(obj) = exec_metadata.as_object_mut() {
         obj.insert("fallback_full_prompt".to_string(), json!(full_prompt));
     }
@@ -6635,7 +6738,14 @@ async fn execute_live_step_with_session(
             model: final_telemetry.effective_model.clone(),
             turns: next_turns,
         };
-        save_shared_session(&state.store, run_id, &store_key, &session).await;
+        save_workspace_shared_session(
+            &state.store,
+            workspace_id,
+            Some(run_id),
+            &store_key,
+            &session,
+        )
+        .await;
         merge_task_metadata(
             state,
             task_id,
@@ -6643,6 +6753,7 @@ async fn execute_live_step_with_session(
                 ("shared_conversation_id", json!(cid)),
                 ("shared_conversation_provider", json!(binding.provider.as_str())),
                 ("shared_conversation_transport", json!(binding.transport.as_str())),
+                ("workspace_id", json!(workspace_id)),
             ],
         )
         .await;
@@ -6845,6 +6956,13 @@ async fn execute_live_shared_group(
         });
         if let Some(obj) = dispatch_payload.as_object_mut() {
             binding.telemetry.write_to_json_object(obj, None);
+            obj.insert("workspace_id".to_string(), json!(workspace_id));
+            obj.insert(
+                "workspace_root".to_string(),
+                json!(crate::workspace_path::normalize_workspace_root_path(
+                    &workspace_root.to_string_lossy()
+                )),
+            );
         }
         let _ = state
             .store
@@ -6961,6 +7079,7 @@ async fn execute_live_shared_group(
             json!(["shared-context", format!("parent:{parent_task_id}")]),
         );
     }
+    enrich_workspace_exec_metadata(&mut group_meta, workspace_id, workspace_root);
 
     let mut group_anchor_task = parent_task.unwrap_or_else(|| lead.task.clone());
     if group_anchor_task.isolation_mode == IsolationMode::ReadOnly {
@@ -7041,11 +7160,21 @@ async fn execute_live_shared_group(
             model: final_telemetry.effective_model.clone(),
             turns: Vec::new(),
         };
-        save_shared_session(&state.store, run_id, parent_task_id, &session).await;
+        save_workspace_shared_session(
+            &state.store,
+            workspace_id,
+            Some(run_id),
+            parent_task_id,
+            &session,
+        )
+        .await;
         merge_task_metadata(
             state,
             parent_task_id,
-            &[("shared_conversation_id", json!(cid))],
+            &[
+                ("shared_conversation_id", json!(cid)),
+                ("workspace_id", json!(workspace_id)),
+            ],
         )
         .await;
     }
@@ -8850,6 +8979,8 @@ async fn decompose_task_top_down_inner(
     );
     let prompt_for_usage = effective_prompt.clone();
     let step_id_for_usage = format!("decompose-{}", short_id(parent_task_id));
+    let mut decompose_meta = parent.metadata.clone();
+    enrich_workspace_exec_metadata(&mut decompose_meta, workspace_id, workspace_root);
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(),
         run_id: run_id.map(ToString::to_string),
@@ -8867,7 +8998,7 @@ async fn decompose_task_top_down_inner(
         model: binding.telemetry.adapter_model.clone(),
         effort: binding.effort,
         approval_handler: None,
-        metadata: parent.metadata.clone(),
+        metadata: decompose_meta,
     };
 
     let outcome = match adapter.execute(ctx, events_tx).await {
@@ -9141,11 +9272,14 @@ async fn finalize_decompose_outcome(
             model: effective_model.clone(),
             turns,
         };
-        save_shared_session(&state.store, &format!("ws:{workspace_id}"), parent_task_id, &session)
-            .await;
-        if let Some(rid) = run_id {
-            save_shared_session(&state.store, rid, parent_task_id, &session).await;
-        }
+        save_workspace_shared_session(
+            &state.store,
+            workspace_id,
+            run_id,
+            parent_task_id,
+            &session,
+        )
+        .await;
     }
 
     let final_count = state
@@ -9832,6 +9966,8 @@ pub async fn summarize_approval_with_model(
     let (events_tx, _events_rx) = mpsc::channel(32);
     let step_id = format!("summarize-{}", short_id(approval_id));
     let model_hint = binding.model.clone();
+    let mut summarize_meta = Value::Object(Default::default());
+    enrich_workspace_exec_metadata(&mut summarize_meta, &workspace.id, workspace_root);
     let ctx = ExecutionContext {
         workspace_id: workspace.id.clone(),
         run_id: approval.run_id.clone(),
@@ -9844,12 +9980,12 @@ pub async fn summarize_approval_with_model(
         prompt: prompt.clone(),
         system_prompt: None,
         session_continuation: None,
-        cache_key: None,
+        cache_key: Some(format!("lokiro:{}:approval:{}", workspace.id, approval_id)),
         conversation_history: Vec::new(),
         model: binding.model.clone(),
         effort: binding.effort,
         approval_handler: None,
-        metadata: Value::Object(Default::default()),
+        metadata: summarize_meta,
     };
 
     let outcome = adapter.execute(ctx, events_tx).await?;

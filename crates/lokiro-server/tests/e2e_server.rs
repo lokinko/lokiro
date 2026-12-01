@@ -7830,3 +7830,221 @@ async fn e2e_live_joint_two_agent_conflict_resolution_via_antigravity_stub() {
 
     ls_handle.abort();
 }
+
+#[tokio::test]
+async fn e2e_workspace_path_resolution_tasks_by_path_and_isolated_sessions() {
+    let tmp = TempDirGuard::new("ws-sessions-e2e");
+    let db_path = tmp.path.join("lokiro.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+
+    // 1. Resolve workspace with Windows backslashes -> 201 Created, normalized path & basename name
+    let r1 = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces/resolve",
+        Some(json!({
+            "root_path": r"D:\dir\proj",
+            "description": "Primary repo"
+        })),
+    )
+    .await;
+    assert_eq!(r1.status, 201, "{}", r1.text());
+    let j1 = r1.json();
+    assert_eq!(j1["created"], true);
+    assert_eq!(j1["normalized_root_path"], "D:/dir/proj");
+    assert_eq!(j1["workspace"]["name"], "proj");
+    assert_eq!(j1["workspace"]["root_path"], "D:/dir/proj");
+    let ws1_id = j1["workspace"]["id"].as_str().unwrap().to_string();
+
+    // 2. Same working path written differently (lowercase drive, forward slashes, trailing slash, \\?\)
+    for variant in ["d:/dir/proj/", r"\\?\d:\DIR\.\sub\..\proj\"] {
+        let r_same = http_request(
+            addr,
+            "POST",
+            "/api/v1/workspaces/resolve",
+            Some(json!({ "root_path": variant })),
+        )
+        .await;
+        assert_eq!(r_same.status, 200, "variant {variant}: {}", r_same.text());
+        let js = r_same.json();
+        assert_eq!(js["created"], false);
+        assert_eq!(js["workspace"]["id"], ws1_id);
+    }
+
+    // 3. POST /api/v1/workspaces preserves 409 Conflict by default, and reuses when resolve_existing=true
+    let conflict = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "dup-proj",
+            "root_path": "d:/dir/proj/"
+        })),
+    )
+    .await;
+    assert_eq!(conflict.status, 409, "{}", conflict.text());
+
+    let reused = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "dup-proj",
+            "root_path": "d:/dir/proj/",
+            "resolve_existing": true
+        })),
+    )
+    .await;
+    assert_eq!(reused.status, 200, "{}", reused.text());
+    assert_eq!(reused.json()["id"], ws1_id);
+
+    // 4. POST /api/v1/tasks/by-path groups same-path tasks into ws1 and isolates a different path into ws2
+    let t1_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/tasks/by-path",
+        Some(json!({
+            "working_path": r"D:\dir\proj\",
+            "title": "Task A1",
+            "description": "First task in proj",
+            "status": "ready"
+        })),
+    )
+    .await;
+    assert_eq!(t1_res.status, 201, "{}", t1_res.text());
+    let t1_json = t1_res.json();
+    assert_eq!(t1_json["workspace_created"], false);
+    assert_eq!(t1_json["workspace"]["id"], ws1_id);
+    assert_eq!(t1_json["task"]["workspace_id"], ws1_id);
+    let t1_id = t1_json["task"]["id"].as_str().unwrap().to_string();
+
+    let t2_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/tasks/by-path",
+        Some(json!({
+            "working_path": "d:/dir/proj",
+            "title": "Task A2 Done",
+            "status": "done"
+        })),
+    )
+    .await;
+    assert_eq!(t2_res.status, 201, "{}", t2_res.text());
+    assert_eq!(t2_res.json()["workspace"]["id"], ws1_id);
+
+    let t3_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/tasks/by-path",
+        Some(json!({
+            "working_path": "/tmp/other-service/",
+            "title": "Task B1",
+            "status": "in_review"
+        })),
+    )
+    .await;
+    assert_eq!(t3_res.status, 201, "{}", t3_res.text());
+    let t3_json = t3_res.json();
+    assert_eq!(t3_json["workspace_created"], true);
+    assert_eq!(t3_json["workspace"]["name"], "other-service");
+    assert_eq!(t3_json["workspace"]["root_path"], "/tmp/other-service");
+    let ws2_id = t3_json["workspace"]["id"].as_str().unwrap().to_string();
+    assert_ne!(ws2_id, ws1_id);
+    let t3_id = t3_json["task"]["id"].as_str().unwrap().to_string();
+
+    // 5. GET /api/v1/workspaces/sessions aggregates both workspaces cleanly
+    let sessions_res = http_request(addr, "GET", "/api/v1/workspaces/sessions", None).await;
+    assert_eq!(sessions_res.status, 200, "{}", sessions_res.text());
+    let groups = sessions_res.json()["workspaces"].as_array().unwrap().clone();
+    assert_eq!(groups.len(), 2);
+
+    let g1 = groups
+        .iter()
+        .find(|g| g["workspace"]["id"] == ws1_id)
+        .expect("ws1 group missing");
+    assert_eq!(g1["normalized_root_path"], "D:/dir/proj");
+    assert_eq!(g1["task_counts"]["total"], 2);
+    assert_eq!(g1["task_counts"]["done"], 1);
+    assert_eq!(g1["tasks"].as_array().unwrap().len(), 2);
+
+    let g2 = groups
+        .iter()
+        .find(|g| g["workspace"]["id"] == ws2_id)
+        .expect("ws2 group missing");
+    assert_eq!(g2["task_counts"]["total"], 1);
+    assert_eq!(g2["task_counts"]["in_review"], 1);
+
+    // Filter out done tasks while keeping counts intact
+    let filtered = http_request(
+        addr,
+        "GET",
+        "/api/v1/workspaces/sessions?include_done=false&limit_per_workspace=1",
+        None,
+    )
+    .await
+    .json();
+    let fg1 = filtered["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["workspace"]["id"] == ws1_id)
+        .unwrap();
+    assert_eq!(fg1["task_counts"]["total"], 2);
+    assert_eq!(fg1["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(fg1["tasks"][0]["task"]["id"], t1_id);
+
+    // 6. POST /api/v1/tasks/{id}/session/message auto-creates task:<id> channel & emits audit
+    let msg_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{t1_id}/session/message"),
+        Some(json!({
+            "content": "Please prioritize unit test coverage.",
+            "sender_name": "Lead Architect"
+        })),
+    )
+    .await;
+    assert_eq!(msg_res.status, 201, "{}", msg_res.text());
+    let msg_json = msg_res.json();
+    let ch1_id = msg_json["channel"]["id"].as_str().unwrap().to_string();
+    assert_eq!(msg_json["channel"]["workspace_id"], ws1_id);
+    assert_eq!(msg_json["channel"]["name"], format!("task:{t1_id}"));
+    assert_eq!(msg_json["message"]["sender_type"], "human_director");
+    assert_eq!(msg_json["message"]["sender_name"], "Lead Architect");
+    assert_eq!(msg_json["message"]["task_id"], t1_id);
+
+    // Cross-workspace channel posting must be rejected with 403 PolicyViolation
+    let cross_ws = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{t3_id}/session/message"),
+        Some(json!({
+            "content": "Attempt cross-workspace leak",
+            "channel_id": ch1_id
+        })),
+    )
+    .await;
+    assert_eq!(cross_ws.status, 403, "{}", cross_ws.text());
+
+    // 7. GET /api/v1/tasks/{id}/session aggregates workspace, channels, messages & events
+    let detail_res = http_request(addr, "GET", &format!("/api/v1/tasks/{t1_id}/session"), None).await;
+    assert_eq!(detail_res.status, 200, "{}", detail_res.text());
+    let detail = detail_res.json();
+    assert_eq!(detail["workspace"]["id"], ws1_id);
+    assert_eq!(detail["task"]["id"], t1_id);
+    assert_eq!(detail["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        detail["messages"][0]["content"],
+        "Please prioritize unit test coverage."
+    );
+    assert!(
+        detail["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["event_type"] == "discussion.message_posted"),
+        "expected discussion.message_posted audit event in task session detail"
+    );
+}
