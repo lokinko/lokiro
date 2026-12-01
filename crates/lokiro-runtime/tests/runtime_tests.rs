@@ -19,12 +19,12 @@ use lokiro_runtime::{
     ApprovalDecision, BoxFuture, CodexApiAdapter, CodexAppServerAdapter, CodexExecAdapter,
     ConversationTurn, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL, ExecutionContext,
     GeminiApiAdapter, JsonRpcFrame, LeaseAcquireRequest, LeaseEvaluator, LeaseManager,
-    MAX_CODEX_API_CONCURRENCY, MockAgentAdapter, MockAgentConfig, MockFileWrite,
-    MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation, WorktreeManager,
+    MAX_CODEX_API_CONCURRENCY, MAX_PROMPT_CACHE_KEY_LEN, MockAgentAdapter, MockAgentConfig,
+    MockFileWrite, MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation, WorktreeManager,
     antigravity_default_effort_for_model, antigravity_preset_model_ids, antigravity_tier_for_effort,
-    detect_local_runtimes, find_antigravity_model_preset, format_codex_approval_response,
-    parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame,
-    resolve_git_binary,
+    compact_gemini_conversation_history, detect_local_runtimes, find_antigravity_model_preset,
+    format_codex_approval_response, normalize_prompt_cache_key, parse_codex_approval_request,
+    parse_codex_notification, parse_jsonrpc_frame, resolve_git_binary,
 };
 
 struct TempDirGuard {
@@ -2982,4 +2982,425 @@ fn lease_overlap_and_coverage_rolling_dp_regression() {
     assert!(!LeaseEvaluator::is_pattern_covered("src/**", &["src/api/**".into()]).unwrap());
     assert!(LeaseEvaluator::is_pattern_covered("src/foo_bar.rs", &["src/foo*.rs".into()]).unwrap());
     assert!(!LeaseEvaluator::is_pattern_covered("src/baz_bar.rs", &["src/foo*.rs".into()]).unwrap());
+}
+
+#[test]
+fn prompt_cache_key_normalization_codex_prefix_pinning_and_antigravity_cache_stable_presets() {
+    // 1. normalize_prompt_cache_key preserves <=64 ASCII keys and deterministically hashes >64 keys
+    let short_key = "lokiro:44b13fa6:abcdef0123456789";
+    assert_eq!(normalize_prompt_cache_key(short_key), short_key);
+
+    let long_key_a =
+        "lokiro:44b13fa6-6df1-46a7-8768-0955d21c8f7d:3766635d-dcb9-4635-a2e4-66500e2d0cfb";
+    assert_eq!(long_key_a.len(), 80);
+    let norm_a1 = CodexApiAdapter::normalize_prompt_cache_key(long_key_a);
+    let norm_a2 = CodexApiAdapter::normalize_prompt_cache_key(long_key_a);
+    assert_eq!(norm_a1, norm_a2, "normalization must be deterministic");
+    assert!(
+        norm_a1.len() <= MAX_PROMPT_CACHE_KEY_LEN,
+        "normalized key exceeds 64 chars: {norm_a1}"
+    );
+
+    let long_key_b =
+        "lokiro:44b13fa6-6df1-46a7-8768-0955d21c8f7d:00000000-dcb9-4635-a2e4-66500e2d0cfb";
+    let norm_b = CodexApiAdapter::normalize_prompt_cache_key(long_key_b);
+    assert!(norm_b.len() <= MAX_PROMPT_CACHE_KEY_LEN);
+    assert_ne!(norm_a1, norm_b, "distinct 80-char keys must not collide");
+
+    // 2. CodexAppServerAdapter injects developerInstructions ONLY on thread/start
+    let task = sample_task("t-prefix", vec!["crates/lokiro-runtime/**"], IsolationMode::GitWorktree);
+    let mut fresh_ctx = sample_ctx(PathBuf::from("."), task.clone());
+    fresh_ctx.system_prompt = Some("Stable Workspace Prefix".to_string());
+    fresh_ctx.prompt = "Stable Workspace Prefix\n\nImplement delta task".to_string();
+
+    let (_, _, start_req) = CodexAppServerAdapter::build_handshake_requests(&fresh_ctx);
+    assert_eq!(start_req["method"], "thread/start");
+    assert_eq!(
+        start_req["params"]["developerInstructions"],
+        "Stable Workspace Prefix"
+    );
+    assert_eq!(
+        CodexAppServerAdapter::effective_turn_prompt(&fresh_ctx),
+        "Implement delta task"
+    );
+
+    let mut resume_ctx = fresh_ctx.clone();
+    resume_ctx.session_continuation = Some(SessionContinuation::Resume {
+        session_id: "thread-existing-1".to_string(),
+    });
+    let (_, _, resume_req) = CodexAppServerAdapter::build_handshake_requests(&resume_ctx);
+    assert_eq!(resume_req["method"], "thread/resume");
+    assert!(
+        resume_req["params"].get("developerInstructions").is_none(),
+        "thread/resume must not re-inject developerInstructions: {resume_req}"
+    );
+
+    let mut fork_ctx = fresh_ctx.clone();
+    fork_ctx.session_continuation = Some(SessionContinuation::Fork {
+        session_id: "thread-parent-1".to_string(),
+    });
+    let (_, _, fork_req) = CodexAppServerAdapter::build_handshake_requests(&fork_ctx);
+    assert_eq!(fork_req["method"], "thread/fork");
+    assert!(
+        fork_req["params"].get("developerInstructions").is_none(),
+        "thread/fork must not re-inject developerInstructions: {fork_req}"
+    );
+
+    // 3. CodexExecAdapter handles fresh (idempotent) vs resume/fork (minimal delta only)
+    let fresh_args_already_prefixed = CodexExecAdapter::build_args(&fresh_ctx);
+    assert_eq!(
+        fresh_args_already_prefixed.last().unwrap(),
+        "Stable Workspace Prefix\n\nImplement delta task"
+    );
+
+    let mut fresh_delta_ctx = sample_ctx(PathBuf::from("."), task);
+    fresh_delta_ctx.system_prompt = Some("Stable Workspace Prefix".to_string());
+    fresh_delta_ctx.prompt = "Implement delta task".to_string();
+    let fresh_args_joined = CodexExecAdapter::build_args(&fresh_delta_ctx);
+    assert_eq!(
+        fresh_args_joined.last().unwrap(),
+        "Stable Workspace Prefix\n\nImplement delta task"
+    );
+
+    let resume_exec_args = CodexExecAdapter::build_args(&resume_ctx);
+    assert_eq!(
+        resume_exec_args.last().unwrap(),
+        "Implement delta task",
+        "resume exec must strip duplicated system_prompt and send minimal delta"
+    );
+    let fork_exec_args = CodexExecAdapter::build_args(&fork_ctx);
+    assert_eq!(fork_exec_args.last().unwrap(), "Implement delta task");
+
+    // 4. Antigravity preset cache stability metadata & resolve_cache_stable_model
+    let orch_neon = find_antigravity_model_preset("gemini-pro-orchestrator-neon").unwrap();
+    assert!(orch_neon.dynamic_model_routing);
+    assert_eq!(orch_neon.cache_stable_model_id, Some("gemini-4-neon-high"));
+
+    let neon_high = find_antigravity_model_preset("gemini-4-neon-high").unwrap();
+    assert!(!neon_high.dynamic_model_routing);
+    assert_eq!(neon_high.cache_stable_model_id, Some("gemini-4-neon-high"));
+
+    let pro_preset = find_antigravity_model_preset("pro").unwrap();
+    assert!(pro_preset.dynamic_model_routing);
+    assert_eq!(pro_preset.cache_stable_model_id, Some("gemini-4-neon-high"));
+
+    assert_eq!(
+        AntigravityConversationAdapter::resolve_cache_stable_model(None, None).request_model,
+        "gemini-4-neon-high"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::resolve_cache_stable_model(
+            Some("gemini-pro-orchestrator-neon"),
+            None
+        )
+        .request_model,
+        "gemini-4-neon-high"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::resolve_cache_stable_model(Some("pro"), None)
+            .request_model,
+        "gemini-4-neon-high"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::resolve_cache_stable_model(
+            Some("gemini-pro-orchestrator"),
+            None
+        )
+        .request_model,
+        "gemini-4-carbon-high"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::resolve_cache_stable_model(Some("flash"), None)
+            .request_model,
+        "gemini-3.8-flash-high"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::resolve_cache_stable_model(
+            Some("claude-sonnet-5-5-high"),
+            None
+        )
+        .request_model,
+        "claude-sonnet-5-5-high"
+    );
+
+    // 5. Idempotent prompt composition for Antigravity
+    let p1 = AntigravityConversationAdapter::compose_prompt_with_system_prefix(
+        Some("SYS PREFIX"),
+        "DELTA",
+    );
+    assert_eq!(p1, "SYS PREFIX\n\nDELTA");
+    let p2 = AntigravityConversationAdapter::compose_prompt_with_system_prefix(
+        Some("SYS PREFIX"),
+        &p1,
+    );
+    assert_eq!(p2, p1, "compose_prompt_with_system_prefix must be idempotent");
+}
+
+#[tokio::test]
+async fn api_adapters_cache_retention_gemini_history_compaction_cached_content_fallback_and_agy_lock() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    static ENV_LOCK2: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = ENV_LOCK2.lock().await;
+    unsafe {
+        std::env::set_var("OPENAI_API_KEY", "test-openai-key-2");
+        std::env::set_var("GEMINI_API_KEY", "test-gemini-key-2");
+    }
+
+    async fn read_json_body(sock: &mut tokio::net::TcpStream) -> serde_json::Value {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                header_end = None;
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                break;
+            }
+        }
+        let body_start = match header_end {
+            Some(pos) => pos,
+            None => return serde_json::Value::Null,
+        };
+        let headers = String::from_utf8_lossy(&raw[..body_start]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < body_start + content_len {
+            let n = sock.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        serde_json::from_slice(&raw[body_start..body_start + content_len]).unwrap_or_default()
+    }
+
+    // 1. CodexApiAdapter: normalizes 80-char key <=64, passes prompt_cache_retention, deduplicates input vs instructions
+    let oai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oai_addr = oai_listener.local_addr().unwrap();
+    let oai_cap = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let oai_cap_srv = Arc::clone(&oai_cap);
+    let oai_srv = tokio::spawn(async move {
+        let (mut sock, _) = oai_listener.accept().await.unwrap();
+        let body = read_json_body(&mut sock).await;
+        *oai_cap_srv.lock().unwrap() = Some(body);
+        let sse = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-c1\",\"model\":\"gpt-5-codex\",\"output\":[{\"content\":[{\"text\":\"Done\"}]}]}}\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let codex_api = CodexApiAdapter::new()
+        .with_endpoint(format!("http://{oai_addr}/v1/responses"))
+        .with_default_model("gpt-5-codex");
+    let task1 = sample_task("t-oai-cache", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx1 = sample_ctx(PathBuf::from("."), task1);
+    ctx1.system_prompt = Some("Static Master Prefix".to_string());
+    ctx1.prompt = "Static Master Prefix\n\nDelta prompt only".to_string();
+    ctx1.cache_key = Some(
+        "lokiro:44b13fa6-6df1-46a7-8768-0955d21c8f7d:3766635d-dcb9-4635-a2e4-66500e2d0cfb"
+            .to_string(),
+    );
+    ctx1.metadata = json!({ "prompt_cache_retention": "24h" });
+    let (tx1, _rx1) = mpsc::channel(16);
+    codex_api.execute(ctx1, tx1).await.unwrap();
+    oai_srv.await.unwrap();
+
+    let oai_body = oai_cap.lock().unwrap().clone().unwrap();
+    assert_eq!(oai_body["prompt_cache_retention"], "24h");
+    assert_eq!(oai_body["instructions"], "Static Master Prefix");
+    assert_eq!(
+        oai_body["input"], "Delta prompt only",
+        "CodexApiAdapter must not duplicate instructions inside input"
+    );
+    let sent_key = oai_body["prompt_cache_key"].as_str().unwrap();
+    assert!(sent_key.len() <= 64, "sent prompt_cache_key > 64: {sent_key}");
+
+    // 2. GeminiApiAdapter: history compaction + cachedContent 404 fallback to inline systemInstruction
+    let huge_history: Vec<ConversationTurn> = (0..10)
+        .map(|i| ConversationTurn {
+            role: if i % 2 == 0 { "user" } else { "model" }.to_string(),
+            text: format!("Turn {i} payload: {}", "z".repeat(400)),
+        })
+        .collect();
+    let compacted = compact_gemini_conversation_history(&huge_history, 220);
+    assert!(compacted.len() < huge_history.len());
+    let compacted_tokens: usize = compacted
+        .iter()
+        .map(|t| lokiro_core::estimate_tokens(&t.text))
+        .sum();
+    assert!(
+        compacted_tokens <= 220,
+        "compacted history exceeded budget: {compacted_tokens} > 220"
+    );
+    assert!(compacted[0].text.starts_with("Turn 0"));
+    assert!(compacted.last().unwrap().text.starts_with("Turn 9"));
+
+    let gem_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gem_addr = gem_listener.local_addr().unwrap();
+    let gem_bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let gem_bodies_srv = Arc::clone(&gem_bodies);
+    let gem_srv = tokio::spawn(async move {
+        for idx in 0..2 {
+            let (mut sock, _) = gem_listener.accept().await.unwrap();
+            let body = read_json_body(&mut sock).await;
+            gem_bodies_srv.lock().unwrap().push(body);
+            let http_resp = if idx == 0 {
+                let err = json!({"error": {"code": 404, "message": "cachedContent expired"}}).to_string();
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err.len(),
+                    err
+                )
+            } else {
+                let ok = json!({
+                    "candidates": [{"content": {"parts": [{"text": "Recovered inline"}]}}]
+                })
+                .to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok.len(),
+                    ok
+                )
+            };
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let gem_api = GeminiApiAdapter::new()
+        .with_base_url(format!("http://{gem_addr}/v1beta"))
+        .with_default_model("gemini-2.5-flash")
+        .with_max_history_tokens(220);
+    let task2 = sample_task("t-gem-cc", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx2 = sample_ctx(PathBuf::from("."), task2);
+    ctx2.system_prompt = Some("Stable Gemini System Prefix".to_string());
+    ctx2.conversation_history = huge_history;
+    ctx2.prompt = "Current delta".to_string();
+    ctx2.metadata = json!({ "gemini_cached_content": "cachedContents/abc123" });
+    let (tx2, _rx2) = mpsc::channel(16);
+    let gem_out = gem_api.execute(ctx2, tx2).await.unwrap();
+    gem_srv.await.unwrap();
+    assert_eq!(gem_out.summary, "Recovered inline");
+
+    let recorded_gem = gem_bodies.lock().unwrap();
+    assert_eq!(recorded_gem.len(), 2);
+    // Attempt 1 sent cachedContent and omitted systemInstruction
+    assert_eq!(recorded_gem[0]["cachedContent"], "cachedContents/abc123");
+    assert!(recorded_gem[0].get("systemInstruction").is_none());
+    assert!(
+        recorded_gem[0]["contents"].as_array().unwrap().len() < 11,
+        "expected compacted contents array"
+    );
+    // Attempt 2 (after 404 fallback) removed cachedContent and restored inline systemInstruction
+    assert!(recorded_gem[1].get("cachedContent").is_none());
+    assert_eq!(
+        recorded_gem[1]["systemInstruction"]["parts"][0]["text"],
+        "Stable Gemini System Prefix"
+    );
+
+    // 3. AntigravityConversationAdapter cache-stable single-model locking via metadata & builder
+    let agy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agy_addr = agy_listener.local_addr().unwrap();
+    let agy_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let agy_models_srv = Arc::clone(&agy_models);
+    let agy_srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut sock, _) = agy_listener.accept().await.unwrap();
+            let mut raw = vec![0u8; 8192];
+            let n = sock.read(&mut raw).await.unwrap();
+            let req_text = String::from_utf8_lossy(&raw[..n]).to_string();
+            let body_raw = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: serde_json::Value = serde_json::from_str(body_raw).unwrap_or_default();
+            let resp_body = if req_text.contains("CreateConversation") {
+                agy_models_srv
+                    .lock()
+                    .unwrap()
+                    .push(body_json["model"].as_str().unwrap_or("").to_string());
+                json!({
+                    "conversation": {
+                        "id": "conv-stable-lock",
+                        "model": body_json["model"],
+                        "state": {
+                            "runState": "RUN_STATE_RUNNING",
+                            "updateTime": "2026-11-30T00:00:00Z",
+                            "summary": ""
+                        }
+                    }
+                })
+            } else {
+                json!({
+                    "conversation": {
+                        "id": "conv-stable-lock",
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "updateTime": "2026-11-30T00:00:02Z",
+                            "summary": "Locked OK"
+                        }
+                    }
+                })
+            };
+            let body_str = resp_body.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    // 3a: via builder `.with_prefer_cache_stable_model(true)`
+    let agy_locked = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{agy_addr}"),
+        "csrf-lock",
+        None,
+    )
+    .with_poll_interval(Duration::from_millis(10))
+    .with_prefer_cache_stable_model(true);
+    let task3a = sample_task("t-agy-lock-a", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx3a = sample_ctx(PathBuf::from("."), task3a);
+    ctx3a.model = Some("gemini-pro-orchestrator-neon".to_string());
+    let (tx3a, _rx3a) = mpsc::channel(16);
+    agy_locked.execute(ctx3a, tx3a).await.unwrap();
+
+    // 3b: via `ctx.metadata["prefer_cache_stable_model"] == true`
+    let agy_default = AntigravityConversationAdapter::with_endpoint(
+        format!("http://{agy_addr}"),
+        "csrf-lock",
+        None,
+    )
+    .with_poll_interval(Duration::from_millis(10));
+    let task3b = sample_task("t-agy-lock-b", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx3b = sample_ctx(PathBuf::from("."), task3b);
+    ctx3b.model = Some("pro".to_string());
+    ctx3b.metadata = json!({ "prefer_cache_stable_model": true });
+    let (tx3b, _rx3b) = mpsc::channel(16);
+    agy_default.execute(ctx3b, tx3b).await.unwrap();
+
+    agy_srv.await.unwrap();
+    assert_eq!(
+        *agy_models.lock().unwrap(),
+        vec![
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-neon-high".to_string(),
+        ]
+    );
 }

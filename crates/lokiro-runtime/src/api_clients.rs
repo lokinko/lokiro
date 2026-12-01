@@ -16,8 +16,8 @@ use lokiro_core::{
 };
 
 use crate::adapter::{
-    AdapterEvent, BoxFuture, ExecutionContext, ExecutionOutcome, RuntimeAdapter, RuntimeHealth,
-    SessionContinuation, detect_local_runtimes,
+    AdapterEvent, BoxFuture, ConversationTurn, ExecutionContext, ExecutionOutcome, RuntimeAdapter,
+    RuntimeHealth, SessionContinuation, detect_local_runtimes,
 };
 
 /// Hard ceiling enforced by Lokiro for parallel Codex Responses API calls (`< 16`).
@@ -25,8 +25,261 @@ pub const MAX_CODEX_API_CONCURRENCY: usize = 15;
 pub const DEFAULT_OPENAI_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 pub const DEFAULT_CODEX_API_MODEL: &str = "gpt-4.1";
 
+/// Maximum length accepted by OpenAI Responses API `prompt_cache_key`.
+pub const MAX_PROMPT_CACHE_KEY_LEN: usize = 64;
+
 pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+
+/// Default token budget applied when replaying multi-turn `conversation_history` to Gemini API.
+pub const DEFAULT_GEMINI_HISTORY_TOKEN_BUDGET: usize = 24_000;
+
+/// Standard FIPS 180-4 SHA-256 lowercase hex digest (zero external dependency to keep Cargo.lock untouched).
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let b = i * 4;
+            *word = u32::from_be_bytes([chunk[b], chunk[b + 1], chunk[b + 2], chunk[b + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+/// Normalizes an arbitrary cache key into a deterministic `<= 64`-character ASCII string
+/// suitable for OpenAI `prompt_cache_key`.
+///
+/// Keys already `<= 64` ASCII bytes are returned unchanged (trimmed). Longer or non-ASCII keys
+/// are deterministically hashed via SHA-256 (`<prefix_up_to_31>:<sha256_32>`).
+pub fn normalize_prompt_cache_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= MAX_PROMPT_CACHE_KEY_LEN && trimmed.is_ascii() {
+        return trimmed.to_string();
+    }
+    let hex_full = sha256_hex(trimmed.as_bytes());
+    let hash32 = &hex_full[..32];
+    let prefix_raw: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))
+        .take(31)
+        .collect();
+    let prefix = if prefix_raw.is_empty() {
+        "lokiro"
+    } else {
+        prefix_raw.as_str()
+    };
+    format!("{prefix}:{hash32}")
+}
+
+fn dedup_prompt_against_system(system_prompt: Option<&str>, prompt: &str) -> String {
+    let Some(sys) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return prompt.to_string();
+    };
+    if let Some(rest) = prompt.trim_start().strip_prefix(sys) {
+        let cleaned = rest.trim_start_matches(['\r', '\n', ' ', '\t']);
+        if !cleaned.is_empty() {
+            return cleaned.to_string();
+        }
+    }
+    prompt.to_string()
+}
+
+fn truncate_text_utf8_tokens(text: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 || text.is_empty() {
+        return String::new();
+    }
+    let max_bytes = max_tokens.saturating_mul(4);
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_string();
+    }
+    let mut end = (max_bytes - 3).min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = text[..end].trim_end();
+    if prefix.is_empty() {
+        text[..end].to_string()
+    } else {
+        format!("{prefix}...")
+    }
+}
+
+/// Deterministically bounds a multi-turn Gemini `conversation_history` to `max_tokens`
+/// using an anchor-preserving sliding window so long conversations do not grow quadratically.
+pub fn compact_gemini_conversation_history(
+    history: &[ConversationTurn],
+    max_tokens: usize,
+) -> Vec<ConversationTurn> {
+    if history.is_empty() || max_tokens == 0 {
+        return Vec::new();
+    }
+
+    let total_tokens: usize = history.iter().map(|t| estimate_tokens(&t.text)).sum();
+    if total_tokens <= max_tokens {
+        return history.to_vec();
+    }
+
+    if history.len() == 1 {
+        let truncated = truncate_text_utf8_tokens(&history[0].text, max_tokens);
+        return vec![ConversationTurn {
+            role: history[0].role.clone(),
+            text: truncated,
+        }];
+    }
+
+    // Reserve an optional prefix anchor (first turn) when there are >= 3 turns and enough budget.
+    let keep_anchor = history.len() >= 3 && max_tokens >= 64;
+    let mut anchor_turn: Option<ConversationTurn> = None;
+    let mut remaining = max_tokens;
+
+    if keep_anchor {
+        let anchor_budget = (max_tokens / 5).clamp(16, (max_tokens / 2).max(16));
+        let anchor_text = truncate_text_utf8_tokens(&history[0].text, anchor_budget);
+        let used = estimate_tokens(&anchor_text);
+        if used > 0 && used < remaining {
+            remaining -= used;
+            anchor_turn = Some(ConversationTurn {
+                role: history[0].role.clone(),
+                text: anchor_text,
+            });
+        }
+    }
+
+    let start_idx = if anchor_turn.is_some() { 1 } else { 0 };
+    // Reserve modest space for a compaction marker turn if middle turns end up omitted.
+    let marker_reserve = if remaining > 40 { 24 } else { 0 };
+    let mut tail_budget = remaining.saturating_sub(marker_reserve);
+    let mut recent_rev: Vec<ConversationTurn> = Vec::new();
+    let mut first_kept_tail_idx = history.len();
+
+    for idx in (start_idx..history.len()).rev() {
+        let turn = &history[idx];
+        let tok = estimate_tokens(&turn.text);
+        if tok <= tail_budget {
+            tail_budget -= tok;
+            recent_rev.push(turn.clone());
+            first_kept_tail_idx = idx;
+        } else if recent_rev.is_empty() && tail_budget > 0 {
+            let truncated = truncate_text_utf8_tokens(&turn.text, tail_budget);
+            let used = estimate_tokens(&truncated);
+            tail_budget = tail_budget.saturating_sub(used);
+            recent_rev.push(ConversationTurn {
+                role: turn.role.clone(),
+                text: truncated,
+            });
+            first_kept_tail_idx = idx;
+            break;
+        } else {
+            break;
+        }
+    }
+
+    recent_rev.reverse();
+    let dropped_count = first_kept_tail_idx.saturating_sub(start_idx);
+
+    let mut result = Vec::with_capacity(recent_rev.len() + 2);
+    if let Some(anchor) = anchor_turn {
+        result.push(anchor);
+    }
+
+    if dropped_count > 0 {
+        let marker_budget = tail_budget.saturating_add(marker_reserve);
+        if marker_budget > 0 {
+            let marker_raw = format!(
+                "[Compacted {dropped_count} earlier conversation turn(s) to preserve bounded context]"
+            );
+            let marker_text = truncate_text_utf8_tokens(&marker_raw, marker_budget);
+            if !marker_text.is_empty() {
+                result.push(ConversationTurn {
+                    role: "user".to_string(),
+                    text: marker_text,
+                });
+            }
+        }
+    }
+
+    result.extend(recent_rev);
+    result
+}
 
 /// Native `reqwest` SSE client for OpenAI `POST /v1/responses`, strictly gated to `< 16` concurrent calls.
 #[derive(Debug, Clone)]
@@ -88,6 +341,11 @@ impl CodexApiAdapter {
 
     pub fn semaphore(&self) -> &Arc<Semaphore> {
         &self.semaphore
+    }
+
+    /// Normalizes a raw cache key into a deterministic `<= 64`-character `prompt_cache_key`.
+    pub fn normalize_prompt_cache_key(raw: &str) -> String {
+        normalize_prompt_cache_key(raw)
     }
 
     /// Parses one SSE event (`event:` + `data:`) from the OpenAI `/v1/responses` stream.
@@ -236,19 +494,33 @@ impl RuntimeAdapter for CodexApiAdapter {
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or(&self.default_model);
 
+            let prompt_cache_retention = ctx
+                .metadata
+                .get("prompt_cache_retention")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
             let build_body = |use_continuation: bool, prompt_text: &str| -> Value {
+                let effective_input =
+                    dedup_prompt_against_system(ctx.system_prompt.as_deref(), prompt_text);
                 let mut body = json!({
                     "model": model,
-                    "input": prompt_text,
+                    "input": effective_input,
                     "stream": true,
                 });
                 if let Some(effort) = ctx.effort {
                     body["reasoning"] = json!({ "effort": effort.as_str() });
                 }
-                if let Some(ref key) = ctx.cache_key
-                    && !key.trim().is_empty()
-                {
-                    body["prompt_cache_key"] = json!(key);
+                if let Some(ref key) = ctx.cache_key {
+                    let normalized = Self::normalize_prompt_cache_key(key);
+                    if !normalized.is_empty() {
+                        body["prompt_cache_key"] = json!(normalized);
+                    }
+                }
+                if let Some(ref retention) = prompt_cache_retention {
+                    body["prompt_cache_retention"] = json!(retention);
                 }
                 if let Some(ref sys) = ctx.system_prompt
                     && !sys.trim().is_empty()
@@ -505,6 +777,7 @@ pub struct GeminiApiAdapter {
     base_url: String,
     default_model: String,
     max_retries: u32,
+    max_history_tokens: usize,
 }
 
 impl Default for GeminiApiAdapter {
@@ -520,6 +793,7 @@ impl GeminiApiAdapter {
             base_url: DEFAULT_GEMINI_BASE_URL.to_string(),
             default_model: DEFAULT_GEMINI_MODEL.to_string(),
             max_retries: 2,
+            max_history_tokens: DEFAULT_GEMINI_HISTORY_TOKEN_BUDGET,
         }
     }
 
@@ -531,6 +805,20 @@ impl GeminiApiAdapter {
     pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
         self.default_model = model.into();
         self
+    }
+
+    /// Configures the token budget applied when compacting multi-turn `conversation_history`.
+    pub fn with_max_history_tokens(mut self, max_tokens: usize) -> Self {
+        self.max_history_tokens = max_tokens;
+        self
+    }
+
+    /// Deterministically compacts `conversation_history` to fit within `max_tokens`.
+    pub fn compact_conversation_history(
+        history: &[ConversationTurn],
+        max_tokens: usize,
+    ) -> Vec<ConversationTurn> {
+        compact_gemini_conversation_history(history, max_tokens)
     }
 
     pub fn build_endpoint_url(&self, model: &str) -> String {
@@ -611,8 +899,16 @@ impl RuntimeAdapter for GeminiApiAdapter {
                 .unwrap_or(&self.default_model);
 
             let url = self.build_endpoint_url(model);
-            let mut contents: Vec<Value> = ctx
-                .conversation_history
+            let history_budget = ctx
+                .metadata
+                .get("max_history_tokens")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(self.max_history_tokens);
+            let compacted_history =
+                Self::compact_conversation_history(&ctx.conversation_history, history_budget);
+
+            let mut contents: Vec<Value> = compacted_history
                 .iter()
                 .map(|turn| {
                     let role = if turn.role == "assistant" || turn.role == "model" {
@@ -626,37 +922,56 @@ impl RuntimeAdapter for GeminiApiAdapter {
                     })
                 })
                 .collect();
+            let effective_prompt =
+                dedup_prompt_against_system(ctx.system_prompt.as_deref(), &ctx.prompt);
             contents.push(json!({
                 "role": "user",
                 "parts": [
-                    { "text": ctx.prompt }
+                    { "text": effective_prompt }
                 ]
             }));
-            let mut body = json!({
-                "contents": contents
-            });
-            if let Some(ref sys) = ctx.system_prompt
-                && !sys.trim().is_empty()
-            {
-                body["systemInstruction"] = json!({
-                    "parts": [{ "text": sys }]
+
+            let cached_content = ctx
+                .metadata
+                .get("gemini_cached_content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let build_gemini_body = |use_cached_content: bool| -> Value {
+                let mut body = json!({
+                    "contents": contents
                 });
-            }
-            if let Some(effort) = ctx.effort {
-                let thinking_budget = match effort {
-                    ReasoningEffort::Minimal => 128,
-                    ReasoningEffort::Low => 1024,
-                    ReasoningEffort::Medium => 4096,
-                    ReasoningEffort::High => 8192,
-                    ReasoningEffort::XHigh => 16384,
-                    ReasoningEffort::Max => 24576,
-                };
-                body["generationConfig"] = json!({
-                    "thinkingConfig": {
-                        "thinkingBudget": thinking_budget
-                    }
-                });
-            }
+                if use_cached_content && let Some(ref cc) = cached_content {
+                    body["cachedContent"] = json!(cc);
+                } else if let Some(ref sys) = ctx.system_prompt
+                    && !sys.trim().is_empty()
+                {
+                    body["systemInstruction"] = json!({
+                        "parts": [{ "text": sys }]
+                    });
+                }
+                if let Some(effort) = ctx.effort {
+                    let thinking_budget = match effort {
+                        ReasoningEffort::Minimal => 128,
+                        ReasoningEffort::Low => 1024,
+                        ReasoningEffort::Medium => 4096,
+                        ReasoningEffort::High => 8192,
+                        ReasoningEffort::XHigh => 16384,
+                        ReasoningEffort::Max => 24576,
+                    };
+                    body["generationConfig"] = json!({
+                        "thinkingConfig": {
+                            "thinkingBudget": thinking_budget
+                        }
+                    });
+                }
+                body
+            };
+
+            let mut using_cached_content = cached_content.is_some();
+            let mut body = build_gemini_body(using_cached_content);
 
             let session_id = ctx
                 .session_continuation
@@ -698,6 +1013,23 @@ impl RuntimeAdapter for GeminiApiAdapter {
                     break resp.json::<Value>().await.map_err(|err| {
                         LokiroError::Runtime(format!("invalid Gemini API JSON response: {err}"))
                     })?;
+                }
+
+                if using_cached_content
+                    && (status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND)
+                {
+                    using_cached_content = false;
+                    body = build_gemini_body(false);
+                    let _ = events
+                        .send(AdapterEvent::Progress {
+                            step_id: step_id.clone(),
+                            percent: None,
+                            message: format!(
+                                "Gemini cachedContent returned HTTP {status}; retrying with inline systemInstruction"
+                            ),
+                        })
+                        .await;
+                    continue;
                 }
 
                 let retryable =
