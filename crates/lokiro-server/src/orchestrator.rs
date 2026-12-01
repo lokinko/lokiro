@@ -3132,15 +3132,28 @@ async fn handle_approval_resolved(
                     .await
                     .map(|t| t.title)
                     .unwrap_or_else(|_| tid.to_string());
-                let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(
-                    state,
-                    &merge_item.worktree,
-                    &merge_item.target_branch,
-                    tid,
-                    &task_title,
-                )
-                .await;
-                if !has_commits {
+                let worktree_exists = merge_item.worktree.worktree_path.exists();
+                let has_commits = if worktree_exists {
+                    let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(
+                        state,
+                        &merge_item.worktree,
+                        &merge_item.target_branch,
+                        tid,
+                        &task_title,
+                    )
+                    .await;
+                    has_commits
+                } else {
+                    state
+                        .worktree_mgr
+                        .has_commits_ahead(
+                            &merge_item.worktree.repo_root,
+                            &merge_item.worktree.branch,
+                            &merge_item.target_branch,
+                        )
+                        .await
+                };
+                if worktree_exists && !has_commits {
                     let _ = cleanup_worktree_only(state, &merge_item).await;
                 } else {
                     match finalize_worktree_merge_or_resolve_conflict(
@@ -3162,6 +3175,14 @@ async fn handle_approval_resolved(
                             if !is_merge_already_in_flight_err(&err) {
                                 let _ = persist_pending_worktree_merge(&state.store, &merge_item)
                                     .await;
+                                emit_worktree_merge_failed(
+                                    state,
+                                    &approval.workspace_id,
+                                    &merge_item,
+                                    approval.agent_id.as_deref(),
+                                    &err.to_string(),
+                                )
+                                .await;
                             }
                             clear_approval_merge_pending(rid, tid).await;
                             tracing::warn!(run_id = %rid, task_id = %tid, error = %err, "deferred worktree merge failed");
@@ -3366,6 +3387,28 @@ async fn execute_mock_step(
     lane_index: usize,
 ) -> LokiroResult<()> {
     let task = state.store.get_task(task_id).await?;
+    let all_tasks = state
+        .store
+        .list_tasks(workspace_id, None)
+        .await
+        .unwrap_or_default();
+    let is_parent_rollup = is_parent_rollup_task(compiled_plan, &task, &all_tasks);
+    let step_phase: &'static str = if is_parent_rollup {
+        "optimizing"
+    } else {
+        "executing"
+    };
+    let step_role: &'static str = if is_parent_rollup {
+        "parent_rollup"
+    } else {
+        "leaf"
+    };
+    let child_task_ids = if is_parent_rollup {
+        collect_rollup_child_task_ids(compiled_plan, &task, &all_tasks)
+    } else {
+        Vec::new()
+    };
+
     let agent_id = format!("mock-{}-{}", short_id(run_id), short_id(task_id));
     let agent_name = format!("Mock Worker ({} / lane {})", task.title, lane_index);
 
@@ -3451,6 +3494,38 @@ async fn execute_mock_step(
     let model_hint = task_model.clone();
     let agent_id_for_usage = agent_id.clone();
 
+    let mut dispatch_payload = json!({
+        "provider": AgentProvider::Mock,
+        "transport": AgentTransport::InProcess,
+        "agent_id": agent_id,
+        "phase": step_phase,
+        "step_role": step_role,
+        "child_task_ids": child_task_ids,
+        "workspace_id": workspace_id,
+        "workspace_root": crate::workspace_path::normalize_workspace_root_path(
+            &workspace_root.to_string_lossy()
+        ),
+    });
+    if let Some(ref m) = model_hint
+        && let Some(obj) = dispatch_payload.as_object_mut()
+    {
+        obj.insert("model".to_string(), json!(m));
+        obj.insert("requested_model".to_string(), json!(m));
+        obj.insert("effective_model".to_string(), json!(m));
+    }
+    let _ = state
+        .store
+        .append_audit_event(
+            workspace_id,
+            Some(run_id),
+            Some(task_id),
+            Some(&agent_id),
+            "orchestrator.step_dispatched",
+            "system",
+            dispatch_payload,
+        )
+        .await;
+
     let mut mock_meta = task.metadata.clone();
     enrich_workspace_exec_metadata(&mut mock_meta, workspace_id, workspace_root);
     let ctx = ExecutionContext {
@@ -3494,7 +3569,7 @@ async fn execute_mock_step(
             AgentProvider::Mock,
             AgentTransport::InProcess,
             model_hint.as_deref(),
-            "executing",
+            step_phase,
             &prompt,
             outcome,
         )
@@ -3760,6 +3835,14 @@ impl MockRuntimeCallbacks for StoreMockCallbacks {
                                     let _ = persist_pending_worktree_merge(
                                         &state.store,
                                         &merge_item,
+                                    )
+                                    .await;
+                                    emit_worktree_merge_failed(
+                                        &state,
+                                        &workspace_id,
+                                        &merge_item,
+                                        Some(&agent_id),
+                                        &err.to_string(),
                                     )
                                     .await;
                                 }
@@ -4125,6 +4208,7 @@ async fn post_conflict_channel_msg(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn emit_conflict_party_event(
     store: &lokiro_store::Store,
     workspace_id: &str,
@@ -4132,6 +4216,7 @@ async fn emit_conflict_party_event(
     conflict_id: &str,
     channel_id: &str,
     task_id: Option<&str>,
+    parent_task_id: Option<&str>,
     agent_id: Option<&str>,
     role: &str,
     phase: &str,
@@ -4152,6 +4237,7 @@ async fn emit_conflict_party_event(
             json!({
                 "conflict_id": conflict_id,
                 "conflict_channel_id": channel_id,
+                "parent_task_id": parent_task_id,
                 "role": role,
                 "phase": phase,
                 "round": round,
@@ -4592,6 +4678,7 @@ async fn run_mock_joint_conflict_resolution(
             conflict_id,
             channel_id,
             Some(&cp_task.id),
+            incoming_task.parent_task_id.as_deref(),
             Some(cp_agent),
             "counterparty",
             "proposal",
@@ -4625,6 +4712,7 @@ async fn run_mock_joint_conflict_resolution(
             conflict_id,
             channel_id,
             Some(&incoming_task.id),
+            incoming_task.parent_task_id.as_deref(),
             Some(incoming_agent_id),
             "incoming",
             "resolution",
@@ -4675,6 +4763,7 @@ async fn run_mock_joint_conflict_resolution(
         conflict_id,
         channel_id,
         Some(&incoming_task.id),
+        incoming_task.parent_task_id.as_deref(),
         Some(incoming_agent_id),
         "incoming",
         "resolution",
@@ -4706,6 +4795,7 @@ async fn run_mock_joint_conflict_resolution(
             conflict_id,
             channel_id,
             Some(&cp_task.id),
+            incoming_task.parent_task_id.as_deref(),
             Some(cp_agent),
             "counterparty",
             "signoff",
@@ -4819,6 +4909,7 @@ async fn run_live_joint_conflict_resolution(
                 conflict_id,
                 channel_id,
                 Some(&cp_task.id),
+                incoming_task.parent_task_id.as_deref(),
                 Some(cp_agent),
                 "counterparty",
                 "proposal",
@@ -4915,6 +5006,7 @@ async fn run_live_joint_conflict_resolution(
                         conflict_id,
                         channel_id,
                         Some(&cp_task.id),
+                        incoming_task.parent_task_id.as_deref(),
                         Some(cp_agent),
                         "counterparty",
                         "proposal",
@@ -5040,6 +5132,7 @@ async fn run_live_joint_conflict_resolution(
         conflict_id,
         channel_id,
         Some(&incoming_task.id),
+        incoming_task.parent_task_id.as_deref(),
         Some(incoming_agent_id),
         "incoming",
         "resolution",
@@ -5157,6 +5250,7 @@ async fn run_live_joint_conflict_resolution(
             conflict_id,
             channel_id,
             Some(&cp_task.id),
+            incoming_task.parent_task_id.as_deref(),
             Some(cp_agent),
             "counterparty",
             "signoff",
@@ -5208,6 +5302,165 @@ async fn finalize_worktree_merge_or_resolve_conflict(
     result
 }
 
+#[derive(Debug, Clone, Default)]
+struct ParentMergeProgress {
+    parent_task_id: Option<String>,
+    merged_child_count: usize,
+    total_child_count: usize,
+}
+
+async fn resolve_parent_merge_progress(
+    store: &lokiro_store::Store,
+    ws_id: &str,
+    run_id: &str,
+    task_id: &str,
+    include_current_task: bool,
+) -> ParentMergeProgress {
+    let incoming_task = store.get_task(task_id).await.ok();
+    let parent_task_id = incoming_task.and_then(|t| t.parent_task_id);
+    let Some(ref pid) = parent_task_id else {
+        return ParentMergeProgress {
+            parent_task_id: None,
+            merged_child_count: usize::from(include_current_task),
+            total_child_count: 0,
+        };
+    };
+
+    let all_tasks = store.list_tasks(ws_id, None).await.unwrap_or_default();
+    let children: Vec<&TaskNode> = all_tasks
+        .iter()
+        .filter(|t| {
+            t.parent_task_id.as_deref() == Some(pid.as_str()) && t.status != TaskStatus::Cancelled
+        })
+        .collect();
+    let total_child_count = children.len();
+
+    let merged_events = store
+        .list_latest_timeline(ws_id, Some(run_id), None, Some("worktree.merged"), Some(400))
+        .await
+        .unwrap_or_default();
+    let merged_task_ids: HashSet<String> = merged_events
+        .into_iter()
+        .filter_map(|ev| ev.task_id)
+        .collect();
+
+    let mut merged_child_count = 0usize;
+    for child in &children {
+        if child.id == task_id {
+            if include_current_task {
+                merged_child_count += 1;
+            }
+        } else if merged_task_ids.contains(&child.id)
+            || (child.status == TaskStatus::Done
+                && child.isolation_mode != IsolationMode::GitWorktree)
+        {
+            merged_child_count += 1;
+        }
+    }
+
+    ParentMergeProgress {
+        parent_task_id,
+        merged_child_count,
+        total_child_count,
+    }
+}
+
+async fn emit_worktree_merge_failed(
+    state: &AppState,
+    ws_id: &str,
+    item: &PendingWorktreeMerge,
+    agent_id: Option<&str>,
+    err_msg: &str,
+) {
+    let progress = resolve_parent_merge_progress(
+        &state.store,
+        ws_id,
+        &item.run_id,
+        &item.task_id,
+        false,
+    )
+    .await;
+    let _ = state
+        .store
+        .append_audit_event(
+            ws_id,
+            Some(&item.run_id),
+            Some(&item.task_id),
+            agent_id,
+            "worktree.merge_failed",
+            "system",
+            json!({
+                "branch": item.worktree.branch,
+                "target_branch": item.target_branch,
+                "parent_task_id": progress.parent_task_id,
+                "merged_child_count": progress.merged_child_count,
+                "total_child_count": progress.total_child_count,
+                "error": err_msg,
+            }),
+        )
+        .await;
+}
+
+fn collect_rollup_child_task_ids(
+    compiled_plan: &CompiledPlan,
+    task: &TaskNode,
+    all_tasks: &[TaskNode],
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for t in all_tasks {
+        if t.parent_task_id.as_deref() == Some(task.id.as_str())
+            && t.status != TaskStatus::Cancelled
+            && seen.insert(t.id.clone())
+        {
+            ids.push(t.id.clone());
+        }
+    }
+    if let Some(entry) = compiled_plan
+        .context_plan
+        .iter()
+        .find(|c| c.task_id == task.id)
+    {
+        for uid in &entry.upstream_handoff_task_ids {
+            if uid != &task.id && seen.insert(uid.clone()) {
+                ids.push(uid.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn is_parent_rollup_task(
+    compiled_plan: &CompiledPlan,
+    task: &TaskNode,
+    all_tasks: &[TaskNode],
+) -> bool {
+    if compiled_plan
+        .leaf_task_ids
+        .iter()
+        .any(|id| id == &task.id)
+    {
+        return false;
+    }
+    let lane_is_leaf = compiled_plan
+        .waves
+        .iter()
+        .flat_map(|w| w.lanes.iter())
+        .find(|l| l.task_id == task.id)
+        .is_some_and(|l| l.is_leaf);
+    if lane_is_leaf {
+        return false;
+    }
+    !collect_rollup_child_task_ids(compiled_plan, task, all_tasks).is_empty()
+}
+
+async fn is_task_actively_running(store: &lokiro_store::Store, task_id: &str) -> bool {
+    store
+        .get_task(task_id)
+        .await
+        .is_ok_and(|t| matches!(t.status, TaskStatus::Claimed | TaskStatus::Running))
+}
+
 async fn finalize_worktree_merge_inner(
     state: &AppState,
     item: &PendingWorktreeMerge,
@@ -5231,6 +5484,15 @@ async fn finalize_worktree_merge_inner(
     .await
     .unwrap_or_else(|| format!("agent-{}", short_id(&item.task_id)));
 
+    let merge_progress_before = resolve_parent_merge_progress(
+        &state.store,
+        &ws_id,
+        &item.run_id,
+        &item.task_id,
+        false,
+    )
+    .await;
+
     let existing_conflict = state
         .store
         .list_worktree_merge_conflicts(&ws_id, Some(&item.run_id))
@@ -5241,6 +5503,26 @@ async fn finalize_worktree_merge_inner(
             c.incoming_task_id == item.task_id
                 && c.status != WorktreeConflictStatus::Resolved
         });
+
+    let _ = state
+        .store
+        .append_audit_event(
+            &ws_id,
+            Some(&item.run_id),
+            Some(&item.task_id),
+            Some(&incoming_agent_id),
+            "worktree.merge_started",
+            "system",
+            json!({
+                "branch": item.worktree.branch,
+                "target_branch": item.target_branch,
+                "parent_task_id": merge_progress_before.parent_task_id,
+                "merged_child_count": merge_progress_before.merged_child_count,
+                "total_child_count": merge_progress_before.total_child_count,
+                "agent_id": incoming_agent_id,
+            }),
+        )
+        .await;
 
     let initial_outcome = {
         let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
@@ -5262,6 +5544,14 @@ async fn finalize_worktree_merge_inner(
             branch_head_sha,
         } => {
             let resolved_by = if let Some(ref existing) = existing_conflict {
+                let merge_progress_after = resolve_parent_merge_progress(
+                    &state.store,
+                    &ws_id,
+                    &item.run_id,
+                    &item.task_id,
+                    true,
+                )
+                .await;
                 let summary = format!(
                     "Resolved and merged cleanly into '{}' on retry ({})",
                     item.target_branch, merge_sha
@@ -5289,6 +5579,9 @@ async fn finalize_worktree_merge_inner(
                         json!({
                             "conflict_id": existing.id,
                             "conflict_channel_id": existing.conflict_channel_id,
+                            "parent_task_id": merge_progress_after.parent_task_id,
+                            "merged_child_count": merge_progress_after.merged_child_count,
+                            "total_child_count": merge_progress_after.total_child_count,
                             "incoming_task_id": item.task_id,
                             "incoming_agent_id": incoming_agent_id,
                             "counterparty_task_id": existing.counterparty_task_id,
@@ -5460,6 +5753,9 @@ async fn finalize_worktree_merge_inner(
                 "conflict_channel_name": conflict_channel.name,
                 "branch": item.worktree.branch,
                 "target_branch": item.target_branch,
+                "parent_task_id": merge_progress_before.parent_task_id,
+                "merged_child_count": merge_progress_before.merged_child_count,
+                "total_child_count": merge_progress_before.total_child_count,
                 "incoming_task_id": item.task_id,
                 "incoming_agent_id": incoming_agent_id,
                 "counterparty_task_id": cp_task_id,
@@ -5668,6 +5964,14 @@ async fn finalize_worktree_merge_inner(
                                 None,
                             )
                             .await;
+                        let merge_progress_after = resolve_parent_merge_progress(
+                            &state.store,
+                            &ws_id,
+                            &item.run_id,
+                            &item.task_id,
+                            true,
+                        )
+                        .await;
                         let _ = state
                             .store
                             .append_audit_event(
@@ -5680,6 +5984,9 @@ async fn finalize_worktree_merge_inner(
                                 json!({
                                     "conflict_id": conflict_id,
                                     "conflict_channel_id": conflict_channel.id,
+                                    "parent_task_id": merge_progress_after.parent_task_id,
+                                    "merged_child_count": merge_progress_after.merged_child_count,
+                                    "total_child_count": merge_progress_after.total_child_count,
                                     "incoming_task_id": item.task_id,
                                     "incoming_agent_id": incoming_agent_id,
                                     "counterparty_task_id": cp_task_id,
@@ -5801,6 +6108,14 @@ async fn finalize_worktree_merge_inner(
         })
         .await?;
 
+    let merge_progress_escalated = resolve_parent_merge_progress(
+        &state.store,
+        &ws_id,
+        &item.run_id,
+        &item.task_id,
+        false,
+    )
+    .await;
     let _ = state
         .store
         .append_audit_event(
@@ -5814,6 +6129,10 @@ async fn finalize_worktree_merge_inner(
                 "conflict_id": conflict_id,
                 "approval_id": app.id,
                 "conflict_channel_id": conflict_channel.id,
+                "parent_task_id": merge_progress_escalated.parent_task_id,
+                "merged_child_count": merge_progress_escalated.merged_child_count,
+                "total_child_count": merge_progress_escalated.total_child_count,
+                "conflicted_files": escalated_paths,
                 "error": last_failure_reason,
             }),
         )
@@ -5836,6 +6155,14 @@ async fn emit_merged_and_cleanup(
     changed_files: &[String],
     conflict_resolved_by: Option<&[String]>,
 ) -> LokiroResult<()> {
+    let merge_progress = resolve_parent_merge_progress(
+        &state.store,
+        ws_id,
+        &item.run_id,
+        &item.task_id,
+        true,
+    )
+    .await;
     let mut payload = json!({
         "branch": item.worktree.branch,
         "target_branch": item.target_branch,
@@ -5843,6 +6170,9 @@ async fn emit_merged_and_cleanup(
         "head_sha": head_sha,
         "agent_id": agent_id,
         "changed_files": changed_files,
+        "parent_task_id": merge_progress.parent_task_id,
+        "merged_child_count": merge_progress.merged_child_count,
+        "total_child_count": merge_progress.total_child_count,
     });
     if let Some(parties) = conflict_resolved_by
         && let Some(obj) = payload.as_object_mut()
@@ -5887,6 +6217,7 @@ async fn emit_merged_and_cleanup(
             "system",
             json!({
                 "branch": item.worktree.branch,
+                "parent_task_id": merge_progress.parent_task_id,
                 "worktree_path": item.worktree.worktree_path.to_string_lossy(),
             }),
         )
@@ -5933,6 +6264,14 @@ async fn retry_conflict_resolution(
         Err(err) => {
             if !is_merge_already_in_flight_err(&err) {
                 let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+                emit_worktree_merge_failed(
+                    state,
+                    &rec.workspace_id,
+                    &pending,
+                    rec.incoming_agent_id.as_deref(),
+                    &err.to_string(),
+                )
+                .await;
             }
             return Err(err);
         }
@@ -7287,6 +7626,9 @@ fn spawn_shared_group_event_relay(
                     percent, message, ..
                 } => {
                     for (tid, aid) in &targets {
+                        if !is_task_actively_running(&store, tid).await {
+                            continue;
+                        }
                         let _ = store
                             .report_task_progress(
                                 &workspace_id,
@@ -7338,7 +7680,12 @@ fn spawn_shared_group_event_relay(
                             )
                             .await;
                     }
+                    let is_active_run_state =
+                        run_state == "RUN_STATE_RUNNING" || run_state == "starting";
                     for (tid, aid) in &targets {
+                        if is_active_run_state && !is_task_actively_running(&store, tid).await {
+                            continue;
+                        }
                         let actor = format!("agent:{aid}");
                         let mut payload = json!({
                             "phase": "executing",
@@ -7618,6 +7965,14 @@ async fn reconcile_task_outcome(
                                 if !is_merge_already_in_flight_err(&err) {
                                     let _ = persist_pending_worktree_merge(&state.store, &item)
                                         .await;
+                                    emit_worktree_merge_failed(
+                                        state,
+                                        workspace_id,
+                                        &item,
+                                        Some(agent_id),
+                                        &err.to_string(),
+                                    )
+                                    .await;
                                 }
                                 tracing::warn!(
                                     run_id = %run_id,
@@ -7723,6 +8078,14 @@ async fn reconcile_task_outcome(
                                 if !is_merge_already_in_flight_err(&err) {
                                     let _ = persist_pending_worktree_merge(&state.store, &item)
                                         .await;
+                                    emit_worktree_merge_failed(
+                                        state,
+                                        workspace_id,
+                                        &item,
+                                        Some(agent_id),
+                                        &err.to_string(),
+                                    )
+                                    .await;
                                 }
                                 tracing::warn!(
                                     run_id = %run_id,
@@ -7785,6 +8148,14 @@ async fn reconcile_task_outcome(
                         Err(err) => {
                             if !is_merge_already_in_flight_err(&err) {
                                 let _ = persist_pending_worktree_merge(&state.store, &item).await;
+                                emit_worktree_merge_failed(
+                                    state,
+                                    workspace_id,
+                                    &item,
+                                    Some(agent_id),
+                                    &err.to_string(),
+                                )
+                                .await;
                             }
                             tracing::warn!(
                                 run_id = %run_id,
@@ -7845,6 +8216,14 @@ async fn reconcile_task_outcome(
                                 if !is_merge_already_in_flight_err(&err) {
                                     let _ =
                                         persist_pending_worktree_merge(&state.store, &item).await;
+                                    emit_worktree_merge_failed(
+                                        state,
+                                        workspace_id,
+                                        &item,
+                                        Some(agent_id),
+                                        &err.to_string(),
+                                    )
+                                    .await;
                                 }
                                 tracing::warn!(
                                     run_id = %run_id,
@@ -8078,6 +8457,28 @@ async fn execute_live_step_with_session(
         .await?;
     state.track_leases(&claimed.leases);
 
+    let all_tasks = state
+        .store
+        .list_tasks(workspace_id, None)
+        .await
+        .unwrap_or_default();
+    let is_parent_rollup = is_parent_rollup_task(compiled_plan, &task, &all_tasks);
+    let step_phase: &'static str = if is_parent_rollup {
+        "optimizing"
+    } else {
+        "executing"
+    };
+    let step_role: &'static str = if is_parent_rollup {
+        "parent_rollup"
+    } else {
+        "leaf"
+    };
+    let child_task_ids = if is_parent_rollup {
+        collect_rollup_child_task_ids(compiled_plan, &task, &all_tasks)
+    } else {
+        Vec::new()
+    };
+
     let step_job = state
         .store
         .create_runtime_job(RuntimeJob {
@@ -8099,6 +8500,9 @@ async fn execute_live_step_with_session(
                 "step_id": step_id,
                 "lane_index": lane_index,
                 "session_key": session_key,
+                "phase": step_phase,
+                "step_role": step_role,
+                "child_task_ids": child_task_ids,
             }),
             started_at: Utc::now(),
             updated_at: Utc::now(),
@@ -8110,6 +8514,9 @@ async fn execute_live_step_with_session(
         "provider": binding.provider,
         "transport": binding.transport,
         "agent_id": agent_id,
+        "phase": step_phase,
+        "step_role": step_role,
+        "child_task_ids": child_task_ids,
         "inherited_from_parent": inherited_from_parent,
         "parent_session_id": session_continuation.as_ref().map(|c| match c {
             SessionContinuation::Resume { session_id }
@@ -8138,6 +8545,11 @@ async fn execute_live_step_with_session(
             dispatch_payload,
         )
         .await;
+    let start_msg = if is_parent_rollup {
+        "Parent rollup optimization started"
+    } else {
+        "Worker started execution"
+    };
     let _ = state
         .store
         .report_task_progress(
@@ -8146,7 +8558,7 @@ async fn execute_live_step_with_session(
             task_id,
             &agent_id,
             Some(5),
-            "Worker started execution",
+            start_msg,
         )
         .await;
 
@@ -8239,7 +8651,7 @@ async fn execute_live_step_with_session(
         Some(run_id.to_string()),
         task_id.to_string(),
         agent_id.clone(),
-        "executing",
+        step_phase,
         TelemetryRelayContext {
             transport: binding.transport,
             shared: runtime_telemetry.clone(),
@@ -8318,7 +8730,7 @@ async fn execute_live_step_with_session(
         binding.provider,
         binding.transport,
         final_telemetry.effective_model.as_deref(),
-        "executing",
+        step_phase,
         &effective_prompt,
         &outcome,
     )
@@ -8557,6 +8969,8 @@ async fn execute_live_shared_group(
             "provider": binding.provider,
             "transport": binding.transport,
             "agent_id": agent_id,
+            "phase": "executing",
+            "step_role": "leaf",
             "shared_conversation": true,
             "shared_parent_task_id": parent_task_id,
             "shared_sibling_count": sibling_count,
@@ -12380,5 +12794,199 @@ fn earlier() -> Result<(), ()> {
         );
         drop(active_repo_lock);
         drop(active_sess_lock);
+    }
+
+    #[tokio::test]
+    async fn shared_group_event_relay_skips_in_review_and_done_siblings() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let now = Utc::now();
+        store
+            .create_workspace(Workspace {
+                id: "ws-shared-relay".to_string(),
+                name: "Shared Relay WS".to_string(),
+                root_path: "/tmp/ws-shared-relay".to_string(),
+                description: None,
+                default_isolation: IsolationMode::GitWorktree,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let make_node = |id: &str, status: TaskStatus, parent: Option<&str>| TaskNode {
+            id: id.to_string(),
+            workspace_id: "ws-shared-relay".to_string(),
+            title: id.to_string(),
+            description: String::new(),
+            status,
+            priority: 1,
+            isolation_mode: IsolationMode::GitWorktree,
+            approval_policy: ApprovalPolicy::OnComplete,
+            discovery_policy: lokiro_core::DiscoveryPolicy::default(),
+            write_scope: vec![],
+            read_scope: vec![],
+            context_doc_ids: vec![],
+            assigned_agent_id: None,
+            preferred_provider: Some(AgentProvider::Antigravity),
+            created_by_type: if parent.is_none() {
+                TaskAuthorType::Human
+            } else {
+                TaskAuthorType::Agent
+            },
+            created_by_id: if parent.is_none() {
+                "human_director".to_string()
+            } else {
+                "agent".to_string()
+            },
+            parent_task_id: parent.map(ToString::to_string),
+            kanban_column: status.as_str().to_string(),
+            position_x: 0.0,
+            position_y: 0.0,
+            version: 1,
+            metadata: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let parent = store
+            .create_task(make_node("p-shared", TaskStatus::Blocked, None))
+            .await
+            .unwrap();
+        let c_done = store
+            .create_task(make_node("c-done", TaskStatus::Done, Some(&parent.id)))
+            .await
+            .unwrap();
+        let c_review = store
+            .create_task(make_node("c-review", TaskStatus::InReview, Some(&parent.id)))
+            .await
+            .unwrap();
+        let c_running = store
+            .create_task(make_node("c-running", TaskStatus::Running, Some(&parent.id)))
+            .await
+            .unwrap();
+
+        let edges = vec![
+            TaskEdge {
+                id: "e-p-done".to_string(),
+                workspace_id: "ws-shared-relay".to_string(),
+                from_task_id: parent.id.clone(),
+                to_task_id: c_done.id.clone(),
+                kind: EdgeKind::HardDependency,
+                condition: None,
+                created_at: now,
+            },
+            TaskEdge {
+                id: "e-p-review".to_string(),
+                workspace_id: "ws-shared-relay".to_string(),
+                from_task_id: parent.id.clone(),
+                to_task_id: c_review.id.clone(),
+                kind: EdgeKind::HardDependency,
+                condition: None,
+                created_at: now,
+            },
+            TaskEdge {
+                id: "e-p-running".to_string(),
+                workspace_id: "ws-shared-relay".to_string(),
+                from_task_id: parent.id.clone(),
+                to_task_id: c_running.id.clone(),
+                kind: EdgeKind::HardDependency,
+                condition: None,
+                created_at: now,
+            },
+        ];
+        let plan = lokiro_core::compile_workflow(
+            &[parent.clone(), c_done.clone(), c_review.clone(), c_running.clone()],
+            &edges,
+            &[],
+            &CompileOptions {
+                entry_task_ids: vec![parent.id.clone()],
+                max_parallel_per_wave: None,
+                include_pinned_context: false,
+            },
+        )
+        .unwrap();
+        assert!(is_parent_rollup_task(
+            &plan,
+            &parent,
+            &[parent.clone(), c_done.clone(), c_review.clone(), c_running.clone()]
+        ));
+        assert!(!is_parent_rollup_task(
+            &plan,
+            &c_running,
+            &[parent.clone(), c_done.clone(), c_review.clone(), c_running.clone()]
+        ));
+
+        let (events_tx, events_rx) = mpsc::channel(16);
+        let shared_tel = Arc::new(tokio::sync::Mutex::new(RuntimeTelemetryState::new(
+            resolve_model_telemetry(
+                AgentProvider::Antigravity,
+                AgentTransport::AntigravityConversation,
+                None,
+                None,
+            ),
+        )));
+        let handle = spawn_shared_group_event_relay(
+            store.clone(),
+            "ws-shared-relay".to_string(),
+            "run-shared-1".to_string(),
+            parent.id.clone(),
+            vec![
+                (c_done.id.clone(), "ag-done".to_string()),
+                (c_review.id.clone(), "ag-review".to_string()),
+                (c_running.id.clone(), "ag-running".to_string()),
+            ],
+            TelemetryRelayContext {
+                transport: AgentTransport::AntigravityConversation,
+                shared: shared_tel,
+                sync_agent_metadata: false,
+                job_ids: vec![],
+            },
+            events_rx,
+        );
+
+        events_tx
+            .send(AdapterEvent::Progress {
+                step_id: "step-shared-1".to_string(),
+                percent: Some(50),
+                message: "Sibling still executing".to_string(),
+            })
+            .await
+            .unwrap();
+        events_tx
+            .send(AdapterEvent::ConversationState {
+                step_id: "step-shared-1".to_string(),
+                conversation_id: "conv-shared-1".to_string(),
+                provider: AgentProvider::Antigravity,
+                model: Some("gemini-pro".to_string()),
+                run_state: "RUN_STATE_RUNNING".to_string(),
+                summary: Some("Working on c-running".to_string()),
+            })
+            .await
+            .unwrap();
+        drop(events_tx);
+        handle.await.unwrap();
+
+        let timeline = store
+            .list_timeline("ws-shared-relay", None, None, None, Some(100))
+            .await
+            .unwrap();
+        let has_event_for = |tid: &str, et: &str| {
+            timeline
+                .iter()
+                .any(|ev| ev.task_id.as_deref() == Some(tid) && ev.event_type == et)
+        };
+
+        assert!(has_event_for("c-running", "task.progress"));
+        assert!(has_event_for("c-running", "task.conversation_state"));
+        assert!(
+            !has_event_for("c-done", "task.progress")
+                && !has_event_for("c-done", "task.conversation_state"),
+            "done sibling must not be overwritten by shared group events"
+        );
+        assert!(
+            !has_event_for("c-review", "task.progress")
+                && !has_event_for("c-review", "task.conversation_state"),
+            "in_review sibling must not be overwritten by shared group events"
+        );
     }
 }

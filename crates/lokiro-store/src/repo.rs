@@ -2884,6 +2884,7 @@ impl Store {
             .map_err(map_sqlx_err)?;
 
             let mut steps = Vec::new();
+            let mut status_updates: Vec<(String, TaskStatus, TaskStatus, usize)> = Vec::new();
             for wave in &plan.waves {
                 for lane in &wave.lanes {
                     let task_row = sqlx::query("SELECT status FROM tasks WHERE id = ? AND workspace_id = ?")
@@ -2962,6 +2963,15 @@ impl Store {
                         .execute(&mut *conn)
                         .await
                         .map_err(map_sqlx_err)?;
+
+                        if current_status != step_status {
+                            status_updates.push((
+                                lane.task_id.clone(),
+                                step_status,
+                                current_status,
+                                wave.wave_index,
+                            ));
+                        }
                     }
 
                     let step = RunStep {
@@ -3056,6 +3066,27 @@ impl Store {
                 )
                 .await?,
             );
+
+            for (tid, next_status, prev_status, wave_index) in status_updates {
+                events.push(
+                    insert_audit_tx(
+                        &mut conn,
+                        workspace_id,
+                        Some(&run.id),
+                        Some(&tid),
+                        None,
+                        "task.updated",
+                        "system",
+                        json!({
+                            "status": next_status,
+                            "previous_status": prev_status,
+                            "wave_index": wave_index,
+                            "reason": "run_started",
+                        }),
+                    )
+                    .await?,
+                );
+            }
 
             if !plan.waves.is_empty() {
                 events.push(
@@ -3223,6 +3254,7 @@ impl Store {
                 .map_err(map_sqlx_err)?;
 
             let mut steps = Vec::new();
+            let mut status_updates: Vec<(String, TaskStatus, TaskStatus, usize)> = Vec::new();
             let mut all_prev_waves_done = true;
             for wave in &new_plan.waves {
                 let mut wave_all_done = true;
@@ -3289,6 +3321,14 @@ impl Store {
                             .execute(&mut *conn)
                             .await
                             .map_err(map_sqlx_err)?;
+                            if current_status != TaskStatus::Ready {
+                                status_updates.push((
+                                    lane.task_id.clone(),
+                                    TaskStatus::Ready,
+                                    current_status,
+                                    wave.wave_index,
+                                ));
+                            }
                         } else if step_status == TaskStatus::Blocked {
                             sqlx::query(
                                 "UPDATE tasks SET status = 'blocked', kanban_column = 'blocked', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ?",
@@ -3299,6 +3339,14 @@ impl Store {
                             .execute(&mut *conn)
                             .await
                             .map_err(map_sqlx_err)?;
+                            if current_status != TaskStatus::Blocked {
+                                status_updates.push((
+                                    lane.task_id.clone(),
+                                    TaskStatus::Blocked,
+                                    current_status,
+                                    wave.wave_index,
+                                ));
+                            }
                         }
 
                         RunStep {
@@ -3431,6 +3479,27 @@ impl Store {
                 )
                 .await?,
             );
+
+            for (tid, next_status, prev_status, wave_index) in status_updates {
+                events.push(
+                    insert_audit_tx(
+                        &mut conn,
+                        &existing.workspace_id,
+                        Some(run_id),
+                        Some(&tid),
+                        None,
+                        "task.updated",
+                        "system",
+                        json!({
+                            "status": next_status,
+                            "previous_status": prev_status,
+                            "wave_index": wave_index,
+                            "reason": "run_replanned",
+                        }),
+                    )
+                    .await?,
+                );
+            }
 
             let has_ready_in_wave = steps
                 .iter()
@@ -4060,6 +4129,24 @@ impl Store {
                         .execute(&mut *conn)
                         .await
                         .map_err(map_sqlx_err)?;
+                        events.push(
+                            insert_audit_tx(
+                                &mut conn,
+                                &run.workspace_id,
+                                Some(run_id),
+                                Some(&step.task_id),
+                                None,
+                                "task.updated",
+                                "system",
+                                json!({
+                                    "status": ts,
+                                    "previous_status": step.status,
+                                    "wave_index": next_wave,
+                                    "reason": "wave_unlocked",
+                                }),
+                            )
+                            .await?,
+                        );
                         continue;
                     }
                     let step_upd = sqlx::query(
@@ -4070,7 +4157,7 @@ impl Store {
                     .await
                     .map_err(map_sqlx_err)?;
                     if step_upd.rows_affected() > 0 || step.status == TaskStatus::Ready {
-                        sqlx::query(
+                        let task_upd = sqlx::query(
                             "UPDATE tasks SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND status IN ('blocked', 'backlog', 'ready')",
                         )
                         .bind(&now_str)
@@ -4078,6 +4165,33 @@ impl Store {
                         .execute(&mut *conn)
                         .await
                         .map_err(map_sqlx_err)?;
+                        let prev_task_status = task_status_opt.as_deref();
+                        let task_changed =
+                            task_upd.rows_affected() > 0 && prev_task_status != Some("ready");
+                        let step_changed = step_upd.rows_affected() > 0;
+                        if task_changed || step_changed {
+                            let prev_status = prev_task_status
+                                .filter(|s| *s != "ready")
+                                .unwrap_or(step.status.as_str());
+                            events.push(
+                                insert_audit_tx(
+                                    &mut conn,
+                                    &run.workspace_id,
+                                    Some(run_id),
+                                    Some(&step.task_id),
+                                    None,
+                                    "task.updated",
+                                    "system",
+                                    json!({
+                                        "status": TaskStatus::Ready,
+                                        "previous_status": prev_status,
+                                        "wave_index": next_wave,
+                                        "reason": "wave_unlocked",
+                                    }),
+                                )
+                                .await?,
+                            );
+                        }
                     }
                 }
 
@@ -4507,6 +4621,26 @@ impl Store {
         let now_str = fmt_dt(now);
         let mut conn = begin_immediate(&self.pool).await?;
         let res: LokiroResult<AuditEvent> = async {
+            let current_status_str: String = sqlx::query_scalar(
+                "SELECT status FROM tasks WHERE id = ? AND workspace_id = ?",
+            )
+            .bind(task_id)
+            .bind(workspace_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| LokiroError::NotFound(format!("task '{task_id}'")))?;
+            let current_status = TaskStatus::from_str(&current_status_str)?;
+            if matches!(
+                current_status,
+                TaskStatus::InReview | TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+            ) {
+                return Err(LokiroError::Conflict(format!(
+                    "task '{task_id}' is already {:?} and cannot accept active progress updates",
+                    current_status
+                )));
+            }
+
             let effective_run_id = resolve_active_run_for_task_tx(
                 &mut conn,
                 workspace_id,

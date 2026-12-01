@@ -9718,3 +9718,479 @@ async fn e2e_retry_worktree_conflict_endpoint_settles_override_approval_and_unlo
     );
     assert!(!final_text.contains("<<<<<<<"));
 }
+
+#[tokio::test]
+async fn parent_worktree_merge_lifecycle_and_rollup_optimizing_sessions_e2e() {
+    let tmp = TempDirGuard::new("parent-rollup-lifecycle");
+    let db_path = tmp.path.join("lokiro.db");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+    let repo_str = repo_dir.to_string_lossy().to_string();
+
+    // 1. Create workspace backed by real temp Git repo
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "Parent Rollup Lifecycle WS",
+            "root_path": repo_str,
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201, "{}", ws_res.text());
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    // 2. Create parent + 2 agent git_worktree children (requiring human confirmation on complete)
+    let p_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Parent Integration Rollup",
+            "description": "Integrate and optimize children",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none"
+        })),
+    )
+    .await;
+    assert_eq!(p_res.status, 201, "{}", p_res.text());
+    let parent_id = p_res.json()["id"].as_str().unwrap().to_string();
+
+    let c1_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Child Alpha",
+            "description": "Implement alpha module",
+            "parent_task_id": parent_id,
+            "created_by_type": "agent",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "write_scope": ["alpha.txt"]
+        })),
+    )
+    .await;
+    assert_eq!(c1_res.status, 201, "{}", c1_res.text());
+    let c1_id = c1_res.json()["id"].as_str().unwrap().to_string();
+
+    let c2_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Child Beta",
+            "description": "Implement beta module",
+            "parent_task_id": parent_id,
+            "created_by_type": "agent",
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete",
+            "write_scope": ["beta.txt"]
+        })),
+    )
+    .await;
+    assert_eq!(c2_res.status, 201, "{}", c2_res.text());
+    let c2_id = c2_res.json()["id"].as_str().unwrap().to_string();
+
+    for cid in [&c1_id, &c2_id] {
+        let edge_res = http_request(
+            addr,
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/edges"),
+            Some(json!({
+                "from_task_id": parent_id,
+                "to_task_id": cid,
+                "kind": "hard_dependency"
+            })),
+        )
+        .await;
+        assert!(
+            edge_res.status == 201 || edge_res.status == 409,
+            "{}",
+            edge_res.text()
+        );
+    }
+
+    // 3. Start mock workflow run rooted at parent
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [parent_id],
+            "dispatch_mock_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    // Wait for both children to reach in_review with pending approvals
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let (app_c1, app_c2) = loop {
+        let apps = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending"),
+            None,
+        )
+        .await
+        .json();
+        let arr = apps.as_array().unwrap();
+        let a1 = arr.iter().find(|a| a["task_id"] == c1_id);
+        let a2 = arr.iter().find(|a| a["task_id"] == c2_id);
+        if let (Some(a1), Some(a2)) = (a1, a2) {
+            break (
+                a1["id"].as_str().unwrap().to_string(),
+                a2["id"].as_str().unwrap().to_string(),
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for child approvals: {apps}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // Write real commits into both child worktrees so deferred merges execute real merges
+    let pending_merges = srv
+        .state
+        .store
+        .take_all_pending_worktree_merges_for_run(&run_id)
+        .await
+        .unwrap();
+    assert_eq!(pending_merges.len(), 2, "expected 2 pending child merges");
+    for pm in pending_merges {
+        let fname = if pm.task_id == c1_id {
+            "alpha.txt"
+        } else {
+            "beta.txt"
+        };
+        std::fs::write(
+            std::path::Path::new(&pm.worktree_path).join(fname),
+            format!("deliverable for {}\n", pm.task_id),
+        )
+        .unwrap();
+        srv.state
+            .worktree_mgr
+            .commit_worktree_changes(std::path::Path::new(&pm.worktree_path), "feat: child work")
+            .await
+            .unwrap();
+        srv.state
+            .store
+            .upsert_pending_worktree_merge(pm)
+            .await
+            .unwrap();
+    }
+
+    // Approve C1 and C2 -> merges run, then Wave 1 parent rollup runs and completes
+    let r1 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_c1}/resolve"),
+        Some(json!({ "decision": "approved", "decided_by": "human_director" })),
+    )
+    .await;
+    assert_eq!(r1.status, 200, "{}", r1.text());
+
+    let r2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_c2}/resolve"),
+        Some(json!({ "decision": "approved", "decided_by": "human_director" })),
+    )
+    .await;
+    assert_eq!(r2.status, 200, "{}", r2.text());
+
+    // Wait for workflow run to complete
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let detail = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if detail["run"]["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for parent rollup run completion: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 4. Inspect timeline events for worktree.merge_started, worktree.merged, task.updated, and optimizing dispatch
+    let timeline_res = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/runs/{run_id}/timeline?limit=500"),
+        None,
+    )
+    .await;
+    assert_eq!(timeline_res.status, 200);
+    let timeline: Vec<AuditEvent> = serde_json::from_slice(&timeline_res.body).unwrap();
+
+    let merge_started_events: Vec<&AuditEvent> = timeline
+        .iter()
+        .filter(|e| e.event_type == "worktree.merge_started")
+        .collect();
+    assert_eq!(
+        merge_started_events.len(),
+        2,
+        "expected 2 worktree.merge_started events"
+    );
+    for ev in &merge_started_events {
+        assert_eq!(ev.payload["parent_task_id"].as_str(), Some(parent_id.as_str()));
+        assert_eq!(ev.payload["total_child_count"].as_u64(), Some(2));
+    }
+
+    let merged_events: Vec<&AuditEvent> = timeline
+        .iter()
+        .filter(|e| e.event_type == "worktree.merged")
+        .collect();
+    assert_eq!(merged_events.len(), 2, "expected 2 worktree.merged events");
+    for ev in &merged_events {
+        assert_eq!(ev.payload["parent_task_id"].as_str(), Some(parent_id.as_str()));
+        assert_eq!(ev.payload["total_child_count"].as_u64(), Some(2));
+    }
+    assert!(
+        merged_events
+            .iter()
+            .any(|ev| ev.payload["merged_child_count"].as_u64() == Some(2)),
+        "final worktree.merged should report merged_child_count=2; got: {merged_events:?}"
+    );
+
+    assert!(
+        timeline.iter().any(|ev| {
+            ev.event_type == "task.updated"
+                && ev.task_id.as_deref() == Some(parent_id.as_str())
+                && ev.payload["status"] == "ready"
+                && ev.payload["reason"] == "wave_unlocked"
+        }),
+        "expected task.updated wave_unlocked for parent"
+    );
+
+    let parent_dispatch = timeline
+        .iter()
+        .find(|ev| {
+            ev.event_type == "orchestrator.step_dispatched"
+                && ev.task_id.as_deref() == Some(parent_id.as_str())
+        })
+        .expect("expected orchestrator.step_dispatched for parent");
+    assert_eq!(parent_dispatch.payload["phase"], "optimizing");
+    assert_eq!(parent_dispatch.payload["step_role"], "parent_rollup");
+    let dispatched_children: Vec<&str> = parent_dispatch.payload["child_task_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(dispatched_children.contains(&c1_id.as_str()));
+    assert!(dispatched_children.contains(&c2_id.as_str()));
+
+    let c1_dispatch = timeline
+        .iter()
+        .find(|ev| {
+            ev.event_type == "orchestrator.step_dispatched"
+                && ev.task_id.as_deref() == Some(c1_id.as_str())
+        })
+        .expect("expected orchestrator.step_dispatched for child c1");
+    assert_eq!(c1_dispatch.payload["phase"], "executing");
+    assert_eq!(c1_dispatch.payload["step_role"], "leaf");
+
+    // 5. Verify GET /api/v1/workspaces/sessions reflects parent optimizing phase
+    let sessions = http_request(addr, "GET", "/api/v1/workspaces/sessions", None)
+        .await
+        .json();
+    let ws_group = sessions["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["workspace"]["id"] == ws_id)
+        .expect("workspace group missing");
+    let parent_summary = ws_group["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task"]["id"] == parent_id)
+        .expect("parent task summary missing");
+    assert_eq!(parent_summary["phase"], "optimizing");
+    assert_eq!(parent_summary["active"], false);
+
+    // 6. Verify worktree.merge_failed event emission when deferred merge fails + sessions "merging" phase
+    let p2_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Parent Merge Failure Host",
+            "description": "Parent tracking broken child merge",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none"
+        })),
+    )
+    .await;
+    let p2_id = p2_res.json()["id"].as_str().unwrap().to_string();
+    let c3_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Child Broken Merge",
+            "description": "Will fail deferred merge",
+            "parent_task_id": p2_id,
+            "isolation_mode": "git_worktree",
+            "approval_policy": "on_complete"
+        })),
+    )
+    .await;
+    let c3_id = c3_res.json()["id"].as_str().unwrap().to_string();
+    let edge_c3 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/edges"),
+        Some(json!({
+            "from_task_id": p2_id,
+            "to_task_id": c3_id,
+            "kind": "hard_dependency"
+        })),
+    )
+    .await;
+    assert!(
+        edge_c3.status == 201 || edge_c3.status == 409,
+        "{}",
+        edge_c3.text()
+    );
+
+    // Emit active merge_started on c3 -> sessions must surface parent p2 as phase="merging", active=true
+    srv.state
+        .store
+        .append_audit_event(
+            &ws_id,
+            Some(&run_id),
+            Some(&c3_id),
+            Some("ag-c3"),
+            "worktree.merge_started",
+            "system",
+            json!({
+                "branch": "lokiro/missing/c3",
+                "target_branch": "main",
+                "parent_task_id": p2_id,
+                "merged_child_count": 0,
+                "total_child_count": 1,
+                "agent_id": "ag-c3"
+            }),
+        )
+        .await
+        .unwrap();
+    let sessions_merging = http_request(addr, "GET", "/api/v1/workspaces/sessions", None)
+        .await
+        .json();
+    let p2_merging = sessions_merging["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["workspace"]["id"] == ws_id)
+        .unwrap()["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task"]["id"] == p2_id)
+        .unwrap();
+    assert_eq!(p2_merging["phase"], "merging");
+    assert_eq!(p2_merging["active"], true);
+
+    // Register a broken pending worktree merge + approval for c3, resolve approval -> emits worktree.merge_failed
+    let run2_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [p2_id],
+            "dispatch_mock_agents": false
+        })),
+    )
+    .await;
+    assert_eq!(run2_res.status, 201, "{}", run2_res.text());
+    let run2_id = run2_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    srv.state
+        .store
+        .upsert_pending_worktree_merge(lokiro_store::PendingWorktreeMergeRecord {
+            run_id: run2_id.clone(),
+            task_id: c3_id.clone(),
+            repo_root: repo_str.clone(),
+            worktree_path: repo_dir.join(".nonexistent-wt").to_string_lossy().to_string(),
+            branch: "lokiro/does-not-exist-branch".to_string(),
+            target_branch: "main".to_string(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    srv.state
+        .store
+        .register_agent(lokiro_core::AgentInfo {
+            id: "ag-c3".to_string(),
+            workspace_id: ws_id.clone(),
+            name: "Agent C3".to_string(),
+            provider: lokiro_core::AgentProvider::Mock,
+            transport: lokiro_core::AgentTransport::InProcess,
+            status: lokiro_core::AgentStatus::Idle,
+            capabilities: vec!["mock".to_string()],
+            current_task_id: None,
+            last_heartbeat_at: chrono::Utc::now(),
+            metadata: json!({}),
+            registered_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    let handoff_c3 = srv
+        .state
+        .store
+        .submit_task_handoff(
+            &ws_id,
+            Some(&run2_id),
+            &c3_id,
+            "ag-c3",
+            "ready for broken merge",
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let app_c3 = handoff_c3.approval_id.expect("c3 approval id");
+    let resolve_c3 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_c3}/resolve"),
+        Some(json!({ "decision": "approved", "decided_by": "human_director" })),
+    )
+    .await;
+    assert_eq!(resolve_c3.status, 200, "{}", resolve_c3.text());
+
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let tl = srv
+            .state
+            .store
+            .list_timeline(&ws_id, Some(&run2_id), None, Some("worktree.merge_failed"), Some(20))
+            .await
+            .unwrap();
+        if let Some(ev) = tl.first() {
+            assert_eq!(ev.task_id.as_deref(), Some(c3_id.as_str()));
+            assert_eq!(ev.payload["parent_task_id"].as_str(), Some(p2_id.as_str()));
+            assert_eq!(ev.payload["branch"], "lokiro/does-not-exist-branch");
+            assert!(ev.payload["error"].as_str().is_some_and(|s| !s.is_empty()));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for worktree.merge_failed event"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

@@ -596,6 +596,11 @@ async fn list_workspace_sessions(
             .list_active_runtime_jobs(Some(&ws.id))
             .await
             .unwrap_or_default();
+        let worktree_conflicts = state
+            .store
+            .list_worktree_merge_conflicts(&ws.id, None)
+            .await
+            .unwrap_or_default();
 
         let active_run_id = runs
             .iter()
@@ -605,11 +610,13 @@ async fn list_workspace_sessions(
             .map(|r| r.id.clone());
 
         let mut child_counts: HashMap<String, usize> = HashMap::new();
+        let mut parent_by_task: HashMap<String, String> = HashMap::new();
         for t in &tasks {
-            if t.status != TaskStatus::Cancelled
-                && let Some(ref pid) = t.parent_task_id
-            {
-                *child_counts.entry(pid.clone()).or_insert(0) += 1;
+            if let Some(ref pid) = t.parent_task_id {
+                parent_by_task.insert(t.id.clone(), pid.clone());
+                if t.status != TaskStatus::Cancelled {
+                    *child_counts.entry(pid.clone()).or_insert(0) += 1;
+                }
             }
         }
 
@@ -620,10 +627,43 @@ async fn list_workspace_sessions(
             }
         }
 
-        let mut events_by_task: HashMap<&str, Vec<&AuditEvent>> = HashMap::new();
+        let mut events_by_task: HashMap<String, Vec<&AuditEvent>> = HashMap::new();
         for ev in &recent_events {
             if let Some(ref tid) = ev.task_id {
-                events_by_task.entry(tid.as_str()).or_default().push(ev);
+                events_by_task.entry(tid.clone()).or_default().push(ev);
+            }
+            if matches!(
+                ev.event_type.as_str(),
+                "worktree.merge_started"
+                    | "worktree.merged"
+                    | "worktree.merge_conflict"
+                    | "worktree.conflict_party_responded"
+                    | "worktree.merge_conflict_resolved"
+                    | "worktree.merge_conflict_escalated"
+                    | "worktree.merge_failed"
+            ) {
+                let parent_tid = read_nonempty_str(&ev.payload, "parent_task_id").or_else(|| {
+                    ev.task_id
+                        .as_deref()
+                        .and_then(|tid| parent_by_task.get(tid).cloned())
+                });
+                if let Some(pid) = parent_tid
+                    && ev.task_id.as_deref() != Some(pid.as_str())
+                {
+                    events_by_task.entry(pid).or_default().push(ev);
+                }
+            }
+        }
+
+        let mut conflicts_by_task: HashMap<String, Vec<&lokiro_store::WorktreeMergeConflictRecord>> =
+            HashMap::new();
+        for conflict in &worktree_conflicts {
+            conflicts_by_task
+                .entry(conflict.incoming_task_id.clone())
+                .or_default()
+                .push(conflict);
+            if let Some(pid) = parent_by_task.get(&conflict.incoming_task_id) {
+                conflicts_by_task.entry(pid.clone()).or_default().push(conflict);
             }
         }
 
@@ -644,6 +684,7 @@ async fn list_workspace_sessions(
         let mut ws_last_activity = ws.updated_at;
 
         for task in tasks {
+            let child_count = child_counts.get(task.id.as_str()).copied().unwrap_or(0);
             let task_events = events_by_task
                 .get(task.id.as_str())
                 .map(Vec::as_slice)
@@ -652,10 +693,25 @@ async fn list_workspace_sessions(
 
             let mut conversation_id = active_job.and_then(|j| j.conversation_id.clone());
             let mut conversation_state: Option<String> = None;
-            let mut phase: Option<String> = active_job.map(|j| match j.job_kind {
-                lokiro_store::RuntimeJobKind::Decompose => "decomposing".to_string(),
-                lokiro_store::RuntimeJobKind::Step | lokiro_store::RuntimeJobKind::SharedGroup => {
-                    "executing".to_string()
+            let mut phase: Option<String> = active_job.map(|j| {
+                if let Some(p) = read_nonempty_str(&j.payload_json, "phase")
+                    && matches!(
+                        p.as_str(),
+                        "decomposing" | "executing" | "merging" | "optimizing"
+                    )
+                {
+                    return p;
+                }
+                match j.job_kind {
+                    lokiro_store::RuntimeJobKind::Decompose => "decomposing".to_string(),
+                    lokiro_store::RuntimeJobKind::Step => {
+                        if child_count > 0 {
+                            "optimizing".to_string()
+                        } else {
+                            "executing".to_string()
+                        }
+                    }
+                    lokiro_store::RuntimeJobKind::SharedGroup => "executing".to_string(),
                 }
             });
             let mut active = active_job.is_some();
@@ -683,35 +739,40 @@ async fn list_workspace_sessions(
                 if ev.created_at > last_activity_at {
                     last_activity_at = ev.created_at;
                 }
-                if let Some(cid) = read_nonempty_str(&ev.payload, "conversation_id") {
-                    conversation_id = Some(cid);
-                }
-                if let Some(p) = parse_provider_field(&ev.payload, "provider") {
-                    provider = Some(p);
-                }
-                if let Some(tr) = parse_transport_field(&ev.payload, "transport") {
-                    transport = Some(tr);
-                }
-                if let Some(m) = read_nonempty_str(&ev.payload, "actual_model")
-                    .or_else(|| read_nonempty_str(&ev.payload, "effective_model"))
-                    .or_else(|| read_nonempty_str(&ev.payload, "model"))
-                {
-                    model = Some(m);
-                }
-                if ev
-                    .payload
-                    .get("shared_conversation")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    shared_conversation = true;
-                }
-                if let Some(pid) = read_nonempty_str(&ev.payload, "shared_parent_task_id") {
-                    shared_parent_task_id = Some(pid);
+                let is_parent_mapped_merge = ev.task_id.as_deref() != Some(task.id.as_str())
+                    && ev.event_type.starts_with("worktree.");
+                if !is_parent_mapped_merge {
+                    if let Some(cid) = read_nonempty_str(&ev.payload, "conversation_id") {
+                        conversation_id = Some(cid);
+                    }
+                    if let Some(p) = parse_provider_field(&ev.payload, "provider") {
+                        provider = Some(p);
+                    }
+                    if let Some(tr) = parse_transport_field(&ev.payload, "transport") {
+                        transport = Some(tr);
+                    }
+                    if let Some(m) = read_nonempty_str(&ev.payload, "actual_model")
+                        .or_else(|| read_nonempty_str(&ev.payload, "effective_model"))
+                        .or_else(|| read_nonempty_str(&ev.payload, "model"))
+                    {
+                        model = Some(m);
+                    }
+                    if ev
+                        .payload
+                        .get("shared_conversation")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        shared_conversation = true;
+                    }
+                    if let Some(pid) = read_nonempty_str(&ev.payload, "shared_parent_task_id") {
+                        shared_parent_task_id = Some(pid);
+                    }
                 }
                 if let Some(s) = read_nonempty_str(&ev.payload, "summary")
                     .or_else(|| read_nonempty_str(&ev.payload, "handoff_summary"))
                     .or_else(|| read_nonempty_str(&ev.payload, "message"))
+                    .or_else(|| read_nonempty_str(&ev.payload, "error"))
                 {
                     latest_summary = Some(s);
                 }
@@ -732,17 +793,86 @@ async fn list_workspace_sessions(
                         active = false;
                         conversation_state = Some("failed".to_string());
                     }
-                    "orchestrator.step_dispatched" | "task.claimed" => {
-                        phase = Some("executing".to_string());
+                    "orchestrator.step_dispatched" => {
+                        let ev_phase = read_nonempty_str(&ev.payload, "phase").filter(|p| {
+                            matches!(
+                                p.as_str(),
+                                "decomposing" | "executing" | "merging" | "optimizing"
+                            )
+                        });
+                        let is_rollup = read_nonempty_str(&ev.payload, "step_role").as_deref()
+                            == Some("parent_rollup");
+                        phase = Some(ev_phase.unwrap_or_else(|| {
+                            if is_rollup {
+                                "optimizing".to_string()
+                            } else {
+                                "executing".to_string()
+                            }
+                        }));
+                        active = true;
+                        conversation_state = Some("starting".to_string());
+                    }
+                    "task.claimed" => {
+                        if phase.as_deref() != Some("optimizing") {
+                            let ev_phase = read_nonempty_str(&ev.payload, "phase").filter(|p| {
+                                matches!(
+                                    p.as_str(),
+                                    "decomposing" | "executing" | "merging" | "optimizing"
+                                )
+                            });
+                            phase = Some(ev_phase.unwrap_or_else(|| "executing".to_string()));
+                        }
                         active = true;
                         conversation_state = Some("starting".to_string());
                     }
                     "task.conversation_state" | "agent.conversation_state" => {
+                        if let Some(ev_phase) = read_nonempty_str(&ev.payload, "phase")
+                            && matches!(
+                                ev_phase.as_str(),
+                                "decomposing" | "executing" | "merging" | "optimizing"
+                            )
+                        {
+                            phase = Some(ev_phase);
+                        }
                         if let Some(st) = read_nonempty_str(&ev.payload, "run_state")
                             .or_else(|| read_nonempty_str(&ev.payload, "state"))
                         {
                             active = st == "RUN_STATE_RUNNING" || st == "starting";
                             conversation_state = Some(st);
+                        }
+                    }
+                    "worktree.merge_started" => {
+                        phase = Some("merging".to_string());
+                        active = true;
+                        conversation_state = Some("RUN_STATE_RUNNING".to_string());
+                        if let (Some(branch), Some(target)) = (
+                            read_nonempty_str(&ev.payload, "branch"),
+                            read_nonempty_str(&ev.payload, "target_branch"),
+                        ) {
+                            latest_summary = Some(format!("Merging {branch} -> {target}"));
+                        }
+                    }
+                    "worktree.merge_conflict" | "worktree.conflict_party_responded" => {
+                        phase = Some("merging".to_string());
+                        active = true;
+                        conversation_state = Some("RUN_STATE_RUNNING".to_string());
+                    }
+                    "worktree.merge_conflict_escalated" | "worktree.merge_failed" => {
+                        phase = Some("merging".to_string());
+                        active = false;
+                        conversation_state = Some("failed".to_string());
+                    }
+                    "worktree.merge_conflict_resolved" | "worktree.merged" => {
+                        phase = Some("merging".to_string());
+                        active = false;
+                        conversation_state = Some("RUN_STATE_IDLE".to_string());
+                        if ev.event_type == "worktree.merged"
+                            && let (Some(branch), Some(target)) = (
+                                read_nonempty_str(&ev.payload, "branch"),
+                                read_nonempty_str(&ev.payload, "target_branch"),
+                            )
+                        {
+                            latest_summary = Some(format!("Merged {branch} -> {target}"));
                         }
                     }
                     "task.handoff" | "task.released" | "task.completed" => {
@@ -754,6 +884,30 @@ async fn list_workspace_sessions(
                         conversation_state = Some("failed".to_string());
                     }
                     _ => {}
+                }
+            }
+
+            if let Some(task_conflicts) = conflicts_by_task.get(task.id.as_str())
+                && !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled)
+                && !(active && phase.as_deref() == Some("optimizing"))
+            {
+                if task_conflicts
+                    .iter()
+                    .any(|c| c.status == lokiro_store::WorktreeConflictStatus::Resolving)
+                {
+                    phase = Some("merging".to_string());
+                    active = true;
+                    conversation_state = Some("RUN_STATE_RUNNING".to_string());
+                } else if task_conflicts.iter().any(|c| {
+                    matches!(
+                        c.status,
+                        lokiro_store::WorktreeConflictStatus::Escalated
+                            | lokiro_store::WorktreeConflictStatus::Failed
+                    )
+                }) {
+                    phase = Some("merging".to_string());
+                    active = false;
+                    conversation_state = Some("failed".to_string());
                 }
             }
 
@@ -772,8 +926,12 @@ async fn list_workspace_sessions(
             // Reconcile active flag with authoritative task status.
             if matches!(task.status, TaskStatus::Claimed | TaskStatus::Running) {
                 active = true;
-                if phase.is_none() {
-                    phase = Some("executing".to_string());
+                if phase.is_none() || phase.as_deref() == Some("merging") {
+                    phase = Some(if child_count > 0 {
+                        "optimizing".to_string()
+                    } else {
+                        "executing".to_string()
+                    });
                 }
                 if conversation_state.is_none() {
                     conversation_state = Some("RUN_STATE_RUNNING".to_string());
@@ -790,7 +948,9 @@ async fn list_workspace_sessions(
                 } else if conversation_state.is_some() {
                     conversation_state = Some("RUN_STATE_IDLE".to_string());
                 }
-            } else if active_job.is_none() && phase.as_deref() == Some("executing") {
+            } else if active_job.is_none()
+                && matches!(phase.as_deref(), Some("executing" | "optimizing"))
+            {
                 active = false;
                 if conversation_state.as_deref() == Some("RUN_STATE_RUNNING")
                     || conversation_state.as_deref() == Some("starting")
@@ -821,7 +981,6 @@ async fn list_workspace_sessions(
                 continue;
             }
 
-            let child_count = child_counts.get(task.id.as_str()).copied().unwrap_or(0);
             let pending_count = approvals_by_task.get(task.id.as_str()).copied().unwrap_or(0);
 
             summaries.push(TaskSessionSummary {
