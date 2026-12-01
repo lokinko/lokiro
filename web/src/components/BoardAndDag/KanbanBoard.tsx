@@ -3,8 +3,15 @@ import { Play, Plus, ShieldCheck } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { MAX_CHILDREN_PER_PARENT, type TaskNode, type TaskStatus } from "../../types";
-import { TASK_STATUS_META } from "../shared/StatusBadges";
-import { TaskConversationBadge } from "../shared/TaskConversationBadge";
+import {
+  TASK_STATUS_META,
+  TaskPhasePill,
+  type TaskPhasePillKind,
+} from "../shared/StatusBadges";
+import {
+  TaskConversationBadge,
+  type LiveActivityView,
+} from "../shared/TaskConversationBadge";
 
 interface KanbanColumnDef {
   id: string;
@@ -143,7 +150,7 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
 
               {colTasks.map((task: TaskNode) => {
                 const selected = store.selectedTaskId === task.id;
-                const activity = store.taskActivityById[task.id];
+                const activity = store.taskActivityById[task.id] as LiveActivityView | undefined;
                 const isDecomposing =
                   Boolean(store.decomposingTaskIds[task.id]) ||
                   Boolean(activity?.phase === "decomposing" && activity.active);
@@ -163,8 +170,57 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
                     )
                     .map((e) => e.to_task_id),
                 ]);
+                const childCount = nonCancelledChildIds.size;
+                const doneChildCount = Array.from(nonCancelledChildIds).filter(
+                  (cid) => store.tasks.find((item) => item.id === cid)?.status === "done"
+                ).length;
+                const childConflicts = store.worktreeConflicts.filter(
+                  (c) => c.status !== "resolved" && nonCancelledChildIds.has(c.incoming_task_id)
+                );
+                const parentStage: TaskPhasePillKind | null = (() => {
+                  if (isDecomposing) return "decomposing";
+                  if (
+                    (activity?.phase === "optimizing" && activity.active) ||
+                    (childCount > 0 && (task.status === "running" || task.status === "claimed"))
+                  ) {
+                    return "optimizing";
+                  }
+                  if (
+                    childConflicts.some((c) => c.status === "resolving") ||
+                    (activity?.phase === "merging" && activity.mergeStatus === "conflict_resolving")
+                  ) {
+                    return "conflict_resolving";
+                  }
+                  if (
+                    childConflicts.some((c) => c.status === "escalated") ||
+                    (activity?.phase === "merging" && activity.mergeStatus === "escalated")
+                  ) {
+                    return "merge_escalated";
+                  }
+                  if (
+                    childConflicts.some((c) => c.status === "failed") ||
+                    (activity?.phase === "merging" && activity.mergeStatus === "failed")
+                  ) {
+                    return "merge_failed";
+                  }
+                  if (activity?.phase === "merging" && (activity.active || activity.mergeStatus === "merging")) {
+                    return "merging";
+                  }
+                  if (activity?.phase === "optimizing" && task.status === "done") {
+                    return "optimized";
+                  }
+                  return null;
+                })();
+                const mergeProgress =
+                  typeof activity?.mergedChildCount === "number" &&
+                  typeof activity?.totalChildCount === "number" &&
+                  activity.totalChildCount > 0
+                    ? { done: activity.mergedChildCount, total: activity.totalChildCount }
+                    : childCount > 0 && (parentStage === "merging" || parentStage === "conflict_resolving")
+                    ? { done: doneChildCount, total: childCount }
+                    : null;
                 const requiresHumanConfirm =
-                  nonCancelledChildIds.size === 0 ||
+                  childCount === 0 ||
                   task.approval_policy === "on_complete" ||
                   task.approval_policy === "always";
 
@@ -184,6 +240,14 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
                     className={`group cursor-pointer rounded-xl border bg-white p-3 transition dark:bg-zinc-900 ${
                       selected
                         ? "border-indigo-500 shadow-sm ring-2 ring-indigo-500/20"
+                        : parentStage === "conflict_resolving"
+                        ? "border-amber-400/90 shadow-sm ring-2 ring-amber-500/20 dark:border-amber-500/75"
+                        : parentStage === "merge_escalated" || parentStage === "merge_failed"
+                        ? "border-rose-400/90 shadow-sm ring-2 ring-rose-500/20 dark:border-rose-500/70"
+                        : parentStage === "merging"
+                        ? "border-cyan-400/90 shadow-sm ring-2 ring-cyan-500/20 dark:border-cyan-500/70"
+                        : parentStage === "optimizing"
+                        ? "border-sky-400/90 shadow-sm ring-2 ring-sky-500/20 dark:border-sky-500/70"
                         : isDecomposing
                         ? "border-violet-400/90 shadow-sm ring-2 ring-violet-500/20 dark:border-violet-500/70"
                         : isConvRunning
@@ -212,6 +276,19 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
                       </div>
                     </div>
 
+                    {(parentStage || childCount > 0) && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        {parentStage && (
+                          <TaskPhasePill kind={parentStage} progress={mergeProgress} compact />
+                        )}
+                        {childCount > 0 && (
+                          <span className="rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                            {t(`已完成 ${doneChildCount}/${childCount}`, `Done ${doneChildCount}/${childCount}`)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     {task.description && (
                       <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
                         {task.description}
@@ -221,6 +298,7 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
                     {activity && (
                       <TaskConversationBadge
                         activity={activity}
+                        taskStatus={task.status}
                         variant="compact"
                         onCopied={(convId) =>
                           store.notify(

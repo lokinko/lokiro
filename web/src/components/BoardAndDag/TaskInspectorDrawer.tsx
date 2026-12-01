@@ -24,8 +24,16 @@ import {
 } from "../../types";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
-import { AuthorBadge, TaskStatusPill } from "../shared/StatusBadges";
-import { TaskConversationBadge } from "../shared/TaskConversationBadge";
+import {
+  AuthorBadge,
+  TaskPhasePill,
+  TaskStatusPill,
+  type TaskPhasePillKind,
+} from "../shared/StatusBadges";
+import {
+  TaskConversationBadge,
+  type LiveActivityView,
+} from "../shared/TaskConversationBadge";
 
 interface TaskInspectorDrawerProps {
   store: LokiroStore;
@@ -88,7 +96,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const [subDesc, setSubDesc] = useState("");
   const [subScope, setSubScope] = useState("");
   const [subCreating, setSubCreating] = useState(false);
-  const activity = store.taskActivityById[task.id];
+  const activity = store.taskActivityById[task.id] as LiveActivityView | undefined;
   const decomposing =
     Boolean(store.decomposingTaskIds[task.id]) ||
     Boolean(activity?.phase === "decomposing" && activity.active);
@@ -153,6 +161,62 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     ])
   );
   const childrenCount = childTaskIds.length;
+  const childTasks = childTaskIds
+    .map((cid) => taskMap.get(cid))
+    .filter((ct): ct is TaskNode => Boolean(ct));
+  const doneChildrenCount = childTasks.filter((ct) => ct.status === "done").length;
+  const inReviewChildrenCount = childTasks.filter((ct) => ct.status === "in_review").length;
+  const childConflicts = store.worktreeConflicts.filter(
+    (c) => c.status !== "resolved" && childTaskIds.includes(c.incoming_task_id)
+  );
+  const parentPhaseKind: TaskPhasePillKind | null = (() => {
+    if (decomposing) return "decomposing";
+    if (
+      (activity?.phase === "optimizing" && activity.active) ||
+      (childrenCount > 0 && (task.status === "running" || task.status === "claimed"))
+    ) {
+      return "optimizing";
+    }
+    if (
+      childConflicts.some((c) => c.status === "resolving") ||
+      (activity?.phase === "merging" && activity.mergeStatus === "conflict_resolving")
+    ) {
+      return "conflict_resolving";
+    }
+    if (
+      childConflicts.some((c) => c.status === "escalated") ||
+      (activity?.phase === "merging" && activity.mergeStatus === "escalated")
+    ) {
+      return "merge_escalated";
+    }
+    if (
+      childConflicts.some((c) => c.status === "failed") ||
+      (activity?.phase === "merging" && activity.mergeStatus === "failed")
+    ) {
+      return "merge_failed";
+    }
+    if (activity?.phase === "merging" && (activity.active || activity.mergeStatus === "merging")) {
+      return "merging";
+    }
+    if (activity?.phase === "optimizing" && task.status === "done") {
+      return "optimized";
+    }
+    if (activity?.phase === "merging" && activity.mergeStatus === "merged" && task.status !== "done") {
+      return "merged";
+    }
+    return null;
+  })();
+  const drawerMergeProgress =
+    typeof activity?.mergedChildCount === "number" &&
+    typeof activity?.totalChildCount === "number" &&
+    activity.totalChildCount > 0
+      ? { done: activity.mergedChildCount, total: activity.totalChildCount }
+      : childrenCount > 0 &&
+        (parentPhaseKind === "merging" ||
+          parentPhaseKind === "conflict_resolving" ||
+          parentPhaseKind === "merged")
+      ? { done: doneChildrenCount, total: childrenCount }
+      : null;
   const remainingSlots = Math.max(0, MAX_CHILDREN_PER_PARENT - childrenCount);
   const isHumanCreated = (task.created_by_type ?? "human") === "human";
   const parentTask = task.parent_task_id ? taskMap.get(task.parent_task_id) : undefined;
@@ -324,21 +388,33 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
         <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
           {drawerTab === "overview" ? (
             <>
-              {activity && (
-                <div>
-                  <label className="mb-1.5 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                    {t("关联对话与拆解状态", "Linked Conversation & Decompose State")}
-                  </label>
-                  <TaskConversationBadge
-                    activity={activity}
-                    variant="detailed"
-                    onCopied={(convId) =>
-                      store.notify(
-                        "info",
-                        t(`已复制对话 ID ${convId.slice(0, 8)}`, `Copied conversation ID ${convId.slice(0, 8)}`)
-                      )
-                    }
-                  />
+              {(activity || parentPhaseKind) && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                      {t("实时阶段与关联对话", "Live Phase & Linked Conversation")}
+                    </label>
+                    {parentPhaseKind && (
+                      <TaskPhasePill
+                        kind={parentPhaseKind}
+                        progress={drawerMergeProgress}
+                        compact
+                      />
+                    )}
+                  </div>
+                  {activity && (
+                    <TaskConversationBadge
+                      activity={activity}
+                      taskStatus={task.status}
+                      variant="detailed"
+                      onCopied={(convId) =>
+                        store.notify(
+                          "info",
+                          t(`已复制对话 ID ${convId.slice(0, 8)}`, `Copied conversation ID ${convId.slice(0, 8)}`)
+                        )
+                      }
+                    />
+                  )}
                 </div>
               )}
 
@@ -425,12 +501,24 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
               {/* Subtasks & Top-Down Decomposition */}
               <div className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-zinc-800 dark:text-zinc-200">
-                    {t("子任务", "Subtasks")}{" "}
-                    <span className="font-mono text-[11px] text-zinc-400">
-                      {childrenCount}/{MAX_CHILDREN_PER_PARENT}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                      {t("子任务", "Subtasks")}{" "}
+                      <span className="font-mono text-[11px] text-zinc-400">
+                        {childrenCount}/{MAX_CHILDREN_PER_PARENT}
+                      </span>
                     </span>
-                  </span>
+                    {childrenCount > 0 && (
+                      <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                        {t(`已完成 ${doneChildrenCount}/${childrenCount}`, `Done ${doneChildrenCount}/${childrenCount}`)}
+                      </span>
+                    )}
+                    {inReviewChildrenCount > 0 && (
+                      <span className="rounded bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                        {t(`待验收 ${inReviewChildrenCount}`, `Review ${inReviewChildrenCount}`)}
+                      </span>
+                    )}
+                  </div>
                   {parentTask && (
                     <button
                       type="button"
@@ -441,6 +529,44 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                     </button>
                   )}
                 </div>
+
+                {childTasks.length > 0 && (
+                  <div className="space-y-1.5">
+                    {childTasks.map((ct) => {
+                      const ctAct = store.taskActivityById[ct.id] as LiveActivityView | undefined;
+                      const ctConflict = store.worktreeConflicts.find(
+                        (c) => c.status !== "resolved" && c.incoming_task_id === ct.id
+                      );
+                      return (
+                        <button
+                          key={ct.id}
+                          type="button"
+                          onClick={() => store.setSelectedTaskId(ct.id)}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/10"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[11px] font-medium text-zinc-800 dark:text-zinc-100">
+                              {ct.title}
+                            </div>
+                            {ctConflict && (
+                              <div className="truncate text-[10px] text-amber-600 dark:text-amber-300">
+                                {ctConflict.status === "resolving"
+                                  ? t("合并冲突协同中", "Resolving merge conflict")
+                                  : t("合并冲突待介入", "Conflict needs review")}
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {ctAct?.phase === "merging" && ctAct.active && (
+                              <TaskPhasePill kind="merging" compact />
+                            )}
+                            <TaskStatusPill status={ct.status} />
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {(Boolean(task.metadata?.decomposition_summary) ||
                   Boolean(task.metadata?.shared_conversation_id)) && (
