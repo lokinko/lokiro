@@ -16,15 +16,17 @@ use lokiro_core::{
 use lokiro_runtime::{
     ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_SUPPORTED_EFFORTS, AdapterEvent, AntigravityCliAdapter,
     AntigravityConnector, AntigravityConversationAdapter, AntigravityModelTier, ApprovalBridge,
-    ApprovalDecision, BoxFuture, CodexApiAdapter, CodexAppServerAdapter, CodexExecAdapter,
-    ConversationTurn, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL, ExecutionContext,
-    GeminiApiAdapter, JsonRpcFrame, LeaseAcquireRequest, LeaseEvaluator, LeaseManager,
-    MAX_CODEX_API_CONCURRENCY, MAX_PROMPT_CACHE_KEY_LEN, MockAgentAdapter, MockAgentConfig,
-    MockFileWrite, MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation, WorktreeManager,
-    antigravity_default_effort_for_model, antigravity_preset_model_ids, antigravity_tier_for_effort,
+    ApprovalDecision, BoxFuture, CliProjectEnvAction, CodexApiAdapter, CodexAppServerAdapter,
+    CodexExecAdapter, ConversationTurn, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
+    ExecutionContext, GeminiApiAdapter, JsonRpcFrame, LeaseAcquireRequest, LeaseEvaluator,
+    LeaseManager, MAX_CODEX_API_CONCURRENCY, MAX_PROMPT_CACHE_KEY_LEN, MockAgentAdapter,
+    MockAgentConfig, MockFileWrite, MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation,
+    WorktreeManager, antigravity_default_effort_for_model, antigravity_preset_model_ids,
+    antigravity_project_path_matches, antigravity_tier_for_effort,
     compact_gemini_conversation_history, detect_local_runtimes, find_antigravity_model_preset,
-    format_codex_approval_response, normalize_prompt_cache_key, parse_codex_approval_request,
-    parse_codex_notification, parse_jsonrpc_frame, resolve_git_binary,
+    format_codex_approval_response, normalize_antigravity_project_path, normalize_prompt_cache_key,
+    parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame,
+    resolve_git_binary,
 };
 
 struct TempDirGuard {
@@ -3902,4 +3904,607 @@ fn antigravity_cli_build_args_prepends_system_prompt_without_duplication() {
     let args2 = AntigravityCliAdapter::build_args(&ctx);
     let p_idx2 = args2.iter().position(|a| a == "-p").unwrap();
     assert_eq!(args2[p_idx2 + 1], "Static Master Prefix\n\nTask body");
+}
+
+#[test]
+fn antigravity_project_path_normalization_and_parent_child_isolation() {
+    assert_eq!(
+        normalize_antigravity_project_path("file:///D:/Users/Desktop/home/code/coding_space/"),
+        "D:/Users/Desktop/home/code/coding_space"
+    );
+    assert_eq!(
+        normalize_antigravity_project_path("file:///d%3A/Users/Desktop/home/code/coding_space"),
+        "D:/Users/Desktop/home/code/coding_space"
+    );
+    assert_eq!(
+        normalize_antigravity_project_path("file://localhost/D:/Users/My%20Project/"),
+        "D:/Users/My Project"
+    );
+    assert_eq!(
+        normalize_antigravity_project_path("file:///home/dev/beluga-claw/"),
+        "/home/dev/beluga-claw"
+    );
+    assert_eq!(
+        normalize_antigravity_project_path("file://fileserver/share/repo/"),
+        "//fileserver/share/repo"
+    );
+
+    // Equivalent Windows paths & file:/// URIs match strictly
+    assert!(antigravity_project_path_matches(
+        r"D:\Users\Desktop\home\code\coding_space",
+        "file:///d%3A/Users/Desktop/home/code/coding_space/"
+    ));
+
+    // Parent directory (beluga-claw) and child directory (lokiro) MUST NOT false-match!
+    assert!(!antigravity_project_path_matches(
+        r"D:\Users\Desktop\home\code\coding_space",
+        r"D:\Users\Desktop\home\code\coding_space\lokiro"
+    ));
+    assert!(!antigravity_project_path_matches(
+        r"D:\Users\Desktop\home\code\coding_space\lokiro",
+        "file:///D:/Users/Desktop/home/code/coding_space"
+    ));
+}
+
+#[test]
+fn antigravity_cli_project_env_action_prevents_cross_workspace_leak() {
+    let host_root = PathBuf::from(r"D:\Users\Desktop\home\code\coding_space\lokiro");
+    let beluga_root = PathBuf::from(r"D:\Users\Desktop\home\code\coding_space");
+
+    // 1. Explicit workspace binding always wins
+    let task = sample_task("t-cli-1", vec!["src/**"], IsolationMode::ReadOnly);
+    let mut ctx = sample_ctx(beluga_root.clone(), task);
+    ctx.metadata = json!({ "antigravity_project_id": "proj-beluga" });
+    assert_eq!(
+        AntigravityCliAdapter::resolve_project_env_action(&ctx, Some(&host_root)),
+        CliProjectEnvAction::Set("proj-beluga".to_string())
+    );
+
+    // 2. Non-host workspace without explicit binding removes inherited ANTIGRAVITY_PROJECT_ID
+    ctx.metadata = json!({});
+    assert_eq!(
+        AntigravityCliAdapter::resolve_project_env_action(&ctx, Some(&host_root)),
+        CliProjectEnvAction::Remove
+    );
+
+    // 3. Host workspace inherits ANTIGRAVITY_PROJECT_ID
+    let task_host = sample_task("t-cli-2", vec!["src/**"], IsolationMode::ReadOnly);
+    let ctx_host = sample_ctx(PathBuf::from("d:/users/desktop/home/code/coding_space/lokiro/"), task_host);
+    assert_eq!(
+        AntigravityCliAdapter::resolve_project_env_action(&ctx_host, Some(&host_root)),
+        CliProjectEnvAction::Inherit
+    );
+}
+
+async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
+    use tokio::io::AsyncReadExt;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut content_length: Option<usize> = None;
+    let mut header_end: Option<usize> = None;
+    loop {
+        let n = sock.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none()
+            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let headers_str = String::from_utf8_lossy(&raw[..pos]);
+            for line in headers_str.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse::<usize>().ok();
+                }
+            }
+        }
+        if let Some(end) = header_end {
+            let need = content_length.unwrap_or(0);
+            if raw.len() >= end + need {
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let path = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("")
+        .to_string();
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (path, body)
+}
+
+async fn write_http_json(sock: &mut tokio::net::TcpStream, status: &str, body: &serde_json::Value) {
+    use tokio::io::AsyncWriteExt;
+    let text = serde_json::to_string(body).unwrap();
+    let http = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        text.len(),
+        text
+    );
+    sock.write_all(http.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_conversation_explicit_binding_and_host_fast_path_take_precedence() {
+    use tokio::net::TcpListener;
+
+    let host_root = PathBuf::from(r"D:\Users\Desktop\home\code\coding_space\lokiro");
+    let beluga_root = PathBuf::from(r"D:\Users\Desktop\home\code\coding_space");
+
+    // 1. Explicit `antigravity_project_id` bypasses ListProjects/CreateProject (0 extra RPCs).
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut seen_paths = Vec::new();
+            let mut sent_project_id = None;
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, body) = read_http_request(&mut sock).await;
+                seen_paths.push(path.clone());
+                if i == 0 {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    sent_project_id = parsed["projectId"].as_str().map(ToString::to_string);
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({
+                            "conversation": {
+                                "id": "conv-explicit-1",
+                                "projectId": "proj-beluga-explicit",
+                                "state": { "runState": "RUN_STATE_RUNNING", "summary": "" }
+                            }
+                        }),
+                    )
+                    .await;
+                } else {
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({
+                            "conversation": {
+                                "id": "conv-explicit-1",
+                                "projectId": "proj-beluga-explicit",
+                                "state": { "runState": "RUN_STATE_IDLE", "summary": "Done explicit" }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            }
+            (seen_paths, sent_project_id)
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-exp",
+            Some("proj-lokiro-host".to_string()),
+        )
+        .with_host_workspace_root(&host_root)
+        .with_auto_resolve_project(true)
+        .with_poll_interval(Duration::from_millis(10));
+
+        let task = sample_task("t-exp", vec!["src/**"], IsolationMode::GitWorktree);
+        let mut ctx = sample_ctx(beluga_root.clone(), task);
+        ctx.metadata = json!({
+            "workspace_name": "beluga-claw",
+            "antigravity_project_id": "proj-beluga-explicit"
+        });
+        let (tx, _rx) = mpsc::channel(16);
+        let outcome = adapter.execute(ctx, tx).await.unwrap();
+        let raw = outcome.raw_output.unwrap();
+        assert_eq!(raw["project_id"], "proj-beluga-explicit");
+        assert_eq!(raw["project_resolution_source"], "workspace_binding");
+        assert_eq!(raw["returned_project_id"], "proj-beluga-explicit");
+        assert_eq!(raw["project_mismatch"], false);
+
+        let (seen_paths, sent_pid) = srv.await.unwrap();
+        assert_eq!(seen_paths.len(), 2);
+        assert!(seen_paths[0].ends_with("/CreateConversation"));
+        assert_eq!(sent_pid.as_deref(), Some("proj-beluga-explicit"));
+    }
+
+    // 2. Host workspace fast path (even with relative `.`) reuses host project ID with 0 extra RPCs.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut sent_project_id = None;
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (_path, body) = read_http_request(&mut sock).await;
+                if i == 0 {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    sent_project_id = parsed["projectId"].as_str().map(ToString::to_string);
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({
+                            "conversation": {
+                                "id": "conv-host-1",
+                                "projectId": "proj-lokiro-host",
+                                "state": { "runState": "RUN_STATE_RUNNING", "summary": "" }
+                            }
+                        }),
+                    )
+                    .await;
+                } else {
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({
+                            "conversation": {
+                                "id": "conv-host-1",
+                                "projectId": "proj-lokiro-host",
+                                "state": { "runState": "RUN_STATE_IDLE", "summary": "Host done" }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            }
+            sent_project_id
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-host",
+            Some("proj-lokiro-host".to_string()),
+        )
+        .with_host_workspace_root(&host_root)
+        .with_auto_resolve_project(true)
+        .with_poll_interval(Duration::from_millis(10));
+
+        let task = sample_task("t-host", vec!["src/**"], IsolationMode::GitWorktree);
+        let ctx = sample_ctx(PathBuf::from("."), task);
+        let (tx, _rx) = mpsc::channel(16);
+        let outcome = adapter.execute(ctx, tx).await.unwrap();
+        let raw = outcome.raw_output.unwrap();
+        assert_eq!(raw["project_id"], "proj-lokiro-host");
+        assert_eq!(raw["project_resolution_source"], "host_env_matched");
+        assert_eq!(raw["project_mismatch"], false);
+        assert_eq!(srv.await.unwrap().as_deref(), Some("proj-lokiro-host"));
+    }
+}
+
+#[tokio::test]
+async fn antigravity_conversation_auto_matches_list_projects_and_creates_when_missing() {
+    use tokio::net::TcpListener;
+
+    let host_root = PathBuf::from(r"D:\Users\Desktop\home\code\coding_space\lokiro");
+    let beluga_root = PathBuf::from(r"D:\Users\Desktop\home\code\coding_space");
+
+    // 1. ListProjects returns both lokiro (child) and beluga-claw (parent via file:/// URI);
+    //    adapter strictly matches beluga-claw and sends its projectId.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut create_pid = None;
+            let mut create_title = None;
+            for i in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, body) = read_http_request(&mut sock).await;
+                if i == 0 {
+                    assert!(path.ends_with("/product.v1.ProjectService/ListProjects"));
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({
+                            "projects": [
+                                {
+                                    "id": "proj-lokiro",
+                                    "name": "lokiro",
+                                    "workspacePaths": ["D:/Users/Desktop/home/code/coding_space/lokiro"]
+                                },
+                                {
+                                    "id": "proj-beluga",
+                                    "name": "beluga-claw",
+                                    "workspaceUris": ["file:///d%3A/Users/Desktop/home/code/coding_space/"]
+                                }
+                            ]
+                        }),
+                    )
+                    .await;
+                } else if i == 1 {
+                    assert!(path.ends_with("/product.v1.ConversationService/CreateConversation"));
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    create_pid = parsed["projectId"].as_str().map(ToString::to_string);
+                    create_title = parsed["title"].as_str().map(ToString::to_string);
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({
+                            "conversation": {
+                                "id": "conv-match-1",
+                                "projectId": "proj-beluga",
+                                "state": { "runState": "RUN_STATE_RUNNING", "summary": "" }
+                            }
+                        }),
+                    )
+                    .await;
+                } else {
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({
+                            "conversation": {
+                                "id": "conv-match-1",
+                                "projectId": "proj-beluga",
+                                "state": { "runState": "RUN_STATE_IDLE", "summary": "Matched beluga" }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            }
+            (create_pid, create_title)
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-match",
+            Some("proj-lokiro".to_string()),
+        )
+        .with_host_workspace_root(&host_root)
+        .with_auto_resolve_project(true)
+        .with_poll_interval(Duration::from_millis(10));
+
+        let task = sample_task("t-beluga", vec!["src/**"], IsolationMode::GitWorktree);
+        let mut ctx = sample_ctx(beluga_root.clone(), task);
+        ctx.metadata = json!({ "workspace_name": "beluga-claw" });
+        let (tx, _rx) = mpsc::channel(16);
+        let outcome = adapter.execute(ctx, tx).await.unwrap();
+        let raw = outcome.raw_output.unwrap();
+        assert_eq!(raw["project_id"], "proj-beluga");
+        assert_eq!(raw["project_resolution_source"], "ls_project_match");
+        assert_eq!(raw["returned_project_id"], "proj-beluga");
+        assert_eq!(raw["project_mismatch"], false);
+
+        let (create_pid, create_title) = srv.await.unwrap();
+        assert_eq!(create_pid.as_deref(), Some("proj-beluga"));
+        assert!(create_title.unwrap_or_default().starts_with("[beluga-claw]"));
+    }
+
+    // 2. ListProjects misses beluga-claw -> CreateProject creates proj-created-beluga -> used in CreateConversation.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut created_req_body = None;
+            let mut conv_project_id = None;
+            for i in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, body) = read_http_request(&mut sock).await;
+                match i {
+                    0 => {
+                        assert!(path.ends_with("/product.v1.ProjectService/ListProjects"));
+                        write_http_json(
+                            &mut sock,
+                            "200 OK",
+                            &json!({
+                                "projects": [{
+                                    "id": "proj-lokiro",
+                                    "name": "lokiro",
+                                    "workspacePaths": ["D:/Users/Desktop/home/code/coding_space/lokiro"]
+                                }]
+                            }),
+                        )
+                        .await;
+                    }
+                    1 => {
+                        assert!(path.ends_with("/product.v1.ProjectService/CreateProject"));
+                        created_req_body = serde_json::from_str::<serde_json::Value>(&body).ok();
+                        write_http_json(
+                            &mut sock,
+                            "200 OK",
+                            &json!({
+                                "project": {
+                                    "id": "proj-created-beluga",
+                                    "name": "beluga-claw",
+                                    "workspacePaths": ["D:/Users/Desktop/home/code/coding_space"]
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    2 => {
+                        assert!(path.ends_with("/product.v1.ConversationService/CreateConversation"));
+                        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        conv_project_id = parsed["projectId"].as_str().map(ToString::to_string);
+                        write_http_json(
+                            &mut sock,
+                            "200 OK",
+                            &json!({
+                                "conversation": {
+                                    "id": "conv-created-1",
+                                    "projectId": "proj-created-beluga",
+                                    "state": { "runState": "RUN_STATE_RUNNING", "summary": "" }
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {
+                        write_http_json(
+                            &mut sock,
+                            "200 OK",
+                            &json!({
+                                "conversation": {
+                                    "id": "conv-created-1",
+                                    "projectId": "proj-created-beluga",
+                                    "state": { "runState": "RUN_STATE_IDLE", "summary": "Created proj done" }
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+            (created_req_body, conv_project_id)
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-create",
+            Some("proj-lokiro".to_string()),
+        )
+        .with_host_workspace_root(&host_root)
+        .with_auto_resolve_project(true)
+        .with_poll_interval(Duration::from_millis(10));
+
+        let task = sample_task("t-create-proj", vec!["src/**"], IsolationMode::GitWorktree);
+        let mut ctx = sample_ctx(beluga_root.clone(), task);
+        ctx.metadata = json!({ "workspace_name": "beluga-claw" });
+        let (tx, _rx) = mpsc::channel(16);
+        let outcome = adapter.execute(ctx, tx).await.unwrap();
+        let raw = outcome.raw_output.unwrap();
+        assert_eq!(raw["project_id"], "proj-created-beluga");
+        assert_eq!(raw["project_resolution_source"], "ls_project_created");
+        assert_eq!(raw["project_mismatch"], false);
+
+        let (create_req, conv_pid) = srv.await.unwrap();
+        assert_eq!(create_req.unwrap()["name"], "beluga-claw");
+        assert_eq!(conv_pid.as_deref(), Some("proj-created-beluga"));
+    }
+}
+
+#[tokio::test]
+async fn antigravity_conversation_cross_workspace_guard_and_response_mismatch_detection() {
+    use tokio::net::TcpListener;
+
+    let host_root = PathBuf::from(r"D:\Users\Desktop\home\code\coding_space\lokiro");
+    let beluga_root = PathBuf::from(r"D:\Users\Desktop\home\code\coding_space");
+
+    // 1. Cross-workspace guard refuses silent fallback to host ANTIGRAVITY_PROJECT_ID when LS
+    //    endpoints return 404/Unimplemented.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Expect: ProjectService/ListProjects (404), ConversationService/ListProjects (404),
+            // ConversationService/ListConversations (404), ProjectService/CreateProject (404)
+            // and NO CreateConversation call!
+            let mut called = Vec::new();
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, _body) = read_http_request(&mut sock).await;
+                called.push(path);
+                write_http_json(
+                    &mut sock,
+                    "404 Not Found",
+                    &json!({ "code": "unimplemented", "message": "not implemented" }),
+                )
+                .await;
+            }
+            called
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-guard",
+            Some("proj-lokiro-host".to_string()),
+        )
+        .with_host_workspace_root(&host_root)
+        .with_auto_resolve_project(true)
+        .with_poll_interval(Duration::from_millis(10));
+
+        let task = sample_task("t-guard", vec!["src/**"], IsolationMode::GitWorktree);
+        let ctx = sample_ctx(beluga_root.clone(), task);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = adapter
+            .execute(ctx, tx)
+            .await
+            .expect_err("cross-workspace must refuse silent host project fallback");
+        let msg = err.to_string();
+        assert!(msg.contains("D:/Users/Desktop/home/code/coding_space"), "err={msg}");
+        assert!(msg.contains("D:/Users/Desktop/home/code/coding_space/lokiro"), "err={msg}");
+        assert!(msg.contains("proj-lokiro-host"), "err={msg}");
+        assert!(msg.contains("antigravity_project_id"), "err={msg}");
+
+        let called = srv.await.unwrap();
+        assert!(
+            !called.iter().any(|p| p.contains("CreateConversation")),
+            "must never call CreateConversation with mismatched host project: {called:?}"
+        );
+    }
+
+    // 2. Response projectId mismatch emits Progress warning and sets raw_output["project_mismatch"] = true.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (_path, _body) = read_http_request(&mut sock).await;
+                if i == 0 {
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({
+                            "conversation": {
+                                "id": "conv-mismatch-1",
+                                "projectId": "proj-lokiro-host",
+                                "state": { "runState": "RUN_STATE_RUNNING", "summary": "" }
+                            }
+                        }),
+                    )
+                    .await;
+                } else {
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({
+                            "conversation": {
+                                "id": "conv-mismatch-1",
+                                "projectId": "proj-lokiro-host",
+                                "state": { "runState": "RUN_STATE_IDLE", "summary": "Done wrong proj" }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            }
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-mismatch",
+            Some("proj-lokiro-host".to_string()),
+        )
+        .with_host_workspace_root(&host_root)
+        .with_poll_interval(Duration::from_millis(10));
+
+        let task = sample_task("t-mismatch", vec!["src/**"], IsolationMode::GitWorktree);
+        let mut ctx = sample_ctx(beluga_root.clone(), task);
+        ctx.metadata = json!({ "antigravity_project_id": "proj-beluga-expected" });
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = adapter.execute(ctx, tx).await.unwrap();
+        let raw = outcome.raw_output.unwrap();
+        assert_eq!(raw["project_id"], "proj-beluga-expected");
+        assert_eq!(raw["returned_project_id"], "proj-lokiro-host");
+        assert_eq!(raw["project_mismatch"], true);
+
+        let mut saw_warning = false;
+        while let Ok(evt) = rx.try_recv() {
+            if let AdapterEvent::Progress { message, .. } = evt
+                && message.contains("Warning:")
+                && message.contains("proj-lokiro-host")
+                && message.contains("proj-beluga-expected")
+            {
+                saw_warning = true;
+            }
+        }
+        assert!(saw_warning, "expected mismatch warning Progress event");
+        srv.await.unwrap();
+    }
 }
