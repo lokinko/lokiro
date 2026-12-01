@@ -3526,3 +3526,356 @@ async fn antigravity_conversation_injects_workspace_tag_and_title_prefix() {
 
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn worktree_conflict_precommitted_merge_and_idempotent_already_merged_branch() {
+    use lokiro_runtime::MergeWorktreeOutcome;
+
+    let temp = TempDirGuard::new("lokiro-wt-precommit");
+    let repo = &temp.path;
+
+    run_git_cmd(repo, &["init", "-b", "main"]).await;
+    run_git_cmd(repo, &["config", "user.email", "test@lokiro.local"]).await;
+    run_git_cmd(repo, &["config", "user.name", "Lokiro Test"]).await;
+
+    std::fs::write(repo.join("shared.txt"), "base line\n").unwrap();
+    run_git_cmd(repo, &["add", "-A"]).await;
+    run_git_cmd(repo, &["commit", "-m", "initial"]).await;
+
+    let mgr = WorktreeManager::new();
+    let wt = mgr
+        .create_worktree(repo, "run-precommit1", "task-precommit1", None)
+        .await
+        .expect("create worktree 1");
+
+    // Diverge on both worktree branch and main to create a conflict.
+    std::fs::write(wt.worktree_path.join("shared.txt"), "worktree edit\n").unwrap();
+    mgr.commit_worktree_changes(&wt.worktree_path, "worktree change")
+        .await
+        .expect("commit worktree 1");
+
+    std::fs::write(repo.join("shared.txt"), "main edit\n").unwrap();
+    run_git_cmd(repo, &["add", "-A"]).await;
+    run_git_cmd(repo, &["commit", "-m", "main change"]).await;
+
+    assert!(!mgr.is_branch_merged_into(repo, &wt.branch, "main").await);
+    assert!(!mgr.is_target_merged_into_worktree(&wt.worktree_path, "main").await);
+
+    let first_attempt = mgr
+        .merge_worktree_to_base_detailed(repo, &wt.branch, "main")
+        .await
+        .expect("detailed merge outcome");
+    assert!(matches!(first_attempt, MergeWorktreeOutcome::Conflict(_)));
+
+    let unmerged = mgr
+        .prepare_conflict_resolution_worktree(&wt.worktree_path, "main")
+        .await
+        .expect("prepare conflict");
+    assert_eq!(unmerged, vec!["shared.txt".to_string()]);
+
+    // Simulate an agent resolving conflicts AND pre-committing the merge inside the worktree.
+    std::fs::write(
+        wt.worktree_path.join("shared.txt"),
+        "main edit\nworktree edit\n",
+    )
+    .unwrap();
+    run_git_cmd(&wt.worktree_path, &["add", "-A"]).await;
+    run_git_cmd(&wt.worktree_path, &["commit", "-m", "agent precommitted merge"]).await;
+
+    assert!(mgr.is_target_merged_into_worktree(&wt.worktree_path, "main").await);
+
+    // Calling prepare_conflict_resolution_worktree again on an already-resolved clean worktree
+    // must return Ok(empty) cleanly without failing or aborting.
+    let re_prepared = mgr
+        .prepare_conflict_resolution_worktree(&wt.worktree_path, "main")
+        .await
+        .expect("re-prepare already resolved worktree");
+    assert!(re_prepared.is_empty());
+
+    // Calling commit_conflict_resolution when MERGE_HEAD is gone and tree is clean must return HEAD cleanly.
+    let committed_sha = mgr
+        .commit_conflict_resolution(&wt.worktree_path, "lokiro finalize conflict")
+        .await
+        .expect("commit precommitted conflict resolution");
+    assert!(!committed_sha.is_empty());
+
+    // Merge into main succeeds.
+    let merged = mgr
+        .merge_worktree_to_base_detailed(repo, &wt.branch, "main")
+        .await
+        .expect("merge resolved branch");
+    let first_merge_sha = match merged {
+        MergeWorktreeOutcome::Merged { merge_sha, .. } => merge_sha,
+        other => panic!("expected Merged, got {other:?}"),
+    };
+    assert!(mgr.is_branch_merged_into(repo, &wt.branch, "main").await);
+
+    // Idempotent second merge of an already-merged branch returns Merged with the same HEAD SHA.
+    let merged_again = mgr
+        .merge_worktree_to_base_detailed(repo, &wt.branch, "main")
+        .await
+        .expect("idempotent re-merge");
+    match merged_again {
+        MergeWorktreeOutcome::Merged {
+            merge_sha,
+            merged_files,
+            ..
+        } => {
+            assert_eq!(merge_sha, first_merge_sha);
+            assert!(merged_files.is_empty());
+        }
+        other => panic!("expected idempotent Merged, got {other:?}"),
+    }
+
+    // Also verify active MERGE_HEAD commits cleanly even when resolution matches one side identically.
+    let wt2 = mgr
+        .create_worktree(repo, "run-two00002", "task-two0002", None)
+        .await
+        .expect("create worktree 2");
+    std::fs::write(wt2.worktree_path.join("shared.txt"), "branch 2 exact\n").unwrap();
+    mgr.commit_worktree_changes(&wt2.worktree_path, "wt2 change")
+        .await
+        .expect("commit wt2");
+    std::fs::write(repo.join("shared.txt"), "main override\n").unwrap();
+    run_git_cmd(repo, &["add", "-A"]).await;
+    run_git_cmd(repo, &["commit", "-m", "main override"]).await;
+
+    let unmerged2 = mgr
+        .prepare_conflict_resolution_worktree(&wt2.worktree_path, "main")
+        .await
+        .expect("prepare conflict 2");
+    assert_eq!(unmerged2, vec!["shared.txt".to_string()]);
+    // Resolve to match worktree HEAD (`ours`) identically!
+    std::fs::write(wt2.worktree_path.join("shared.txt"), "branch 2 exact\n").unwrap();
+    let merge_commit_sha = mgr
+        .commit_conflict_resolution(&wt2.worktree_path, "resolve keeping ours")
+        .await
+        .expect("commit merge matching ours identically");
+    assert!(!merge_commit_sha.is_empty());
+    assert!(mgr.is_target_merged_into_worktree(&wt2.worktree_path, "main").await);
+}
+
+#[tokio::test]
+async fn antigravity_adapter_handles_error_waiting_states_and_extracts_transcript_assistant_text() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. RUN_STATE_ERROR fails fast instead of polling forever.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = if i == 0 {
+                    json!({
+                        "conversation": {
+                            "id": "conv-err-1",
+                            "state": { "runState": "RUN_STATE_RUNNING", "summary": "" }
+                        }
+                    })
+                } else {
+                    json!({
+                        "conversation": {
+                            "id": "conv-err-1",
+                            "state": {
+                                "runState": "RUN_STATE_ERROR",
+                                "error": "model backend crashed"
+                            }
+                        }
+                    })
+                };
+                let body = serde_json::to_string(&resp).unwrap();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        let adapter =
+            AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-err", None)
+                .with_poll_interval(Duration::from_millis(10));
+        let task = sample_task("t-err", vec!["src/**"], IsolationMode::SharedLock);
+        let ctx = sample_ctx(PathBuf::from("."), task);
+        let (tx, mut rx) = mpsc::channel(16);
+        let err = adapter
+            .execute(ctx, tx)
+            .await
+            .expect_err("RUN_STATE_ERROR must fail fast");
+        let msg = err.to_string();
+        assert!(msg.contains("RUN_STATE_ERROR"), "unexpected error: {msg}");
+        assert!(msg.contains("model backend crashed"), "unexpected error: {msg}");
+        let mut saw_error_state = false;
+        while let Ok(evt) = rx.try_recv() {
+            if let AdapterEvent::ConversationState { run_state, .. } = evt
+                && run_state == "RUN_STATE_ERROR"
+            {
+                saw_error_state = true;
+            }
+        }
+        assert!(saw_error_state, "expected ConversationState(RUN_STATE_ERROR)");
+        srv.await.unwrap();
+    }
+
+    // 2. RUN_STATE_WAITING_FOR_USER emits ConversationState and breaks cleanly after bounded polls.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = if i == 0 {
+                    json!({
+                        "conversation": {
+                            "id": "conv-wait-1",
+                            "state": { "runState": "RUN_STATE_RUNNING", "summary": "" }
+                        }
+                    })
+                } else {
+                    json!({
+                        "conversation": {
+                            "id": "conv-wait-1",
+                            "state": {
+                                "runState": "RUN_STATE_WAITING_FOR_USER",
+                                "summary": "Waiting for user confirmation"
+                            }
+                        }
+                    })
+                };
+                let body = serde_json::to_string(&resp).unwrap();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-wait",
+            None,
+        )
+        .with_poll_interval(Duration::from_millis(10))
+        .with_waiting_state_max_polls(2);
+        let task = sample_task("t-wait", vec!["src/**"], IsolationMode::SharedLock);
+        let ctx = sample_ctx(PathBuf::from("."), task);
+        let (tx, mut rx) = mpsc::channel(16);
+        let err = adapter
+            .execute(ctx, tx)
+            .await
+            .expect_err("RUN_STATE_WAITING_FOR_USER must fail after bounded polls");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("RUN_STATE_WAITING_FOR_USER"),
+            "unexpected error: {msg}"
+        );
+        let mut saw_waiting_state = false;
+        while let Ok(evt) = rx.try_recv() {
+            if let AdapterEvent::ConversationState { run_state, .. } = evt
+                && run_state == "RUN_STATE_WAITING_FOR_USER"
+            {
+                saw_waiting_state = true;
+            }
+        }
+        assert!(
+            saw_waiting_state,
+            "expected ConversationState(RUN_STATE_WAITING_FOR_USER)"
+        );
+        srv.await.unwrap();
+    }
+
+    // 3. Transcript assistant text extraction populates raw_output["assistant_text"] and fills generic summary.
+    {
+        let tmp_brain = TempDirGuard::new("lokiro-tr-assist");
+        let conv_id = "conv-transcript-assist-1";
+        let logs_dir = tmp_brain
+            .path
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+
+        let mut content = String::new();
+        let pad_line = format!(
+            "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"{}\"}}\n",
+            "p".repeat(2048)
+        );
+        for _ in 0..40 {
+            content.push_str(&pad_line);
+        }
+        content.push_str(
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro-orchestrator-neon\",\"tool_calls\":[{\"name\":\"read_file\"}]}\n",
+        );
+        content.push_str(
+            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"content\":\"raw tool output must be ignored\"}\n",
+        );
+        content.push_str(
+            "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro-orchestrator-neon\",\"response\":\"{\\\"approved\\\": true, \\\"feedback\\\": \\\"Preserved all counterparty invariants.\\\"}\"}\n",
+        );
+        std::fs::write(&transcript_path, content).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = if i == 0 {
+                    json!({
+                        "conversation": {
+                            "id": conv_id,
+                            "state": { "runState": "RUN_STATE_RUNNING", "summary": "" }
+                        }
+                    })
+                } else {
+                    json!({
+                        "conversation": {
+                            "id": conv_id,
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-12-01T00:00:05Z",
+                                "summary": "New Conversation"
+                            }
+                        }
+                    })
+                };
+                let body = serde_json::to_string(&resp).unwrap();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-tr",
+            None,
+        )
+        .with_poll_interval(Duration::from_millis(10))
+        .with_brain_dir(&tmp_brain.path);
+
+        let task = sample_task("t-tr-assist", vec!["src/**"], IsolationMode::SharedLock);
+        let ctx = sample_ctx(PathBuf::from("."), task);
+        let (tx, _rx) = mpsc::channel(16);
+        let outcome = adapter.execute(ctx, tx).await.unwrap();
+        let raw = outcome.raw_output.expect("raw_output");
+        let expected = r#"{"approved": true, "feedback": "Preserved all counterparty invariants."}"#;
+        assert_eq!(raw["assistant_text"], expected);
+        assert_eq!(outcome.summary, expected);
+        srv.await.unwrap();
+    }
+}

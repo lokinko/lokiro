@@ -1197,6 +1197,7 @@ pub struct AntigravityConversationAdapter {
     csrf_token: String,
     project_id: Option<String>,
     poll_interval: Duration,
+    waiting_state_max_polls: u32,
     brain_dir: Option<PathBuf>,
     prefer_cache_stable_model: bool,
     client: reqwest::Client,
@@ -1229,6 +1230,7 @@ impl AntigravityConversationAdapter {
             csrf_token: token_trimmed.to_string(),
             project_id,
             poll_interval: Duration::from_secs(2),
+            waiting_state_max_polls: DEFAULT_WAITING_STATE_MAX_POLLS,
             brain_dir: None,
             prefer_cache_stable_model: false,
             client: crate::shared_http_client(),
@@ -1247,6 +1249,7 @@ impl AntigravityConversationAdapter {
             csrf_token: csrf_token.into(),
             project_id,
             poll_interval: Duration::from_secs(2),
+            waiting_state_max_polls: DEFAULT_WAITING_STATE_MAX_POLLS,
             brain_dir: None,
             prefer_cache_stable_model: false,
             client: crate::shared_http_client(),
@@ -1257,6 +1260,13 @@ impl AntigravityConversationAdapter {
     /// Overrides the `GetConversation` polling interval (useful in fast automated tests).
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval.max(Duration::from_millis(10));
+        self
+    }
+
+    /// Overrides the maximum number of consecutive waiting/paused polls
+    /// (e.g. `RUN_STATE_WAITING_FOR_USER`) before failing fast so automated steps never stall.
+    pub fn with_waiting_state_max_polls(mut self, max_polls: u32) -> Self {
+        self.waiting_state_max_polls = max_polls.max(1);
         self
     }
 
@@ -1529,19 +1539,38 @@ impl AntigravityConversationAdapter {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        if initial_run_state == "RUN_STATE_CANCELLING" {
+        if matches!(
+            initial_run_state,
+            "RUN_STATE_CANCELLING" | "RUN_STATE_CANCELLED"
+        ) {
             let _ = events
                 .send(AdapterEvent::ConversationState {
                     step_id: step_id.clone(),
                     conversation_id: conversation_id.clone(),
                     provider: AgentProvider::Antigravity,
                     model: Some(effective_model),
-                    run_state: "RUN_STATE_CANCELLING".to_string(),
+                    run_state: initial_run_state.to_string(),
                     summary: initial_summary,
                 })
                 .await;
             return Err(LokiroError::Runtime(format!(
-                "Antigravity conversation {conversation_id} was cancelled"
+                "Antigravity conversation {conversation_id} was cancelled ({initial_run_state})"
+            )));
+        }
+        if matches!(initial_run_state, "RUN_STATE_ERROR" | "RUN_STATE_FAILED") {
+            let _ = events
+                .send(AdapterEvent::ConversationState {
+                    step_id: step_id.clone(),
+                    conversation_id: conversation_id.clone(),
+                    provider: AgentProvider::Antigravity,
+                    model: Some(effective_model),
+                    run_state: initial_run_state.to_string(),
+                    summary: initial_summary.clone(),
+                })
+                .await;
+            let detail = extract_state_error_detail(initial_state, initial_summary.as_deref());
+            return Err(LokiroError::Runtime(format!(
+                "Antigravity conversation {conversation_id} failed ({initial_run_state}){detail}"
             )));
         }
 
@@ -1554,7 +1583,7 @@ impl AntigravityConversationAdapter {
                     conversation_id: conversation_id.clone(),
                     provider: AgentProvider::Antigravity,
                     model: Some(effective_model.clone()),
-                    run_state: "RUN_STATE_RUNNING".to_string(),
+                    run_state: initial_run_state.to_string(),
                     summary: initial_summary.clone(),
                 })
                 .await;
@@ -1583,16 +1612,17 @@ impl AntigravityConversationAdapter {
             prompt_for_estimate: "",
         };
 
-        Ok(Self::finalize_conversation_outcome(
-            step_id,
-            &task_id,
-            conversation_id,
-            final_conv,
-            meta,
-            started_at,
-            &events,
-        )
-        .await)
+        Ok(self
+            .finalize_conversation_outcome(
+                step_id,
+                &task_id,
+                conversation_id,
+                final_conv,
+                meta,
+                started_at,
+                &events,
+            )
+            .await)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1615,6 +1645,8 @@ impl AntigravityConversationAdapter {
             .insert(step_id.to_string(), cancel_tx);
 
         let mut polls = 0u32;
+        let mut waiting_polls = 0u32;
+        let mut last_waiting_state: Option<String> = None;
         let mut last_summary = initial_summary.clone();
         let mut last_transcript_fp: Option<TranscriptFingerprint> = None;
 
@@ -1670,6 +1702,8 @@ impl AntigravityConversationAdapter {
                         .filter(|s| !s.is_empty());
 
                     if run_state == "RUN_STATE_RUNNING" {
+                        waiting_polls = 0;
+                        last_waiting_state = None;
                         let summary_updated = current_summary != last_summary.as_deref();
                         if !saw_running || summary_updated || effective_model_changed {
                             if !saw_running {
@@ -1708,6 +1742,78 @@ impl AntigravityConversationAdapter {
                         }
                         continue;
                     }
+
+                    if matches!(run_state, "RUN_STATE_CANCELLING" | "RUN_STATE_CANCELLED") {
+                        let _ = events
+                            .send(AdapterEvent::ConversationState {
+                                step_id: step_id.to_string(),
+                                conversation_id: conv_id.to_string(),
+                                provider: AgentProvider::Antigravity,
+                                model: Some(effective_model.clone()),
+                                run_state: run_state.to_string(),
+                                summary: current_summary.map(ToString::to_string),
+                            })
+                            .await;
+                        break Err(LokiroError::Runtime(format!(
+                            "Antigravity conversation {conv_id} was cancelled ({run_state})"
+                        )));
+                    }
+
+                    if matches!(run_state, "RUN_STATE_ERROR" | "RUN_STATE_FAILED") {
+                        let _ = events
+                            .send(AdapterEvent::ConversationState {
+                                step_id: step_id.to_string(),
+                                conversation_id: conv_id.to_string(),
+                                provider: AgentProvider::Antigravity,
+                                model: Some(effective_model.clone()),
+                                run_state: run_state.to_string(),
+                                summary: current_summary.map(ToString::to_string),
+                            })
+                            .await;
+                        let detail = extract_state_error_detail(state_obj, current_summary);
+                        break Err(LokiroError::Runtime(format!(
+                            "Antigravity conversation {conv_id} failed ({run_state}){detail}"
+                        )));
+                    }
+
+                    if is_waiting_for_user_run_state(run_state) {
+                        waiting_polls += 1;
+                        let summary_updated = current_summary != last_summary.as_deref();
+                        if last_waiting_state.as_deref() != Some(run_state) || summary_updated {
+                            if waiting_polls == 1 {
+                                let _ = events
+                                    .send(AdapterEvent::Progress {
+                                        step_id: step_id.to_string(),
+                                        percent: Some(85),
+                                        message: format!(
+                                            "Antigravity conversation {conv_id} entered waiting state {run_state}"
+                                        ),
+                                    })
+                                    .await;
+                            }
+                            last_waiting_state = Some(run_state.to_string());
+                            last_summary = current_summary.map(ToString::to_string);
+                            let _ = events
+                                .send(AdapterEvent::ConversationState {
+                                    step_id: step_id.to_string(),
+                                    conversation_id: conv_id.to_string(),
+                                    provider: AgentProvider::Antigravity,
+                                    model: Some(effective_model.clone()),
+                                    run_state: run_state.to_string(),
+                                    summary: last_summary.clone(),
+                                })
+                                .await;
+                        }
+                        if waiting_polls >= self.waiting_state_max_polls {
+                            break Err(LokiroError::Runtime(format!(
+                                "Antigravity conversation {conv_id} stalled in waiting state {run_state} after {waiting_polls} poll(s) waiting for manual user input"
+                            )));
+                        }
+                        continue;
+                    }
+
+                    waiting_polls = 0;
+                    last_waiting_state = None;
 
                     let update_time_changed = state_obj
                         .and_then(|s| s.get("updateTime"))
@@ -1753,21 +1859,6 @@ impl AntigravityConversationAdapter {
                             })
                             .await;
                     }
-                    if run_state == "RUN_STATE_CANCELLING" {
-                        let _ = events
-                            .send(AdapterEvent::ConversationState {
-                                step_id: step_id.to_string(),
-                                conversation_id: conv_id.to_string(),
-                                provider: AgentProvider::Antigravity,
-                                model: Some(effective_model.clone()),
-                                run_state: "RUN_STATE_CANCELLING".to_string(),
-                                summary: current_summary.map(ToString::to_string),
-                            })
-                            .await;
-                        break Err(LokiroError::Runtime(format!(
-                            "Antigravity conversation {conv_id} was cancelled"
-                        )));
-                    }
                 }
             }
         };
@@ -1777,6 +1868,7 @@ impl AntigravityConversationAdapter {
     }
 
     async fn finalize_conversation_outcome(
+        &self,
         step_id: String,
         task_id: &str,
         conv_id: String,
@@ -1785,18 +1877,27 @@ impl AntigravityConversationAdapter {
         started_at: Instant,
         events: &mpsc::Sender<AdapterEvent>,
     ) -> ExecutionOutcome {
-        let conv_summary = final_conv
+        let assistant_text =
+            read_transcript_last_assistant_text_async(self.brain_dir.clone(), conv_id.clone())
+                .await;
+
+        let raw_state_summary = final_conv
             .get("state")
             .and_then(|s| s.get("summary"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                format!("Antigravity conversation {conv_id} completed task {task_id}")
-            });
+            .filter(|s| !s.is_empty());
 
-        let telemetry_output = json!({
+        let conv_summary = match (raw_state_summary, assistant_text.as_deref()) {
+            (Some(s), Some(text)) if is_generic_conversation_summary(s) => text.to_string(),
+            (Some(s), _) => s.to_string(),
+            (None, Some(text)) => text.to_string(),
+            (None, None) => {
+                format!("Antigravity conversation {conv_id} completed task {task_id}")
+            }
+        };
+
+        let mut telemetry_output = json!({
             "conversation_id": conv_id,
             "configured_model": meta.configured_model,
             "requested_model": meta.requested_model,
@@ -1806,6 +1907,11 @@ impl AntigravityConversationAdapter {
             "fallback_used": meta.fallback_used,
             "conversation": final_conv,
         });
+        if let Some(ref text) = assistant_text
+            && let Some(obj) = telemetry_output.as_object_mut()
+        {
+            obj.insert("assistant_text".to_string(), json!(text));
+        }
 
         let duration_ms = started_at.elapsed().as_millis() as u64;
         let mut usage = extract_usage_from_json(&telemetry_output)
@@ -2180,16 +2286,17 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 prompt_for_estimate: &effective_prompt,
             };
 
-            Ok(Self::finalize_conversation_outcome(
-                step_id,
-                &ctx.task.id,
-                conv_id,
-                final_conv,
-                meta,
-                started_at,
-                &events,
-            )
-            .await)
+            Ok(adapter
+                .finalize_conversation_outcome(
+                    step_id,
+                    &ctx.task.id,
+                    conv_id,
+                    final_conv,
+                    meta,
+                    started_at,
+                    &events,
+                )
+                .await)
         })
     }
 
@@ -2287,6 +2394,319 @@ fn extract_model_from_container(obj: &Value) -> Option<String> {
 type TranscriptFingerprint = (u64, Option<SystemTime>);
 
 const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
+const MAX_TRANSCRIPT_ASSISTANT_TEXT_BYTES: usize = 4 * 1024;
+const MAX_TRANSCRIPT_FULL_FALLBACK_BYTES: u64 = 512 * 1024;
+const DEFAULT_WAITING_STATE_MAX_POLLS: u32 = 3;
+
+fn is_waiting_for_user_run_state(run_state: &str) -> bool {
+    matches!(
+        run_state,
+        "RUN_STATE_WAITING_FOR_USER"
+            | "RUN_STATE_WAITING"
+            | "RUN_STATE_PAUSED"
+            | "RUN_STATE_AWAITING_INPUT"
+            | "RUN_STATE_INPUT_REQUIRED"
+    )
+}
+
+fn extract_state_error_detail(state_obj: Option<&Value>, current_summary: Option<&str>) -> String {
+    let msg = state_obj
+        .and_then(|s| {
+            s.get("error")
+                .or_else(|| s.get("errorMessage"))
+                .or_else(|| s.get("error_message"))
+                .or_else(|| s.get("message"))
+        })
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.trim()),
+            Value::Object(map) => map.get("message").and_then(Value::as_str).map(str::trim),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty())
+        .or(current_summary);
+    match msg {
+        Some(detail) => format!(": {detail}"),
+        None => String::new(),
+    }
+}
+
+fn is_generic_conversation_summary(summary: &str) -> bool {
+    let lower = summary.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "new conversation"
+                | "untitled"
+                | "untitled conversation"
+                | "conversation"
+                | "antigravity conversation"
+                | "running"
+                | "starting"
+                | "idle"
+        )
+        || lower.starts_with("antigravity conversation ")
+        || lower.starts_with("lokiro ")
+}
+
+fn resolve_transcript_path(brain_dir_override: Option<PathBuf>, conv_id: &str) -> Option<PathBuf> {
+    let trimmed = conv_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+
+    let brain_dir = brain_dir_override
+        .or_else(|| {
+            std::env::var("ANTIGRAVITY_BRAIN_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| PathBuf::from(h).join(".gemini").join("antigravity").join("brain"))
+        })?;
+
+    Some(
+        brain_dir
+            .join(trimmed)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    )
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn extract_text_from_parts(parts: &[Value]) -> Option<String> {
+    let mut chunks = Vec::new();
+    for part in parts {
+        if let Some(obj) = part.as_object() {
+            if obj.get("thought").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if let Some(t) = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                chunks.push(t);
+            }
+        } else if let Some(t) = part.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            chunks.push(t);
+        }
+    }
+    if chunks.is_empty() {
+        None
+    } else {
+        Some(chunks.join("\n"))
+    }
+}
+
+fn extract_assistant_text_from_value(val: &Value) -> Option<String> {
+    let obj = val.as_object()?;
+
+    let entry_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase());
+    if let Some(ref ty) = entry_type
+        && matches!(
+            ty.as_str(),
+            "USER_INPUT"
+                | "GENERIC"
+                | "TOOL_RESULT"
+                | "TOOL_OUTPUT"
+                | "TOOL_CALL"
+                | "SYSTEM"
+                | "CHECKPOINT"
+                | "EPH_CONTEXT"
+                | "ERROR"
+        )
+    {
+        return None;
+    }
+
+    let role = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(ref r) = role
+        && matches!(r.as_str(), "user" | "system" | "tool")
+    {
+        return None;
+    }
+
+    let source = obj
+        .get("source")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase());
+
+    let is_assistant_entry = matches!(
+        entry_type.as_deref(),
+        Some(
+            "PLANNER_RESPONSE"
+                | "ASSISTANT_RESPONSE"
+                | "MODEL_RESPONSE"
+                | "ASSISTANT_MESSAGE"
+                | "ASSISTANT"
+                | "NOTIFY_USER"
+                | "RESPONSE"
+                | "MESSAGE"
+        )
+    ) || matches!(role.as_deref(), Some("assistant" | "model"))
+        || (source.as_deref() == Some("MODEL")
+            && entry_type
+                .as_deref()
+                .is_none_or(|ty| ty.ends_with("RESPONSE") || ty.ends_with("MESSAGE")));
+
+    if !is_assistant_entry {
+        return None;
+    }
+
+    let candidate = obj
+        .get("response")
+        .or_else(|| obj.get("output_text"))
+        .or_else(|| obj.get("content"))
+        .or_else(|| obj.get("text"))
+        .and_then(|v| match v {
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Value::Array(arr) => extract_text_from_parts(arr),
+            Value::Object(inner) => inner
+                .get("text")
+                .or_else(|| inner.get("content"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    inner
+                        .get("parts")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| extract_text_from_parts(arr))
+                }),
+            _ => None,
+        })
+        .or_else(|| {
+            obj.get("message").and_then(|m| match m {
+                Value::String(s) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                Value::Object(inner) => inner
+                    .get("content")
+                    .or_else(|| inner.get("text"))
+                    .and_then(|c| match c {
+                        Value::String(s) => {
+                            let t = s.trim();
+                            (!t.is_empty()).then(|| t.to_string())
+                        }
+                        Value::Array(arr) => extract_text_from_parts(arr),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        inner
+                            .get("parts")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| extract_text_from_parts(arr))
+                    }),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            obj.get("parts")
+                .and_then(Value::as_array)
+                .and_then(|arr| extract_text_from_parts(arr))
+        })?;
+
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_utf8_bytes(trimmed, MAX_TRANSCRIPT_ASSISTANT_TEXT_BYTES))
+}
+
+fn extract_last_assistant_text_from_lines(raw: &str) -> Option<String> {
+    for line in raw.lines().rev() {
+        let l = line.trim();
+        if l.is_empty() || !l.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(l)
+            && let Some(text) = extract_assistant_text_from_value(&val)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn read_transcript_last_assistant_text_blocking(
+    brain_dir_override: Option<PathBuf>,
+    conv_id: &str,
+) -> Option<String> {
+    let transcript_path = resolve_transcript_path(brain_dir_override, conv_id)?;
+    let meta = std::fs::metadata(&transcript_path).ok()?;
+    let file_len = meta.len();
+    let mut file = std::fs::File::open(&transcript_path).ok()?;
+
+    if file_len > TRANSCRIPT_TAIL_BYTES {
+        let start = file_len - TRANSCRIPT_TAIL_BYTES;
+        if file.seek(SeekFrom::Start(start)).is_ok() {
+            let mut buf = Vec::with_capacity(TRANSCRIPT_TAIL_BYTES as usize);
+            if file.read_to_end(&mut buf).is_ok() {
+                let tail_str = String::from_utf8_lossy(&buf);
+                let clean_tail = tail_str
+                    .find('\n')
+                    .map(|idx| &tail_str[idx + 1..])
+                    .unwrap_or(&tail_str);
+                if let Some(found) = extract_last_assistant_text_from_lines(clean_tail) {
+                    return Some(found);
+                }
+            }
+        }
+        if file_len > MAX_TRANSCRIPT_FULL_FALLBACK_BYTES {
+            return None;
+        }
+        file.seek(SeekFrom::Start(0)).ok()?;
+    }
+
+    let mut full = String::new();
+    file.read_to_string(&mut full).ok()?;
+    extract_last_assistant_text_from_lines(&full)
+}
+
+/// Reads the latest bounded assistant text message (<= 4 KiB) from an Antigravity conversation's
+/// local `transcript.jsonl` log on a blocking worker thread using the 64 KiB tail-seek pattern.
+async fn read_transcript_last_assistant_text_async(
+    brain_dir_override: Option<PathBuf>,
+    conv_id: String,
+) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        read_transcript_last_assistant_text_blocking(brain_dir_override, &conv_id)
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 fn extract_last_model_from_lines(raw: &str) -> Option<String> {
     for line in raw.lines().rev() {
@@ -2312,34 +2732,7 @@ fn read_transcript_actual_model_blocking(
     conv_id: &str,
     last_fp: Option<TranscriptFingerprint>,
 ) -> Option<(Option<String>, TranscriptFingerprint)> {
-    let trimmed = conv_id.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-    {
-        return None;
-    }
-
-    let brain_dir = brain_dir_override
-        .or_else(|| {
-            std::env::var("ANTIGRAVITY_BRAIN_DIR")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .map(|h| PathBuf::from(h).join(".gemini").join("antigravity").join("brain"))
-        })?;
-
-    let transcript_path = brain_dir
-        .join(trimmed)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
+    let transcript_path = resolve_transcript_path(brain_dir_override, conv_id)?;
     let meta = std::fs::metadata(&transcript_path).ok()?;
     let fp: TranscriptFingerprint = (meta.len(), meta.modified().ok());
     if last_fp == Some(fp) {
