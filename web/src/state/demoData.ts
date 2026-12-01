@@ -27,6 +27,23 @@ import type {
 import { defaultContextWindow, estimateUsageCost } from "../utils/dashboardAggregator";
 import { DEFAULT_PROVIDER_PRESETS } from "../utils/modelPresets";
 
+export interface DemoWorkspaceSlice {
+  tasks: TaskNode[];
+  edges: TaskEdge[];
+  docs: MasterContextDoc[];
+  revisions: Record<string, MasterContextRevision[]>;
+  proposals: ContextPatchProposal[];
+  runs: WorkflowRun[];
+  runSteps: Record<string, RunStep[]>;
+  agents: AgentInfo[];
+  leases: FileLease[];
+  channels: DiscussionChannel[];
+  messages: Record<string, DiscussionMessage[]>;
+  approvals: ApprovalRequest[];
+  auditEvents: AuditEvent[];
+  usageRecords: LlmUsageRecord[];
+}
+
 export interface DemoSnapshot {
   workspaces: Workspace[];
   tasks: TaskNode[];
@@ -44,6 +61,7 @@ export interface DemoSnapshot {
   auditEvents: AuditEvent[];
   connectors: ConnectorsStatusResponse;
   usageRecords: LlmUsageRecord[];
+  workspaceSlices: Record<string, DemoWorkspaceSlice>;
 }
 
 const now = Date.now();
@@ -51,6 +69,7 @@ const iso = (offsetSec: number) => new Date(now + offsetSec * 1000).toISOString(
 
 export function createDemoSnapshot(): DemoSnapshot {
   const wsId = "ws-lokiro-demo";
+  const ws2Id = "ws-atlas-payments";
 
   const workspaces: Workspace[] = [
     {
@@ -62,6 +81,16 @@ export function createDemoSnapshot(): DemoSnapshot {
       default_isolation: "git_worktree",
       created_at: iso(-7200),
       updated_at: iso(-120),
+    },
+    {
+      id: ws2Id,
+      name: "atlas-payments",
+      root_path: "D:/workspace/atlas-payments",
+      description:
+        "Payments settlement microservice & checkout SDK isolated in its own working directory",
+      default_isolation: "git_worktree",
+      created_at: iso(-5400),
+      updated_at: iso(-60),
     },
   ];
 
@@ -1594,6 +1623,355 @@ export function createDemoSnapshot(): DemoSnapshot {
     }),
   ];
 
+  const ws2Tasks: TaskNode[] = [
+    {
+      id: "t-atlas-ledger",
+      workspace_id: ws2Id,
+      title: "Idempotent Ledger Settlement Pipeline",
+      description:
+        "Ensure double-entry settlement writes use idempotency keys and emit reconciliation metrics.",
+      status: "running",
+      priority: 10,
+      isolation_mode: "git_worktree",
+      approval_policy: "on_complete",
+      discovery_policy: {
+        mode: "up_down_only",
+        allowed_peer_ids: [],
+        allowed_channels: [],
+        max_messages_per_run: 20,
+        allow_direct_peer_messaging: false,
+      },
+      write_scope: ["services/ledger/**"],
+      read_scope: ["contracts/**"],
+      context_doc_ids: ["doc-atlas-spec"],
+      assigned_agent_id: "agent-atlas-agy",
+      preferred_provider: "antigravity",
+      created_by_type: "human",
+      created_by_id: "human_director",
+      parent_task_id: null,
+      kanban_column: "running",
+      position_x: 120,
+      position_y: 120,
+      version: 2,
+      metadata: {
+        model: "gemini-pro-orchestrator-neon",
+        shared_conversation_id: "conv-atlas-ledger-01",
+        shared_conversation_provider: "antigravity",
+        shared_conversation_transport: "antigravity_conversation",
+        acceptance_criteria: "All ledger idempotency and retry tests pass under concurrent load.",
+      },
+      created_at: iso(-2800),
+      updated_at: iso(-55),
+    },
+    {
+      id: "t-atlas-webhook",
+      workspace_id: ws2Id,
+      title: "Webhook Signature Verification & Replay Guard",
+      description:
+        "Verify HMAC-SHA256 webhook timestamps with a 5-minute replay window and structured error codes.",
+      status: "in_review",
+      priority: 8,
+      isolation_mode: "git_worktree",
+      approval_policy: "on_complete",
+      discovery_policy: {
+        mode: "up_down_only",
+        allowed_peer_ids: [],
+        allowed_channels: [],
+        max_messages_per_run: 20,
+        allow_direct_peer_messaging: false,
+      },
+      write_scope: ["services/webhooks/**"],
+      read_scope: ["contracts/**"],
+      context_doc_ids: ["doc-atlas-spec"],
+      assigned_agent_id: "agent-atlas-agy",
+      preferred_provider: "codex",
+      created_by_type: "agent",
+      created_by_id: "agent-atlas-agy",
+      parent_task_id: "t-atlas-ledger",
+      kanban_column: "in_review",
+      position_x: 420,
+      position_y: 120,
+      version: 3,
+      metadata: {
+        model: "codex/gpt-6.2-sol",
+        shared_conversation_id: "conv-atlas-ledger-01",
+        shared_context_group: "t-atlas-ledger",
+        inherited_parent_title: "Idempotent Ledger Settlement Pipeline",
+      },
+      created_at: iso(-2200),
+      updated_at: iso(-70),
+    },
+    {
+      id: "t-atlas-sdk",
+      workspace_id: ws2Id,
+      title: "Checkout SDK TypeScript Retry Client",
+      description: "Add exponential backoff with jitter for 429/503 responses in the browser SDK.",
+      status: "ready",
+      priority: 6,
+      isolation_mode: "git_worktree",
+      approval_policy: "on_complete",
+      discovery_policy: {
+        mode: "up_down_only",
+        allowed_peer_ids: [],
+        allowed_channels: [],
+        max_messages_per_run: 20,
+        allow_direct_peer_messaging: false,
+      },
+      write_scope: ["packages/checkout-sdk/**"],
+      read_scope: [],
+      context_doc_ids: [],
+      assigned_agent_id: null,
+      preferred_provider: "antigravity",
+      created_by_type: "human",
+      created_by_id: "human_director",
+      parent_task_id: null,
+      kanban_column: "ready",
+      position_x: 120,
+      position_y: 300,
+      version: 1,
+      metadata: {},
+      created_at: iso(-1600),
+      updated_at: iso(-900),
+    },
+  ];
+
+  const ws2Edges: TaskEdge[] = [
+    {
+      id: "e-atlas-1",
+      workspace_id: ws2Id,
+      from_task_id: "t-atlas-ledger",
+      to_task_id: "t-atlas-webhook",
+      kind: "hard_dependency",
+      condition: null,
+      created_at: iso(-2200),
+    },
+  ];
+
+  const ws2Docs: MasterContextDoc[] = [
+    {
+      id: "doc-atlas-spec",
+      workspace_id: ws2Id,
+      slug: "settlement-invariants",
+      title: "Atlas Payments Settlement Invariants",
+      content:
+        "# Atlas Payments\n\n- Every settlement mutation requires a unique `Idempotency-Key`.\n- Webhook HMAC verification must reject timestamps older than 300s.",
+      version: 1,
+      pinned: true,
+      tags: ["payments", "security"],
+      updated_by: "human_director",
+      created_at: iso(-5000),
+      updated_at: iso(-5000),
+    },
+  ];
+
+  const ws2Plan = compilePlanLocally(ws2Id, ws2Tasks, ws2Edges, ws2Docs, {
+    entry_task_ids: ["t-atlas-ledger"],
+    include_pinned_context: true,
+  });
+  const ws2RunId = "run-atlas-01";
+  const ws2Runs: WorkflowRun[] = [
+    {
+      id: ws2RunId,
+      workspace_id: ws2Id,
+      plan_hash: ws2Plan.plan_hash,
+      compiled_plan: ws2Plan,
+      status: "running",
+      current_wave: 0,
+      triggered_by: "human_director",
+      started_at: iso(-420),
+      finished_at: null,
+      created_at: iso(-430),
+    },
+  ];
+  const ws2Channels: DiscussionChannel[] = [
+    {
+      id: "ch-atlas-ledger",
+      workspace_id: ws2Id,
+      run_id: ws2RunId,
+      name: "task:t-atlas-ledger",
+      topic: "Session channel for Idempotent Ledger Settlement Pipeline",
+      participant_task_ids: ["t-atlas-ledger", "t-atlas-webhook"],
+      message_budget: 50,
+      created_at: iso(-400),
+    },
+  ];
+  const ws2Messages: Record<string, DiscussionMessage[]> = {
+    "ch-atlas-ledger": [
+      {
+        id: "msg-atlas-1",
+        channel_id: "ch-atlas-ledger",
+        workspace_id: ws2Id,
+        sender_id: "agent-atlas-agy",
+        sender_name: "antigravity-atlas",
+        sender_type: "agent",
+        task_id: "t-atlas-ledger",
+        content:
+          "Isolated in workspace D:/workspace/atlas-payments. Verified idempotency table lock and started ledger replay tests.",
+        created_at: iso(-180),
+      },
+      {
+        id: "msg-atlas-2",
+        channel_id: "ch-atlas-ledger",
+        workspace_id: ws2Id,
+        sender_id: "human:Human Director",
+        sender_name: "Human Director",
+        sender_type: "human_director",
+        task_id: "t-atlas-ledger",
+        content: "Ensure webhook replay errors return HTTP 401 with structured error code.",
+        created_at: iso(-110),
+      },
+    ],
+  };
+  const ws2Approvals: ApprovalRequest[] = [
+    {
+      id: "app-atlas-webhook",
+      workspace_id: ws2Id,
+      run_id: ws2RunId,
+      task_id: "t-atlas-webhook",
+      agent_id: "agent-atlas-agy",
+      kind: "task_completion",
+      title: "Handoff Review: Webhook Signature Verification & Replay Guard",
+      description: "HMAC-SHA256 signature verification & replay window tests are green.",
+      payload: {
+        diff_summary: "services/webhooks/verify.ts | 142 +++",
+        handoff_summary: "Implemented constant-time HMAC check and 300s replay cache.",
+      },
+      status: "pending",
+      created_at: iso(-70),
+    },
+  ];
+  const ws2AuditEvents: AuditEvent[] = [
+    {
+      seq: 101,
+      id: "evt-atlas-1",
+      workspace_id: ws2Id,
+      run_id: ws2RunId,
+      task_id: "t-atlas-ledger",
+      agent_id: "agent-atlas-agy",
+      event_type: "orchestrator.step_dispatched",
+      actor: "system",
+      payload: {
+        provider: "antigravity",
+        transport: "antigravity_conversation",
+        model: "gemini-pro-orchestrator-neon",
+        conversation_id: "conv-atlas-ledger-01",
+        shared_conversation: true,
+        shared_parent_task_id: "t-atlas-ledger",
+      },
+      created_at: iso(-240),
+    },
+    {
+      seq: 102,
+      id: "evt-atlas-2",
+      workspace_id: ws2Id,
+      run_id: ws2RunId,
+      task_id: "t-atlas-ledger",
+      agent_id: "agent-atlas-agy",
+      event_type: "agent.conversation_state",
+      actor: "agent:agent-atlas-agy",
+      payload: {
+        provider: "antigravity",
+        model: "gemini-pro-orchestrator-neon",
+        conversation_id: "conv-atlas-ledger-01",
+        run_state: "RUN_STATE_RUNNING",
+        summary: "Running concurrent double-entry idempotency verification suite",
+        shared_conversation: true,
+      },
+      created_at: iso(-55),
+    },
+    {
+      seq: 103,
+      id: "evt-atlas-3",
+      workspace_id: ws2Id,
+      run_id: ws2RunId,
+      task_id: "t-atlas-webhook",
+      agent_id: "agent-atlas-agy",
+      event_type: "task.handoff",
+      actor: "agent:agent-atlas-agy",
+      payload: {
+        provider: "codex",
+        model: "codex/gpt-6.2-sol",
+        conversation_id: "conv-atlas-ledger-01",
+        handoff_summary: "Implemented constant-time HMAC verification and 300s replay window.",
+        shared_conversation: true,
+        shared_parent_task_id: "t-atlas-ledger",
+      },
+      created_at: iso(-70),
+    },
+  ];
+
+  const workspaceSlices: Record<string, DemoWorkspaceSlice> = {
+    [wsId]: {
+      tasks,
+      edges,
+      docs,
+      revisions,
+      proposals,
+      runs,
+      runSteps,
+      agents,
+      leases,
+      channels,
+      messages,
+      approvals,
+      auditEvents,
+      usageRecords,
+    },
+    [ws2Id]: {
+      tasks: ws2Tasks,
+      edges: ws2Edges,
+      docs: ws2Docs,
+      revisions: {},
+      proposals: [],
+      runs: ws2Runs,
+      runSteps: {
+        [ws2RunId]: [
+          {
+            id: "step-atlas-1",
+            run_id: ws2RunId,
+            task_id: "t-atlas-webhook",
+            wave_index: 0,
+            lane_index: 0,
+            agent_id: "agent-atlas-agy",
+            status: "in_review",
+            handoff_summary: "Constant-time HMAC check implemented.",
+          },
+          {
+            id: "step-atlas-2",
+            run_id: ws2RunId,
+            task_id: "t-atlas-ledger",
+            wave_index: 1,
+            lane_index: 0,
+            agent_id: "agent-atlas-agy",
+            status: "running",
+            started_at: iso(-240),
+          },
+        ],
+      },
+      agents: [
+        {
+          id: "agent-atlas-agy",
+          workspace_id: ws2Id,
+          name: "antigravity-atlas",
+          provider: "antigravity",
+          transport: "antigravity_conversation",
+          status: "busy",
+          capabilities: ["payments", "typescript", "security"],
+          current_task_id: "t-atlas-ledger",
+          last_heartbeat_at: iso(-8),
+          metadata: { workspace_tag: "workspace:ws-atlas" },
+          registered_at: iso(-2400),
+        },
+      ],
+      leases: [],
+      channels: ws2Channels,
+      messages: ws2Messages,
+      approvals: ws2Approvals,
+      auditEvents: ws2AuditEvents,
+      usageRecords: [],
+    },
+  };
+
   return {
     workspaces,
     tasks,
@@ -1611,6 +1989,7 @@ export function createDemoSnapshot(): DemoSnapshot {
     auditEvents,
     connectors,
     usageRecords,
+    workspaceSlices,
   };
 }
 

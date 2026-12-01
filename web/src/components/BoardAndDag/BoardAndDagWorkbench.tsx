@@ -5,6 +5,7 @@ import {
   HelpCircle,
   ListTree,
   Loader2,
+  MessagesSquare,
   Network,
   Play,
   Plus,
@@ -191,6 +192,14 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
             >
               <Columns3 className="h-3.5 w-3.5" />
               {t("看板", "Board")}
+            </button>
+            <button
+              type="button"
+              onClick={() => store.setActiveTab("sessions")}
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-500/10 dark:text-indigo-300 dark:hover:bg-indigo-500/20"
+            >
+              <MessagesSquare className="h-3.5 w-3.5" />
+              {t("会话模式", "Sessions")}
             </button>
           </div>
 
