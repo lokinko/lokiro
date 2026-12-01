@@ -31,6 +31,9 @@ use crate::db::{
 };
 
 const AUDIT_BROADCAST_CAPACITY: usize = 256;
+const MAX_CONFLICT_RESOLUTION_SUMMARY_BYTES: usize = 8 * 1024;
+const MAX_CONFLICT_LAST_ERROR_BYTES: usize = 4 * 1024;
+const DEFAULT_WORKTREE_CONFLICTS_LIST_LIMIT: usize = 200;
 
 type RunInitTxResult = (
     WorkflowRun,
@@ -5499,6 +5502,33 @@ impl Store {
         rows.iter().map(row_to_message).collect()
     }
 
+    /// Returns the most recent `limit` messages in `channel_id` restored to chronological
+    /// ascending order, avoiding full-channel scans on long conflict threads.
+    pub async fn list_recent_discussion_messages(
+        &self,
+        channel_id: &str,
+        limit: usize,
+    ) -> LokiroResult<Vec<DiscussionMessage>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT * FROM discussion_messages WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(channel_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let mut messages: Vec<DiscussionMessage> = rows
+            .iter()
+            .map(row_to_message)
+            .collect::<LokiroResult<Vec<_>>>()?;
+        messages.reverse();
+        Ok(messages)
+    }
+
     // -------------------------------------------------------------------------
     // Approvals
     // -------------------------------------------------------------------------
@@ -7166,6 +7196,15 @@ impl Store {
         if rec.id.trim().is_empty() {
             rec.id = Uuid::new_v4().to_string();
         }
+        rec.resolution_summary = rec
+            .resolution_summary
+            .as_deref()
+            .map(|s| truncate_utf8_bytes(s, MAX_CONFLICT_RESOLUTION_SUMMARY_BYTES));
+        rec.last_error = rec
+            .last_error
+            .as_deref()
+            .map(|s| truncate_utf8_bytes(s, MAX_CONFLICT_LAST_ERROR_BYTES));
+
         let files_json = serde_json::to_string(&rec.conflicted_files)
             .map_err(|e| LokiroError::Internal(e.to_string()))?;
         sqlx::query(
@@ -7235,7 +7274,63 @@ impl Store {
         row_to_worktree_merge_conflict(&row)
     }
 
+    /// Point-lookup for the most recent unresolved conflict for `(run_id, incoming_task_id)`.
+    pub async fn find_active_worktree_merge_conflict(
+        &self,
+        run_id: &str,
+        incoming_task_id: &str,
+    ) -> LokiroResult<Option<WorktreeMergeConflictRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT *
+            FROM worktree_merge_conflicts
+            WHERE run_id = ?
+              AND incoming_task_id = ?
+              AND status IN ('resolving', 'escalated', 'failed')
+            ORDER BY +created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(run_id)
+        .bind(incoming_task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_worktree_merge_conflict).transpose()
+    }
+
+    /// Scalar lookup for the most recent non-empty `agent_id` recorded on `audit_events`
+    /// for `(workspace_id, run_id, task_id)`, avoiding full JSON event deserialization.
+    pub async fn find_latest_task_agent_id(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        task_id: &str,
+    ) -> LokiroResult<Option<String>> {
+        let agent_id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT agent_id
+            FROM audit_events
+            WHERE run_id = ?
+              AND task_id = ?
+              AND workspace_id = ?
+              AND agent_id IS NOT NULL
+              AND TRIM(agent_id) != ''
+            ORDER BY seq DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(run_id)
+        .bind(task_id)
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(agent_id)
+    }
+
     /// Lists [`WorktreeMergeConflictRecord`] entries for `workspace_id`, optionally filtered by `run_id`.
+    /// When `run_id` is `None`, caps the result to the latest 200 entries to prevent unbounded memory growth.
     pub async fn list_worktree_merge_conflicts(
         &self,
         workspace_id: &str,
@@ -7252,9 +7347,10 @@ impl Store {
             .map_err(map_sqlx_err)?
         } else {
             sqlx::query(
-                "SELECT * FROM worktree_merge_conflicts WHERE workspace_id = ? ORDER BY created_at DESC",
+                "SELECT * FROM worktree_merge_conflicts WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?",
             )
             .bind(workspace_id)
+            .bind(DEFAULT_WORKTREE_CONFLICTS_LIST_LIMIT as i64)
             .fetch_all(&self.pool)
             .await
             .map_err(map_sqlx_err)?
@@ -7262,7 +7358,8 @@ impl Store {
         rows.iter().map(row_to_worktree_merge_conflict).collect()
     }
 
-    /// Updates status, round count, merge SHA, summary, or error for an existing conflict record.
+    /// Updates status, round count, merge SHA, summary, or error for an existing conflict record
+    /// in a single `UPDATE ... RETURNING *` round-trip.
     pub async fn update_worktree_merge_conflict_status(
         &self,
         conflict_id: &str,
@@ -7272,54 +7369,45 @@ impl Store {
         resolution_summary: Option<&str>,
         last_error: Option<&str>,
     ) -> LokiroResult<WorktreeMergeConflictRecord> {
-        let mut rec = self.get_worktree_merge_conflict(conflict_id).await?;
-        let now = Utc::now();
-        rec.status = status;
-        if let Some(r) = rounds_attempted {
-            rec.rounds_attempted = r;
-        }
-        if let Some(sha) = resolved_merge_sha {
-            rec.resolved_merge_sha = Some(sha.to_string());
-        }
-        if let Some(summary) = resolution_summary {
-            rec.resolution_summary = Some(summary.to_string());
-        }
-        if let Some(err) = last_error {
-            rec.last_error = Some(err.to_string());
-        } else if status == WorktreeConflictStatus::Resolved {
-            rec.last_error = None;
-        }
-        rec.updated_at = now;
-        if status == WorktreeConflictStatus::Resolved {
-            rec.resolved_at = Some(now);
-        }
+        let now_str = fmt_dt(Utc::now());
+        let bounded_summary = resolution_summary
+            .map(|s| truncate_utf8_bytes(s, MAX_CONFLICT_RESOLUTION_SUMMARY_BYTES));
+        let bounded_error =
+            last_error.map(|s| truncate_utf8_bytes(s, MAX_CONFLICT_LAST_ERROR_BYTES));
+        let clear_error = i64::from(last_error.is_none() && status == WorktreeConflictStatus::Resolved);
+        let resolved_at_param = (status == WorktreeConflictStatus::Resolved).then_some(now_str.as_str());
 
-        sqlx::query(
+        let row = sqlx::query(
             r#"
             UPDATE worktree_merge_conflicts
             SET status = ?,
-                rounds_attempted = ?,
-                resolved_merge_sha = ?,
-                resolution_summary = ?,
-                last_error = ?,
+                rounds_attempted = COALESCE(?, rounds_attempted),
+                resolved_merge_sha = COALESCE(?, resolved_merge_sha),
+                resolution_summary = COALESCE(?, resolution_summary),
+                last_error = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, last_error) END,
                 updated_at = ?,
-                resolved_at = ?
+                resolved_at = COALESCE(?, resolved_at)
             WHERE id = ?
+            RETURNING *
             "#,
         )
-        .bind(rec.status.as_str())
-        .bind(i64::from(rec.rounds_attempted))
-        .bind(&rec.resolved_merge_sha)
-        .bind(&rec.resolution_summary)
-        .bind(&rec.last_error)
-        .bind(fmt_dt(rec.updated_at))
-        .bind(rec.resolved_at.map(fmt_dt))
-        .bind(&rec.id)
-        .execute(&self.pool)
+        .bind(status.as_str())
+        .bind(rounds_attempted.map(i64::from))
+        .bind(resolved_merge_sha)
+        .bind(bounded_summary)
+        .bind(clear_error)
+        .bind(bounded_error)
+        .bind(&now_str)
+        .bind(resolved_at_param)
+        .bind(conflict_id)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(map_sqlx_err)?;
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| {
+            LokiroError::NotFound(format!("worktree merge conflict '{conflict_id}'"))
+        })?;
 
-        Ok(rec)
+        row_to_worktree_merge_conflict(&row)
     }
 
     /// Releases active leases, idles assigned agents, and resets an interrupted `claimed`/`running`
@@ -8387,4 +8475,27 @@ fn row_to_worktree_merge_conflict(row: &SqliteRow) -> LokiroResult<WorktreeMerge
             .map(parse_dt)
             .transpose()?,
     })
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    const SUFFIX: &str = "... [truncated]";
+    if max_bytes <= SUFFIX.len() {
+        let mut end = max_bytes.min(input.len());
+        while end > 0 && !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        return input[..end].to_string();
+    }
+    let budget = max_bytes - SUFFIX.len();
+    let mut end = budget.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&input[..end]);
+    out.push_str(SUFFIX);
+    out
 }
