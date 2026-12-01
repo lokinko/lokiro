@@ -301,6 +301,35 @@ fn init_git_repo(repo_dir: &Path) {
     run_git(&["commit", "-m", "chore: initial commit"]);
 }
 
+fn resolve_git_base_branch(repo_dir: &Path) -> String {
+    for attempt in 0..5 {
+        if let Ok(out) = Command::new(resolve_git_binary())
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(repo_dir)
+            .output()
+            && out.status.success()
+        {
+            let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !branch.is_empty() && branch != "HEAD" {
+                return branch;
+            }
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let fallback = std::fs::read_to_string(repo_dir.join(".git").join("HEAD"))
+        .ok()
+        .and_then(|head| head.trim().strip_prefix("ref: refs/heads/").map(str::to_string))
+        .unwrap_or_default();
+    assert!(
+        !fallback.is_empty(),
+        "failed to resolve non-empty base branch for {}",
+        repo_dir.display()
+    );
+    fallback
+}
+
 struct TestServer {
     addr: SocketAddr,
     state: AppState,
@@ -5722,13 +5751,7 @@ async fn restart_preserves_pending_worktree_merge_across_approval() {
     init_git_repo(&repo_dir);
 
     let wt_mgr = WorktreeManager::new();
-    let head_out = Command::new(resolve_git_binary())
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
-    assert!(head_out.status.success());
-    let base_branch = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let base_branch = resolve_git_base_branch(&repo_dir);
 
     let db_path = tmp.path.join("lokiro.db");
     let ws_id = "ws-rec-wt";
@@ -7685,16 +7708,7 @@ async fn e2e_live_joint_two_agent_conflict_resolution_via_antigravity_stub() {
         .await
         .unwrap();
 
-    let base_branch = String::from_utf8_lossy(
-        &Command::new(resolve_git_binary())
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_string();
+    let base_branch = resolve_git_base_branch(&repo_dir);
 
     // Commit Task A directly to base branch and emit worktree.merged attribution event
     let wt_a = srv
@@ -8177,16 +8191,7 @@ async fn e2e_live_conflict_skips_phase1_with_handoff_and_incrementally_retries_r
         .await
         .unwrap();
 
-    let base_branch = String::from_utf8_lossy(
-        &Command::new(resolve_git_binary())
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .trim()
-    .to_string();
+    let base_branch = resolve_git_base_branch(&repo_dir);
 
     let wt_a = srv
         .state
@@ -8590,13 +8595,7 @@ async fn delete_parent_task_cascades_children_and_cleans_runtime_resources() {
     std::fs::create_dir_all(&repo_dir).unwrap();
     init_git_repo(&repo_dir);
 
-    let head_out = Command::new(resolve_git_binary())
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
-    assert!(head_out.status.success());
-    let base_branch = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let base_branch = resolve_git_base_branch(&repo_dir);
 
     let store = Store::in_memory().await.unwrap();
     let (state, _cmd_rx) = AppState::new(store.clone());
@@ -9871,17 +9870,7 @@ async fn parent_worktree_merge_lifecycle_and_rollup_optimizing_sessions_e2e() {
 
     // Provision real child worktrees with commits so deferred merges execute real merges
     // (`StoreMockCallbacks` cleans up empty mock worktrees that had no commits).
-    let base_branch = String::from_utf8(
-        Command::new(resolve_git_binary())
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let base_branch = resolve_git_base_branch(&repo_dir);
     let run_short: String = run_id.chars().take(8).collect();
     for (cid, fname) in [(&c1_id, "alpha.txt"), (&c2_id, "beta.txt")] {
         let task_short: String = cid.chars().take(8).collect();
