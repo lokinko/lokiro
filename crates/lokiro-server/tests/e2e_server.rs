@@ -8169,7 +8169,7 @@ async fn e2e_live_conflict_skips_phase1_with_handoff_and_incrementally_retries_r
             "incr-ag-a",
             "Must preserve 'r1 from A' in keep_r1.txt and 'r2 from A' in fix_r2.txt.",
             Some("diff --git a/keep_r1.txt b/keep_r1.txt\n+r1 from A\n+r2 from A"),
-            Some(false),
+            false,
         )
         .await
         .unwrap();

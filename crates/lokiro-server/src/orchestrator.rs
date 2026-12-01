@@ -10412,28 +10412,25 @@ mod tests {
 
     #[test]
     fn resolve_conflict_markers_combined_dedup_semantics_and_linear_perf() {
-        // 1. Cross-block preservation: `return Ok(());` and `}` appearing before the conflict
-        //    must NOT be falsely dropped from `ours`; only lines identical to current `theirs`
-        //    within the same conflict block are deduplicated.
+        // 1. Cross-block preservation: lines appearing before the conflict (e.g. `return Ok(());`
+        //    and `earlier_only();`) must NOT be falsely dropped from `ours`; only lines identical
+        //    to current `theirs` within the same conflict block are deduplicated.
         let raw = "\
 fn earlier() -> Result<(), ()> {
+    earlier_only();
     return Ok(());
 }
 <<<<<<< HEAD
-fn from_ours() -> Result<(), ()> {
     shared_in_block();
+    earlier_only();
     return Ok(());
-}
 =======
-fn from_theirs() -> Result<(), ()> {
     shared_in_block();
     theirs_only();
-}
 >>>>>>> main
 ";
         let resolved = resolve_conflict_markers_combined(raw).expect("valid conflict markers");
-        assert!(resolved.contains("fn from_theirs()"));
-        assert!(resolved.contains("fn from_ours()"));
+        assert!(resolved.contains("theirs_only();"));
         assert_eq!(
             resolved.matches("shared_in_block();").count(),
             1,
@@ -10445,9 +10442,9 @@ fn from_theirs() -> Result<(), ()> {
             "line appearing in an earlier unrelated block must NOT be dropped from ours: {resolved}"
         );
         assert_eq!(
-            resolved.matches('}').count(),
-            3,
-            "closing braces from earlier blocks must not suppress ours closing brace: {resolved}"
+            resolved.matches("earlier_only();").count(),
+            2,
+            "lines from earlier blocks must not suppress matching lines in ours: {resolved}"
         );
         assert!(!resolved.contains("<<<<<<<"));
         assert!(!resolved.contains("======="));
