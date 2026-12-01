@@ -92,12 +92,46 @@ export type ApprovalKind =
 
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
 
+export type WorkspaceProjectBindingStatus =
+  | "bound"
+  | "host_matched"
+  | "mismatch"
+  | "unbound";
+
+export interface AntigravityProjectInfo {
+  id: string;
+  name: string;
+  workspace_paths: string[];
+}
+
+export interface WorkspaceAntigravityBinding {
+  workspace_id: string;
+  workspace_name: string;
+  normalized_root_path: string;
+  antigravity_project_id?: string | null;
+  host_antigravity_project_id?: string | null;
+  host_workspace_root?: string | null;
+  matched_project_id?: string | null;
+  matched_project_name?: string | null;
+  status: WorkspaceProjectBindingStatus;
+  warning?: string | null;
+}
+
+export interface AntigravityProjectsResponse {
+  available: boolean;
+  host_project_id?: string | null;
+  host_workspace_root?: string | null;
+  projects: AntigravityProjectInfo[];
+  workspace_bindings: WorkspaceAntigravityBinding[];
+}
+
 export interface Workspace {
   id: string;
   name: string;
   root_path: string;
   description?: string | null;
   default_isolation: IsolationMode;
+  antigravity_project_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -432,7 +466,16 @@ export interface CreateWorkspaceRequest {
   root_path: string;
   description?: string;
   default_isolation?: IsolationMode;
+  antigravity_project_id?: string | null;
   resolve_existing?: boolean;
+}
+
+export interface UpdateWorkspaceRequest {
+  name?: string;
+  root_path?: string;
+  description?: string | null;
+  default_isolation?: IsolationMode;
+  antigravity_project_id?: string | null;
 }
 
 export interface ResolveWorkspaceRequest {
@@ -440,6 +483,21 @@ export interface ResolveWorkspaceRequest {
   name?: string;
   description?: string;
   default_isolation?: IsolationMode;
+  antigravity_project_id?: string | null;
+}
+
+export interface ResolveWorkspaceProjectRequest {
+  antigravity_project_id?: string | null;
+  create_if_missing?: boolean;
+}
+
+export interface ResolveWorkspaceProjectResponse {
+  workspace: Workspace;
+  binding: WorkspaceAntigravityBinding;
+  resolved: boolean;
+  created_project: boolean;
+  source: string;
+  message?: string | null;
 }
 
 export interface ResolveWorkspaceResult {
@@ -478,6 +536,11 @@ export interface WorkspaceSessionGroup {
   normalized_root_path: string;
   task_counts: WorkspaceTaskCounts;
   active_run_id?: string | null;
+  antigravity_project_id?: string | null;
+  host_antigravity_project_id?: string | null;
+  host_workspace_root?: string | null;
+  project_binding_status?: WorkspaceProjectBindingStatus;
+  project_binding_warning?: string | null;
   tasks: TaskSessionSummary[];
 }
 
@@ -490,6 +553,7 @@ export interface CreateTaskByPathRequest extends CreateTaskRequest {
   workspace_name?: string;
   workspace_description?: string;
   default_isolation?: IsolationMode;
+  antigravity_project_id?: string | null;
 }
 
 export interface CreateTaskByPathResponse {
@@ -857,6 +921,11 @@ export interface ConnectorsStatusResponse {
   env_keys?: Record<string, boolean>;
   profiles?: ConnectorProfile[];
   provider_presets?: ProviderModelPreset[];
+  antigravity_project_id?: string | null;
+  host_antigravity_project_id?: string | null;
+  host_workspace_root?: string | null;
+  project_binding_status?: WorkspaceProjectBindingStatus;
+  project_binding_warning?: string | null;
 }
 
 export interface InitConnectorsRequest {

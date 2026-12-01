@@ -4,6 +4,7 @@ import { LokiroEventStream, type WsConnectionState } from "../api/ws";
 import {
   MAX_CHILDREN_PER_PARENT,
   type AgentInfo,
+  type AntigravityProjectInfo,
   type ApprovalAiSummary,
   type ApprovalRequest,
   type AuditEvent,
@@ -40,6 +41,8 @@ import {
   type PostTaskSessionMessageResponse,
   type ResolveApprovalRequest,
   type ResolvePatchProposalRequest,
+  type ResolveWorkspaceProjectRequest,
+  type ResolveWorkspaceProjectResponse,
   type ResolveWorkspaceRequest,
   type ResolveWorkspaceResult,
   type RunStep,
@@ -52,8 +55,10 @@ import {
   type UpdateConnectorProfileRequest,
   type UpdateContextDocRequest,
   type UpdateTaskRequest,
+  type UpdateWorkspaceRequest,
   type WorkflowRun,
   type Workspace,
+  type WorkspaceAntigravityBinding,
   type WorkspaceSessionGroup,
   type WorktreeMergeConflict,
 } from "../types";
@@ -75,9 +80,12 @@ import {
   isSessionEndpointUnsupported,
 } from "../utils/sessionWorkbench";
 import {
+  antigravityProjectPathMatches,
+  deriveWorkspaceAntigravityBinding,
   deriveWorkspaceNameFromPath,
   findWorkspaceByWorkingPath,
   normalizeWorkingPath,
+  workingPathKey,
 } from "../utils/workspacePath";
 import { collectCascadeDeleteTaskIds } from "../utils/taskHierarchy";
 import {
@@ -191,6 +199,16 @@ export function useLokiroStore() {
   const [worktreeConflicts, setWorktreeConflicts] = useState<WorktreeMergeConflict[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [connectors, setConnectors] = useState<ConnectorsStatusResponse | null>(null);
+
+  // Antigravity Conversation Project discovery & workspace binding state
+  const [antigravityProjects, setAntigravityProjects] = useState<AntigravityProjectInfo[]>([]);
+  const [hostAntigravityProjectId, setHostAntigravityProjectId] = useState<string | null>(null);
+  const [hostWorkspaceRoot, setHostWorkspaceRoot] = useState<string | null>(null);
+  const [antigravityProjectsAvailable, setAntigravityProjectsAvailable] = useState(false);
+  const [antigravityWorkspaceBindings, setAntigravityWorkspaceBindings] = useState<
+    Record<string, WorkspaceAntigravityBinding>
+  >({});
+  const [antigravityProjectsLoading, setAntigravityProjectsLoading] = useState(false);
 
   // Dashboard / Telemetry & KV-Cache observability state
   const [demoUsageRecords, setDemoUsageRecords] = useState<LlmUsageRecord[]>([]);
@@ -529,6 +547,17 @@ export function useLokiroStore() {
       setWorktreeConflicts([]);
       setAuditEvents(firstSlice?.auditEvents ?? demoSeed.auditEvents);
       setConnectors(demoSeed.connectors);
+      const demoPrimaryWs = demoSeed.workspaces[0];
+      const demoProjects: AntigravityProjectInfo[] = demoSeed.workspaces.map((w, idx) => ({
+        id: `demo-proj-${idx + 1}`,
+        name: w.name,
+        workspace_paths: [normalizeWorkingPath(w.root_path)],
+      }));
+      setAntigravityProjects(demoProjects);
+      setAntigravityProjectsAvailable(true);
+      setHostAntigravityProjectId(demoProjects[0]?.id ?? null);
+      setHostWorkspaceRoot(demoPrimaryWs ? normalizeWorkingPath(demoPrimaryWs.root_path) : null);
+      setAntigravityWorkspaceBindings({});
       setDemoUsageRecords(firstSlice?.usageRecords ?? demoSeed.usageRecords);
       const nowIso = new Date().toISOString();
       const demoSummaries: Record<string, WorkspaceSummary> = {};
@@ -716,7 +745,15 @@ export function useLokiroStore() {
         setAuditEvents((prev) =>
           mergeWorkspaceAuditEvents(prev, mergedAudit, wsId, MAX_CACHED_AUDIT_EVENTS)
         );
-        if (connectorStatus) setConnectors(connectorStatus);
+        if (connectorStatus) {
+          setConnectors(connectorStatus);
+          if (connectorStatus.host_antigravity_project_id) {
+            setHostAntigravityProjectId((prev) => prev ?? connectorStatus.host_antigravity_project_id ?? null);
+          }
+          if (connectorStatus.host_workspace_root) {
+            setHostWorkspaceRoot((prev) => prev ?? connectorStatus.host_workspace_root ?? null);
+          }
+        }
         backendModeRef.current = "live";
         setBackendMode("live");
         setBannerError(null);
@@ -798,6 +835,22 @@ export function useLokiroStore() {
         });
       }
       await loadWorkspaceData(targetId);
+      void lokiroApi
+        .listAntigravityProjects()
+        .then((res) => {
+          setAntigravityProjectsAvailable(Boolean(res.available));
+          setHostAntigravityProjectId(res.host_project_id ?? null);
+          setHostWorkspaceRoot(res.host_workspace_root ?? null);
+          setAntigravityProjects(res.projects ?? []);
+          const byWs: Record<string, WorkspaceAntigravityBinding> = {};
+          for (const b of res.workspace_bindings ?? []) {
+            byWs[b.workspace_id] = b;
+          }
+          setAntigravityWorkspaceBindings(byWs);
+        })
+        .catch(() => {
+          // Older backend without /api/v1/antigravity/projects — fail silently
+        });
     } catch (err) {
       if (isServerUnreachable(err)) {
         hydrateDemoWorkspace(
@@ -1527,6 +1580,20 @@ export function useLokiroStore() {
         beginWorkspaceSwitch(ws.id, { syncPersistence: true });
         await loadWorkspaceData(ws.id);
         void refreshWorkspaceSessions({ silent: true });
+        void lokiroApi
+          .listAntigravityProjects()
+          .then((res) => {
+            setAntigravityProjectsAvailable(Boolean(res.available));
+            setHostAntigravityProjectId(res.host_project_id ?? null);
+            setHostWorkspaceRoot(res.host_workspace_root ?? null);
+            setAntigravityProjects(res.projects ?? []);
+            const byWs: Record<string, WorkspaceAntigravityBinding> = {};
+            for (const b of res.workspace_bindings ?? []) {
+              byWs[b.workspace_id] = b;
+            }
+            setAntigravityWorkspaceBindings(byWs);
+          })
+          .catch(() => {});
         notify("success", tr(`已创建工作区 "${ws.name}"。`, `Workspace "${ws.name}" created.`));
         return ws;
       }
@@ -1551,6 +1618,7 @@ export function useLokiroStore() {
         root_path: normalized || req.root_path.trim(),
         description: req.description ?? null,
         default_isolation: req.default_isolation ?? "git_worktree",
+        antigravity_project_id: req.antigravity_project_id?.trim() || null,
         created_at: nowIso,
         updated_at: nowIso,
       };
@@ -1575,6 +1643,240 @@ export function useLokiroStore() {
       notify,
       refreshWorkspaceSessions,
       snapshotActiveDemoSlice,
+      workspaces,
+    ]
+  );
+
+  const refreshAntigravityProjects = useCallback(
+    async (opts: { silent?: boolean } = {}) => {
+      if (backendMode !== "live") {
+        return;
+      }
+      if (!opts.silent) setAntigravityProjectsLoading(true);
+      try {
+        const res = await lokiroApi.listAntigravityProjects();
+        setAntigravityProjectsAvailable(Boolean(res.available));
+        setHostAntigravityProjectId(res.host_project_id ?? null);
+        setHostWorkspaceRoot(res.host_workspace_root ?? null);
+        setAntigravityProjects(res.projects ?? []);
+        const byWs: Record<string, WorkspaceAntigravityBinding> = {};
+        for (const b of res.workspace_bindings ?? []) {
+          byWs[b.workspace_id] = b;
+        }
+        setAntigravityWorkspaceBindings(byWs);
+      } catch (err) {
+        if (!opts.silent) {
+          notify(
+            "error",
+            err instanceof Error
+              ? err.message
+              : tr("刷新 Antigravity 项目列表失败。", "Failed to load Antigravity projects.")
+          );
+        }
+      } finally {
+        if (!opts.silent) setAntigravityProjectsLoading(false);
+      }
+    },
+    [backendMode, notify]
+  );
+
+  const updateWorkspace = useCallback(
+    async (id: string, payload: UpdateWorkspaceRequest): Promise<Workspace> => {
+      const normalizedRoot =
+        payload.root_path !== undefined ? normalizeWorkingPath(payload.root_path) : undefined;
+      if (backendMode === "live") {
+        const updated = await lokiroApi.updateWorkspace(id, {
+          ...payload,
+          ...(normalizedRoot !== undefined ? { root_path: normalizedRoot } : {}),
+        });
+        setWorkspaces((prev) => upsertById(prev, [updated]));
+        void refreshAntigravityProjects({ silent: true });
+        void refreshWorkspaceSessions({ silent: true });
+        if (id === activeWorkspaceId) {
+          void lokiroApi
+            .getConnectorsStatus(id)
+            .then((status) => setConnectors(status))
+            .catch(() => {});
+        }
+        notify("success", tr(`已更新工作区 "${updated.name}"。`, `Workspace "${updated.name}" updated.`));
+        return updated;
+      }
+
+      const target = workspaces.find((w) => w.id === id);
+      if (!target) {
+        throw new ApiError(tr("未找到目标工作区。", "Workspace not found."), 404, "NOT_FOUND");
+      }
+      if (normalizedRoot !== undefined) {
+        const nextKey = workingPathKey(normalizedRoot);
+        const conflict = workspaces.find(
+          (w) => w.id !== id && workingPathKey(w.root_path) === nextKey
+        );
+        if (conflict) {
+          throw new ApiError(
+            tr(
+              `工作路径 "${normalizedRoot}" 已被工作区 "${conflict.name}" 占用。`,
+              `Working path "${normalizedRoot}" is already used by "${conflict.name}".`
+            ),
+            409,
+            "CONFLICT"
+          );
+        }
+      }
+      const updated: Workspace = {
+        ...target,
+        name: payload.name !== undefined ? payload.name.trim() || target.name : target.name,
+        root_path: normalizedRoot ?? target.root_path,
+        description:
+          payload.description !== undefined ? payload.description : target.description,
+        default_isolation: payload.default_isolation ?? target.default_isolation,
+        antigravity_project_id:
+          payload.antigravity_project_id !== undefined
+            ? payload.antigravity_project_id?.trim() || null
+            : target.antigravity_project_id ?? null,
+        updated_at: new Date().toISOString(),
+      };
+      setWorkspaces((prev) => prev.map((w) => (w.id === id ? updated : w)));
+      notify(
+        "success",
+        tr(`已更新演示工作区 "${updated.name}"。`, `Demo workspace "${updated.name}" updated.`)
+      );
+      return updated;
+    },
+    [
+      activeWorkspaceId,
+      backendMode,
+      notify,
+      refreshAntigravityProjects,
+      refreshWorkspaceSessions,
+      workspaces,
+    ]
+  );
+
+  const resolveWorkspaceAntigravityProject = useCallback(
+    async (
+      id: string,
+      payload: ResolveWorkspaceProjectRequest = {}
+    ): Promise<ResolveWorkspaceProjectResponse> => {
+      if (backendMode === "live") {
+        const res = await lokiroApi.resolveWorkspaceAntigravityProject(id, payload);
+        setWorkspaces((prev) => upsertById(prev, [res.workspace]));
+        setAntigravityWorkspaceBindings((prev) => ({
+          ...prev,
+          [res.workspace.id]: res.binding,
+        }));
+        void refreshAntigravityProjects({ silent: true });
+        void refreshWorkspaceSessions({ silent: true });
+        if (id === activeWorkspaceId) {
+          void lokiroApi
+            .getConnectorsStatus(id)
+            .then((status) => setConnectors(status))
+            .catch(() => {});
+        }
+        notify(
+          res.resolved ? "success" : "info",
+          res.message ||
+            (res.resolved
+              ? tr(
+                  `已将工作区 "${res.workspace.name}" 绑定到 Antigravity 项目 ${res.workspace.antigravity_project_id ?? ""}。`,
+                  `Bound workspace "${res.workspace.name}" to Antigravity project ${res.workspace.antigravity_project_id ?? ""}.`
+                )
+              : tr(
+                  `未找到与工作区 "${res.workspace.name}" 匹配的 Antigravity 项目。`,
+                  `No matching Antigravity project found for "${res.workspace.name}".`
+                ))
+        );
+        return res;
+      }
+
+      const target = workspaces.find((w) => w.id === id);
+      if (!target) {
+        throw new ApiError(tr("未找到目标工作区。", "Workspace not found."), 404, "NOT_FOUND");
+      }
+      const normRoot = normalizeWorkingPath(target.root_path);
+      let nextProjects = antigravityProjects;
+      let boundId: string | null = null;
+      let source = "unresolved";
+      let createdProject = false;
+
+      if (payload.antigravity_project_id !== undefined) {
+        boundId = payload.antigravity_project_id?.trim() || null;
+        source = boundId ? "explicit_binding" : "cleared";
+      } else {
+        const matched = antigravityProjects.find((p) =>
+          p.workspace_paths.some((cand) => antigravityProjectPathMatches(normRoot, cand))
+        );
+        if (matched) {
+          boundId = matched.id;
+          source = "ls_project_match";
+        } else if (payload.create_if_missing !== false) {
+          const created: AntigravityProjectInfo = {
+            id: `demo-proj-${target.id.slice(0, 8)}`,
+            name: target.name,
+            workspace_paths: [normRoot],
+          };
+          nextProjects = [...antigravityProjects, created];
+          setAntigravityProjects(nextProjects);
+          boundId = created.id;
+          source = "ls_project_created";
+          createdProject = true;
+        }
+      }
+
+      const updated: Workspace = {
+        ...target,
+        antigravity_project_id: boundId,
+        updated_at: new Date().toISOString(),
+      };
+      setWorkspaces((prev) => prev.map((w) => (w.id === id ? updated : w)));
+      const derived = deriveWorkspaceAntigravityBinding(
+        updated,
+        nextProjects,
+        hostAntigravityProjectId,
+        hostWorkspaceRoot
+      );
+      const binding: WorkspaceAntigravityBinding = {
+        workspace_id: updated.id,
+        workspace_name: updated.name,
+        normalized_root_path: derived.normalizedRootPath,
+        antigravity_project_id: updated.antigravity_project_id,
+        host_antigravity_project_id: hostAntigravityProjectId,
+        host_workspace_root: hostWorkspaceRoot,
+        matched_project_id: derived.matchedProject?.id ?? null,
+        matched_project_name: derived.matchedProject?.name ?? null,
+        status: derived.status,
+        warning: derived.warningEn,
+      };
+      const resolved = Boolean(boundId);
+      notify(
+        resolved ? "success" : "info",
+        resolved
+          ? tr(
+              `已绑定工作区 "${updated.name}" -> ${boundId}。`,
+              `Bound workspace "${updated.name}" -> ${boundId}.`
+            )
+          : tr(
+              `已清除工作区 "${updated.name}" 的项目绑定。`,
+              `Cleared project binding for "${updated.name}".`
+            )
+      );
+      return {
+        workspace: updated,
+        binding,
+        resolved,
+        created_project: createdProject,
+        source,
+        message: null,
+      };
+    },
+    [
+      activeWorkspaceId,
+      antigravityProjects,
+      backendMode,
+      hostAntigravityProjectId,
+      hostWorkspaceRoot,
+      notify,
+      refreshAntigravityProjects,
+      refreshWorkspaceSessions,
       workspaces,
     ]
   );
@@ -4283,6 +4585,15 @@ export function useLokiroStore() {
     activeWorkspaceId,
     selectWorkspace,
     createWorkspace,
+    updateWorkspace,
+    antigravityProjects,
+    hostAntigravityProjectId,
+    hostWorkspaceRoot,
+    antigravityProjectsAvailable,
+    antigravityWorkspaceBindings,
+    antigravityProjectsLoading,
+    refreshAntigravityProjects,
+    resolveWorkspaceAntigravityProject,
     resolveOrCreateWorkspaceByPath,
     createTaskByWorkingPath,
     workspaceSessionGroups,

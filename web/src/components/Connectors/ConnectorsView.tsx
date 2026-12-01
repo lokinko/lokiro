@@ -1,18 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Bot,
   Check,
   CheckCircle2,
   ChevronDown,
   Copy,
   KeyRound,
+  Link2,
+  Loader2,
   Lock,
   Plug,
   Plus,
+  RefreshCw,
   Save,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
+  Unlink,
   XCircle,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
@@ -30,6 +36,7 @@ import {
   mergeProviderPresets,
   normalizeModelOptions,
 } from "../../utils/modelPresets";
+import { deriveWorkspaceAntigravityBinding } from "../../utils/workspacePath";
 import { formatRelativeTime } from "../../utils/diff";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
 import { ProviderBadge } from "../shared/StatusBadges";
@@ -56,7 +63,47 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [initializing, setInitializing] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
+  const [syncingProject, setSyncingProject] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+
+  const activeHostProjectId =
+    store.connectors?.host_antigravity_project_id ?? store.hostAntigravityProjectId;
+  const activeHostWorkspaceRoot =
+    store.connectors?.host_workspace_root ?? store.hostWorkspaceRoot;
+
+  const activeWorkspaceBinding = useMemo(() => {
+    if (!store.activeWorkspace) return null;
+    return deriveWorkspaceAntigravityBinding(
+      store.activeWorkspace,
+      store.antigravityProjects,
+      activeHostProjectId,
+      activeHostWorkspaceRoot
+    );
+  }, [
+    store.activeWorkspace,
+    store.antigravityProjects,
+    activeHostProjectId,
+    activeHostWorkspaceRoot,
+  ]);
+
+  const handleSyncActiveWorkspaceProject = async () => {
+    if (!store.activeWorkspace || syncingProject) return;
+    setSyncingProject(true);
+    try {
+      await store.resolveWorkspaceAntigravityProject(store.activeWorkspace.id, {
+        create_if_missing: true,
+      });
+    } catch (err) {
+      store.notify(
+        "error",
+        err instanceof Error
+          ? err.message
+          : t("同步 Antigravity 项目失败", "Failed to sync Antigravity project")
+      );
+    } finally {
+      setSyncingProject(false);
+    }
+  };
 
   const presets = useMemo(() => {
     const base =
@@ -908,6 +955,117 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                         </span>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {/* Antigravity Host Session vs Active Workspace Project Binding */}
+                {store.activeWorkspace && activeWorkspaceBinding && (
+                  <div className="mt-4 rounded-xl border border-zinc-200/80 bg-zinc-50/80 p-3 dark:border-zinc-800 dark:bg-zinc-950/70">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        {activeWorkspaceBinding.status === "mismatch" ? (
+                          <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+                        ) : activeWorkspaceBinding.status === "unbound" ? (
+                          <Unlink className="h-3.5 w-3.5 text-zinc-400" />
+                        ) : (
+                          <Link2 className="h-3.5 w-3.5 text-emerald-500" />
+                        )}
+                        <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">
+                          {t(
+                            "Antigravity 会话与工作空间项目对应",
+                            "Antigravity Session & Workspace Binding"
+                          )}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={store.antigravityProjectsLoading}
+                          onClick={() => void store.refreshAntigravityProjects()}
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                        >
+                          <RefreshCw
+                            className={`h-2.5 w-2.5 ${
+                              store.antigravityProjectsLoading ? "animate-spin" : ""
+                            }`}
+                          />
+                          {t("刷新", "Refresh")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={syncingProject}
+                          onClick={() => void handleSyncActiveWorkspaceProject()}
+                          className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          {syncingProject ? (
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-2.5 w-2.5" />
+                          )}
+                          {t("一键同步", "Sync Project")}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mt-2.5 space-y-1.5 text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 dark:text-zinc-400">
+                          {t("宿主会话目录", "Host Workspace")}
+                        </span>
+                        <span
+                          title={activeHostWorkspaceRoot ?? undefined}
+                          className="max-w-[240px] truncate font-mono text-[10px] text-zinc-700 dark:text-zinc-300"
+                        >
+                          {activeHostWorkspaceRoot ?? t("未检测到", "Unknown")}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 dark:text-zinc-400">
+                          {t("宿主 Project ID", "Host Project ID")}
+                        </span>
+                        <span className="max-w-[240px] truncate font-mono text-[10px] text-zinc-700 dark:text-zinc-300">
+                          {activeHostProjectId ?? "—"}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 dark:text-zinc-400">
+                          {t("当前工作空间", "Active Workspace")}
+                        </span>
+                        <span
+                          title={activeWorkspaceBinding.normalizedRootPath}
+                          className="max-w-[240px] truncate font-mono text-[10px] text-zinc-900 dark:text-zinc-100"
+                        >
+                          {store.activeWorkspace.name} ({activeWorkspaceBinding.normalizedRootPath})
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 dark:text-zinc-400">
+                          {t("绑定 Project ID", "Bound Project ID")}
+                        </span>
+                        <span
+                          className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                            activeWorkspaceBinding.status === "bound" ||
+                            activeWorkspaceBinding.status === "host_matched"
+                              ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                              : activeWorkspaceBinding.status === "mismatch"
+                              ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                              : "bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
+                          }`}
+                        >
+                          {activeWorkspaceBinding.boundProjectId ??
+                            t(activeWorkspaceBinding.labelZh, activeWorkspaceBinding.labelEn)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {(activeWorkspaceBinding.warningZh || activeWorkspaceBinding.warningEn) && (
+                      <p className="mt-2 rounded-lg border border-amber-300/70 bg-amber-50/80 px-2.5 py-1.5 text-[10px] text-amber-800 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200">
+                        {t(
+                          activeWorkspaceBinding.warningZh ?? "",
+                          activeWorkspaceBinding.warningEn ?? ""
+                        )}
+                      </p>
+                    )}
                   </div>
                 )}
               </section>

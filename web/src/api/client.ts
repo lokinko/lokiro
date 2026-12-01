@@ -1,5 +1,6 @@
 import type {
   AgentInfo,
+  AntigravityProjectsResponse,
   ApprovalRequest,
   ApprovalStatus,
   AuditEvent,
@@ -39,6 +40,8 @@ import type {
   PostTaskSessionMessageResponse,
   ResolveApprovalRequest,
   ResolvePatchProposalRequest,
+  ResolveWorkspaceProjectRequest,
+  ResolveWorkspaceProjectResponse,
   ResolveWorkspaceRequest,
   ResolveWorkspaceResult,
   RunStep,
@@ -53,6 +56,7 @@ import type {
   UpdateConnectorProfileRequest,
   UpdateContextDocRequest,
   UpdateTaskRequest,
+  UpdateWorkspaceRequest,
   WorkflowRun,
   WorkflowRunDetail,
   Workspace,
@@ -172,6 +176,27 @@ export const lokiroApi = {
 
   getWorkspace: (id: string) =>
     request<Workspace>(`/api/v1/workspaces/${encodeURIComponent(id)}`),
+
+  updateWorkspace: (id: string, payload: UpdateWorkspaceRequest) =>
+    request<Workspace>(`/api/v1/workspaces/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  listAntigravityProjects: () =>
+    request<AntigravityProjectsResponse>("/api/v1/antigravity/projects"),
+
+  resolveWorkspaceAntigravityProject: (
+    id: string,
+    payload: ResolveWorkspaceProjectRequest = {}
+  ) =>
+    request<ResolveWorkspaceProjectResponse>(
+      `/api/v1/workspaces/${encodeURIComponent(id)}/antigravity-project/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
 
   resolveWorkspaceByPath: (payload: ResolveWorkspaceRequest) =>
     request<ResolveWorkspaceResult>("/api/v1/workspaces/resolve", {

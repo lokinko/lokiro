@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -11,6 +12,7 @@ import {
   FolderPlus,
   GitBranch,
   Layers,
+  Link2,
   Loader2,
   MessageSquare,
   PanelRightOpen,
@@ -21,6 +23,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Unlink,
   User,
   Wrench,
   X,
@@ -43,6 +46,8 @@ import {
   summaryToLiveActivity,
 } from "../../utils/sessionWorkbench";
 import {
+  antigravityProjectPathMatches,
+  deriveWorkspaceAntigravityBinding,
   deriveWorkspaceNameFromPath,
   findWorkspaceByWorkingPath,
   normalizeWorkingPath,
@@ -287,11 +292,15 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
   const [showCreateMore, setShowCreateMore] = useState(false);
   const [workingPathInput, setWorkingPathInput] = useState("");
   const [workspaceNameInput, setWorkspaceNameInput] = useState("");
+  const [workspaceProjectIdInput, setWorkspaceProjectIdInput] = useState("");
   const [taskTitleInput, setTaskTitleInput] = useState("");
   const [taskDescInput, setTaskDescInput] = useState("");
   const [taskStatusInput, setTaskStatusInput] = useState<TaskStatus>("ready");
   const [taskIsoInput, setTaskIsoInput] = useState<IsolationMode>("git_worktree");
   const [taskProviderInput, setTaskProviderInput] = useState<AgentProvider | "">("antigravity");
+  const [syncingProjectWsId, setSyncingProjectWsId] = useState<string | null>(null);
+  const [manualBindOpen, setManualBindOpen] = useState(false);
+  const [manualBindProjectId, setManualBindProjectId] = useState("");
   const [taskWriteScopeInput, setTaskWriteScopeInput] = useState("");
   const [creatingByPath, setCreatingByPath] = useState(false);
   const [generatingSessionTitle, setGeneratingSessionTitle] = useState(false);
@@ -416,12 +425,41 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
       "";
     setWorkingPathInput(normalizeWorkingPath(fallbackPath) || fallbackPath);
     setWorkspaceNameInput("");
+    setWorkspaceProjectIdInput("");
     setTaskTitleInput("");
     setTaskDescInput("");
     setTaskStatusInput("ready");
     setTaskWriteScopeInput("");
     setShowCreateMore(false);
     setShowCreateByPath(true);
+    void store.refreshAntigravityProjects({ silent: true });
+  };
+
+  const handleSyncWorkspaceProject = async (workspaceId: string, explicitProjectId?: string) => {
+    if (syncingProjectWsId) return;
+    setSyncingProjectWsId(workspaceId);
+    try {
+      await store.resolveWorkspaceAntigravityProject(
+        workspaceId,
+        explicitProjectId !== undefined
+          ? { antigravity_project_id: explicitProjectId.trim() || null }
+          : { create_if_missing: true }
+      );
+      setManualBindOpen(false);
+      setManualBindProjectId("");
+      if (focusedTaskId) {
+        void fetchSessionDetail(focusedTaskId, true);
+      }
+    } catch (err) {
+      store.notify(
+        "error",
+        err instanceof Error
+          ? err.message
+          : t("同步 Antigravity 项目失败", "Failed to sync Antigravity project")
+      );
+    } finally {
+      setSyncingProjectWsId(null);
+    }
   };
 
   const matchedExistingWorkspace = useMemo(
@@ -445,6 +483,7 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
       const res = await store.createTaskByWorkingPath({
         working_path: normalizedPathPreview,
         workspace_name: !matchedExistingWorkspace && workspaceNameInput.trim() ? workspaceNameInput.trim() : undefined,
+        antigravity_project_id: workspaceProjectIdInput.trim() || undefined,
         title: taskTitleInput.trim(),
         description: taskDescInput.trim(),
         status: taskStatusInput,
@@ -609,6 +648,43 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
     ? store.tasks.find((task) => task.id === focusedTask.id) ?? focusedTask
     : null;
 
+  const focusedWorkspace = useMemo(() => {
+    if (sessionDetail?.workspace) {
+      return (
+        store.workspaces.find((w) => w.id === sessionDetail.workspace.id) ??
+        sessionDetail.workspace
+      );
+    }
+    if (focusedTask) {
+      return store.workspaces.find((w) => w.id === focusedTask.workspace_id) ?? null;
+    }
+    return store.activeWorkspace ?? null;
+  }, [sessionDetail?.workspace, focusedTask, store.workspaces, store.activeWorkspace]);
+
+  const focusedWorkspaceGroup = useMemo(
+    () =>
+      focusedWorkspace
+        ? store.workspaceSessionGroups.find((g) => g.workspace.id === focusedWorkspace.id) ?? null
+        : null,
+    [focusedWorkspace, store.workspaceSessionGroups]
+  );
+
+  const focusedWorkspaceBinding = useMemo(() => {
+    if (!focusedWorkspace) return null;
+    return deriveWorkspaceAntigravityBinding(
+      focusedWorkspace,
+      store.antigravityProjects,
+      store.hostAntigravityProjectId ?? focusedWorkspaceGroup?.host_antigravity_project_id,
+      store.hostWorkspaceRoot ?? focusedWorkspaceGroup?.host_workspace_root
+    );
+  }, [
+    focusedWorkspace,
+    focusedWorkspaceGroup,
+    store.antigravityProjects,
+    store.hostAntigravityProjectId,
+    store.hostWorkspaceRoot,
+  ]);
+
   return (
     <div className="relative flex h-full overflow-hidden bg-zinc-50 dark:bg-zinc-950">
       {/* Left Pane: Workspace-Grouped Multi-Task Sessions Sidebar */}
@@ -715,9 +791,21 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
           ) : (
             <div className="space-y-2.5">
               {filteredGroups.map((group) => {
-                const ws = group.workspace;
+                const ws =
+                  store.workspaces.find((w) => w.id === group.workspace.id) ?? group.workspace;
                 const isCollapsed = Boolean(collapsedWorkspaces[ws.id]);
                 const isActiveWs = ws.id === store.activeWorkspaceId;
+                const groupBinding = deriveWorkspaceAntigravityBinding(
+                  ws,
+                  store.antigravityProjects,
+                  store.hostAntigravityProjectId ?? group.host_antigravity_project_id,
+                  store.hostWorkspaceRoot ?? group.host_workspace_root
+                );
+                const effectiveStatus =
+                  ws.antigravity_project_id || store.antigravityProjects.length > 0
+                    ? groupBinding.status
+                    : group.project_binding_status ?? groupBinding.status;
+                const isSyncingGroup = syncingProjectWsId === ws.id;
 
                 return (
                   <div
@@ -762,6 +850,32 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                             <span className="truncate">{group.normalized_root_path}</span>
                           </div>
                           <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px]">
+                            <span
+                              title={t(
+                                groupBinding.warningZh ?? groupBinding.labelZh,
+                                group.project_binding_warning ??
+                                  groupBinding.warningEn ??
+                                  groupBinding.labelEn
+                              )}
+                              className={`inline-flex max-w-[180px] items-center gap-1 rounded-full px-1.5 py-0.5 font-medium ${
+                                effectiveStatus === "bound" || effectiveStatus === "host_matched"
+                                  ? "bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                                  : effectiveStatus === "mismatch"
+                                  ? "bg-amber-500/15 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/20 dark:text-amber-300"
+                                  : "bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
+                              }`}
+                            >
+                              {effectiveStatus === "mismatch" ? (
+                                <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                              ) : effectiveStatus === "unbound" ? (
+                                <Unlink className="h-2.5 w-2.5 shrink-0" />
+                              ) : (
+                                <Link2 className="h-2.5 w-2.5 shrink-0" />
+                              )}
+                              <span className="truncate">
+                                {t(groupBinding.labelZh, groupBinding.labelEn)}
+                              </span>
+                            </span>
                             {group.task_counts.active > 0 && (
                               <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-300">
                                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" />
@@ -780,18 +894,39 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                         </div>
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => openCreateModalForPath(group.normalized_root_path)}
-                        title={t(
-                          `在 ${group.normalized_root_path} 下新建任务`,
-                          `New task in ${group.normalized_root_path}`
+                      <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
+                        {effectiveStatus === "mismatch" && (
+                          <button
+                            type="button"
+                            disabled={isSyncingGroup}
+                            onClick={() => void handleSyncWorkspaceProject(ws.id)}
+                            title={t(
+                              "一键同步/绑定 Antigravity 项目",
+                              "Auto-match & sync Antigravity project"
+                            )}
+                            className="inline-flex h-6 items-center gap-1 rounded-md bg-amber-500/15 px-1.5 text-[10px] font-medium text-amber-700 transition hover:bg-amber-500/25 disabled:opacity-50 dark:bg-amber-500/20 dark:text-amber-300"
+                          >
+                            {isSyncingGroup ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3 w-3" />
+                            )}
+                            <span>{t("同步", "Sync")}</span>
+                          </button>
                         )}
-                        aria-label={t(`在 ${ws.name} 下新建任务`, `New task in ${ws.name}`)}
-                        className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zinc-400 transition hover:bg-white hover:text-indigo-600 dark:hover:bg-zinc-800 dark:hover:text-indigo-300"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => openCreateModalForPath(group.normalized_root_path)}
+                          title={t(
+                            `在 ${group.normalized_root_path} 下新建任务`,
+                            `New task in ${group.normalized_root_path}`
+                          )}
+                          aria-label={t(`在 ${ws.name} 下新建任务`, `New task in ${ws.name}`)}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zinc-400 transition hover:bg-white hover:text-indigo-600 dark:hover:bg-zinc-800 dark:hover:text-indigo-300"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
 
                     {/* Task Session Rows */}
@@ -951,6 +1086,33 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                     <span className="font-mono text-[10px] text-zinc-400">
                       #{focusedTask.id.slice(0, 8)}
                     </span>
+                    {focusedWorkspaceBinding && (
+                      <span
+                        title={t(
+                          focusedWorkspaceBinding.warningZh ?? focusedWorkspaceBinding.labelZh,
+                          focusedWorkspaceBinding.warningEn ?? focusedWorkspaceBinding.labelEn
+                        )}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium ${
+                          focusedWorkspaceBinding.status === "bound" ||
+                          focusedWorkspaceBinding.status === "host_matched"
+                            ? "bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                            : focusedWorkspaceBinding.status === "mismatch"
+                            ? "bg-amber-500/15 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/20 dark:text-amber-300"
+                            : "bg-zinc-100 text-zinc-500 dark:bg-zinc-900 dark:text-zinc-400"
+                        }`}
+                      >
+                        {focusedWorkspaceBinding.status === "mismatch" ? (
+                          <AlertTriangle className="h-2.5 w-2.5" />
+                        ) : focusedWorkspaceBinding.status === "unbound" ? (
+                          <Unlink className="h-2.5 w-2.5" />
+                        ) : (
+                          <Link2 className="h-2.5 w-2.5" />
+                        )}
+                        <span>
+                          {t(focusedWorkspaceBinding.labelZh, focusedWorkspaceBinding.labelEn)}
+                        </span>
+                      </span>
+                    )}
                   </div>
 
                   {/* Title & Badges */}
@@ -1030,6 +1192,109 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                   </button>
                 </div>
               </div>
+
+              {/* Actionable Antigravity Project mismatch / unbound banner */}
+              {focusedWorkspace &&
+                focusedWorkspaceBinding &&
+                (focusedWorkspaceBinding.status === "mismatch" ||
+                  (focusedWorkspaceBinding.status === "unbound" &&
+                    Boolean(focusedWorkspaceBinding.warningEn))) && (
+                  <div className="mt-3 rounded-xl border border-amber-300/80 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-100">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 items-start gap-2">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <div className="min-w-0">
+                          <div className="font-semibold">
+                            {t(
+                              "Antigravity 对话项目与当前工作空间路径不匹配",
+                              "Antigravity Project Mismatch for Workspace"
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] opacity-90">
+                            {t(
+                              focusedWorkspaceBinding.warningZh ?? "",
+                              focusedWorkspaceBinding.warningEn ?? ""
+                            )}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={syncingProjectWsId === focusedWorkspace.id}
+                          onClick={() => void handleSyncWorkspaceProject(focusedWorkspace.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-xs transition hover:bg-amber-500 disabled:opacity-50"
+                        >
+                          {syncingProjectWsId === focusedWorkspace.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3 w-3" />
+                          )}
+                          {t("一键同步/绑定", "Auto-Match & Sync")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManualBindOpen((v) => !v);
+                            setManualBindProjectId(focusedWorkspace.antigravity_project_id ?? "");
+                          }}
+                          className="rounded-lg border border-amber-400/70 bg-white/80 px-2.5 py-1 text-[11px] font-medium text-amber-900 transition hover:bg-white dark:border-amber-500/40 dark:bg-zinc-900/70 dark:text-amber-200"
+                        >
+                          {t("手动绑定", "Manual Bind")}
+                        </button>
+                      </div>
+                    </div>
+
+                    {manualBindOpen && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-amber-300/60 pt-2 dark:border-amber-500/25">
+                        {store.antigravityProjects.length > 0 && (
+                          <select
+                            value={
+                              store.antigravityProjects.some(
+                                (p) => p.id === manualBindProjectId
+                              )
+                                ? manualBindProjectId
+                                : ""
+                            }
+                            onChange={(e) => setManualBindProjectId(e.target.value)}
+                            className="rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] text-zinc-900 outline-none dark:border-amber-500/40 dark:bg-zinc-950 dark:text-zinc-100"
+                          >
+                            <option value="">
+                              {t("选择已发现项目...", "Select discovered project...")}
+                            </option>
+                            {store.antigravityProjects.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name} ({p.id})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <input
+                          value={manualBindProjectId}
+                          onChange={(e) => setManualBindProjectId(e.target.value)}
+                          placeholder="antigravity_project_id"
+                          className="min-w-[180px] flex-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 font-mono text-[11px] text-zinc-900 outline-none dark:border-amber-500/40 dark:bg-zinc-950 dark:text-zinc-100"
+                        />
+                        <button
+                          type="button"
+                          disabled={
+                            !manualBindProjectId.trim() ||
+                            syncingProjectWsId === focusedWorkspace.id
+                          }
+                          onClick={() =>
+                            void handleSyncWorkspaceProject(
+                              focusedWorkspace.id,
+                              manualBindProjectId
+                            )
+                          }
+                          className="rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950"
+                        >
+                          {t("保存绑定", "Save Binding")}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
               {/* Quick Approval Banner when task is in_review or has pending approvals */}
               {sessionDetail &&
@@ -1538,6 +1803,52 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                   />
                 </div>
               )}
+
+              {normalizedPathPreview &&
+                (!matchedExistingWorkspace || !matchedExistingWorkspace.antigravity_project_id) && (
+                  <div className="space-y-1.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/60">
+                    <label className="block font-medium text-zinc-700 dark:text-zinc-300">
+                      {t("Antigravity 对话项目 ID（可选）", "Antigravity Project ID (optional)")}
+                    </label>
+                    {store.antigravityProjects.length > 0 && (
+                      <select
+                        value={
+                          store.antigravityProjects.some(
+                            (p) => p.id === workspaceProjectIdInput
+                          )
+                            ? workspaceProjectIdInput
+                            : ""
+                        }
+                        onChange={(e) => setWorkspaceProjectIdInput(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                      >
+                        <option value="">
+                          {t("— 选择已发现的 Antigravity 项目 —", "— Select discovered project —")}
+                        </option>
+                        {store.antigravityProjects.map((proj) => {
+                          const exact = proj.workspace_paths.some((p) =>
+                            antigravityProjectPathMatches(normalizedPathPreview, p)
+                          );
+                          return (
+                            <option key={proj.id} value={proj.id}>
+                              {exact ? "★ " : ""}
+                              {proj.name} ({proj.id})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    )}
+                    <input
+                      value={workspaceProjectIdInput}
+                      onChange={(e) => setWorkspaceProjectIdInput(e.target.value)}
+                      placeholder={t(
+                        "或手动输入 antigravity_project_id 绑定对应对话空间...",
+                        "Or enter antigravity_project_id to bind conversation project..."
+                      )}
+                      className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                )}
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
