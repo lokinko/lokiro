@@ -131,6 +131,12 @@ export function deriveWorkspaceNameFromPath(raw: string): string {
   return candidate;
 }
 
+import type {
+  AntigravityProjectInfo,
+  Workspace,
+  WorkspaceProjectBindingStatus,
+} from "../types";
+
 /**
  * Finds an existing workspace whose normalized `root_path` matches `rawPath`.
  */
@@ -141,4 +147,214 @@ export function findWorkspaceByWorkingPath<T extends { root_path: string }>(
   const key = workingPathKey(rawPath);
   if (!key) return undefined;
   return workspaces.find((ws) => workingPathKey(ws.root_path) === key);
+}
+
+function safePercentDecode(input: string): string {
+  try {
+    return decodeURIComponent(input);
+  } catch {
+    return input.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16))
+    );
+  }
+}
+
+/**
+ * Normalizes a filesystem path or `file://` / `file:///` URI reported by Antigravity
+ * into Lokiro's canonical lexical working path format.
+ */
+export function normalizeAntigravityProjectPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+
+  let candidate = trimmed;
+  if (/^file:\/\//i.test(trimmed)) {
+    const afterScheme = trimmed.slice(7);
+    let isUncHost = false;
+    let body = afterScheme;
+
+    if (afterScheme.startsWith("/")) {
+      isUncHost = false;
+      body = afterScheme;
+    } else if (/^localhost\//i.test(afterScheme)) {
+      isUncHost = false;
+      body = afterScheme.slice(9);
+    } else if (/^localhost$/i.test(afterScheme)) {
+      isUncHost = false;
+      body = "/";
+    } else {
+      isUncHost = true;
+      body = afterScheme;
+    }
+
+    const decoded = safePercentDecode(body).replace(/\\/g, "/");
+    if (isUncHost) {
+      candidate = `//${decoded.replace(/^\/+/, "")}`;
+    } else {
+      const withoutLeading = decoded.replace(/^\/+/, "");
+      if (/^[A-Za-z]:/.test(withoutLeading)) {
+        candidate = withoutLeading;
+      } else {
+        candidate = decoded;
+      }
+    }
+  }
+
+  return normalizeWorkingPath(candidate);
+}
+
+/**
+ * Strict exact canonical path-key comparison between a workspace root and an Antigravity
+ * project path. Parent/child directories (e.g. `coding_space` vs `coding_space/lokiro`)
+ * never false-match by prefix.
+ */
+export function antigravityProjectPathMatches(
+  workspaceRoot: string,
+  candidatePath: string
+): boolean {
+  const left = workingPathKey(normalizeAntigravityProjectPath(workspaceRoot));
+  const right = workingPathKey(normalizeAntigravityProjectPath(candidatePath));
+  return Boolean(left) && left === right;
+}
+
+export interface DerivedWorkspaceAntigravityBinding {
+  status: WorkspaceProjectBindingStatus;
+  normalizedRootPath: string;
+  boundProjectId: string | null;
+  boundProject: AntigravityProjectInfo | null;
+  matchedProject: AntigravityProjectInfo | null;
+  hostProjectId: string | null;
+  hostWorkspaceRoot: string | null;
+  labelZh: string;
+  labelEn: string;
+  warningZh: string | null;
+  warningEn: string | null;
+}
+
+/**
+ * Purely derives a workspace's Antigravity Project binding status, matched project,
+ * and bilingual guidance messages from workspace metadata + discovered LS projects + host session.
+ */
+export function deriveWorkspaceAntigravityBinding(
+  workspace: Pick<Workspace, "name" | "root_path" | "antigravity_project_id">,
+  projects: readonly AntigravityProjectInfo[],
+  hostProjectId?: string | null,
+  hostWorkspaceRoot?: string | null
+): DerivedWorkspaceAntigravityBinding {
+  const cleanHostPid = hostProjectId?.trim() || null;
+  const cleanHostRoot = hostWorkspaceRoot?.trim()
+    ? normalizeAntigravityProjectPath(hostWorkspaceRoot)
+    : null;
+  const rawNormRoot = normalizeAntigravityProjectPath(workspace.root_path);
+  // Treat legacy relative `.` workspace root as matching the host server working directory when known.
+  const effectiveNormRoot =
+    rawNormRoot === "." && cleanHostRoot ? cleanHostRoot : rawNormRoot;
+
+  const wsKey = workingPathKey(effectiveNormRoot);
+  const hostKey = cleanHostRoot ? workingPathKey(cleanHostRoot) : "";
+  const boundPid = workspace.antigravity_project_id?.trim() || null;
+
+  const matchedProject = wsKey
+    ? projects.find((proj) =>
+        proj.workspace_paths.some((candidate) =>
+          antigravityProjectPathMatches(effectiveNormRoot, candidate)
+        )
+      ) ?? null
+    : null;
+
+  const boundProject = boundPid
+    ? projects.find((proj) => proj.id === boundPid) ?? null
+    : null;
+
+  const isHostSame = Boolean(hostKey && wsKey && hostKey === wsKey);
+  const isCrossHost = Boolean(hostKey && wsKey && hostKey !== wsKey);
+
+  let status: WorkspaceProjectBindingStatus;
+  let labelZh: string;
+  let labelEn: string;
+  let warningZh: string | null = null;
+  let warningEn: string | null = null;
+
+  if (boundPid) {
+    const boundPathConflicts = Boolean(
+      boundProject &&
+        boundProject.workspace_paths.length > 0 &&
+        !boundProject.workspace_paths.some((candidate) =>
+          antigravityProjectPathMatches(effectiveNormRoot, candidate)
+        )
+    );
+    const boundToWrongHost = Boolean(
+      isCrossHost &&
+        cleanHostPid &&
+        cleanHostPid === boundPid &&
+        matchedProject?.id !== boundPid
+    );
+
+    if (boundPathConflicts || boundToWrongHost) {
+      status = "mismatch";
+      labelZh = "项目路径失配";
+      labelEn = "Project Mismatch";
+      const suggestZh = matchedProject
+        ? `检测到路径匹配的 Antigravity 项目「${matchedProject.name}」(${matchedProject.id})，可一键同步。`
+        : "请重新绑定与该路径对应的 Antigravity Project ID。";
+      const suggestEn = matchedProject
+        ? `Found matching Antigravity project "${matchedProject.name}" (${matchedProject.id}) — click Sync to bind it.`
+        : "Rebind to the Antigravity Project ID matching this repository path.";
+      warningZh = `工作区「${workspace.name}」(${effectiveNormRoot}) 当前绑定的项目 ${boundPid} 与其目录不对应。${suggestZh}`;
+      warningEn = `Workspace "${workspace.name}" (${effectiveNormRoot}) is bound to project ${boundPid}, which targets a different path. ${suggestEn}`;
+    } else {
+      status = "bound";
+      const displayName = boundProject?.name ?? boundPid;
+      labelZh = `已绑定 ${displayName}`;
+      labelEn = `Bound: ${displayName}`;
+    }
+  } else if (isHostSame) {
+    if (cleanHostPid) {
+      status = "host_matched";
+      labelZh = "宿主会话一致";
+      labelEn = "Host Matched";
+    } else {
+      status = "unbound";
+      labelZh = "未绑定项目";
+      labelEn = "Unbound";
+    }
+  } else if (isCrossHost) {
+    if (cleanHostPid) {
+      status = "mismatch";
+      labelZh = "与宿主项目不匹配";
+      labelEn = "Host Mismatch";
+      const suggestZh = matchedProject
+        ? `已发现同路径 Antigravity 项目「${matchedProject.name}」(${matchedProject.id})，点击一键同步即可绑定。`
+        : "请在 Antigravity 打开该项目目录，或手动绑定 `antigravity_project_id`，避免对话落入宿主项目。";
+      const suggestEn = matchedProject
+        ? `Matched Antigravity project "${matchedProject.name}" (${matchedProject.id}) is ready — click Sync to bind it.`
+        : "Open this folder in Antigravity or bind `antigravity_project_id` so conversations do not land in the host project.";
+      warningZh = `工作区「${workspace.name}」(${effectiveNormRoot}) 与当前宿主 Antigravity 会话 (${cleanHostRoot ?? "host"} / ${cleanHostPid}) 路径不同且尚未绑定。${suggestZh}`;
+      warningEn = `Workspace "${workspace.name}" (${effectiveNormRoot}) differs from host Antigravity session (${cleanHostRoot ?? "host"} / ${cleanHostPid}) and is unbound. ${suggestEn}`;
+    } else {
+      status = "unbound";
+      labelZh = "未绑定项目";
+      labelEn = "Unbound";
+      warningZh = `工作区「${workspace.name}」(${effectiveNormRoot}) 与宿主目录不同且尚未绑定 Antigravity Project。`;
+      warningEn = `Workspace "${workspace.name}" (${effectiveNormRoot}) differs from host directory and has no bound Antigravity Project.`;
+    }
+  } else {
+    status = "unbound";
+    labelZh = "未绑定项目";
+    labelEn = "Unbound";
+  }
+
+  return {
+    status,
+    normalizedRootPath: effectiveNormRoot,
+    boundProjectId: boundPid,
+    boundProject,
+    matchedProject,
+    hostProjectId: cleanHostPid,
+    hostWorkspaceRoot: cleanHostRoot,
+    labelZh,
+    labelEn,
+    warningZh,
+    warningEn,
+  };
 }
