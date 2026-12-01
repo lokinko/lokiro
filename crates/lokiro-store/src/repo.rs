@@ -1748,7 +1748,13 @@ impl Store {
                 status: TaskStatus::Ready,
                 priority: input.priority.unwrap_or(parent.priority),
                 isolation_mode: resolved_isolation,
-                approval_policy: input.approval_policy.unwrap_or(ApprovalPolicy::OnComplete),
+                approval_policy: input.approval_policy.unwrap_or_else(|| {
+                    if input.created_by_type == TaskAuthorType::Human {
+                        ApprovalPolicy::None
+                    } else {
+                        ApprovalPolicy::OnComplete
+                    }
+                }),
                 discovery_policy: parent.discovery_policy.clone(),
                 write_scope,
                 read_scope,
@@ -3718,6 +3724,130 @@ impl Store {
                     }
 
                     return Ok((run, events));
+                }
+
+                // Never advance to the next wave or complete the run while any task in the
+                // current wave still has a pending worktree merge, an active/escalated merge
+                // conflict, or an unresolved `file_conflict_override` approval.
+                if !wave_steps.is_empty() {
+                    let wave_task_ids: std::collections::HashSet<&str> =
+                        wave_steps.iter().map(|s| s.task_id.as_str()).collect();
+
+                    let pending_merge_task_ids: Vec<String> = sqlx::query_scalar(
+                        "SELECT task_id FROM pending_worktree_merges WHERE run_id = ?",
+                    )
+                    .bind(run_id)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    let has_pending_merge = pending_merge_task_ids
+                        .iter()
+                        .any(|tid| wave_task_ids.contains(tid.as_str()));
+
+                    let conflict_rows: Vec<(String, String)> = sqlx::query_as(
+                        "SELECT incoming_task_id, status FROM worktree_merge_conflicts WHERE run_id = ? AND status IN ('resolving', 'escalated')",
+                    )
+                    .bind(run_id)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    let mut has_resolving_conflict = false;
+                    let mut has_escalated_conflict = false;
+                    for (incoming_task_id, status) in conflict_rows {
+                        if wave_task_ids.contains(incoming_task_id.as_str()) {
+                            match status.as_str() {
+                                "resolving" => has_resolving_conflict = true,
+                                "escalated" => has_escalated_conflict = true,
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let pending_override_count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM approvals WHERE run_id = ? AND kind = 'file_conflict_override' AND status = 'pending'",
+                    )
+                    .bind(run_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                    let has_pending_conflict_override = pending_override_count > 0;
+
+                    if has_pending_merge
+                        || has_resolving_conflict
+                        || has_escalated_conflict
+                        || has_pending_conflict_override
+                    {
+                        if !has_resolving_conflict
+                            && (has_escalated_conflict || has_pending_conflict_override)
+                        {
+                            if run.status != RunStatus::WaitingApproval {
+                                sqlx::query(
+                                    "UPDATE workflow_runs SET status = 'waiting_approval' WHERE id = ?",
+                                )
+                                .bind(run_id)
+                                .execute(&mut *conn)
+                                .await
+                                .map_err(map_sqlx_err)?;
+                                events.push(
+                                    insert_audit_tx(
+                                        &mut conn,
+                                        &run.workspace_id,
+                                        Some(run_id),
+                                        None,
+                                        None,
+                                        "run.waiting_approval",
+                                        "system",
+                                        json!({
+                                            "wave_index": run.current_wave,
+                                            "status": RunStatus::WaitingApproval,
+                                            "reason": "worktree_merge_conflict",
+                                        }),
+                                    )
+                                    .await?,
+                                );
+                                let updated = row_to_run(
+                                    &sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+                                        .bind(run_id)
+                                        .fetch_one(&mut *conn)
+                                        .await
+                                        .map_err(map_sqlx_err)?,
+                                )?;
+                                return Ok((updated, events));
+                            }
+                        } else if run.status == RunStatus::WaitingApproval {
+                            sqlx::query("UPDATE workflow_runs SET status = 'running' WHERE id = ?")
+                                .bind(run_id)
+                                .execute(&mut *conn)
+                                .await
+                                .map_err(map_sqlx_err)?;
+                            events.push(
+                                insert_audit_tx(
+                                    &mut conn,
+                                    &run.workspace_id,
+                                    Some(run_id),
+                                    None,
+                                    None,
+                                    "run.resumed",
+                                    "system",
+                                    json!({
+                                        "wave_index": run.current_wave,
+                                        "status": RunStatus::Running,
+                                    }),
+                                )
+                                .await?,
+                            );
+                            let updated = row_to_run(
+                                &sqlx::query("SELECT * FROM workflow_runs WHERE id = ?")
+                                    .bind(run_id)
+                                    .fetch_one(&mut *conn)
+                                    .await
+                                    .map_err(map_sqlx_err)?,
+                            )?;
+                            return Ok((updated, events));
+                        }
+
+                        return Ok((run, events));
+                    }
                 }
 
                 let next_wave = run.current_wave + 1;

@@ -4151,3 +4151,548 @@ async fn shared_sessions_queries_filter_strictly_by_scope_and_workspace() {
     assert_eq!(ws2_sessions.len(), 2);
     assert!(ws2_sessions.iter().all(|r| r.parent_task_id == "t-s2"));
 }
+
+#[tokio::test]
+async fn advance_run_waves_gates_wave_advancement_on_pending_merges_and_conflicts() {
+    use lokiro_core::{ApprovalKind, ApprovalRequest};
+    use lokiro_store::{
+        PendingWorktreeMergeRecord, WorktreeConflictStatus, WorktreeMergeConflictRecord,
+    };
+
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-gate", "/tmp/gate"))
+        .await
+        .unwrap();
+    store
+        .register_agent(make_agent("w-gate", "ws-gate"))
+        .await
+        .unwrap();
+
+    let mut parent = make_task(
+        "p-gate",
+        "ws-gate",
+        TaskStatus::Ready,
+        IsolationMode::GitWorktree,
+        &["src/**"],
+    );
+    parent.approval_policy = ApprovalPolicy::None;
+    store.create_task(parent).await.unwrap();
+
+    let child = store
+        .create_subtask(CreateSubtaskInput {
+            workspace_id: "ws-gate".to_string(),
+            parent_task_id: "p-gate".to_string(),
+            title: "Leaf Child".to_string(),
+            description: "Child task with pending merge".to_string(),
+            created_by_type: TaskAuthorType::Agent,
+            created_by_id: "planner".to_string(),
+            priority: None,
+            isolation_mode: Some(IsolationMode::GitWorktree),
+            approval_policy: Some(ApprovalPolicy::None),
+            write_scope: vec!["src/a.rs".to_string()],
+            read_scope: Vec::new(),
+            preferred_provider: None,
+            edge_kind: None,
+            metadata: None,
+        })
+        .await
+        .unwrap();
+
+    let tasks = store.list_tasks("ws-gate", None).await.unwrap();
+    let edges = store.list_edges("ws-gate",).await.unwrap();
+    let plan = compile_workflow(
+        &tasks,
+        &edges,
+        &["p-gate".to_string()],
+        &CompileOptions {
+            entry_task_ids: vec!["p-gate".to_string()],
+            max_parallel_per_wave: None,
+            include_pinned_context: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.waves.len(), 2);
+
+    let (run, _, _) = store
+        .start_run("ws-gate", plan, "human_director")
+        .await
+        .unwrap();
+
+    // Register a pending worktree merge BEFORE child finishes and gets approved.
+    let now = Utc::now();
+    store
+        .upsert_pending_worktree_merge(PendingWorktreeMergeRecord {
+            run_id: run.id.clone(),
+            task_id: child.task.id.clone(),
+            repo_root: "/tmp/gate".to_string(),
+            worktree_path: "/tmp/gate/.lokiro/wt/child".to_string(),
+            branch: "lokiro/gate/child".to_string(),
+            target_branch: "main".to_string(),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+    store
+        .claim_task_atomic("ws-gate", Some(&run.id), &child.task.id, "w-gate", Some(120))
+        .await
+        .unwrap();
+    let handoff = store
+        .submit_task_handoff(
+            "ws-gate",
+            Some(&run.id),
+            &child.task.id,
+            "w-gate",
+            "Child finished",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(handoff.task_status, TaskStatus::InReview);
+    let approval_id = handoff.approval_id.unwrap();
+
+    // Approve child -> child becomes Done, but pending_worktree_merges must hold Wave 0!
+    store
+        .resolve_approval(&approval_id, true, "human_director", Some("looks good"))
+        .await
+        .unwrap();
+    let held_pending = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(held_pending.current_wave, 0);
+    assert_eq!(held_pending.status, RunStatus::Running);
+    assert_eq!(
+        store.get_task("p-gate").await.unwrap().status,
+        TaskStatus::Blocked
+    );
+
+    // Even if pending_worktree_merges is taken while conflict is resolving, Wave 0 stays held in Running.
+    let _ = store
+        .take_pending_worktree_merge(&run.id, &child.task.id)
+        .await
+        .unwrap();
+    store
+        .upsert_worktree_merge_conflict(WorktreeMergeConflictRecord {
+            id: "conf-gate-1".to_string(),
+            workspace_id: "ws-gate".to_string(),
+            run_id: run.id.clone(),
+            incoming_task_id: child.task.id.clone(),
+            incoming_agent_id: Some("w-gate".to_string()),
+            counterparty_task_id: None,
+            counterparty_agent_id: None,
+            branch: "lokiro/gate/child".to_string(),
+            target_branch: "main".to_string(),
+            worktree_path: "/tmp/gate/.lokiro/wt/child".to_string(),
+            conflicted_files: vec!["src/a.rs".to_string()],
+            conflict_channel_id: None,
+            status: WorktreeConflictStatus::Resolving,
+            rounds_attempted: 1,
+            resolved_merge_sha: None,
+            resolution_summary: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+            resolved_at: None,
+        })
+        .await
+        .unwrap();
+
+    let held_resolving = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(held_resolving.current_wave, 0);
+    assert_eq!(held_resolving.status, RunStatus::Running);
+    assert_eq!(
+        store.get_task("p-gate").await.unwrap().status,
+        TaskStatus::Blocked
+    );
+
+    // Escalate conflict + create FileConflictOverride approval -> transitions to WaitingApproval.
+    store
+        .update_worktree_merge_conflict_status(
+            "conf-gate-1",
+            WorktreeConflictStatus::Escalated,
+            Some(2),
+            None,
+            None,
+            Some("Needs human review"),
+        )
+        .await
+        .unwrap();
+    let override_app = store
+        .create_approval(ApprovalRequest {
+            id: "app-override-gate".to_string(),
+            workspace_id: "ws-gate".to_string(),
+            run_id: Some(run.id.clone()),
+            task_id: Some(child.task.id.clone()),
+            agent_id: Some("w-gate".to_string()),
+            kind: ApprovalKind::FileConflictOverride,
+            title: "Conflict override".to_string(),
+            description: "Resolve merge conflict".to_string(),
+            payload: json!({ "conflict_id": "conf-gate-1" }),
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decision_note: None,
+            created_at: Utc::now(),
+            decided_at: None,
+        })
+        .await
+        .unwrap();
+
+    let held_escalated = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(held_escalated.current_wave, 0);
+    assert_eq!(held_escalated.status, RunStatus::WaitingApproval);
+    assert_eq!(
+        store.get_task("p-gate").await.unwrap().status,
+        TaskStatus::Blocked
+    );
+    let audit = store
+        .list_timeline("ws-gate", Some(&run.id), None, None, Some(50))
+        .await
+        .unwrap();
+    assert!(
+        audit.iter().any(|e| e.event_type == "run.waiting_approval"),
+        "escalated conflict must emit run.waiting_approval"
+    );
+
+    // Resolving only the conflict record while FileConflictOverride approval is still pending
+    // must STILL hold WaitingApproval until the pending override approval is cleared.
+    store
+        .update_worktree_merge_conflict_status(
+            "conf-gate-1",
+            WorktreeConflictStatus::Resolved,
+            Some(3),
+            Some("abc1234"),
+            Some("Merged cleanly"),
+            None,
+        )
+        .await
+        .unwrap();
+    let held_override = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(held_override.current_wave, 0);
+    assert_eq!(held_override.status, RunStatus::WaitingApproval);
+
+    // Clear FileConflictOverride approval -> Wave 1 parent unlocks immediately!
+    store
+        .resolve_approval_with_options(
+            &override_app.id,
+            true,
+            "human_director",
+            Some("approved"),
+            false,
+        )
+        .await
+        .unwrap();
+    let unlocked = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(unlocked.current_wave, 1);
+    assert_eq!(unlocked.status, RunStatus::Running);
+    assert_eq!(
+        store.get_task("p-gate").await.unwrap().status,
+        TaskStatus::Ready
+    );
+}
+
+#[tokio::test]
+async fn advance_run_waves_holds_final_wave_completion_until_parent_pending_merge_cleared() {
+    use lokiro_store::PendingWorktreeMergeRecord;
+
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-final-gate", "/tmp/final-gate"))
+        .await
+        .unwrap();
+    store
+        .register_agent(make_agent("w-final", "ws-final-gate"))
+        .await
+        .unwrap();
+
+    let mut parent = make_task(
+        "p-final",
+        "ws-final-gate",
+        TaskStatus::Ready,
+        IsolationMode::GitWorktree,
+        &["src/**"],
+    );
+    parent.approval_policy = ApprovalPolicy::None;
+    store.create_task(parent).await.unwrap();
+
+    let child = store
+        .create_subtask(CreateSubtaskInput {
+            workspace_id: "ws-final-gate".to_string(),
+            parent_task_id: "p-final".to_string(),
+            title: "Leaf".to_string(),
+            description: "Single leaf".to_string(),
+            created_by_type: TaskAuthorType::Agent,
+            created_by_id: "planner".to_string(),
+            priority: None,
+            isolation_mode: Some(IsolationMode::GitWorktree),
+            approval_policy: Some(ApprovalPolicy::None),
+            write_scope: vec!["src/leaf.rs".to_string()],
+            read_scope: Vec::new(),
+            preferred_provider: None,
+            edge_kind: None,
+            metadata: None,
+        })
+        .await
+        .unwrap();
+
+    let tasks = store.list_tasks("ws-final-gate", None).await.unwrap();
+    let edges = store.list_edges("ws-final-gate").await.unwrap();
+    let plan = compile_workflow(
+        &tasks,
+        &edges,
+        &["p-final".to_string()],
+        &CompileOptions {
+            entry_task_ids: vec!["p-final".to_string()],
+            max_parallel_per_wave: None,
+            include_pinned_context: false,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = store
+        .start_run("ws-final-gate", plan, "human_director")
+        .await
+        .unwrap();
+
+    // Complete & approve child so Wave 1 parent unlocks.
+    store
+        .claim_task_atomic(
+            "ws-final-gate",
+            Some(&run.id),
+            &child.task.id,
+            "w-final",
+            Some(120),
+        )
+        .await
+        .unwrap();
+    let leaf_h = store
+        .submit_task_handoff(
+            "ws-final-gate",
+            Some(&run.id),
+            &child.task.id,
+            "w-final",
+            "leaf done",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .resolve_approval(&leaf_h.approval_id.unwrap(), true, "human_director", None)
+        .await
+        .unwrap();
+    assert_eq!(store.get_run(&run.id).await.unwrap().current_wave, 1);
+
+    // Parent starts with a persisted pending worktree merge and self-submits handoff -> Done.
+    store
+        .upsert_pending_worktree_merge(PendingWorktreeMergeRecord {
+            run_id: run.id.clone(),
+            task_id: "p-final".to_string(),
+            repo_root: "/tmp/final-gate".to_string(),
+            worktree_path: "/tmp/final-gate/.lokiro/wt/parent".to_string(),
+            branch: "lokiro/final/parent".to_string(),
+            target_branch: "main".to_string(),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    store
+        .claim_task_atomic("ws-final-gate", Some(&run.id), "p-final", "w-final", Some(120))
+        .await
+        .unwrap();
+    let parent_h = store
+        .submit_task_handoff(
+            "ws-final-gate",
+            Some(&run.id),
+            "p-final",
+            "w-final",
+            "parent rollup complete",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent_h.task_status, TaskStatus::Done);
+
+    // Run must NOT complete while parent merge is still pending.
+    let held = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(held.status, RunStatus::Running);
+    assert!(held.finished_at.is_none());
+
+    // Once pending merge is cleared, run immediately completes.
+    let taken = store
+        .take_pending_worktree_merge(&run.id, "p-final")
+        .await
+        .unwrap();
+    assert!(taken.is_some());
+    let done = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(done.status, RunStatus::Completed);
+    assert!(done.finished_at.is_some());
+}
+
+#[tokio::test]
+async fn create_subtask_defaults_human_to_none_and_agent_to_on_complete() {
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-sub-pol", "/tmp/sub-pol"))
+        .await
+        .unwrap();
+    store
+        .register_agent(make_agent("w-pol", "ws-sub-pol"))
+        .await
+        .unwrap();
+
+    let root = make_task(
+        "root-pol",
+        "ws-sub-pol",
+        TaskStatus::Ready,
+        IsolationMode::GitWorktree,
+        &["src/**"],
+    );
+    store.create_task(root).await.unwrap();
+
+    // Human-created branch node defaults to ApprovalPolicy::None when omitted.
+    let human_branch = store
+        .create_subtask(CreateSubtaskInput {
+            workspace_id: "ws-sub-pol".to_string(),
+            parent_task_id: "root-pol".to_string(),
+            title: "Human Mid-Level Branch".to_string(),
+            description: "Will be decomposed into leaf subtasks".to_string(),
+            created_by_type: TaskAuthorType::Human,
+            created_by_id: "human_director".to_string(),
+            priority: None,
+            isolation_mode: None,
+            approval_policy: None,
+            write_scope: vec!["src/mid/**".to_string()],
+            read_scope: Vec::new(),
+            preferred_provider: None,
+            edge_kind: None,
+            metadata: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(human_branch.task.approval_policy, ApprovalPolicy::None);
+
+    // Explicit approval_policy is still respected for human-created subtasks.
+    let human_explicit = store
+        .create_subtask(CreateSubtaskInput {
+            workspace_id: "ws-sub-pol".to_string(),
+            parent_task_id: "root-pol".to_string(),
+            title: "Human Explicit Review".to_string(),
+            description: "Explicitly requires OnComplete".to_string(),
+            created_by_type: TaskAuthorType::Human,
+            created_by_id: "human_director".to_string(),
+            priority: None,
+            isolation_mode: None,
+            approval_policy: Some(ApprovalPolicy::OnComplete),
+            write_scope: vec!["src/explicit.rs".to_string()],
+            read_scope: Vec::new(),
+            preferred_provider: None,
+            edge_kind: None,
+            metadata: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        human_explicit.task.approval_policy,
+        ApprovalPolicy::OnComplete
+    );
+
+    // Agent-created child under human_branch still defaults to ApprovalPolicy::OnComplete.
+    let agent_leaf = store
+        .create_subtask(CreateSubtaskInput {
+            workspace_id: "ws-sub-pol".to_string(),
+            parent_task_id: human_branch.task.id.clone(),
+            title: "Agent Leaf Under Human Branch".to_string(),
+            description: "Leaf implementation".to_string(),
+            created_by_type: TaskAuthorType::Agent,
+            created_by_id: "planner".to_string(),
+            priority: None,
+            isolation_mode: None,
+            approval_policy: None,
+            write_scope: vec!["src/mid/leaf.rs".to_string()],
+            read_scope: Vec::new(),
+            preferred_provider: None,
+            edge_kind: None,
+            metadata: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(agent_leaf.task.approval_policy, ApprovalPolicy::OnComplete);
+
+    // Verify Bottom-Up roll-up: human_branch (decomposed) auto-completes (Done),
+    // while agent_leaf (leaf) still goes through Human Acceptance Gate (InReview).
+    let tasks = store.list_tasks("ws-sub-pol", None).await.unwrap();
+    let edges = store.list_edges("ws-sub-pol").await.unwrap();
+    let plan = compile_workflow(
+        &tasks,
+        &edges,
+        &[human_branch.task.id.clone()],
+        &CompileOptions {
+            entry_task_ids: vec![human_branch.task.id.clone()],
+            max_parallel_per_wave: None,
+            include_pinned_context: false,
+        },
+    )
+    .unwrap();
+    assert!(plan.human_confirm_task_ids.contains(&agent_leaf.task.id));
+    assert!(!plan.human_confirm_task_ids.contains(&human_branch.task.id));
+
+    let (run, _, _) = store
+        .start_run("ws-sub-pol", plan, "human_director")
+        .await
+        .unwrap();
+    store
+        .claim_task_atomic(
+            "ws-sub-pol",
+            Some(&run.id),
+            &agent_leaf.task.id,
+            "w-pol",
+            Some(120),
+        )
+        .await
+        .unwrap();
+    let leaf_h = store
+        .submit_task_handoff(
+            "ws-sub-pol",
+            Some(&run.id),
+            &agent_leaf.task.id,
+            "w-pol",
+            "leaf done",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(leaf_h.task_status, TaskStatus::InReview);
+    store
+        .resolve_approval(&leaf_h.approval_id.unwrap(), true, "human_director", None)
+        .await
+        .unwrap();
+
+    // Now human_branch unlocks on Wave 1 and auto-completes to Done!
+    store
+        .claim_task_atomic(
+            "ws-sub-pol",
+            Some(&run.id),
+            &human_branch.task.id,
+            "w-pol",
+            Some(120),
+        )
+        .await
+        .unwrap();
+    let branch_h = store
+        .submit_task_handoff(
+            "ws-sub-pol",
+            Some(&run.id),
+            &human_branch.task.id,
+            "w-pol",
+            "branch rollup done",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(branch_h.task_status, TaskStatus::Done);
+    assert!(branch_h.approval_id.is_none());
+    let done_run = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(done_run.status, RunStatus::Completed);
+}
