@@ -507,6 +507,35 @@ impl WorktreeManager {
         }
     }
 
+    /// Returns `true` if `branch` is already an ancestor of (i.e. merged into) `target_branch`.
+    pub async fn is_branch_merged_into(
+        &self,
+        repo_root: &Path,
+        branch: &str,
+        target_branch: &str,
+    ) -> bool {
+        let clean_root = strip_windows_verbatim_prefix(repo_root);
+        git_succeeds(
+            &clean_root,
+            &["merge-base", "--is-ancestor", branch, target_branch],
+        )
+        .await
+    }
+
+    /// Returns `true` if `target_branch` is already an ancestor of `HEAD` inside `worktree_path`.
+    pub async fn is_target_merged_into_worktree(
+        &self,
+        worktree_path: &Path,
+        target_branch: &str,
+    ) -> bool {
+        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+        git_succeeds(
+            &clean_wt,
+            &["merge-base", "--is-ancestor", target_branch, "HEAD"],
+        )
+        .await
+    }
+
     /// Merges `branch` into `target_branch` in `repo_root` and returns either the resulting commit
     /// metadata or structured [`MergeConflictDetails`] while keeping `repo_root` clean on conflict.
     pub async fn merge_worktree_to_base_detailed(
@@ -544,13 +573,51 @@ impl WorktreeManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
-                (lines.next(), lines.next())
+                match (lines.next(), lines.next()) {
+                    (Some(t), Some(b)) => (Some(t), Some(b)),
+                    _ => (
+                        run_git_non_empty_stdout(&clean_root, &["rev-parse", "--verify", "HEAD"])
+                            .await
+                            .ok(),
+                        run_git_non_empty_stdout(&clean_root, &["rev-parse", "--verify", branch])
+                            .await
+                            .ok(),
+                    ),
+                }
             }
             _ => (
-                run_git_optional_stdout(&clean_root, &["rev-parse", "--verify", "HEAD"]).await,
-                run_git_optional_stdout(&clean_root, &["rev-parse", "--verify", branch]).await,
+                run_git_non_empty_stdout(&clean_root, &["rev-parse", "--verify", "HEAD"])
+                    .await
+                    .ok(),
+                run_git_non_empty_stdout(&clean_root, &["rev-parse", "--verify", branch])
+                    .await
+                    .ok(),
             ),
         };
+
+        // Idempotent fast-path: if `branch` is already an ancestor of `target_branch`
+        // (e.g., already merged by a parent roll-up or retry), return Merged cleanly.
+        if self
+            .is_branch_merged_into(&clean_root, branch, target_branch)
+            .await
+        {
+            let merge_sha = match target_head_sha {
+                Some(sha) => sha,
+                None => run_git_non_empty_stdout(&clean_root, &["rev-parse", "--verify", "HEAD"])
+                    .await
+                    .map_err(|_| {
+                        LokiroError::Runtime(format!(
+                            "git rev-parse --verify HEAD returned empty SHA for already-merged '{branch}' into '{target_branch}'"
+                        ))
+                    })?,
+            };
+            return Ok(MergeWorktreeOutcome::Merged {
+                merge_sha,
+                merged_files: Vec::new(),
+                branch_head_sha,
+            });
+        }
+
         let merge_base_sha =
             run_git_optional_stdout(&clean_root, &["merge-base", "HEAD", branch]).await;
 
@@ -650,13 +717,31 @@ impl WorktreeManager {
 
     /// Starts an isolated merge of `target_branch` inside `worktree_path` without committing so
     /// conflicting agents can resolve conflict markers inside the task's worktree.
-    /// Returns the unmerged file paths (empty if `target_branch` merged cleanly).
+    /// Returns the unmerged file paths (empty if `target_branch` merged cleanly or was already
+    /// committed into the worktree with zero remaining conflict markers).
     pub async fn prepare_conflict_resolution_worktree(
         &self,
         worktree_path: &Path,
         target_branch: &str,
     ) -> LokiroResult<Vec<String>> {
         let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+        let has_merge_head = match has_merge_in_progress(&clean_wt).await {
+            Some(in_progress) => in_progress,
+            None => git_succeeds(&clean_wt, &["rev-parse", "--verify", "MERGE_HEAD"]).await,
+        };
+        if !has_merge_head
+            && self
+                .is_target_merged_into_worktree(&clean_wt, target_branch)
+                .await
+        {
+            let candidate_paths =
+                list_worktree_changed_vs_target_paths(&clean_wt, target_branch).await;
+            let remaining = self
+                .find_remaining_conflict_markers(&clean_wt, &candidate_paths)
+                .await?;
+            return Ok(remaining);
+        }
+
         abort_merge_if_in_progress(&clean_wt).await;
         let out = exec_git(
             &clean_wt,
@@ -710,25 +795,30 @@ impl WorktreeManager {
     }
 
     /// Stages resolved files inside `worktree_path` and commits the merge resolution, returning `HEAD` SHA.
+    ///
+    /// Cleanly supports:
+    /// - active `MERGE_HEAD` merge commits (even when the resolved tree matches one side identically),
+    /// - agent-precommitted conflict merges (no `MERGE_HEAD`, clean working tree) by returning `HEAD`, and
+    /// - follow-up edits made on top of a precommitted merge.
     pub async fn commit_conflict_resolution(
         &self,
         worktree_path: &Path,
         message: &str,
     ) -> LokiroResult<String> {
         let clean_wt = strip_windows_verbatim_prefix(worktree_path);
-        run_git(&clean_wt, &["add", "-A"]).await?;
-
         let has_merge_head = match has_merge_in_progress(&clean_wt).await {
             Some(in_progress) => in_progress,
             None => git_succeeds(&clean_wt, &["rev-parse", "--verify", "MERGE_HEAD"]).await,
         };
-        let has_staged_diff = if has_merge_head {
-            false
-        } else {
-            !git_succeeds(&clean_wt, &["diff", "--cached", "--quiet"]).await
-        };
-        if has_merge_head || has_staged_diff {
+        run_git(&clean_wt, &["add", "-A"]).await?;
+
+        if has_merge_head {
             run_git(&clean_wt, &["commit", "-m", message]).await?;
+        } else {
+            let has_staged_diff = !git_succeeds(&clean_wt, &["diff", "--cached", "--quiet"]).await;
+            if has_staged_diff {
+                run_git(&clean_wt, &["commit", "-m", message]).await?;
+            }
         }
 
         run_git_non_empty_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await
@@ -1021,21 +1111,88 @@ async fn list_merged_files(
             "--no-commit-id".into(),
             "--name-only".into(),
             "-r".into(),
+            "-m".into(),
+            "--first-parent".into(),
             merge_sha.into(),
         ]
     };
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Ok(out) = exec_git(cwd, &refs).await else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+    for attempt in 0..3 {
+        let Ok(out) = exec_git(cwd, &refs).await else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(unquote_git_path)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !files.is_empty() || target_head_sha == Some(merge_sha) || attempt == 2 {
+            return files;
+        }
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(unquote_git_path)
-        .filter(|p| !p.is_empty())
-        .collect()
+    Vec::new()
+}
+
+async fn list_worktree_changed_vs_target_paths(cwd: &Path, target_branch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let rev_range = format!("{target_branch}..HEAD");
+    if let Ok(out) = exec_git(
+        cwd,
+        &[
+            "-c",
+            "core.fscache=false",
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            &rev_range,
+        ],
+    )
+    .await
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let p = unquote_git_path(line);
+            if !p.is_empty() && !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+
+    if let Ok(out) = exec_git(
+        cwd,
+        &[
+            "-c",
+            "core.fscache=false",
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+        ],
+    )
+    .await
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let raw_path = line[3..].trim();
+            let effective = raw_path
+                .rsplit_once(" -> ")
+                .map(|(_, dst)| dst)
+                .unwrap_or(raw_path);
+            let p = unquote_git_path(effective);
+            if !p.is_empty() && !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+
+    paths
 }
 
 async fn run_git_bounded_stdout(
