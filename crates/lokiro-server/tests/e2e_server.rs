@@ -7830,3 +7830,592 @@ async fn e2e_live_joint_two_agent_conflict_resolution_via_antigravity_stub() {
 
     ls_handle.abort();
 }
+
+static OPENAI_E2E_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn spawn_mock_openai_responses_server(
+    approval_json_mode: bool,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_srv = Arc::clone(&recorded);
+    let seq = Arc::new(AtomicUsize::new(0));
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rec_ref = Arc::clone(&recorded_srv);
+            let seq_ref = Arc::clone(&seq);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => {
+                            header_end = None;
+                            break;
+                        }
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        break;
+                    }
+                }
+                let Some(header_end) = header_end else {
+                    return;
+                };
+                let headers = String::from_utf8_lossy(&raw[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let body_raw = &raw[header_end..(header_end + content_len).min(raw.len())];
+                let body_json: Value = serde_json::from_slice(body_raw).unwrap_or(Value::Null);
+
+                let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                let resp_id = format!("resp-{idx}");
+                rec_ref
+                    .lock()
+                    .unwrap()
+                    .push((resp_id.clone(), body_json.clone()));
+
+                let input_text = body_json["input"].as_str().unwrap_or("");
+                let out_text = if approval_json_mode {
+                    json!({
+                        "conclusion": "Looks solid and verified.",
+                        "highlights": ["Checked payload"],
+                        "verification": "All tests pass",
+                        "risks": [],
+                        "recommendation": "approve",
+                        "recommendation_reason": "Ready to merge"
+                    })
+                    .to_string()
+                } else if input_text.contains("Top-Down planning") {
+                    json!({
+                        "subtasks": [
+                            {
+                                "title": "Leaf One",
+                                "description": "Implement module one",
+                                "write_scope": ["src/one/**"]
+                            },
+                            {
+                                "title": "Leaf Two",
+                                "description": "Implement module two",
+                                "write_scope": ["src/two/**"]
+                            }
+                        ]
+                    })
+                    .to_string()
+                } else {
+                    format!("Completed turn {resp_id}")
+                };
+
+                let created_evt = json!({
+                    "type": "response.created",
+                    "response": { "id": resp_id, "model": "gpt-4.1" }
+                });
+                let delta_evt = json!({
+                    "type": "response.output_text.delta",
+                    "delta": out_text
+                });
+                let completed_evt = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": resp_id,
+                        "model": "gpt-4.1",
+                        "usage": {
+                            "input_tokens": 120,
+                            "output_tokens": 24,
+                            "input_tokens_details": { "cached_tokens": 90 }
+                        }
+                    }
+                });
+                let sse_body = format!(
+                    "data: {created_evt}\n\ndata: {delta_evt}\n\ndata: {completed_evt}\n\n"
+                );
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (addr, recorded, handle)
+}
+
+#[tokio::test]
+async fn e2e_resumable_fork_frozen_prefix_and_compact_revision_delta() {
+    let _env_guard = OPENAI_E2E_ENV_LOCK.lock().await;
+    unsafe {
+        std::env::set_var("OPENAI_API_KEY", "test-openai-key");
+    }
+
+    let (mock_addr, recorded, mock_handle) = spawn_mock_openai_responses_server(false).await;
+    let tmp = TempDirGuard::new("lokiro-e2e-fork-frozen-prefix");
+    let ws_dir = tmp.path.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "Fork Prefix WS",
+            "root_path": ws_dir.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201);
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    // Pinned Master Context Doc v1 + non-pinned Scoped Doc
+    let pinned_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/context/docs"),
+        Some(json!({
+            "slug": "master-rules",
+            "title": "Master Rules",
+            "content": "RULE_V1: Always preserve invariants",
+            "pinned": true,
+            "tags": []
+        })),
+    )
+    .await;
+    assert_eq!(pinned_res.status, 201);
+    let pinned_doc_id = pinned_res.json()["id"].as_str().unwrap().to_string();
+
+    let scoped_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/context/docs"),
+        Some(json!({
+            "slug": "scoped-src-guide",
+            "title": "Scoped Src Guide",
+            "content": "SCOPED_SRC_CONTEXT_BODY",
+            "pinned": false,
+            "tags": ["src"]
+        })),
+    )
+    .await;
+    assert_eq!(scoped_res.status, 201);
+
+    // ConnectorProfile pointing CodexApiAdapter at local mock server
+    let prof_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/connectors/profiles"),
+        Some(json!({
+            "name": "codex-api-mock",
+            "provider": "codex",
+            "transport": "codex_api",
+            "model": "gpt-4.1",
+            "extra_config": {
+                "endpoint_url": format!("http://{mock_addr}/v1/responses")
+            }
+        })),
+    )
+    .await;
+    assert_eq!(prof_res.status, 201, "{}", prof_res.text());
+    let profile_id = prof_res.json()["id"].as_str().unwrap().to_string();
+
+    let parent_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/tasks"),
+        Some(json!({
+            "title": "Parent Feature",
+            "description": "Coordinate two leaf modules",
+            "status": "ready",
+            "preferred_provider": "codex",
+            "write_scope": ["src/**"],
+            "metadata": {
+                "connector_profile_id": profile_id,
+                "runtime_hint": "codex_api"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(parent_res.status, 201);
+    let parent_id = parent_res.json()["id"].as_str().unwrap().to_string();
+
+    let run_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        Some(json!({
+            "entry_task_ids": [parent_id],
+            "include_pinned_context": true,
+            "dispatch_live_agents": true
+        })),
+    )
+    .await;
+    assert_eq!(run_res.status, 201, "{}", run_res.text());
+    let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
+
+    // Wait for both Wave 0 siblings ("Leaf One" and "Leaf Two") to reach pending approval
+    let deadline_w0 = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let w0_approvals = loop {
+        let list = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        let arr = list.as_array().unwrap();
+        if arr.len() >= 2 {
+            break arr.clone();
+        }
+        assert!(
+            Instant::now() < deadline_w0,
+            "timed out waiting for 2 pending leaf approvals: {list}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    let tasks_now = http_request(addr, "GET", &format!("/api/v1/workspaces/{ws_id}/tasks"), None)
+        .await
+        .json();
+    let tasks_arr = tasks_now.as_array().unwrap();
+    let leaf1_id = tasks_arr
+        .iter()
+        .find(|t| t["title"] == "Leaf One")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let leaf2_id = tasks_arr
+        .iter()
+        .find(|t| t["title"] == "Leaf Two")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let app_leaf1_id = w0_approvals
+        .iter()
+        .find(|a| a["task_id"] == leaf1_id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let app_leaf2_id = w0_approvals
+        .iter()
+        .find(|a| a["task_id"] == leaf2_id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Update pinned doc to v2 before Parent Roll-up runs, and approve Leaf One + request revision on Leaf Two
+    let upd_doc = http_request(
+        addr,
+        "PUT",
+        &format!("/api/v1/context/docs/{pinned_doc_id}"),
+        Some(json!({
+            "content": "RULE_V2: Updated invariant after leaf 1",
+            "summary": "Update master rules to v2",
+            "author": "human_director"
+        })),
+    )
+    .await;
+    assert_eq!(upd_doc.status, 200, "{}", upd_doc.text());
+
+    let approve1 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_leaf1_id}/resolve"),
+        Some(json!({ "decision": "approved" })),
+    )
+    .await;
+    assert_eq!(approve1.status, 200);
+
+    let rev2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_leaf2_id}/resolve"),
+        Some(json!({
+            "decision": "continue",
+            "supplement": "Add unit test for edge case",
+            "auto_redispatch": true
+        })),
+    )
+    .await;
+    assert_eq!(rev2.status, 200, "{}", rev2.text());
+
+    // Wait for Leaf Two's revision pass pending approval
+    let deadline_rev = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let app_leaf2_rev_id = loop {
+        let list = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending"),
+            None,
+        )
+        .await
+        .json();
+        if let Some(found) = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["task_id"] == leaf2_id && a["id"] != app_leaf2_id)
+        {
+            break found["id"].as_str().unwrap().to_string();
+        }
+        assert!(
+            Instant::now() < deadline_rev,
+            "timed out waiting for Leaf Two revision approval: {list}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    let approve2 = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{app_leaf2_rev_id}/resolve"),
+        Some(json!({ "decision": "approved" })),
+    )
+    .await;
+    assert_eq!(approve2.status, 200);
+
+    // Wait for run completion (Parent Roll-up)
+    let deadline_done = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let d = http_request(addr, "GET", &format!("/api/v1/runs/{run_id}"), None)
+            .await
+            .json();
+        if d["run"]["status"] == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_done,
+            "timed out waiting for run completion: {d}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let reqs = recorded.lock().unwrap().clone();
+    // Expect 5 calls: Decompose (resp-1), Leaf One (fork), Leaf Two (fork), Leaf Two revision (resume), Parent Roll-up (resume)
+    assert_eq!(reqs.len(), 5, "expected 5 OpenAI Responses calls, got {}: {reqs:#?}", reqs.len());
+
+    let (dec_id, dec_body) = &reqs[0];
+    assert_eq!(dec_id, "resp-1");
+    assert!(dec_body["input"].as_str().unwrap().contains("Top-Down planning"));
+    let frozen_instructions = dec_body["instructions"].as_str().unwrap().to_string();
+    let shared_cache_key = dec_body["prompt_cache_key"].as_str().unwrap().to_string();
+    assert!(shared_cache_key.starts_with(&format!("lokiro:{ws_id}:ctx:")));
+    assert!(frozen_instructions.contains("RULE_V1: Always preserve invariants"));
+    // Scoped docs must NOT pollute the cacheable system prefix!
+    assert!(!frozen_instructions.contains("SCOPED_SRC_CONTEXT_BODY"));
+
+    // All 5 calls must share the exact same byte-identical `instructions` and `prompt_cache_key`
+    for (rid, body) in &reqs {
+        assert_eq!(
+            body["instructions"].as_str().unwrap(),
+            frozen_instructions,
+            "instructions mutated on {rid}, breaking KV-cache!"
+        );
+        assert_eq!(
+            body["prompt_cache_key"].as_str().unwrap(),
+            shared_cache_key,
+            "prompt_cache_key changed on {rid}"
+        );
+    }
+
+    // Find Leaf One, Leaf Two initial, Leaf Two revision, and Parent Roll-up calls
+    let leaf1_call = reqs
+        .iter()
+        .find(|(_, b)| b["input"].as_str().unwrap().contains(&format!("task `{leaf1_id}`")))
+        .expect("missing Leaf One call");
+    let leaf2_init_call = reqs
+        .iter()
+        .find(|(_, b)| {
+            let inp = b["input"].as_str().unwrap();
+            inp.contains(&format!("task `{leaf2_id}`"))
+                && !inp.contains("Human Director Revision Feedback")
+        })
+        .expect("missing Leaf Two initial call");
+    let leaf2_rev_call = reqs
+        .iter()
+        .find(|(_, b)| {
+            let inp = b["input"].as_str().unwrap();
+            inp.contains(&format!("task `{leaf2_id}`"))
+                && inp.contains("Human Director Revision Feedback")
+        })
+        .expect("missing Leaf Two revision call");
+    let parent_rollup_call = reqs
+        .iter()
+        .find(|(_, b)| {
+            b["input"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("You are executing Lokiro workflow task `{parent_id}`"))
+        })
+        .expect("missing Parent Roll-up call");
+
+    // Both siblings fork in parallel from the parent decompose anchor ("resp-1")
+    assert_eq!(leaf1_call.1["previous_response_id"], "resp-1");
+    assert_eq!(leaf2_init_call.1["previous_response_id"], "resp-1");
+
+    // Leaf Two revision resumes Leaf Two's own session with compact delta (no repeated Master Context)
+    assert_eq!(leaf2_rev_call.1["previous_response_id"], leaf2_init_call.0);
+    let rev_input = leaf2_rev_call.1["input"].as_str().unwrap();
+    assert!(rev_input.contains("Add unit test for edge case"));
+    assert!(!rev_input.contains("RULE_V1: Always preserve invariants"));
+
+    // Parent Roll-up resumes parent decompose anchor ("resp-1") and delivers updated v2 doc as delta
+    assert_eq!(parent_rollup_call.1["previous_response_id"], "resp-1");
+    let rollup_input = parent_rollup_call.1["input"].as_str().unwrap();
+    assert!(
+        rollup_input.contains("Updated Master Context Docs")
+            && rollup_input.contains("RULE_V2: Updated invariant after leaf 1"),
+        "expected updated v2 Master Context doc in roll-up delta:\n{rollup_input}"
+    );
+
+    mock_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_approval_summary_uses_static_system_prompt_and_deduplicates_payload() {
+    let _env_guard = OPENAI_E2E_ENV_LOCK.lock().await;
+    unsafe {
+        std::env::set_var("OPENAI_API_KEY", "test-openai-key");
+    }
+
+    let (mock_addr, recorded, mock_handle) = spawn_mock_openai_responses_server(true).await;
+    let tmp = TempDirGuard::new("lokiro-e2e-approval-summary-cache");
+    let ws_dir = tmp.path.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "Approval Cache WS",
+            "root_path": ws_dir.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(ws_res.status, 201);
+    let ws_id = ws_res.json()["id"].as_str().unwrap().to_string();
+
+    let prof_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/connectors/profiles"),
+        Some(json!({
+            "name": "codex-api-summary",
+            "provider": "codex",
+            "transport": "codex_api",
+            "model": "gpt-4.1",
+            "extra_config": {
+                "endpoint_url": format!("http://{mock_addr}/v1/responses")
+            }
+        })),
+    )
+    .await;
+    assert_eq!(prof_res.status, 201);
+
+    let appr = srv
+        .state
+        .store
+        .create_approval(lokiro_core::ApprovalRequest {
+            id: Uuid::new_v4().to_string(),
+            workspace_id: ws_id.clone(),
+            run_id: None,
+            task_id: None,
+            agent_id: None,
+            kind: ApprovalKind::TaskCompletion,
+            title: "Verify cacheable approval summary".to_string(),
+            description: "Check static prompt & payload deduplication".to_string(),
+            payload: json!({
+                "handoff_summary": "UNIQUE_HANDOFF_BODY_TEXT",
+                "diff_summary": "UNIQUE_DIFF_BODY_TEXT",
+                "extra_field": "keep_me_in_raw_payload"
+            }),
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decision_note: None,
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+        })
+        .await
+        .unwrap();
+
+    let sum_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{}/summarize", appr.id),
+        Some(json!({ "provider": "codex", "language": "en" })),
+    )
+    .await;
+    assert_eq!(sum_res.status, 200, "{}", sum_res.text());
+
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    let body = &reqs[0].1;
+    let instructions = body["instructions"].as_str().unwrap();
+    let input = body["input"].as_str().unwrap();
+
+    assert!(instructions.contains("You are reviewing a Lokiro Human-in-the-Loop approval item"));
+    assert!(!instructions.contains(&appr.id));
+    assert_eq!(
+        body["prompt_cache_key"].as_str().unwrap(),
+        format!("lokiro:{ws_id}:approval-summary:en")
+    );
+    assert!(input.contains("UNIQUE_HANDOFF_BODY_TEXT"));
+    assert!(input.contains("UNIQUE_DIFF_BODY_TEXT"));
+    assert!(input.contains("extra_field"));
+    let raw_payload_part = input
+        .split("## Raw Payload")
+        .nth(1)
+        .expect("expected ## Raw Payload section for extra_field");
+    assert!(!raw_payload_part.contains("UNIQUE_HANDOFF_BODY_TEXT"));
+    assert!(!raw_payload_part.contains("UNIQUE_DIFF_BODY_TEXT"));
+
+    mock_handle.abort();
+}

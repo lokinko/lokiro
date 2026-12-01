@@ -12,7 +12,7 @@ pub use compiler::{
 pub use context::{
     AncestorContextSlice, ContextPacket, DEFAULT_CONTEXT_TOKEN_BUDGET, SiblingTaskSlice,
     UpstreamHandoffSlice, build_context_packet, estimate_tokens, score_doc_relevance,
-    select_relevant_doc_ids,
+    select_relevant_doc_ids, short_sha256, truncate_text_bounded,
 };
 pub use model::*;
 pub use policy::{

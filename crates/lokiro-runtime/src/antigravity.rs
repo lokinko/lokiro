@@ -319,8 +319,17 @@ impl AntigravityCliAdapter {
             args.push("--model".to_string());
             args.push(model.to_string());
         }
+        let effective_prompt = match ctx
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sys) if !ctx.prompt.starts_with(sys) => format!("{sys}\n\n{}", ctx.prompt),
+            _ => ctx.prompt.clone(),
+        };
         args.push("-p".to_string());
-        args.push(ctx.prompt.clone());
+        args.push(effective_prompt);
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args
@@ -1193,7 +1202,7 @@ impl AntigravityConversationAdapter {
             project_id,
             poll_interval: Duration::from_secs(2),
             brain_dir: None,
-            client: crate::shared_http_client(),
+            client: crate::local_http_client(),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -1210,7 +1219,7 @@ impl AntigravityConversationAdapter {
             project_id,
             poll_interval: Duration::from_secs(2),
             brain_dir: None,
-            client: crate::shared_http_client(),
+            client: crate::local_http_client(),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1774,9 +1783,14 @@ impl AntigravityConversationAdapter {
             .send()
             .await
             .map_err(|err| {
+                let suffix = if err.is_connect() {
+                    " (local Antigravity Language Server unreachable; if Antigravity restarted, restart lokiro serve to refresh ANTIGRAVITY_LS_ADDRESS/ANTIGRAVITY_CSRF_TOKEN)"
+                } else {
+                    ""
+                };
                 (
                     StatusCode::BAD_GATEWAY,
-                    format!("ConversationService/{method} request failed: {err}"),
+                    format!("ConversationService/{method} request failed: {err}{suffix}"),
                 )
             })?;
 

@@ -2021,6 +2021,10 @@ async fn codex_api_and_gemini_api_propagate_cache_keys_continuations_and_history
     let task_oai = sample_task("t-oai", vec!["src/**"], IsolationMode::SharedLock);
     let mut ctx_oai = sample_ctx(PathBuf::from("."), task_oai);
     ctx_oai.system_prompt = Some("Stable master & parent prefix".to_string());
+    ctx_oai.prompt = "Delta task prompt".to_string();
+    ctx_oai.metadata = json!({
+        "fallback_full_prompt": "Stable master & parent prefix\n\nFull delta task prompt"
+    });
     ctx_oai.cache_key = Some("lokiro:run-1:parent-1".to_string());
     ctx_oai.session_continuation = Some(SessionContinuation::Resume {
         session_id: "resp-stale-1".to_string(),
@@ -2036,9 +2040,11 @@ async fn codex_api_and_gemini_api_propagate_cache_keys_continuations_and_history
     let recorded_oai = openai_bodies.lock().unwrap();
     assert_eq!(recorded_oai.len(), 2);
     assert_eq!(recorded_oai[0]["instructions"], "Stable master & parent prefix");
+    assert_eq!(recorded_oai[0]["input"], "Delta task prompt");
     assert_eq!(recorded_oai[0]["prompt_cache_key"], "lokiro:run-1:parent-1");
     assert_eq!(recorded_oai[0]["previous_response_id"], "resp-stale-1");
     assert_eq!(recorded_oai[1]["instructions"], "Stable master & parent prefix");
+    assert_eq!(recorded_oai[1]["input"], "Full delta task prompt");
     assert!(recorded_oai[1].get("previous_response_id").is_none());
 
     // 2. GeminiApiAdapter: sends systemInstruction + multi-turn contents from conversation_history
@@ -2679,4 +2685,22 @@ async fn detailed_worktree_merge_detects_conflict_keeps_repo_clean_and_resolves_
     assert!(final_content.contains("change from A"));
     assert!(final_content.contains("change from B"));
     assert!(!final_content.contains("<<<<<<<"));
+}
+
+#[test]
+fn antigravity_cli_build_args_prepends_system_prompt_without_duplication() {
+    let task = sample_task("t-agy-cli", vec!["src/**"], IsolationMode::ReadOnly);
+    let mut ctx = sample_ctx(PathBuf::from("."), task);
+    ctx.system_prompt = Some("Static Master Prefix".to_string());
+    ctx.prompt = "Task body".to_string();
+
+    let args = AntigravityCliAdapter::build_args(&ctx);
+    let p_idx = args.iter().position(|a| a == "-p").unwrap();
+    assert_eq!(args[p_idx + 1], "Static Master Prefix\n\nTask body");
+
+    // If prompt already starts with system_prompt, do not double-prepend
+    ctx.prompt = "Static Master Prefix\n\nTask body".to_string();
+    let args2 = AntigravityCliAdapter::build_args(&ctx);
+    let p_idx2 = args2.iter().position(|a| a == "-p").unwrap();
+    assert_eq!(args2[p_idx2 + 1], "Static Master Prefix\n\nTask body");
 }

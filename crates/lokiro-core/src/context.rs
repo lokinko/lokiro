@@ -91,8 +91,90 @@ pub fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
 
+/// Computes a deterministic 12-character hex SHA-256 prefix for cache keys and fingerprints.
+pub fn short_sha256(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let hex = format!("{digest:x}");
+    hex.chars().take(12).collect()
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values while preserving head and tail context.
+pub fn truncate_text_bounded(text: &str, max_chars: usize) -> String {
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 32 {
+        return text.chars().take(max_chars).collect();
+    }
+
+    const MARKER: &str = "\n...[truncated]...\n";
+    let marker_chars = MARKER.chars().count();
+    if max_chars <= marker_chars + 4 {
+        return text.chars().take(max_chars).collect();
+    }
+
+    let usable = max_chars - marker_chars;
+    let head_chars = ((usable * 70) / 100).max(1);
+    let tail_chars = usable.saturating_sub(head_chars);
+
+    let head: String = text.chars().take(head_chars).collect();
+    if tail_chars == 0 {
+        return format!("{head}{MARKER}");
+    }
+
+    let tail_start_char = char_count.saturating_sub(tail_chars);
+    let tail: String = text.chars().skip(tail_start_char).collect();
+    format!("{head}{MARKER}{tail}")
+}
+
 fn estimate_doc_tokens(doc: &MasterContextDoc) -> usize {
     estimate_tokens(&doc.title) + estimate_tokens(&doc.content)
+}
+
+const VOLATILE_METADATA_KEYS: &[&str] = &[
+    "decomposition_summary",
+    "inherited_parent_title",
+    "inherited_parent_description",
+    "human_supplements",
+    "latest_human_supplement",
+    "shared_conversation_id",
+    "parent_conversation_id",
+    "decomposition_conversation_id",
+    "shared_conversation_provider",
+    "shared_conversation_transport",
+    "shared_context_group",
+    "sibling_task_ids",
+    "fallback_full_prompt",
+    "model",
+    "effort",
+    "connector_profile_id",
+    "runtime_hint",
+    "decomposed_by",
+    "case_index",
+    "shared_conversation",
+    "shared_conversation_mode",
+    "conversation_title",
+    "conversation_tags",
+];
+
+fn semantic_metadata_text(metadata: &serde_json::Value) -> String {
+    match metadata {
+        serde_json::Value::Object(map) => {
+            let filtered: serde_json::Map<String, serde_json::Value> = map
+                .iter()
+                .filter(|(k, _)| !VOLATILE_METADATA_KEYS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if filtered.is_empty() {
+                String::new()
+            } else {
+                serde_json::Value::Object(filtered).to_string().to_lowercase()
+            }
+        }
+        serde_json::Value::Null => String::new(),
+        other => other.to_string().to_lowercase(),
+    }
 }
 
 /// Scores a non-pinned [`MasterContextDoc`] against a [`TaskNode`]'s scopes, explicit doc IDs, and metadata.
@@ -103,7 +185,7 @@ pub fn score_doc_relevance(doc: &MasterContextDoc, task: &TaskNode) -> i32 {
         score += 100;
     }
 
-    let metadata_text = task.metadata.to_string().to_lowercase();
+    let metadata_text = semantic_metadata_text(&task.metadata);
     let title_desc_lower = format!("{} {}", task.title, task.description).to_lowercase();
 
     for raw_tag in &doc.tags {
@@ -240,33 +322,180 @@ impl ContextPacket {
     /// Attaches ancestor context, sibling task summaries, and shared conversation metadata,
     /// updating `total_estimated_tokens` and recomputing `packet_sha256`.
     pub fn with_hierarchy(
-        mut self,
+        self,
         ancestor_chain: Vec<AncestorContextSlice>,
-        mut sibling_tasks: Vec<SiblingTaskSlice>,
+        sibling_tasks: Vec<SiblingTaskSlice>,
         shared_conversation_id: Option<String>,
         shared_context_group: Option<String>,
     ) -> Self {
+        self.with_hierarchy_internal(
+            ancestor_chain,
+            sibling_tasks,
+            shared_conversation_id,
+            shared_context_group,
+            None,
+        )
+    }
+
+    /// Attaches ancestor context, sibling task summaries, and shared conversation metadata
+    /// while deduplicating handoffs and compacting verbose fields to stay within `token_budget`.
+    pub fn with_hierarchy_budgeted(
+        self,
+        ancestor_chain: Vec<AncestorContextSlice>,
+        sibling_tasks: Vec<SiblingTaskSlice>,
+        shared_conversation_id: Option<String>,
+        shared_context_group: Option<String>,
+        token_budget: Option<usize>,
+    ) -> Self {
+        let budget = token_budget.unwrap_or(DEFAULT_CONTEXT_TOKEN_BUDGET);
+        self.with_hierarchy_internal(
+            ancestor_chain,
+            sibling_tasks,
+            shared_conversation_id,
+            shared_context_group,
+            Some(budget),
+        )
+    }
+
+    fn with_hierarchy_internal(
+        mut self,
+        mut ancestor_chain: Vec<AncestorContextSlice>,
+        mut sibling_tasks: Vec<SiblingTaskSlice>,
+        shared_conversation_id: Option<String>,
+        shared_context_group: Option<String>,
+        budget: Option<usize>,
+    ) -> Self {
         sibling_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
-        for anc in &ancestor_chain {
-            self.total_estimated_tokens +=
-                estimate_tokens(&anc.title) + estimate_tokens(&anc.description);
-            if let Some(summary) = &anc.decomposition_summary {
-                self.total_estimated_tokens += estimate_tokens(summary);
-            }
-        }
-        for sib in &sibling_tasks {
-            self.total_estimated_tokens += estimate_tokens(&sib.title);
-            if let Some(summary) = &sib.handoff_summary {
-                self.total_estimated_tokens += estimate_tokens(summary);
+        for sib in &mut sibling_tasks {
+            let already_in_upstream = self
+                .upstream_handoffs
+                .iter()
+                .any(|u| u.task_id == sib.task_id && u.handoff_summary.is_some());
+            if already_in_upstream {
+                sib.handoff_summary = None;
             }
         }
 
+        if let Some(max_budget) = budget {
+            let raw_hierarchy_tokens = estimate_hierarchy_tokens(&ancestor_chain, &sibling_tasks);
+            if self.total_estimated_tokens.saturating_add(raw_hierarchy_tokens) > max_budget {
+                let remaining = max_budget.saturating_sub(self.total_estimated_tokens);
+                compact_hierarchy_to_budget(&mut ancestor_chain, &mut sibling_tasks, remaining);
+            }
+        }
+
+        self.total_estimated_tokens += estimate_hierarchy_tokens(&ancestor_chain, &sibling_tasks);
         self.ancestor_chain = ancestor_chain;
         self.sibling_tasks = sibling_tasks;
         self.shared_conversation_id = shared_conversation_id;
         self.shared_context_group = shared_context_group;
         self.recompute_sha256();
         self
+    }
+}
+
+fn estimate_hierarchy_tokens(
+    ancestor_chain: &[AncestorContextSlice],
+    sibling_tasks: &[SiblingTaskSlice],
+) -> usize {
+    let mut total = 0usize;
+    for anc in ancestor_chain {
+        total += estimate_tokens(&anc.title) + estimate_tokens(&anc.description);
+        if let Some(summary) = &anc.decomposition_summary {
+            total += estimate_tokens(summary);
+        }
+    }
+    for sib in sibling_tasks {
+        total += estimate_tokens(&sib.title);
+        if let Some(summary) = &sib.handoff_summary {
+            total += estimate_tokens(summary);
+        }
+    }
+    total
+}
+
+fn compact_hierarchy_to_budget(
+    ancestor_chain: &mut [AncestorContextSlice],
+    sibling_tasks: &mut [SiblingTaskSlice],
+    remaining_tokens: usize,
+) {
+    let title_tokens: usize = ancestor_chain
+        .iter()
+        .map(|a| estimate_tokens(&a.title))
+        .sum::<usize>()
+        + sibling_tasks
+            .iter()
+            .map(|s| estimate_tokens(&s.title))
+            .sum::<usize>();
+
+    let mut flex_tokens = remaining_tokens.saturating_sub(title_tokens);
+    let anc_len = ancestor_chain.len();
+
+    // Reserve budget preferentially for the immediate parent (last ancestor).
+    if anc_len > 0 {
+        let immediate_idx = anc_len - 1;
+        let immediate_budget = (flex_tokens / 2).max(flex_tokens.min(256));
+        let immediate_chars = immediate_budget.saturating_mul(4);
+        let anc = &mut ancestor_chain[immediate_idx];
+        let desc_chars = (immediate_chars / 2).max(64.min(immediate_chars));
+        if anc.description.chars().count() > desc_chars {
+            anc.description = truncate_text_bounded(&anc.description, desc_chars);
+        }
+        if let Some(ref mut sum) = anc.decomposition_summary {
+            let sum_chars = immediate_chars.saturating_sub(anc.description.chars().count());
+            if sum.chars().count() > sum_chars {
+                *sum = truncate_text_bounded(sum, sum_chars);
+            }
+        }
+        let used = estimate_tokens(&anc.description)
+            + anc
+                .decomposition_summary
+                .as_deref()
+                .map_or(0, estimate_tokens);
+        flex_tokens = flex_tokens.saturating_sub(used);
+
+        // Older ancestors get tighter slices.
+        if anc_len > 1 {
+            let per_older_tokens = (flex_tokens / 2) / (anc_len - 1);
+            let per_older_chars = per_older_tokens.saturating_mul(4);
+            for old_anc in &mut ancestor_chain[..immediate_idx] {
+                let d_chars = (per_older_chars / 2).max(32.min(per_older_chars));
+                if old_anc.description.chars().count() > d_chars {
+                    old_anc.description = truncate_text_bounded(&old_anc.description, d_chars);
+                }
+                if let Some(ref mut sum) = old_anc.decomposition_summary {
+                    let s_chars = per_older_chars.saturating_sub(old_anc.description.chars().count());
+                    if s_chars == 0 {
+                        old_anc.decomposition_summary = None;
+                    } else if sum.chars().count() > s_chars {
+                        *sum = truncate_text_bounded(sum, s_chars);
+                    }
+                }
+                let old_used = estimate_tokens(&old_anc.description)
+                    + old_anc
+                        .decomposition_summary
+                        .as_deref()
+                        .map_or(0, estimate_tokens);
+                flex_tokens = flex_tokens.saturating_sub(old_used);
+            }
+        }
+    }
+
+    let sib_with_handoff: usize = sibling_tasks
+        .iter()
+        .filter(|s| s.handoff_summary.is_some())
+        .count();
+    if sib_with_handoff > 0 {
+        let per_sib_chars = (flex_tokens / sib_with_handoff).saturating_mul(4);
+        for sib in sibling_tasks {
+            if let Some(ref mut sum) = sib.handoff_summary {
+                if per_sib_chars == 0 {
+                    sib.handoff_summary = None;
+                } else if sum.chars().count() > per_sib_chars {
+                    *sum = truncate_text_bounded(sum, per_sib_chars);
+                }
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Shared application state for the Lokiro HTTP/WebSocket control plane and orchestrator.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -66,6 +66,13 @@ pub struct SharedConversationSession {
     pub transport: lokiro_core::AgentTransport,
     pub model: Option<String>,
     pub turns: Vec<ConversationTurn>,
+    pub frozen_system_prompt: Option<String>,
+    pub prefix_sha256: Option<String>,
+    pub seen_doc_versions: BTreeMap<String, i64>,
+    pub seen_message_ids: Vec<String>,
+    pub seen_handoff_fingerprints: BTreeMap<String, String>,
+    pub seen_supplement_count: usize,
+    pub seen_task_ids: Vec<String>,
 }
 
 /// Shared control-plane state injected into Axum routers and background orchestrator tasks.

@@ -7,7 +7,7 @@ use lokiro_core::{
     SenderType, SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus,
     UpstreamHandoffSlice, allowed_peers, build_context_packet, can_direct_message, can_discover,
     can_post_message, compile_workflow, compile_workflow_with_docs, remaining_budget,
-    scopes_overlap,
+    score_doc_relevance, scopes_overlap,
 };
 
 fn ts(sec: i64) -> chrono::DateTime<Utc> {
@@ -602,4 +602,124 @@ fn context_packet_with_hierarchy_updates_fields_tokens_and_hash() {
         enriched_a.total_estimated_tokens,
         enriched_b.total_estimated_tokens
     );
+}
+
+#[test]
+fn score_doc_relevance_ignores_volatile_bookkeeping_metadata_and_keeps_semantic_keys() {
+    let mut task = make_task("t-meta", TaskStatus::Ready, IsolationMode::GitWorktree, &[]);
+    task.metadata = serde_json::json!({
+        "decomposition_summary": "mentions billing and auth",
+        "human_supplements": [{"note": "please check billing"}],
+        "shared_conversation_id": "conv-billing-123",
+        "area": "storage"
+    });
+
+    let billing_doc = MasterContextDoc {
+        id: "doc-billing".to_string(),
+        workspace_id: "ws-1".to_string(),
+        slug: "billing".to_string(),
+        title: "Billing Rules".to_string(),
+        content: "Billing details".to_string(),
+        version: 1,
+        pinned: false,
+        tags: vec!["billing".to_string()],
+        updated_by: "human".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let storage_doc = MasterContextDoc {
+        id: "doc-storage".to_string(),
+        workspace_id: "ws-1".to_string(),
+        slug: "storage".to_string(),
+        title: "Storage Guide".to_string(),
+        content: "Storage details".to_string(),
+        version: 1,
+        pinned: false,
+        tags: vec!["storage".to_string()],
+        updated_by: "human".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+
+    assert_eq!(score_doc_relevance(&billing_doc, &task), 0);
+    assert_eq!(score_doc_relevance(&storage_doc, &task), 50);
+}
+
+#[test]
+fn with_hierarchy_budgeted_deduplicates_upstream_and_bounds_tokens() {
+    let task = make_task("leaf-1", TaskStatus::Ready, IsolationMode::GitWorktree, &["src/**"]);
+    let base = build_context_packet(
+        &task,
+        Some("run-1"),
+        &[],
+        vec![UpstreamHandoffSlice {
+            task_id: "sib-1".to_string(),
+            task_title: "Sibling 1".to_string(),
+            edge_kind: EdgeKind::SoftContext,
+            diff_summary: None,
+            handoff_summary: Some("Upstream handoff summary".to_string()),
+        }],
+        vec![],
+        vec![],
+        Some(300),
+    );
+
+    let big_text = "x".repeat(4000);
+    let ancestors = vec![
+        AncestorContextSlice {
+            task_id: "root".to_string(),
+            title: "Root".to_string(),
+            description: big_text.clone(),
+            decomposition_summary: Some(big_text.clone()),
+            shared_conversation_id: None,
+        },
+        AncestorContextSlice {
+            task_id: "parent".to_string(),
+            title: "Parent".to_string(),
+            description: big_text.clone(),
+            decomposition_summary: Some(big_text.clone()),
+            shared_conversation_id: Some("conv-p".to_string()),
+        },
+    ];
+    let siblings = vec![
+        SiblingTaskSlice {
+            task_id: "sib-1".to_string(),
+            title: "Sibling 1".to_string(),
+            status: TaskStatus::Done,
+            write_scope: vec![],
+            handoff_summary: Some("Upstream handoff summary".to_string()),
+        },
+        SiblingTaskSlice {
+            task_id: "sib-2".to_string(),
+            title: "Sibling 2".to_string(),
+            status: TaskStatus::Done,
+            write_scope: vec![],
+            handoff_summary: Some(big_text),
+        },
+    ];
+
+    let bounded = base.with_hierarchy_budgeted(
+        ancestors,
+        siblings,
+        Some("conv-p".to_string()),
+        Some("parent".to_string()),
+        Some(300),
+    );
+
+    // sib-1's handoff duplicates upstream_handoffs so it must be deduplicated
+    let sib1 = bounded
+        .sibling_tasks
+        .iter()
+        .find(|s| s.task_id == "sib-1")
+        .unwrap();
+    assert!(sib1.handoff_summary.is_none());
+
+    // Overall tokens should stay strictly bounded near/under budget
+    assert!(
+        bounded.total_estimated_tokens <= 340,
+        "expected compacted hierarchy tokens <= 340, got {}",
+        bounded.total_estimated_tokens
+    );
+    assert_eq!(bounded.ancestor_chain.len(), 2);
+    assert_eq!(bounded.ancestor_chain[1].task_id, "parent");
 }

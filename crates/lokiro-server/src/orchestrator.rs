@@ -1,6 +1,6 @@
 //! Background orchestrator loop, lease TTL reaper, approval bridge relay, and mock worker dispatcher.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,10 +17,11 @@ use lokiro_core::{
     AgentInfo, AgentProvider, AgentStatus, AgentTransport, AncestorContextSlice, ApprovalKind,
     ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan,
     DiscussionChannel, EdgeKind, IsolationMode, LlmUsageRecord, LlmUsageStats, LokiroError,
-    LokiroResult, MAX_CHILDREN_PER_PARENT, PatchStatus, ReasoningEffort, SenderType,
-    SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, UpstreamHandoffSlice,
-    build_context_packet, compile_workflow_with_docs, compiler::scopes_overlap,
-    default_context_window, estimate_tokens, policy::{allowed_channels, allowed_peers},
+    LokiroResult, MAX_CHILDREN_PER_PARENT, MasterContextDoc, PatchStatus, ReasoningEffort,
+    SenderType, SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus,
+    UpstreamHandoffSlice, build_context_packet, compile_workflow_with_docs,
+    compiler::scopes_overlap, default_context_window, estimate_tokens,
+    policy::{allowed_channels, allowed_peers}, short_sha256, truncate_text_bounded,
 };
 use lokiro_store::{
     CreateSubtaskInput, PendingWorktreeMergeRecord, RunDispatchMode, RunRuntimeState, RuntimeJob,
@@ -50,6 +51,12 @@ pub const MAX_PARALLEL_DECOMPOSES: usize = 8;
 
 /// Maximum automatic crash/error recovery attempts per task/job before failing cleanly.
 pub const MAX_RECOVERY_ATTEMPTS: u32 = 2;
+
+const MAX_STORED_TURN_CHARS: usize = 6_000;
+const MAX_SESSION_HISTORY_TOKENS: usize = 24_000;
+const MAX_ANCESTOR_SUMMARY_CHARS: usize = 1_500;
+const MAX_HANDOFF_PROMPT_CHARS: usize = 2_000;
+const MAX_CHANNEL_MSG_CHARS: usize = 800;
 
 /// Summary returned by startup and on-demand crash/error recovery.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -203,6 +210,32 @@ async fn take_all_pending_worktree_merges_items(
         .collect()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistedSharedSessionV2 {
+    #[serde(default = "default_session_schema_version")]
+    version: u32,
+    #[serde(default)]
+    frozen_system_prompt: Option<String>,
+    #[serde(default)]
+    prefix_sha256: Option<String>,
+    #[serde(default)]
+    seen_doc_versions: BTreeMap<String, i64>,
+    #[serde(default)]
+    seen_message_ids: Vec<String>,
+    #[serde(default)]
+    seen_handoff_fingerprints: BTreeMap<String, String>,
+    #[serde(default)]
+    seen_supplement_count: usize,
+    #[serde(default)]
+    seen_task_ids: Vec<String>,
+    #[serde(default)]
+    turns: Vec<ConversationTurn>,
+}
+
+const fn default_session_schema_version() -> u32 {
+    2
+}
+
 async fn load_shared_session(
     store: &lokiro_store::Store,
     scope_key: &str,
@@ -213,6 +246,24 @@ async fn load_shared_session(
         .await
         .ok()
         .flatten()?;
+    if rec.turns_json.is_object() {
+        let v2 = serde_json::from_value::<PersistedSharedSessionV2>(rec.turns_json)
+            .unwrap_or_default();
+        return Some(SharedConversationSession {
+            conversation_id: rec.conversation_id,
+            provider: rec.provider,
+            transport: rec.transport,
+            model: rec.model,
+            turns: v2.turns,
+            frozen_system_prompt: v2.frozen_system_prompt,
+            prefix_sha256: v2.prefix_sha256,
+            seen_doc_versions: v2.seen_doc_versions,
+            seen_message_ids: v2.seen_message_ids,
+            seen_handoff_fingerprints: v2.seen_handoff_fingerprints,
+            seen_supplement_count: v2.seen_supplement_count,
+            seen_task_ids: v2.seen_task_ids,
+        });
+    }
     let turns = serde_json::from_value::<Vec<ConversationTurn>>(rec.turns_json).unwrap_or_default();
     Some(SharedConversationSession {
         conversation_id: rec.conversation_id,
@@ -220,6 +271,13 @@ async fn load_shared_session(
         transport: rec.transport,
         model: rec.model,
         turns,
+        frozen_system_prompt: None,
+        prefix_sha256: None,
+        seen_doc_versions: BTreeMap::new(),
+        seen_message_ids: Vec::new(),
+        seen_handoff_fingerprints: BTreeMap::new(),
+        seen_supplement_count: 0,
+        seen_task_ids: Vec::new(),
     })
 }
 
@@ -229,7 +287,18 @@ async fn save_shared_session(
     parent_task_id: &str,
     session: &SharedConversationSession,
 ) {
-    let turns_json = serde_json::to_value(&session.turns).unwrap_or_else(|_| json!([]));
+    let v2 = PersistedSharedSessionV2 {
+        version: 2,
+        frozen_system_prompt: session.frozen_system_prompt.clone(),
+        prefix_sha256: session.prefix_sha256.clone(),
+        seen_doc_versions: session.seen_doc_versions.clone(),
+        seen_message_ids: session.seen_message_ids.clone(),
+        seen_handoff_fingerprints: session.seen_handoff_fingerprints.clone(),
+        seen_supplement_count: session.seen_supplement_count,
+        seen_task_ids: session.seen_task_ids.clone(),
+        turns: session.turns.clone(),
+    };
+    let turns_json = serde_json::to_value(&v2).unwrap_or_else(|_| json!({ "version": 2, "turns": [] }));
     let _ = store
         .upsert_shared_session(SharedSessionRecord {
             scope_key: scope_key.to_string(),
@@ -242,6 +311,63 @@ async fn save_shared_session(
             updated_at: Utc::now(),
         })
         .await;
+}
+
+fn append_session_turn_bounded(
+    turns: &mut Vec<ConversationTurn>,
+    user_text: String,
+    assistant_text: String,
+) {
+    let bounded_user = if user_text.chars().count() > MAX_STORED_TURN_CHARS * 2 {
+        truncate_text_bounded(&user_text, MAX_STORED_TURN_CHARS * 2)
+    } else {
+        user_text
+    };
+    let bounded_assistant = truncate_text_bounded(&assistant_text, MAX_STORED_TURN_CHARS);
+
+    turns.push(ConversationTurn {
+        role: "user".to_string(),
+        text: bounded_user,
+    });
+    turns.push(ConversationTurn {
+        role: "assistant".to_string(),
+        text: bounded_assistant,
+    });
+
+    let total_tokens: usize = turns.iter().map(|t| estimate_tokens(&t.text)).sum();
+    if total_tokens > MAX_SESSION_HISTORY_TOKENS && turns.len() > 6 {
+        // Keep Turn 0 (indices 0..2: decompose/anchor pair) and the last 4 turns intact;
+        // compact middle turns [2..turns.len()-4] into a single concise summary pair.
+        let split_end = turns.len().saturating_sub(4);
+        let middle = &turns[2..split_end];
+        let compacted_snippets: Vec<String> = middle
+            .iter()
+            .map(|t| {
+                let single_line = t.text.lines().next().unwrap_or("").trim();
+                format!("[{}]: {}", t.role, truncate_text_bounded(single_line, 240))
+            })
+            .collect();
+        let summary_user = format!(
+            "[Compacted {} intermediate conversation turns]\n{}",
+            middle.len(),
+            truncate_text_bounded(&compacted_snippets.join("\n"), 2_000)
+        );
+        let summary_assistant =
+            "Acknowledged prior intermediate turns; continuing with latest context.".to_string();
+
+        let mut next = Vec::with_capacity(8);
+        next.extend_from_slice(&turns[..2]);
+        next.push(ConversationTurn {
+            role: "user".to_string(),
+            text: summary_user,
+        });
+        next.push(ConversationTurn {
+            role: "assistant".to_string(),
+            text: summary_assistant,
+        });
+        next.extend_from_slice(&turns[split_end..]);
+        *turns = next;
+    }
 }
 
 /// Best-effort compaction of the OS process heap (and optional startup working set trim) on Windows.
@@ -812,6 +938,9 @@ async fn recover_decomposing_job_sync_or_queue(
             conversation_id: job.conversation_id.clone(),
             summary,
             prompt_text: None,
+            system_prefix: None,
+            prefix_sha256: None,
+            seen_doc_versions: BTreeMap::new(),
             existing_children_ids: effective_existing,
             target_count: 0,
             recovered: true,
@@ -854,6 +983,9 @@ async fn recover_decomposing_job_sync_or_queue(
                 conversation_id: Some(cid.to_string()),
                 summary,
                 prompt_text: None,
+                system_prefix: None,
+                prefix_sha256: None,
+                seen_doc_versions: BTreeMap::new(),
                 existing_children_ids,
                 target_count,
                 recovered: true,
@@ -1125,6 +1257,9 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
                                     conversation_id: Some(cid),
                                     summary: outcome.summary,
                                     prompt_text: None,
+                                    system_prefix: None,
+                                    prefix_sha256: None,
+                                    seen_doc_versions: BTreeMap::new(),
                                     existing_children_ids: existing_ids,
                                     target_count,
                                     recovered: true,
@@ -1682,6 +1817,9 @@ pub async fn recover_orchestrator_state(state: &AppState) -> LokiroResult<Recove
                                         conversation_id: Some(cid),
                                         summary: outcome.summary,
                                         prompt_text: None,
+                                        system_prefix: None,
+                                        prefix_sha256: None,
+                                        seen_doc_versions: BTreeMap::new(),
                                         existing_children_ids: existing_ids,
                                         target_count,
                                         recovered: true,
@@ -3207,6 +3345,9 @@ fn parse_conflict_signoff_verdict(summary: &str) -> (bool, String) {
     }
 }
 
+const CONFLICT_SYSTEM_PROMPT: &str = "You are participating in Lokiro two-party Git worktree merge conflict resolution. Follow each phase's exact read-only or edit instructions, preserve both parties' invariants, and never run `git commit` or `git merge --abort`.";
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_conflict_turn(
     state: &AppState,
     adapter: Box<dyn RuntimeAdapter>,
@@ -3220,11 +3361,41 @@ async fn execute_conflict_turn(
     model: Option<String>,
     effort: Option<ReasoningEffort>,
     prompt: String,
-) -> LokiroResult<lokiro_runtime::ExecutionOutcome> {
+    system_prompt: Option<String>,
+    session_continuation: Option<SessionContinuation>,
+    cache_key: Option<String>,
+    conversation_history: Vec<ConversationTurn>,
+    fallback_full_prompt: Option<String>,
+) -> LokiroResult<(lokiro_runtime::ExecutionOutcome, Option<String>)> {
+    let provider = adapter.provider();
+    let transport = adapter.transport();
     let (events_tx, mut events_rx) = mpsc::channel(32);
     let drain_handle = tokio::spawn(async move {
-        while events_rx.recv().await.is_some() {}
+        let mut cid: Option<String> = None;
+        while let Some(evt) = events_rx.recv().await {
+            if let AdapterEvent::ConversationState {
+                conversation_id, ..
+            } = evt
+                && !conversation_id.trim().is_empty()
+            {
+                cid = Some(conversation_id);
+            }
+        }
+        cid
     });
+    let mut metadata = task.metadata.clone();
+    if let Some(ref fb) = fallback_full_prompt
+        && let Some(obj) = metadata.as_object_mut()
+    {
+        obj.insert("fallback_full_prompt".to_string(), json!(fb));
+    }
+    let prompt_for_usage = match system_prompt.as_deref() {
+        Some(sys) if !sys.trim().is_empty() && !prompt.starts_with(sys) => {
+            format!("{sys}\n\n{prompt}")
+        }
+        _ => prompt.clone(),
+    };
+    let model_hint = model.clone();
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(),
         run_id: Some(run_id.to_string()),
@@ -3235,18 +3406,43 @@ async fn execute_conflict_turn(
         working_dir: working_dir.to_path_buf(),
         mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
         prompt,
-        system_prompt: None,
-        session_continuation: None,
-        cache_key: None,
-        conversation_history: Vec::new(),
+        system_prompt,
+        session_continuation,
+        cache_key,
+        conversation_history,
         model,
         effort,
         approval_handler: None,
-        metadata: task.metadata.clone(),
+        metadata,
     };
-    let res = adapter.execute(ctx, events_tx).await;
-    let _ = drain_handle.await;
-    res
+    let outcome = adapter.execute(ctx, events_tx).await?;
+    let event_cid = drain_handle.await.ok().flatten();
+    let final_cid = event_cid.or_else(|| {
+        outcome
+            .raw_output
+            .as_ref()
+            .and_then(|v| v.get("conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
+    record_step_usage(
+        state,
+        workspace_id,
+        Some(run_id),
+        Some(&task.id),
+        Some(step_id),
+        Some(agent_id),
+        provider,
+        transport,
+        model_hint.as_deref(),
+        "conflict_resolution",
+        &prompt_for_usage,
+        &outcome,
+    )
+    .await;
+    Ok((outcome, final_cid))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3501,6 +3697,58 @@ async fn run_live_joint_conflict_resolution(
         .collect::<Vec<_>>()
         .join("\n\n");
 
+    let conflict_cache_key = Some(format!("lokiro:{ws_id}:conflict:{conflict_id}"));
+    let cp_conflict_key = format!("conflict:{conflict_id}:counterparty");
+    let in_conflict_key = format!("conflict:{conflict_id}:incoming");
+
+    async fn resolve_conflict_party_session(
+        store: &lokiro_store::Store,
+        run_id: &str,
+        conflict_party_key: &str,
+        task_id: &str,
+        provider: AgentProvider,
+        transport: AgentTransport,
+    ) -> (
+        Option<SharedConversationSession>,
+        Option<SessionContinuation>,
+        String,
+    ) {
+        if !is_resumable_transport(transport) {
+            return (None, None, CONFLICT_SYSTEM_PROMPT.to_string());
+        }
+        let compatible = |s: &SharedConversationSession| {
+            s.provider == provider && s.transport == transport && is_resumable_transport(s.transport)
+        };
+        if let Some(existing) = load_shared_session(store, run_id, conflict_party_key)
+            .await
+            .filter(compatible)
+        {
+            let sys = existing
+                .frozen_system_prompt
+                .clone()
+                .unwrap_or_else(|| CONFLICT_SYSTEM_PROMPT.to_string());
+            let cont = SessionContinuation::Resume {
+                session_id: existing.conversation_id.clone(),
+            };
+            return (Some(existing), Some(cont), sys);
+        }
+        let task_key = format!("task:{task_id}");
+        if let Some(task_sess) = load_shared_session(store, run_id, &task_key)
+            .await
+            .filter(compatible)
+        {
+            let sys = task_sess
+                .frozen_system_prompt
+                .clone()
+                .unwrap_or_else(|| CONFLICT_SYSTEM_PROMPT.to_string());
+            let cont = SessionContinuation::Fork {
+                session_id: task_sess.conversation_id.clone(),
+            };
+            return (Some(task_sess), Some(cont), sys);
+        }
+        (None, None, CONFLICT_SYSTEM_PROMPT.to_string())
+    }
+
     // Phase 1: Counterparty Agent A advisory proposal (round 1)
     if round == 1
         && let (Some(cp_task), Some(cp_agent), Some(cp_b)) = (counterparty_task, counterparty_agent_id, cp_binding.as_ref())
@@ -3510,6 +3758,15 @@ async fn run_live_joint_conflict_resolution(
         let cp_binding_fresh =
             resolve_live_binding(state, ws_id, workspace_root, cp_task, run_override.as_ref()).await;
         if let Some(cp_adapter) = cp_binding_fresh.adapter {
+            let (cp_prior, cp_cont, cp_sys_prompt) = resolve_conflict_party_session(
+                &state.store,
+                &item.run_id,
+                &cp_conflict_key,
+                &cp_task.id,
+                cp_binding_fresh.provider,
+                cp_binding_fresh.transport,
+            )
+            .await;
             let proposal_prompt = format!(
                 "You are Counterparty Agent `{cp_agent}` for already-merged task `{cp_id}` ('{cp_title}').\n\
                  Incoming task `{in_id}` ('{in_title}', agent `{incoming_agent_id}`) hit a Git merge conflict on branch `{branch}` -> `{target}`.\n\
@@ -3533,6 +3790,8 @@ async fn run_live_joint_conflict_resolution(
                 ws_root = workspace_root.display(),
             );
             let step_id = format!("conflict-cp-prop-{}-r{round}", short_id(&cp_task.id));
+            let cp_history = cp_prior.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
+            let cp_fallback = format!("{cp_sys_prompt}\n\n{proposal_prompt}");
             match execute_conflict_turn(
                 state,
                 cp_adapter,
@@ -3545,16 +3804,44 @@ async fn run_live_joint_conflict_resolution(
                 cp_task,
                 cp_binding_fresh.telemetry.adapter_model.clone(),
                 cp_binding_fresh.effort,
-                proposal_prompt,
+                proposal_prompt.clone(),
+                Some(cp_sys_prompt.clone()),
+                cp_cont,
+                conflict_cache_key.clone(),
+                cp_history,
+                Some(cp_fallback),
             )
             .await
             {
-                Ok(out) => {
+                Ok((out, out_cid)) => {
                     let msg = if out.summary.trim().is_empty() {
                         format!("Counterparty '{}' provided merge invariants for [{}].", cp_task.title, conflicted_paths.join(", "))
                     } else {
                         out.summary
                     };
+                    if let Some(cid) = out_cid {
+                        let mut turns = cp_prior.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
+                        append_session_turn_bounded(&mut turns, proposal_prompt, msg.clone());
+                        let mut sess = cp_prior.unwrap_or(SharedConversationSession {
+                            conversation_id: cid.clone(),
+                            provider: cp_binding_fresh.provider,
+                            transport: cp_binding_fresh.transport,
+                            model: cp_binding_fresh.telemetry.effective_model.clone(),
+                            turns: Vec::new(),
+                            frozen_system_prompt: Some(cp_sys_prompt.clone()),
+                            prefix_sha256: Some(short_sha256(&cp_sys_prompt)),
+                            seen_doc_versions: BTreeMap::new(),
+                            seen_message_ids: Vec::new(),
+                            seen_handoff_fingerprints: BTreeMap::new(),
+                            seen_supplement_count: 0,
+                            seen_task_ids: vec![cp_task.id.clone()],
+                        });
+                        sess.conversation_id = cid;
+                        sess.turns = turns;
+                        sess.frozen_system_prompt = Some(cp_sys_prompt);
+                        save_shared_session(&state.store, &item.run_id, &cp_conflict_key, &sess)
+                            .await;
+                    }
                     post_conflict_channel_msg(
                         &state.store,
                         channel_id,
@@ -3588,42 +3875,89 @@ async fn run_live_joint_conflict_resolution(
     }
 
     // Phase 2: Incoming Agent B edits files inside isolated worktree
+    let (in_prior, in_cont, in_sys_prompt) = resolve_conflict_party_session(
+        &state.store,
+        &item.run_id,
+        &in_conflict_key,
+        &incoming_task.id,
+        in_binding.provider,
+        in_binding.transport,
+    )
+    .await;
+
     let transcript_msgs = state
         .store
         .list_discussion_messages(channel_id, None, Some(50))
         .await
         .unwrap_or_default();
-    let transcript = transcript_msgs
+    let seen_msg_ids: HashSet<&str> = in_prior
+        .as_ref()
+        .map(|s| s.seen_message_ids.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut updated_in_msg_ids: Vec<String> = in_prior
+        .as_ref()
+        .map(|s| s.seen_message_ids.clone())
+        .unwrap_or_default();
+    let full_transcript = transcript_msgs
         .iter()
         .map(|m| format!("- [{}]: {}", m.sender_name, m.content))
         .collect::<Vec<_>>()
         .join("\n");
+    let delta_transcript_lines: Vec<String> = transcript_msgs
+        .iter()
+        .filter(|m| !seen_msg_ids.contains(m.id.as_str()))
+        .map(|m| {
+            if !updated_in_msg_ids.iter().any(|id| id == &m.id) {
+                updated_in_msg_ids.push(m.id.clone());
+            }
+            format!("- [{}]: {}", m.sender_name, m.content)
+        })
+        .collect();
+    let effective_transcript = if in_prior.is_some() && round > 1 {
+        if delta_transcript_lines.is_empty() {
+            "(no new channel messages since prior round)".to_string()
+        } else {
+            delta_transcript_lines.join("\n")
+        }
+    } else {
+        for m in &transcript_msgs {
+            if !updated_in_msg_ids.iter().any(|id| id == &m.id) {
+                updated_in_msg_ids.push(m.id.clone());
+            }
+        }
+        full_transcript.clone()
+    };
 
-    let resolve_prompt = format!(
-        "You are Incoming Agent `{incoming_agent_id}` for task `{in_id}` ('{in_title}').\n\
-         Your worktree `{wt_dir}` has an active merge from `{target}` with conflicts in: {files}.\n\
-         Conflict Channel: `{channel_name}` (id `{channel_id}`)\n\
-         {feedback_line}{guidance_line}\n\n\
-         ## Joint Conflict Channel Transcript\n{transcript}\n\n\
-         ## Instructions\n\
-         1. Edit ONLY the conflicted files inside `{wt_dir}` to resolve every `<<<<<<<`, `=======`, and `>>>>>>>` marker while preserving BOTH parties' changes.\n\
-         2. Do NOT run `git commit` or `git merge --abort` — Lokiro will verify markers, run counterparty sign-off, commit, and merge.\n\
-         3. Summarize the exact resolution applied.",
-        in_id = incoming_task.id,
-        in_title = incoming_task.title,
-        wt_dir = item.worktree.worktree_path.display(),
-        target = item.target_branch,
-        files = conflicted_paths.join(", "),
-        feedback_line = prior_feedback
-            .map(|f| format!("Prior Round Feedback: {f}\n"))
-            .unwrap_or_default(),
-        guidance_line = human_guidance
-            .map(|g| format!("Human Guidance: {g}\n"))
-            .unwrap_or_default(),
-    );
+    let build_resolve_prompt = |transcript_body: &str| {
+        format!(
+            "You are Incoming Agent `{incoming_agent_id}` for task `{in_id}` ('{in_title}').\n\
+             Your worktree `{wt_dir}` has an active merge from `{target}` with conflicts in: {files}.\n\
+             Conflict Channel: `{channel_name}` (id `{channel_id}`)\n\
+             {feedback_line}{guidance_line}\n\n\
+             ## Joint Conflict Channel Transcript\n{transcript_body}\n\n\
+             ## Instructions\n\
+             1. Edit ONLY the conflicted files inside `{wt_dir}` to resolve every `<<<<<<<`, `=======`, and `>>>>>>>` marker while preserving BOTH parties' changes.\n\
+             2. Do NOT run `git commit` or `git merge --abort` — Lokiro will verify markers, run counterparty sign-off, commit, and merge.\n\
+             3. Summarize the exact resolution applied.",
+            in_id = incoming_task.id,
+            in_title = incoming_task.title,
+            wt_dir = item.worktree.worktree_path.display(),
+            target = item.target_branch,
+            files = conflicted_paths.join(", "),
+            feedback_line = prior_feedback
+                .map(|f| format!("Prior Round Feedback: {f}\n"))
+                .unwrap_or_default(),
+            guidance_line = human_guidance
+                .map(|g| format!("Human Guidance: {g}\n"))
+                .unwrap_or_default(),
+        )
+    };
+    let resolve_prompt = build_resolve_prompt(&effective_transcript);
+    let resolve_fallback = format!("{in_sys_prompt}\n\n{}", build_resolve_prompt(&full_transcript));
 
     let in_step_id = format!("conflict-in-res-{}-r{round}", short_id(&incoming_task.id));
-    let in_outcome = match execute_conflict_turn(
+    let in_history = in_prior.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
+    let (in_outcome, in_out_cid) = match execute_conflict_turn(
         state,
         in_adapter,
         ws_id,
@@ -3635,7 +3969,12 @@ async fn run_live_joint_conflict_resolution(
         incoming_task,
         in_binding.telemetry.adapter_model.clone(),
         in_binding.effort,
-        resolve_prompt,
+        resolve_prompt.clone(),
+        Some(in_sys_prompt.clone()),
+        in_cont,
+        conflict_cache_key.clone(),
+        in_history,
+        Some(resolve_fallback),
     )
     .await
     {
@@ -3652,6 +3991,29 @@ async fn run_live_joint_conflict_resolution(
     } else {
         in_outcome.summary
     };
+    if let Some(cid) = in_out_cid {
+        let mut turns = in_prior.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
+        append_session_turn_bounded(&mut turns, resolve_prompt, in_summary.clone());
+        let mut sess = in_prior.unwrap_or(SharedConversationSession {
+            conversation_id: cid.clone(),
+            provider: in_binding.provider,
+            transport: in_binding.transport,
+            model: in_binding.telemetry.effective_model.clone(),
+            turns: Vec::new(),
+            frozen_system_prompt: Some(in_sys_prompt.clone()),
+            prefix_sha256: Some(short_sha256(&in_sys_prompt)),
+            seen_doc_versions: BTreeMap::new(),
+            seen_message_ids: Vec::new(),
+            seen_handoff_fingerprints: BTreeMap::new(),
+            seen_supplement_count: 0,
+            seen_task_ids: vec![incoming_task.id.clone()],
+        });
+        sess.conversation_id = cid;
+        sess.turns = turns;
+        sess.seen_message_ids = updated_in_msg_ids;
+        sess.frozen_system_prompt = Some(in_sys_prompt);
+        save_shared_session(&state.store, &item.run_id, &in_conflict_key, &sess).await;
+    }
     post_conflict_channel_msg(
         &state.store,
         channel_id,
@@ -3704,6 +4066,15 @@ async fn run_live_joint_conflict_resolution(
         let cp_binding_signoff =
             resolve_live_binding(state, ws_id, workspace_root, cp_task, run_override.as_ref()).await;
         if let Some(cp_adapter) = cp_binding_signoff.adapter {
+            let (cp_prior, cp_cont, cp_sys_prompt) = resolve_conflict_party_session(
+                &state.store,
+                &item.run_id,
+                &cp_conflict_key,
+                &cp_task.id,
+                cp_binding_signoff.provider,
+                cp_binding_signoff.transport,
+            )
+            .await;
             let diff_text = state
                 .worktree_mgr
                 .capture_conflict_resolution_diff(
@@ -3727,7 +4098,9 @@ async fn run_live_joint_conflict_resolution(
                 target = item.target_branch,
             );
             let step_id = format!("conflict-cp-sign-{}-r{round}", short_id(&cp_task.id));
-            let signoff_out = match execute_conflict_turn(
+            let cp_history = cp_prior.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
+            let cp_fallback = format!("{cp_sys_prompt}\n\n{signoff_prompt}");
+            let (signoff_out, signoff_cid) = match execute_conflict_turn(
                 state,
                 cp_adapter,
                 ws_id,
@@ -3739,7 +4112,12 @@ async fn run_live_joint_conflict_resolution(
                 cp_task,
                 cp_binding_signoff.telemetry.adapter_model.clone(),
                 cp_binding_signoff.effort,
-                signoff_prompt,
+                signoff_prompt.clone(),
+                Some(cp_sys_prompt.clone()),
+                cp_cont,
+                conflict_cache_key,
+                cp_history,
+                Some(cp_fallback),
             )
             .await
             {
@@ -3750,6 +4128,29 @@ async fn run_live_joint_conflict_resolution(
                     });
                 }
             };
+
+            if let Some(cid) = signoff_cid {
+                let mut turns = cp_prior.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
+                append_session_turn_bounded(&mut turns, signoff_prompt, signoff_out.summary.clone());
+                let mut sess = cp_prior.unwrap_or(SharedConversationSession {
+                    conversation_id: cid.clone(),
+                    provider: cp_binding_signoff.provider,
+                    transport: cp_binding_signoff.transport,
+                    model: cp_binding_signoff.telemetry.effective_model.clone(),
+                    turns: Vec::new(),
+                    frozen_system_prompt: Some(cp_sys_prompt.clone()),
+                    prefix_sha256: Some(short_sha256(&cp_sys_prompt)),
+                    seen_doc_versions: BTreeMap::new(),
+                    seen_message_ids: Vec::new(),
+                    seen_handoff_fingerprints: BTreeMap::new(),
+                    seen_supplement_count: 0,
+                    seen_task_ids: vec![cp_task.id.clone()],
+                });
+                sess.conversation_id = cid;
+                sess.turns = turns;
+                sess.frozen_system_prompt = Some(cp_sys_prompt);
+                save_shared_session(&state.store, &item.run_id, &cp_conflict_key, &sess).await;
+            }
 
             let (approved, feedback) = parse_conflict_signoff_verdict(&signoff_out.summary);
             post_conflict_channel_msg(
@@ -4717,7 +5118,13 @@ async fn dispatch_live_wave(state: &AppState, run_id: &str) -> LokiroResult<()> 
                 batch_groups.entry(gkey).or_default().push(c);
                 continue;
             }
-            if is_resumable_transport(c.binding.transport) {
+            let serial_resume = c
+                .task
+                .metadata
+                .get("shared_conversation_mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m == "serial_resume");
+            if is_resumable_transport(c.binding.transport) && serial_resume {
                 resumable_groups.entry(gkey).or_default().push(c);
                 continue;
             }
@@ -5514,9 +5921,19 @@ async fn resolve_live_binding(
         }
         AgentProvider::Codex => {
             if preferred_transport == Some(AgentTransport::CodexApi) {
+                let mut codex_api = CodexApiAdapter::new();
+                if let Some(ep) = matching_profile
+                    .as_ref()
+                    .and_then(|p| p.extra_config.get("endpoint_url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    codex_api = codex_api.with_endpoint(ep);
+                }
                 (
                     AgentTransport::CodexApi,
-                    Some(Box::new(CodexApiAdapter::new())),
+                    Some(Box::new(codex_api)),
                     None,
                 )
             } else if find_binary_in_path("codex").is_some() {
@@ -5544,11 +5961,23 @@ async fn resolve_live_binding(
                 )
             }
         }
-        AgentProvider::Gemini => (
-            AgentTransport::GeminiApi,
-            Some(Box::new(GeminiApiAdapter::new())),
-            None,
-        ),
+        AgentProvider::Gemini => {
+            let mut gemini_api = GeminiApiAdapter::new();
+            if let Some(base) = matching_profile
+                .as_ref()
+                .and_then(|p| p.extra_config.get("base_url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                gemini_api = gemini_api.with_base_url(base);
+            }
+            (
+                AgentTransport::GeminiApi,
+                Some(Box::new(gemini_api)),
+                None,
+            )
+        }
         AgentProvider::Mock => (
             AgentTransport::InProcess,
             Some(Box::new(MockAgentAdapter::default())),
@@ -6244,78 +6673,8 @@ async fn execute_live_step_with_session(
         return Ok(());
     };
 
-    // Determine if this task should inherit/continue a shared session (sibling or parent roll-up).
-    let session_key: Option<String> = if let Some(pid) = session_parent_override {
-        Some(pid.to_string())
-    } else if is_resumable_transport(binding.transport) && shared_conversation_enabled(&task) {
-        if task.created_by_type == TaskAuthorType::Agent {
-            task.parent_task_id.clone()
-        } else {
-            let has_child_session = state
-                .store
-                .has_shared_session(run_id, &task.id)
-                .await
-                .unwrap_or(false);
-            has_child_session.then(|| task.id.clone())
-        }
-    } else {
-        None
-    };
-
-    // Acquire per-parent session lock if caller does not already hold it.
-    let _session_guard = if session_parent_override.is_none()
-        && let Some(ref sk) = session_key
-    {
-        let lock = state
-            .parent_session_lock(run_id.to_string(), sk.clone())
-            .await;
-        Some(lock.lock_owned().await)
-    } else {
-        None
-    };
-
-    let mut prior_session = if let Some(ref sk) = session_key {
-        match load_shared_session(&state.store, run_id, sk).await {
-            Some(s) => Some(s),
-            None => load_shared_session(&state.store, &format!("ws:{workspace_id}"), sk).await,
-        }
-    } else {
-        None
-    };
-
-    if prior_session.is_none()
-        && is_resumable_transport(binding.transport)
-        && shared_conversation_enabled(&task)
-        && let Some(meta_conv_id) = task
-            .metadata
-            .get("shared_conversation_id")
-            .or_else(|| task.metadata.get("parent_conversation_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let meta_provider_ok = task
-            .metadata
-            .get("shared_conversation_provider")
-            .and_then(Value::as_str)
-            .is_none_or(|p| p == binding.provider.as_str());
-        let meta_transport_ok = task
-            .metadata
-            .get("shared_conversation_transport")
-            .and_then(Value::as_str)
-            .is_none_or(|t| t == binding.transport.as_str());
-        if meta_provider_ok && meta_transport_ok {
-            prior_session = Some(SharedConversationSession {
-                conversation_id: meta_conv_id.to_string(),
-                provider: binding.provider,
-                transport: binding.transport,
-                model: binding.model.clone(),
-                turns: Vec::new(),
-            });
-        }
-    }
-
-    let compatible_session = prior_session.filter(|s| {
+    let task_session_key = format!("task:{}", task.id);
+    let is_compatible_session = |s: &SharedConversationSession| -> bool {
         s.provider == binding.provider
             && is_resumable_transport(s.transport)
             && (s.transport == binding.transport
@@ -6326,13 +6685,134 @@ async fn execute_live_step_with_session(
                         | (AgentTransport::CodexApi, AgentTransport::CodexApi)
                         | (AgentTransport::GeminiApi, AgentTransport::GeminiApi)
                 ))
-    });
+    };
 
-    let session_continuation = compatible_session
-        .as_ref()
-        .map(|s| SessionContinuation::Resume {
-            session_id: s.conversation_id.clone(),
-        });
+    let load_compatible_meta_session = || -> Option<SharedConversationSession> {
+        let meta_conv_id = task
+            .metadata
+            .get("shared_conversation_id")
+            .or_else(|| task.metadata.get("parent_conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let meta_provider_ok = task
+            .metadata
+            .get("shared_conversation_provider")
+            .and_then(Value::as_str)
+            .is_none_or(|p| p == binding.provider.as_str());
+        let meta_transport_ok = task
+            .metadata
+            .get("shared_conversation_transport")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t == binding.transport.as_str());
+        if !(meta_provider_ok && meta_transport_ok) {
+            return None;
+        }
+        Some(SharedConversationSession {
+            conversation_id: meta_conv_id.to_string(),
+            provider: binding.provider,
+            transport: binding.transport,
+            model: binding.model.clone(),
+            turns: Vec::new(),
+            frozen_system_prompt: None,
+            prefix_sha256: None,
+            seen_doc_versions: BTreeMap::new(),
+            seen_message_ids: Vec::new(),
+            seen_handoff_fingerprints: BTreeMap::new(),
+            seen_supplement_count: 0,
+            seen_task_ids: Vec::new(),
+        })
+    };
+
+    let mut compatible_session: Option<SharedConversationSession> = None;
+    let mut session_continuation: Option<SessionContinuation> = None;
+    let mut session_strategy = "fresh_shared_prefix";
+    let mut lock_key: Option<String> = None;
+    let mut session_key: Option<String> = None;
+
+    if is_resumable_transport(binding.transport) && shared_conversation_enabled(&task) {
+        // Priority 1: Own task revision resume (task:<task_id>).
+        if let Some(own_sess) = load_shared_session(&state.store, run_id, &task_session_key)
+            .await
+            .filter(is_compatible_session)
+        {
+            session_continuation = Some(SessionContinuation::Resume {
+                session_id: own_sess.conversation_id.clone(),
+            });
+            compatible_session = Some(own_sess);
+            session_strategy = "task_resume";
+            lock_key = Some(task_session_key.clone());
+            session_key = Some(task_session_key.clone());
+        } else if let Some(pid) = session_parent_override {
+            // Priority 2: Explicit serial sibling resume (when shared_conversation_mode == "serial_resume").
+            let loaded = match load_shared_session(&state.store, run_id, pid).await {
+                Some(s) => Some(s),
+                None => load_shared_session(&state.store, &format!("ws:{workspace_id}"), pid).await,
+            }
+            .or_else(load_compatible_meta_session)
+            .filter(is_compatible_session);
+            if let Some(s) = loaded {
+                session_continuation = Some(SessionContinuation::Resume {
+                    session_id: s.conversation_id.clone(),
+                });
+                compatible_session = Some(s);
+                session_strategy = "serial_sibling_resume";
+                session_key = Some(pid.to_string());
+            }
+        } else if task.created_by_type == TaskAuthorType::Agent {
+            // Priority 3: Parallel Fork from immutable parent decompose anchor (no parent lock!).
+            if let Some(ref pid) = task.parent_task_id {
+                let loaded = match load_shared_session(&state.store, run_id, pid).await {
+                    Some(s) => Some(s),
+                    None => {
+                        load_shared_session(&state.store, &format!("ws:{workspace_id}"), pid).await
+                    }
+                }
+                .or_else(load_compatible_meta_session)
+                .filter(is_compatible_session);
+                if let Some(s) = loaded {
+                    session_continuation = Some(SessionContinuation::Fork {
+                        session_id: s.conversation_id.clone(),
+                    });
+                    compatible_session = Some(s);
+                    session_strategy = "parent_fork";
+                    session_key = Some(pid.clone());
+                }
+            }
+        } else {
+            // Priority 4: Human parent roll-up resuming its own decompose anchor session.
+            let loaded = match load_shared_session(&state.store, run_id, &task.id).await {
+                Some(s) => Some(s),
+                None => {
+                    load_shared_session(&state.store, &format!("ws:{workspace_id}"), &task.id).await
+                }
+            }
+            .or_else(load_compatible_meta_session)
+            .filter(is_compatible_session);
+            if let Some(s) = loaded {
+                session_continuation = Some(SessionContinuation::Resume {
+                    session_id: s.conversation_id.clone(),
+                });
+                compatible_session = Some(s);
+                session_strategy = "parent_rollup_resume";
+                lock_key = Some(task.id.clone());
+                session_key = Some(task.id.clone());
+            }
+        }
+    }
+
+    // Acquire session lock only when resuming a mutable session (not for parallel parent_fork).
+    let _session_guard = if session_parent_override.is_none()
+        && let Some(ref lk) = lock_key
+    {
+        let lock = state
+            .parent_session_lock(run_id.to_string(), lk.clone())
+            .await;
+        Some(lock.lock_owned().await)
+    } else {
+        None
+    };
+
     let inherited_from_parent = session_continuation.is_some();
 
     let agent_id = format!(
@@ -6399,6 +6879,7 @@ async fn execute_live_step_with_session(
                 "step_id": step_id,
                 "lane_index": lane_index,
                 "session_key": session_key,
+                "session_strategy": session_strategy,
             }),
             started_at: Utc::now(),
             updated_at: Utc::now(),
@@ -6406,11 +6887,45 @@ async fn execute_live_step_with_session(
         })
         .await?;
 
+    let (working_dir, worktree_pair) = match provision_step_worktree(
+        state,
+        workspace_id,
+        workspace_root,
+        run_id,
+        &task,
+        &agent_id,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = state
+                .store
+                .finish_runtime_job(&step_job.id, RuntimeJobStatus::Failed, Some(&err.to_string()))
+                .await;
+            return Err(err);
+        }
+    };
+
+    let prompt_bundle = build_live_task_prompt_parts(
+        state,
+        workspace_id,
+        run_id,
+        &agent_id,
+        &task,
+        compiled_plan,
+        &working_dir,
+        compatible_session.as_ref(),
+    )
+    .await;
+
     let mut dispatch_payload = json!({
         "provider": binding.provider,
         "transport": binding.transport,
         "agent_id": agent_id,
         "inherited_from_parent": inherited_from_parent,
+        "session_strategy": session_strategy,
+        "prefix_sha256": prompt_bundle.prefix_sha256,
         "parent_session_id": session_continuation.as_ref().map(|c| match c {
             SessionContinuation::Resume { session_id }
             | SessionContinuation::Fork { session_id } => session_id.as_str(),
@@ -6443,41 +6958,10 @@ async fn execute_live_step_with_session(
         )
         .await;
 
-    let (working_dir, worktree_pair) = match provision_step_worktree(
-        state,
-        workspace_id,
-        workspace_root,
-        run_id,
-        &task,
-        &agent_id,
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            let _ = state
-                .store
-                .finish_runtime_job(&step_job.id, RuntimeJobStatus::Failed, Some(&err.to_string()))
-                .await;
-            return Err(err);
-        }
-    };
-
-    let (system_prefix, full_prompt, delta_prompt) = build_live_task_prompt_parts(
-        state,
-        workspace_id,
-        run_id,
-        &agent_id,
-        &task,
-        compiled_plan,
-        &working_dir,
-    )
-    .await;
-
     let (effective_prompt, effective_sys_prompt, conversation_history) = match binding.transport {
         AgentTransport::CodexApi | AgentTransport::GeminiApi => (
-            delta_prompt.clone(),
-            Some(system_prefix.clone()),
+            prompt_bundle.delta_prompt.clone(),
+            Some(prompt_bundle.effective_system_prefix.clone()),
             compatible_session
                 .as_ref()
                 .map(|s| s.turns.clone())
@@ -6485,23 +6969,33 @@ async fn execute_live_step_with_session(
         ),
         AgentTransport::CodexExec | AgentTransport::CodexAppServer => {
             if session_continuation.is_some() {
-                (delta_prompt.clone(), Some(system_prefix.clone()), Vec::new())
+                (
+                    prompt_bundle.delta_prompt.clone(),
+                    Some(prompt_bundle.effective_system_prefix.clone()),
+                    Vec::new(),
+                )
             } else {
-                (full_prompt.clone(), Some(system_prefix.clone()), Vec::new())
+                (
+                    prompt_bundle.full_prompt.clone(),
+                    Some(prompt_bundle.effective_system_prefix.clone()),
+                    Vec::new(),
+                )
             }
         }
-        _ => (full_prompt.clone(), None, Vec::new()),
+        _ => (prompt_bundle.full_prompt.clone(), None, Vec::new()),
     };
 
     let mut exec_metadata = task.metadata.clone();
     if let Some(obj) = exec_metadata.as_object_mut() {
-        obj.insert("fallback_full_prompt".to_string(), json!(full_prompt));
+        obj.insert(
+            "fallback_full_prompt".to_string(),
+            json!(prompt_bundle.fallback_full_prompt),
+        );
     }
 
     let cache_key = Some(format!(
-        "lokiro:{}:{}",
-        workspace_id,
-        session_key.as_deref().unwrap_or(&task.id)
+        "lokiro:{}:ctx:{}",
+        workspace_id, prompt_bundle.workspace_prefix_hash
     ));
 
     let approval_callback = if binding.transport == AgentTransport::CodexAppServer {
@@ -6615,27 +7109,43 @@ async fn execute_live_step_with_session(
     .await;
 
     if let Some(ref cid) = conv_id {
-        let store_key = session_key.clone().unwrap_or_else(|| task.id.clone());
         let mut next_turns = compatible_session
             .as_ref()
             .map(|s| s.turns.clone())
             .unwrap_or_default();
-        next_turns.push(ConversationTurn {
-            role: "user".to_string(),
-            text: effective_prompt,
-        });
-        next_turns.push(ConversationTurn {
-            role: "assistant".to_string(),
-            text: outcome.summary.clone(),
-        });
+        append_session_turn_bounded(&mut next_turns, effective_prompt, outcome.summary.clone());
+
+        let mut seen_task_ids = compatible_session
+            .as_ref()
+            .map(|s| s.seen_task_ids.clone())
+            .unwrap_or_default();
+        if !seen_task_ids.iter().any(|id| id == &task.id) {
+            seen_task_ids.push(task.id.clone());
+        }
+
         let session = SharedConversationSession {
             conversation_id: cid.clone(),
             provider: binding.provider,
             transport: binding.transport,
             model: final_telemetry.effective_model.clone(),
             turns: next_turns,
+            frozen_system_prompt: Some(prompt_bundle.effective_system_prefix),
+            prefix_sha256: Some(prompt_bundle.prefix_sha256),
+            seen_doc_versions: prompt_bundle.delivered_doc_versions,
+            seen_message_ids: prompt_bundle.delivered_message_ids,
+            seen_handoff_fingerprints: prompt_bundle.delivered_handoff_fingerprints,
+            seen_supplement_count: prompt_bundle.total_supplement_count,
+            seen_task_ids,
         };
-        save_shared_session(&state.store, run_id, &store_key, &session).await;
+        // Always persist under task's own session key (`task:<id>`) for revision retries & conflict forks.
+        save_shared_session(&state.store, run_id, &task_session_key, &session).await;
+        // Only update the shared/parent key for explicit serial resume or parent roll-up;
+        // NEVER overwrite the immutable parent decompose anchor on `parent_fork`.
+        if matches!(session_strategy, "serial_sibling_resume" | "parent_rollup_resume")
+            && let Some(ref sk) = session_key
+        {
+            save_shared_session(&state.store, run_id, sk, &session).await;
+        }
         merge_task_metadata(
             state,
             task_id,
@@ -6913,7 +7423,7 @@ async fn execute_live_shared_group(
         .iter()
         .map(|p| (&p.task, p.agent_id.as_str(), p.working_dir.as_path()))
         .collect();
-    let group_prompt = build_shared_group_prompt(
+    let (static_system_prefix, dynamic_batch_body, workspace_prefix_hash) = build_shared_group_prompt(
         state,
         workspace_id,
         run_id,
@@ -6967,7 +7477,7 @@ async fn execute_live_shared_group(
         group_anchor_task.isolation_mode = lead.task.isolation_mode;
     }
 
-    let prompt_for_usage = group_prompt.clone();
+    let prompt_for_usage = format!("{static_system_prefix}\n\n{dynamic_batch_body}");
     let step_id_for_usage = format!("shared-{}", short_id(parent_task_id));
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(),
@@ -6978,10 +7488,12 @@ async fn execute_live_shared_group(
         workspace_root: workspace_root.to_path_buf(),
         working_dir: workspace_root.to_path_buf(),
         mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
-        prompt: group_prompt,
-        system_prompt: None,
+        prompt: dynamic_batch_body,
+        system_prompt: Some(static_system_prefix.clone()),
         session_continuation: None,
-        cache_key: Some(format!("lokiro:{workspace_id}:{parent_task_id}")),
+        cache_key: Some(format!(
+            "lokiro:{workspace_id}:ctx:{workspace_prefix_hash}"
+        )),
         conversation_history: Vec::new(),
         model: binding.telemetry.adapter_model.clone(),
         effort: binding.effort,
@@ -7034,12 +7546,20 @@ async fn execute_live_shared_group(
     .await;
 
     if let Some(ref cid) = conv_id {
+        let prefix_sha = short_sha256(&static_system_prefix);
         let session = SharedConversationSession {
             conversation_id: cid.clone(),
             provider: binding.provider,
             transport: binding.transport,
             model: final_telemetry.effective_model.clone(),
             turns: Vec::new(),
+            frozen_system_prompt: Some(static_system_prefix),
+            prefix_sha256: Some(prefix_sha),
+            seen_doc_versions: BTreeMap::new(),
+            seen_message_ids: Vec::new(),
+            seen_handoff_fingerprints: BTreeMap::new(),
+            seen_supplement_count: 0,
+            seen_task_ids: prepared.iter().map(|p| p.task.id.clone()).collect(),
         };
         save_shared_session(&state.store, run_id, parent_task_id, &session).await;
         merge_task_metadata(
@@ -7227,42 +7747,62 @@ fn collect_sibling_slices(
     siblings
 }
 
+fn doc_versions_map(docs: &[MasterContextDoc]) -> BTreeMap<String, i64> {
+    docs.iter().map(|d| (d.id.clone(), d.version)).collect()
+}
+
+struct CacheablePrefixBundle {
+    workspace_prefix_hash: String,
+    system_prefix: String,
+    prefix_sha256: String,
+    pinned_doc_versions: BTreeMap<String, i64>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_cacheable_context_prefix(
+fn build_static_context_prefix(
     workspace_id: &str,
     port: u16,
-    docs: &[lokiro_core::MasterContextDoc],
+    docs: &[MasterContextDoc],
     anchor_task: &TaskNode,
     all_tasks: &[TaskNode],
     all_edges: &[TaskEdge],
-    step_map: &HashMap<&str, &lokiro_core::RunStep>,
-    fallback_handoffs: &HashMap<String, (Option<String>, Option<String>)>,
     extra_parent_hint: Option<&str>,
     include_siblings_for_parent: Option<&str>,
-) -> String {
-    let packet = build_context_packet(
-        anchor_task,
-        None,
-        docs,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        None,
-    );
-    let ctx_text = packet
-        .pinned_docs
+) -> CacheablePrefixBundle {
+    // Layer 0 (Workspace Immutable Prefix): pinned Master Context docs ONLY (no per-task scoped docs).
+    let mut pinned_docs: Vec<&MasterContextDoc> = docs.iter().filter(|d| d.pinned).collect();
+    pinned_docs.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
+    let pinned_doc_versions: BTreeMap<String, i64> =
+        pinned_docs.iter().map(|d| (d.id.clone(), d.version)).collect();
+
+    let ctx_text = pinned_docs
         .iter()
-        .chain(packet.scoped_docs.iter())
         .map(|d| format!("### {} ({})\n{}", d.title, d.slug, d.content))
         .collect::<Vec<_>>()
         .join("\n\n");
+    let ctx_section = if ctx_text.is_empty() {
+        "(No pinned context docs)".to_string()
+    } else {
+        ctx_text
+    };
+    let execution_order_label =
+        "Unified Bottom-Up (Leaf cases implemented & human-verified first, then parent roll-up)";
+    let layer0 = format!(
+        "Lokiro Workspace `{workspace_id}` | MCP Server URL: `http://127.0.0.1:{port}/mcp`\n\
+         Workflow Execution Order: {execution_order_label}\n\n\
+         ## Master Context\n\
+         {ctx_section}"
+    );
+    let workspace_prefix_hash = short_sha256(&layer0);
 
+    // Layer 1: Inherited Ancestor & Parent Context (bounded decomposition summaries).
     let ancestors = collect_ancestor_chain(anchor_task, all_tasks, all_edges);
     let mut ancestor_lines = Vec::new();
     for anc in &ancestors {
         let mut line = format!("- `{}` **{}**: {}", anc.task_id, anc.title, anc.description);
         if let Some(ref sum) = anc.decomposition_summary {
-            line.push_str(&format!("\n  - Decomposition Understanding: {sum}"));
+            let bounded_sum = truncate_text_bounded(sum, MAX_ANCESTOR_SUMMARY_CHARS);
+            line.push_str(&format!("\n  - Decomposition Understanding: {bounded_sum}"));
         }
         ancestor_lines.push(line);
     }
@@ -7277,15 +7817,32 @@ fn build_cacheable_context_prefix(
             .iter()
             .any(|a| a.decomposition_summary.as_deref() == Some(self_sum));
         if !already_in_ancestors {
-            ancestor_lines.push(format!("- Inherited Parent Understanding: {self_sum}"));
+            let bounded_sum = truncate_text_bounded(self_sum, MAX_ANCESTOR_SUMMARY_CHARS);
+            ancestor_lines.push(format!("- Inherited Parent Understanding: {bounded_sum}"));
         }
     }
     if let Some(hint) = extra_parent_hint.map(str::trim).filter(|s| !s.is_empty()) {
         ancestor_lines.push(format!("- Director / Parent Hint: {hint}"));
     }
+    let ancestor_section = if ancestor_lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n## Inherited Ancestor & Parent Context\n{}",
+            ancestor_lines.join("\n")
+        )
+    };
 
+    // Layer 2: Static Shared Sibling Plan (task IDs, titles, write scopes ONLY — no volatile status/handoffs).
     let sibling_section = if let Some(pid) = include_siblings_for_parent {
-        let siblings = collect_sibling_slices(pid, None, all_tasks, step_map, fallback_handoffs);
+        let mut siblings: Vec<&TaskNode> = all_tasks
+            .iter()
+            .filter(|t| {
+                t.status != TaskStatus::Cancelled
+                    && t.parent_task_id.as_deref() == Some(pid)
+            })
+            .collect();
+        siblings.sort_by(|a, b| a.id.cmp(&b.id));
         if siblings.is_empty() {
             String::new()
         } else {
@@ -7297,14 +7854,7 @@ fn build_cacheable_context_prefix(
                     } else {
                         s.write_scope.join(", ")
                     };
-                    let mut line = format!(
-                        "- `{}` **{}** [{:?}] (scope: {})",
-                        s.task_id, s.title, s.status, scope
-                    );
-                    if let Some(ref h) = s.handoff_summary {
-                        line.push_str(&format!(" — Handoff: {h}"));
-                    }
-                    line
+                    format!("- `{}` **{}** (scope: {})", s.id, s.title, scope)
                 })
                 .collect();
             format!(
@@ -7316,30 +7866,31 @@ fn build_cacheable_context_prefix(
         String::new()
     };
 
-    let execution_order_label =
-        "Unified Bottom-Up (Leaf cases implemented & human-verified first, then parent roll-up)";
-    let ctx_section = if ctx_text.is_empty() {
-        "(No pinned context docs)".to_string()
-    } else {
-        ctx_text
-    };
-    let ancestor_section = if ancestor_lines.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\n## Inherited Ancestor & Parent Context\n{}",
-            ancestor_lines.join("\n")
-        )
-    };
+    let system_prefix = format!("{layer0}{ancestor_section}{sibling_section}");
+    let prefix_sha256 = short_sha256(&system_prefix);
 
-    format!(
-        "Lokiro Workspace `{workspace_id}` | MCP Server URL: `http://127.0.0.1:{port}/mcp`\n\
-         Workflow Execution Order: {execution_order_label}\n\n\
-         ## Master Context\n\
-         {ctx_section}{ancestor_section}{sibling_section}"
-    )
+    CacheablePrefixBundle {
+        workspace_prefix_hash,
+        system_prefix,
+        prefix_sha256,
+        pinned_doc_versions,
+    }
 }
 
+struct LiveTaskPromptBundle {
+    effective_system_prefix: String,
+    prefix_sha256: String,
+    workspace_prefix_hash: String,
+    full_prompt: String,
+    delta_prompt: String,
+    fallback_full_prompt: String,
+    delivered_doc_versions: BTreeMap<String, i64>,
+    delivered_message_ids: Vec<String>,
+    delivered_handoff_fingerprints: BTreeMap<String, String>,
+    total_supplement_count: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn build_live_task_prompt_parts(
     state: &AppState,
     workspace_id: &str,
@@ -7348,7 +7899,8 @@ async fn build_live_task_prompt_parts(
     task: &TaskNode,
     compiled_plan: &CompiledPlan,
     working_dir: &Path,
-) -> (String, String, String) {
+    prior_session: Option<&SharedConversationSession>,
+) -> LiveTaskPromptBundle {
     let docs = state
         .store
         .list_context_docs(workspace_id)
@@ -7357,11 +7909,6 @@ async fn build_live_task_prompt_parts(
     let steps = state
         .store
         .list_run_steps(run_id)
-        .await
-        .unwrap_or_default();
-    let leases = state
-        .store
-        .list_active_leases(workspace_id)
         .await
         .unwrap_or_default();
     let all_tasks = state
@@ -7439,60 +7986,239 @@ async fn build_live_task_prompt_parts(
         })
         .collect();
     let visible_ch_names = allowed_channels(compiled_plan, &task.id);
-    let visible_channels: Vec<_> = compiled_plan
+    let visible_channels_spec: Vec<_> = compiled_plan
         .channels
         .iter()
         .filter(|ch| visible_ch_names.iter().any(|n| n == &ch.name))
         .cloned()
         .collect();
 
+    // Single build_context_packet call (active leases omitted here; only needed by MCP agents claiming leases).
     let packet = build_context_packet(
         task,
         Some(run_id),
         &docs,
         upstream_handoffs,
-        leases,
-        visible_channels,
+        Vec::new(),
+        visible_channels_spec,
         None,
     );
 
-    let system_prefix = build_cacheable_context_prefix(
+    let prefix_bundle = build_static_context_prefix(
         workspace_id,
         state.http_port,
         &docs,
         task,
         &all_tasks,
         &all_edges,
-        &step_map,
-        &fallback_handoffs,
         None,
         task.parent_task_id.as_deref(),
     );
 
-    let upstream_text = packet
+    let (effective_system_prefix, effective_prefix_sha256, effective_ws_prefix_hash) =
+        match prior_session.and_then(|s| {
+            s.frozen_system_prompt
+                .as_ref()
+                .map(|p| (p, s.prefix_sha256.as_ref()))
+        }) {
+            Some((frozen, sha)) => {
+                let frozen_layer0 = frozen
+                    .split("\n\n## Inherited Ancestor & Parent Context")
+                    .next()
+                    .unwrap_or(frozen)
+                    .split("\n\n## Shared Sibling Plan")
+                    .next()
+                    .unwrap_or(frozen);
+                (
+                    frozen.clone(),
+                    sha.cloned().unwrap_or_else(|| short_sha256(frozen)),
+                    short_sha256(frozen_layer0),
+                )
+            }
+            None => (
+                prefix_bundle.system_prefix.clone(),
+                prefix_bundle.prefix_sha256.clone(),
+                prefix_bundle.workspace_prefix_hash.clone(),
+            ),
+        };
+
+    // Track which docs are delivered (either in fresh Layer 0 or as deltas in Layer 3).
+    let mut delivered_doc_versions = prior_session
+        .map(|s| s.seen_doc_versions.clone())
+        .unwrap_or_default();
+    if prior_session.and_then(|s| s.frozen_system_prompt.as_ref()).is_none() {
+        for (doc_id, ver) in &prefix_bundle.pinned_doc_versions {
+            delivered_doc_versions.insert(doc_id.clone(), *ver);
+        }
+    }
+
+    // Updated or newly pinned Master Context docs when resuming a frozen system prompt.
+    let updated_pinned_section = if let Some(prior) = prior_session
+        && prior.frozen_system_prompt.is_some()
+    {
+        let updated_docs: Vec<&MasterContextDoc> = packet
+            .pinned_docs
+            .iter()
+            .filter(|d| prior.seen_doc_versions.get(&d.id).copied() != Some(d.version))
+            .collect();
+        if updated_docs.is_empty() {
+            String::new()
+        } else {
+            let rendered: Vec<String> = updated_docs
+                .iter()
+                .map(|d| {
+                    delivered_doc_versions.insert(d.id.clone(), d.version);
+                    format!("### {} ({}, v{})\n{}", d.title, d.slug, d.version, d.content)
+                })
+                .collect();
+            format!("\n\n## Updated Master Context Docs\n{}", rendered.join("\n\n"))
+        }
+    } else {
+        String::new()
+    };
+
+    // Scoped docs live in Layer 3 (task delta), never inside the shared system prefix.
+    let build_scoped_docs_section = |filter_seen: bool, versions_out: &mut BTreeMap<String, i64>| {
+        let selected: Vec<&MasterContextDoc> = packet
+            .scoped_docs
+            .iter()
+            .filter(|d| {
+                if !filter_seen {
+                    return true;
+                }
+                prior_session
+                    .is_none_or(|p| p.seen_doc_versions.get(&d.id).copied() != Some(d.version))
+            })
+            .collect();
+        if selected.is_empty() {
+            String::new()
+        } else {
+            let rendered: Vec<String> = selected
+                .iter()
+                .map(|d| {
+                    versions_out.insert(d.id.clone(), d.version);
+                    format!("### {} ({})\n{}", d.title, d.slug, d.content)
+                })
+                .collect();
+            format!("\n\n## Scoped Context Docs\n{}", rendered.join("\n\n"))
+        }
+    };
+    let scoped_docs_delta_section = build_scoped_docs_section(true, &mut delivered_doc_versions);
+    let mut full_fallback_versions = doc_versions_map(&packet.pinned_docs);
+    let scoped_docs_full_section = build_scoped_docs_section(false, &mut full_fallback_versions);
+
+    // Upstream handoffs & non-overlapping completed sibling handoffs (deduplicated by task_id & fingerprint).
+    let mut delivered_handoff_fingerprints = prior_session
+        .map(|s| s.seen_handoff_fingerprints.clone())
+        .unwrap_or_default();
+
+    let mut upstream_lines_delta = Vec::new();
+    let mut upstream_lines_full = Vec::new();
+    let mut seen_upstream_ids: HashSet<String> = HashSet::new();
+    for u in packet
         .upstream_handoffs
         .iter()
         .filter(|u| u.handoff_summary.is_some() || u.diff_summary.is_some())
-        .map(|u| {
-            let mut parts = Vec::new();
-            if let Some(s) = u.handoff_summary.as_deref() {
-                parts.push(format!("Handoff: {s}"));
-            }
-            if let Some(d) = u.diff_summary.as_deref() {
-                parts.push(format!("Diff: {d}"));
-            }
-            format!(
-                "- Task '{}' (`{}`, {:?}): {}",
-                u.task_title,
-                u.task_id,
-                u.edge_kind,
-                parts.join(" | ")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    {
+        seen_upstream_ids.insert(u.task_id.clone());
+        let h_raw = u.handoff_summary.as_deref().unwrap_or("");
+        let d_raw = u.diff_summary.as_deref().unwrap_or("");
+        let fp = short_sha256(&format!("{h_raw}|{d_raw}"));
 
-    let mut recent_messages_lines = Vec::new();
+        let mut parts = Vec::new();
+        if let Some(s) = u.handoff_summary.as_deref() {
+            parts.push(format!(
+                "Handoff: {}",
+                truncate_text_bounded(s, MAX_HANDOFF_PROMPT_CHARS)
+            ));
+        }
+        if let Some(d) = u.diff_summary.as_deref() {
+            parts.push(format!(
+                "Diff: {}",
+                truncate_text_bounded(d, MAX_HANDOFF_PROMPT_CHARS)
+            ));
+        }
+        let line = format!(
+            "- Task '{}' (`{}`, {:?}): {}",
+            u.task_title,
+            u.task_id,
+            u.edge_kind,
+            parts.join(" | ")
+        );
+        upstream_lines_full.push(line.clone());
+
+        let already_seen = prior_session
+            .is_some_and(|p| p.seen_handoff_fingerprints.get(&u.task_id).map(String::as_str) == Some(fp.as_str()));
+        if !already_seen {
+            delivered_handoff_fingerprints.insert(u.task_id.clone(), fp);
+            upstream_lines_delta.push(line);
+        }
+    }
+
+    let mut sibling_handoff_lines_delta = Vec::new();
+    let mut sibling_handoff_lines_full = Vec::new();
+    if let Some(ref pid) = task.parent_task_id {
+        let siblings = collect_sibling_slices(
+            pid,
+            Some(&task.id),
+            &all_tasks,
+            &step_map,
+            &fallback_handoffs,
+        );
+        for sib in siblings {
+            if seen_upstream_ids.contains(&sib.task_id) {
+                continue;
+            }
+            if let Some(ref h_raw) = sib.handoff_summary
+                && !h_raw.trim().is_empty()
+            {
+                let fp = short_sha256(h_raw);
+                let line = format!(
+                    "- Sibling '{}' (`{}`): {}",
+                    sib.title,
+                    sib.task_id,
+                    truncate_text_bounded(h_raw, MAX_HANDOFF_PROMPT_CHARS)
+                );
+                sibling_handoff_lines_full.push(line.clone());
+                let already_seen = prior_session.is_some_and(|p| {
+                    p.seen_handoff_fingerprints
+                        .get(&sib.task_id)
+                        .map(String::as_str)
+                        == Some(fp.as_str())
+                });
+                if !already_seen {
+                    delivered_handoff_fingerprints.insert(sib.task_id, fp);
+                    sibling_handoff_lines_delta.push(line);
+                }
+            }
+        }
+    }
+
+    let format_handoff_sections = |up: &[String], sib: &[String]| -> String {
+        let mut out = String::new();
+        if !up.is_empty() {
+            out.push_str(&format!("\n## Upstream Handoffs\n{}", up.join("\n")));
+        }
+        if !sib.is_empty() {
+            out.push_str(&format!("\n\n## Completed Sibling Handoffs\n{}", sib.join("\n")));
+        }
+        out
+    };
+    let handoff_delta_section =
+        format_handoff_sections(&upstream_lines_delta, &sibling_handoff_lines_delta);
+    let handoff_full_section =
+        format_handoff_sections(&upstream_lines_full, &sibling_handoff_lines_full);
+
+    // Recent visible channel messages (deduplicated by message ID against prior_session).
+    let mut delivered_message_ids = prior_session
+        .map(|s| s.seen_message_ids.clone())
+        .unwrap_or_default();
+    let prior_msg_id_set: HashSet<&str> = prior_session
+        .map(|s| s.seen_message_ids.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    let mut recent_messages_delta_lines = Vec::new();
+    let mut recent_messages_full_lines = Vec::new();
     if let Ok(run_channels) = state.store.list_channels(workspace_id, Some(run_id)).await {
         for ch in run_channels
             .into_iter()
@@ -7500,26 +8226,44 @@ async fn build_live_task_prompt_parts(
         {
             if let Ok(msgs) = state.store.list_discussion_messages(&ch.id, None, Some(10)).await {
                 for m in msgs {
-                    recent_messages_lines.push(format!(
+                    let line = format!(
                         "- [#{}] {}: {}",
-                        ch.name, m.sender_name, m.content
-                    ));
-                    if recent_messages_lines.len() >= 15 {
-                        break;
+                        ch.name,
+                        m.sender_name,
+                        truncate_text_bounded(&m.content, MAX_CHANNEL_MSG_CHARS)
+                    );
+                    if recent_messages_full_lines.len() < 15 {
+                        recent_messages_full_lines.push(line.clone());
+                    }
+                    if !prior_msg_id_set.contains(m.id.as_str())
+                        && recent_messages_delta_lines.len() < 15
+                    {
+                        recent_messages_delta_lines.push(line);
+                        if !delivered_message_ids.iter().any(|id| id == &m.id) {
+                            delivered_message_ids.push(m.id);
+                        }
                     }
                 }
             }
-            if recent_messages_lines.len() >= 15 {
+            if recent_messages_full_lines.len() >= 15 && recent_messages_delta_lines.len() >= 15 {
                 break;
             }
         }
     }
-    let recent_messages_section = if recent_messages_lines.is_empty() {
+    let recent_messages_delta_section = if recent_messages_delta_lines.is_empty() {
         String::new()
     } else {
         format!(
             "\n\n## Recent Visible Channel Messages\n{}",
-            recent_messages_lines.join("\n")
+            recent_messages_delta_lines.join("\n")
+        )
+    };
+    let recent_messages_full_section = if recent_messages_full_lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n## Recent Visible Channel Messages\n{}",
+            recent_messages_full_lines.join("\n")
         )
     };
 
@@ -7566,23 +8310,35 @@ async fn build_live_task_prompt_parts(
     {
         supplement_lines.push(format!("1. [human_director] {latest}"));
     }
-    let revision_section = if supplement_lines.is_empty() {
-        String::new()
-    } else {
-        let prior_handoff = step_map
-            .get(task.id.as_str())
-            .and_then(|s| s.handoff_summary.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|h| format!("Previous Handoff Summary: {h}\n"))
-            .unwrap_or_default();
+    let total_supplement_count = supplement_lines.len();
+
+    let build_revision_section = |lines: &[String], include_prior_handoff: bool| -> String {
+        if lines.is_empty() {
+            return String::new();
+        }
+        let prior_handoff = if include_prior_handoff {
+            step_map
+                .get(task.id.as_str())
+                .and_then(|s| s.handoff_summary.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|h| format!("Previous Handoff Summary: {h}\n"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         format!(
             "\n\n## Human Director Revision Feedback (Must Address)\n{prior_handoff}Feedback History:\n{}\nIMPORTANT: Continue from the current working directory state, address every item in the Human Director's feedback above, verify your changes, and submit an updated handoff via `task_submit_handoff`.",
-            supplement_lines.join("\n")
+            lines.join("\n")
         )
     };
+    let full_revision_section = build_revision_section(&supplement_lines, true);
 
-    let delta_prompt = format!(
+    let is_compact_revision = prior_session
+        .is_some_and(|s| s.seen_task_ids.iter().any(|id| id == &task.id))
+        && !supplement_lines.is_empty();
+
+    let full_delta_prompt = format!(
         "You are executing Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
          Working directory: `{workdir}`\n\
          Lokiro MCP Server URL: `http://127.0.0.1:{port}/mcp`\n\n\
@@ -7591,7 +8347,7 @@ async fn build_live_task_prompt_parts(
          Description: {desc}\n\
          Write Scope: {write_scope}\n\
          Visible Peers: {peers}\n\
-         Visible Channels: {chans}\n\
+         Visible Channels: {chans}{scoped_docs_section}\n\
          {upstream_section}{recent_messages_section}{revision_section}\n\n\
          ## Instructions\n\
          1. Complete this task within `{workdir}` respecting your Write Scope.\n\
@@ -7618,17 +8374,88 @@ async fn build_live_task_prompt_parts(
         } else {
             visible_channels.join(", ")
         },
-        upstream_section = if upstream_text.is_empty() {
-            String::new()
-        } else {
-            format!("\n## Upstream Handoffs\n{upstream_text}")
-        },
-        recent_messages_section = recent_messages_section,
-        revision_section = revision_section,
+        scoped_docs_section = scoped_docs_full_section,
+        upstream_section = handoff_full_section,
+        recent_messages_section = recent_messages_full_section,
+        revision_section = full_revision_section,
     );
 
-    let full_prompt = format!("{system_prefix}\n\n{delta_prompt}");
-    (system_prefix, full_prompt, delta_prompt)
+    let delta_prompt = if is_compact_revision {
+        let seen_count = prior_session.map_or(0, |s| s.seen_supplement_count);
+        let new_supplements: &[String] = if seen_count < supplement_lines.len() {
+            &supplement_lines[seen_count..]
+        } else {
+            &supplement_lines[supplement_lines.len() - 1..]
+        };
+        let compact_revision_section = build_revision_section(new_supplements, false);
+        format!(
+            "Continue Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
+             Working directory: `{workdir}`\
+             {updated_pinned_section}{scoped_docs_delta_section}{handoff_delta_section}{recent_messages_delta_section}{compact_revision_section}\n\n\
+             ## Instructions\n\
+             1. Update your changes inside `{workdir}` addressing the feedback above and verify them.\n\
+             2. Call `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)` when finished.{confirm_note}",
+            task_id = task.id,
+            workdir = working_dir.display(),
+            confirm_note = confirm_note,
+        )
+    } else if prior_session.is_some() {
+        format!(
+            "You are executing Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
+             Working directory: `{workdir}`\n\
+             Lokiro MCP Server URL: `http://127.0.0.1:{port}/mcp`\n\n\
+             ## Task\n\
+             Title: {title}\n\
+             Description: {desc}\n\
+             Write Scope: {write_scope}\n\
+             Visible Peers: {peers}\n\
+             Visible Channels: {chans}{updated_pinned_section}{scoped_docs_delta_section}\n\
+             {handoff_delta_section}{recent_messages_delta_section}{full_revision_section}\n\n\
+             ## Instructions\n\
+             1. Complete this task within `{workdir}` respecting your Write Scope.\n\
+             2. If the `lokiro` MCP tools are available in this session, you may use `peer_discover`, `discussion_read`/`discussion_post`, `context_propose_patch`, and call `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)` when finished.{confirm_note}\n\
+             3. Summarize concrete changes and test results in your final response.",
+            task_id = task.id,
+            workdir = working_dir.display(),
+            port = state.http_port,
+            confirm_note = confirm_note,
+            title = task.title,
+            desc = task.description,
+            write_scope = if task.write_scope.is_empty() {
+                "unrestricted".to_string()
+            } else {
+                task.write_scope.join(", ")
+            },
+            peers = if visible_peers.is_empty() {
+                "none".to_string()
+            } else {
+                visible_peers.join(", ")
+            },
+            chans = if visible_channels.is_empty() {
+                "none".to_string()
+            } else {
+                visible_channels.join(", ")
+            },
+        )
+    } else {
+        full_delta_prompt.clone()
+    };
+
+    let full_prompt = format!("{effective_system_prefix}\n\n{delta_prompt}");
+    let fallback_full_prompt = format!("{}\n\n{}", prefix_bundle.system_prefix, full_delta_prompt);
+
+    LiveTaskPromptBundle {
+        effective_system_prefix,
+        prefix_sha256: effective_prefix_sha256,
+        workspace_prefix_hash: effective_ws_prefix_hash,
+        full_prompt,
+        delta_prompt,
+        fallback_full_prompt,
+        delivered_doc_versions,
+        delivered_message_ids,
+        delivered_handoff_fingerprints,
+        total_supplement_count,
+    }
 }
 
 async fn build_shared_group_prompt(
@@ -7639,7 +8466,7 @@ async fn build_shared_group_prompt(
     parent_title: &str,
     compiled_plan: &CompiledPlan,
     entries: &[(&TaskNode, &str, &Path)],
-) -> String {
+) -> (String, String, String) {
     let docs = state
         .store
         .list_context_docs(workspace_id)
@@ -7672,10 +8499,12 @@ async fn build_shared_group_prompt(
     let step_map: HashMap<&str, &lokiro_core::RunStep> =
         steps.iter().map(|s| (s.task_id.as_str(), s)).collect();
 
+    let mut upstream_ref_counts: HashMap<String, usize> = HashMap::new();
     let mut all_lookup_ids = Vec::new();
     for (task, _, _) in entries {
         if let Some(entry) = compiled_plan.context_plan.iter().find(|e| e.task_id == task.id) {
             for uid in &entry.upstream_handoff_task_ids {
+                *upstream_ref_counts.entry(uid.clone()).or_insert(0) += 1;
                 if !all_lookup_ids.contains(uid) {
                     all_lookup_ids.push(uid.clone());
                 }
@@ -7697,18 +8526,93 @@ async fn build_shared_group_prompt(
         .iter()
         .find(|t| t.id == parent_task_id)
         .unwrap_or(entries[0].0);
-    let system_prefix = build_cacheable_context_prefix(
+    let prefix_bundle = build_static_context_prefix(
         workspace_id,
         state.http_port,
         &docs,
         anchor,
         &all_tasks,
         &all_edges,
-        &step_map,
-        &fallback_handoffs,
         None,
         Some(parent_task_id),
     );
+    let system_prefix = prefix_bundle.system_prefix;
+
+    // Collect deduplicated union of non-pinned scoped docs across anchor and sibling entries.
+    let mut scoped_docs_by_id: BTreeMap<String, MasterContextDoc> = BTreeMap::new();
+    let anchor_pkt = build_context_packet(anchor, Some(run_id), &docs, Vec::new(), Vec::new(), Vec::new(), None);
+    for d in anchor_pkt.scoped_docs {
+        scoped_docs_by_id.entry(d.id.clone()).or_insert(d);
+    }
+    for (task, _, _) in entries {
+        let pkt = build_context_packet(task, Some(run_id), &docs, Vec::new(), Vec::new(), Vec::new(), None);
+        for d in pkt.scoped_docs {
+            scoped_docs_by_id.entry(d.id.clone()).or_insert(d);
+        }
+    }
+    let mut scoped_docs_list: Vec<MasterContextDoc> = scoped_docs_by_id.into_values().collect();
+    scoped_docs_list.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
+    let scoped_docs_section = if scoped_docs_list.is_empty() {
+        String::new()
+    } else {
+        let rendered: Vec<String> = scoped_docs_list
+            .iter()
+            .map(|d| format!("### {} ({})\n{}", d.title, d.slug, d.content))
+            .collect();
+        format!("## Scoped Context Docs\n{}\n\n", rendered.join("\n\n"))
+    };
+
+    // Lift upstream handoffs referenced by >= 2 siblings once into `## Shared Upstream Handoffs`.
+    let format_upstream_line = |uid: &str, edge_kind: EdgeKind| -> Option<String> {
+        let step = step_map.get(uid).copied();
+        let fallback = fallback_handoffs.get(uid);
+        let handoff_summary = step
+            .and_then(|s| s.handoff_summary.clone())
+            .or_else(|| fallback.and_then(|f| f.0.clone()));
+        let diff_summary = step
+            .and_then(|s| s.diff_summary.clone())
+            .or_else(|| fallback.and_then(|f| f.1.clone()));
+        if handoff_summary.is_none() && diff_summary.is_none() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(s) = handoff_summary {
+            parts.push(format!(
+                "Handoff: {}",
+                truncate_text_bounded(&s, MAX_HANDOFF_PROMPT_CHARS)
+            ));
+        }
+        if let Some(d) = diff_summary {
+            parts.push(format!(
+                "Diff: {}",
+                truncate_text_bounded(&d, MAX_HANDOFF_PROMPT_CHARS)
+            ));
+        }
+        let title = title_map.get(uid).copied().unwrap_or(uid);
+        Some(format!(
+            "- Task '{title}' (`{uid}`, {edge_kind:?}): {}",
+            parts.join(" | ")
+        ))
+    };
+
+    let mut shared_upstream_ids: Vec<String> = upstream_ref_counts
+        .iter()
+        .filter_map(|(uid, count)| (*count >= 2).then(|| uid.clone()))
+        .collect();
+    shared_upstream_ids.sort();
+    let shared_upstream_set: HashSet<String> = shared_upstream_ids.iter().cloned().collect();
+    let shared_upstream_lines: Vec<String> = shared_upstream_ids
+        .iter()
+        .filter_map(|uid| format_upstream_line(uid, EdgeKind::HardDependency))
+        .collect();
+    let shared_upstream_section = if shared_upstream_lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "## Shared Upstream Handoffs\n{}\n\n",
+            shared_upstream_lines.join("\n")
+        )
+    };
 
     let mut visible_ch_union: BTreeSet<String> = BTreeSet::new();
     for (task, _, _) in entries {
@@ -7726,7 +8630,9 @@ async fn build_shared_group_prompt(
                 for m in msgs {
                     recent_messages_lines.push(format!(
                         "- [#{}] {}: {}",
-                        ch.name, m.sender_name, m.content
+                        ch.name,
+                        m.sender_name,
+                        truncate_text_bounded(&m.content, MAX_CHANNEL_MSG_CHARS)
                     ));
                     if recent_messages_lines.len() >= 15 {
                         break;
@@ -7742,7 +8648,7 @@ async fn build_shared_group_prompt(
         String::new()
     } else {
         format!(
-            "\n\n## Recent Visible Channel Messages\n{}",
+            "## Recent Visible Channel Messages\n{}\n\n",
             recent_messages_lines.join("\n")
         )
     };
@@ -7759,34 +8665,13 @@ async fn build_shared_group_prompt(
             .unwrap_or_default();
         let upstream_lines: Vec<String> = upstream_ids
             .iter()
+            .filter(|uid| !shared_upstream_set.contains(*uid))
             .filter_map(|uid| {
-                let step = step_map.get(uid.as_str()).copied();
-                let fallback = fallback_handoffs.get(uid);
-                let handoff_summary = step
-                    .and_then(|s| s.handoff_summary.clone())
-                    .or_else(|| fallback.and_then(|f| f.0.clone()));
-                let diff_summary = step
-                    .and_then(|s| s.diff_summary.clone())
-                    .or_else(|| fallback.and_then(|f| f.1.clone()));
-                if handoff_summary.is_none() && diff_summary.is_none() {
-                    return None;
-                }
-                let mut parts = Vec::new();
-                if let Some(s) = handoff_summary {
-                    parts.push(format!("Handoff: {s}"));
-                }
-                if let Some(d) = diff_summary {
-                    parts.push(format!("Diff: {d}"));
-                }
                 let kind = edge_kind_map
                     .get(&(task.id.as_str(), uid.as_str()))
                     .copied()
                     .unwrap_or(EdgeKind::HardDependency);
-                let title = title_map.get(uid.as_str()).copied().unwrap_or(uid.as_str());
-                Some(format!(
-                    "- Task '{title}' (`{uid}`, {kind:?}): {}",
-                    parts.join(" | ")
-                ))
+                format_upstream_line(uid, kind)
             })
             .collect();
 
@@ -7805,6 +8690,46 @@ async fn build_shared_group_prompt(
             format!("\nUpstream Handoffs:\n{}", upstream_lines.join("\n"))
         };
 
+        let mut supplement_lines = Vec::new();
+        if let Some(arr) = task
+            .metadata
+            .get("human_supplements")
+            .and_then(Value::as_array)
+        {
+            for (s_idx, item) in arr.iter().enumerate() {
+                if let Some(note) = item
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let by = item
+                        .get("decided_by")
+                        .and_then(Value::as_str)
+                        .unwrap_or("human_director");
+                    supplement_lines.push(format!("{}. [{}] {}", s_idx + 1, by, note));
+                }
+            }
+        }
+        if supplement_lines.is_empty()
+            && let Some(latest) = task
+                .metadata
+                .get("latest_human_supplement")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            supplement_lines.push(format!("1. [human_director] {latest}"));
+        }
+        let revision_block = if supplement_lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nHuman Director Revision Feedback (Must Address):\n{}",
+                supplement_lines.join("\n")
+            )
+        };
+
         subtask_blocks.push(format!(
             "### Sibling Subtask {num}: `{task_id}`\n\
              Task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`)\n\
@@ -7813,7 +8738,7 @@ async fn build_shared_group_prompt(
              Description: {desc}\n\
              Write Scope: {write_scope}\n\
              Visible Peers: {peers}\n\
-             Visible Channels: {chans}{confirm_note}{upstream_block}\n\
+             Visible Channels: {chans}{confirm_note}{upstream_block}{revision_block}\n\
              Required Handoff Call: `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)`",
             num = idx + 1,
             task_id = task.id,
@@ -7838,8 +8763,8 @@ async fn build_shared_group_prompt(
         ));
     }
 
-    format!(
-        "{system_prefix}{recent_messages_section}\n\n\
+    let dynamic_body = format!(
+        "{scoped_docs_section}{shared_upstream_section}{recent_messages_section}\
          ## Shared Sibling Execution Batch (Parent `{parent_task_id}`: {parent_title})\n\
          You are executing {count} sibling subtasks of parent `{parent_task_id}` inside ONE shared conversation context to maximize cache sharing and cross-subtask consistency.\n\n\
          {subtasks}\n\n\
@@ -7849,6 +8774,12 @@ async fn build_shared_group_prompt(
          3. Summarize concrete changes and test results for every sibling subtask in your final response.",
         count = entries.len(),
         subtasks = subtask_blocks.join("\n\n"),
+    );
+
+    (
+        system_prefix,
+        dynamic_body,
+        prefix_bundle.workspace_prefix_hash,
     )
 }
 
@@ -8749,8 +9680,6 @@ async fn decompose_task_top_down_inner(
     let all_tasks_before = state.store.list_tasks(workspace_id, None).await?;
     let all_edges_before = state.store.list_edges(workspace_id).await?;
     let docs = state.store.list_context_docs(workspace_id).await?;
-    let empty_steps = HashMap::new();
-    let empty_handoffs = HashMap::new();
 
     let existing_children_ids: HashSet<String> = all_tasks_before
         .iter()
@@ -8758,18 +9687,33 @@ async fn decompose_task_top_down_inner(
         .map(|t| t.id.clone())
         .collect();
 
-    let system_prefix = build_cacheable_context_prefix(
+    let prefix_bundle = build_static_context_prefix(
         workspace_id,
         state.http_port,
         &docs,
         &parent,
         &all_tasks_before,
         &all_edges_before,
-        &empty_steps,
-        &empty_handoffs,
         hint,
         None,
     );
+    let system_prefix = prefix_bundle.system_prefix;
+
+    let parent_packet = build_context_packet(&parent, run_id, &docs, Vec::new(), Vec::new(), Vec::new(), None);
+    let mut decompose_seen_doc_versions = prefix_bundle.pinned_doc_versions.clone();
+    let scoped_docs_section = if parent_packet.scoped_docs.is_empty() {
+        String::new()
+    } else {
+        let rendered: Vec<String> = parent_packet
+            .scoped_docs
+            .iter()
+            .map(|d| {
+                decompose_seen_doc_versions.insert(d.id.clone(), d.version);
+                format!("### {} ({})\n{}", d.title, d.slug, d.content)
+            })
+            .collect();
+        format!("\n\n## Scoped Context Docs\n{}", rendered.join("\n\n"))
+    };
 
     let antigravity_mcp_note = if binding.transport == AgentTransport::AntigravityConversation {
         format!(
@@ -8785,7 +9729,7 @@ async fn decompose_task_top_down_inner(
          Parent Title: {title}\n\
          Parent Description: {desc}\n\
          Existing children: {existing_count} / {MAX_CHILDREN_PER_PARENT} (you may create at most {target_count} more).\n\
-         {hint_line}\
+         {hint_line}{scoped_docs_section}\
          \nRules:\n\
          1. Do NOT implement code edits yet — only decompose into concrete bottom-level optimization cases that can later run Bottom-Up.\n\
          2. Maximum {MAX_CHILDREN_PER_PARENT} total children per layer; create at most {target_count} child case(s), strictly one layer under `{parent_task_id}`.\n\
@@ -8794,6 +9738,7 @@ async fn decompose_task_top_down_inner(
         title = parent.title,
         desc = parent.description,
         hint_line = hint.map(|h| format!("Director Hint: {h}\n")).unwrap_or_default(),
+        scoped_docs_section = scoped_docs_section,
         antigravity_mcp_note = antigravity_mcp_note,
     );
 
@@ -8862,7 +9807,10 @@ async fn decompose_task_top_down_inner(
         prompt: effective_prompt.clone(),
         system_prompt: effective_sys_prompt,
         session_continuation: None,
-        cache_key: Some(format!("lokiro:{workspace_id}:{parent_task_id}")),
+        cache_key: Some(format!(
+            "lokiro:{workspace_id}:ctx:{}",
+            prefix_bundle.workspace_prefix_hash
+        )),
         conversation_history: Vec::new(),
         model: binding.telemetry.adapter_model.clone(),
         effort: binding.effort,
@@ -8941,6 +9889,9 @@ async fn decompose_task_top_down_inner(
         conversation_id: conv_id,
         summary: outcome.summary,
         prompt_text: Some(effective_prompt),
+        system_prefix: Some(system_prefix),
+        prefix_sha256: Some(prefix_bundle.prefix_sha256),
+        seen_doc_versions: decompose_seen_doc_versions,
         existing_children_ids,
         target_count,
         recovered: false,
@@ -8960,6 +9911,9 @@ struct FinalizeDecomposeParams<'a> {
     conversation_id: Option<String>,
     summary: String,
     prompt_text: Option<String>,
+    system_prefix: Option<String>,
+    prefix_sha256: Option<String>,
+    seen_doc_versions: BTreeMap<String, i64>,
     existing_children_ids: HashSet<String>,
     target_count: usize,
     recovered: bool,
@@ -8980,6 +9934,9 @@ async fn finalize_decompose_outcome(
         conversation_id,
         summary,
         prompt_text,
+        system_prefix,
+        prefix_sha256,
+        seen_doc_versions,
         existing_children_ids,
         target_count,
         recovered,
@@ -9125,14 +10082,7 @@ async fn finalize_decompose_outcome(
     if let Some(ref cid) = conversation_id {
         let mut turns = Vec::new();
         if let Some(pt) = prompt_text {
-            turns.push(ConversationTurn {
-                role: "user".to_string(),
-                text: pt,
-            });
-            turns.push(ConversationTurn {
-                role: "assistant".to_string(),
-                text: summary.clone(),
-            });
+            append_session_turn_bounded(&mut turns, pt, summary.clone());
         }
         let session = SharedConversationSession {
             conversation_id: cid.clone(),
@@ -9140,6 +10090,13 @@ async fn finalize_decompose_outcome(
             transport,
             model: effective_model.clone(),
             turns,
+            frozen_system_prompt: system_prefix,
+            prefix_sha256,
+            seen_doc_versions,
+            seen_message_ids: Vec::new(),
+            seen_handoff_fingerprints: BTreeMap::new(),
+            seen_supplement_count: 0,
+            seen_task_ids: vec![parent_task_id.to_string()],
         };
         save_shared_session(&state.store, &format!("ws:{workspace_id}"), parent_task_id, &session)
             .await;
@@ -9794,24 +10751,54 @@ pub async fn summarize_approval_with_model(
         String::new()
     };
 
-    let prompt = format!(
-        "You are reviewing a Lokiro Human-in-the-Loop approval item (`{approval_id}`, kind `{:?}`) to give the Human Director a clear final conclusion.\n\
+    let static_system_prompt = format!(
+        "You are reviewing a Lokiro Human-in-the-Loop approval item to give the Human Director a clear final conclusion.\n\
          {lang_instruction}\n\
          Do NOT modify repository files or run destructive commands.\n\n\
-         ## Approval Metadata\n\
+         Return STRICT JSON matching this schema:\n\
+         {{\"conclusion\": \"1-2 sentence final conclusion\", \"highlights\": [\"key change 1\", \"key change 2\"], \"verification\": \"test/build status\", \"risks\": [\"any missing check or risk\"], \"recommendation\": \"approve|continue|reject\", \"recommendation_reason\": \"why\"}}"
+    );
+
+    let mut filtered_payload = approval.payload.clone();
+    if let Some(obj) = filtered_payload.as_object_mut() {
+        obj.remove("handoff_summary");
+        obj.remove("diff_summary");
+        obj.remove("ai_summary");
+    }
+    let raw_payload_section = if filtered_payload.is_null()
+        || filtered_payload
+            .as_object()
+            .is_some_and(|m| m.is_empty())
+    {
+        String::new()
+    } else {
+        let pretty = serde_json::to_string_pretty(&filtered_payload)
+            .map_err(|e| LokiroError::Internal(e.to_string()))?;
+        format!("\n\n## Raw Payload\n{}", truncate_chars(&pretty, 2000))
+    };
+
+    let handoff_section = if handoff_text.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n## Handoff Summary\n{}",
+            truncate_chars(handoff_text, 2500)
+        )
+    };
+    let diff_section = match diff_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(diff) => format!("\n\n## Diff Summary\n{}", truncate_chars(diff, 2000)),
+        None => String::new(),
+    };
+
+    let prompt = format!(
+        "## Approval Metadata\n\
+         Approval ID: `{approval_id}`\n\
+         Kind: `{:?}`\n\
          Title: {title}\n\
          Task: {task_title}\n\
          Agent: {agent_id}\n\n\
          ## Description\n\
-         {desc}\n\n\
-         ## Handoff Summary\n\
-         {handoff}\n\n\
-         ## Diff Summary\n\
-         {diff}\n\n\
-         ## Raw Payload\n\
-         {payload}\n\n\
-         Return STRICT JSON matching this schema:\n\
-         {{\"conclusion\": \"1-2 sentence final conclusion\", \"highlights\": [\"key change 1\", \"key change 2\"], \"verification\": \"test/build status\", \"risks\": [\"any missing check or risk\"], \"recommendation\": \"approve|continue|reject\", \"recommendation_reason\": \"why\"}}{callback_note}",
+         {desc}{handoff_section}{diff_section}{raw_payload_section}{callback_note}",
         approval.kind,
         title = approval.title,
         task_title = linked_task
@@ -9820,18 +10807,12 @@ pub async fn summarize_approval_with_model(
             .unwrap_or("(none)"),
         agent_id = approval.agent_id.as_deref().unwrap_or("(none)"),
         desc = truncate_chars(&approval.description, 2500),
-        handoff = truncate_chars(handoff_text, 2500),
-        diff = truncate_chars(diff_summary.unwrap_or("(none)"), 2000),
-        payload = truncate_chars(
-            &serde_json::to_string_pretty(&approval.payload)
-                .map_err(|e| LokiroError::Internal(e.to_string()))?,
-            2000,
-        ),
     );
 
     let (events_tx, _events_rx) = mpsc::channel(32);
     let step_id = format!("summarize-{}", short_id(approval_id));
     let model_hint = binding.model.clone();
+    let prompt_for_usage = format!("{static_system_prompt}\n\n{prompt}");
     let ctx = ExecutionContext {
         workspace_id: workspace.id.clone(),
         run_id: approval.run_id.clone(),
@@ -9842,9 +10823,9 @@ pub async fn summarize_approval_with_model(
         working_dir: workspace_root.to_path_buf(),
         mcp_server_url: None,
         prompt: prompt.clone(),
-        system_prompt: None,
+        system_prompt: Some(static_system_prompt),
         session_continuation: None,
-        cache_key: None,
+        cache_key: Some(format!("lokiro:{}:approval-summary:{lang}", workspace.id)),
         conversation_history: Vec::new(),
         model: binding.model.clone(),
         effort: binding.effort,
@@ -9864,7 +10845,7 @@ pub async fn summarize_approval_with_model(
         binding.transport,
         model_hint.as_deref(),
         "approval_summary",
-        &prompt,
+        &prompt_for_usage,
         &outcome,
     )
     .await;
