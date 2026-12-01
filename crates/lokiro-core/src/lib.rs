@@ -10,9 +10,10 @@ pub use compiler::{
     compile_workflow, compile_workflow_with_docs, normalize_scope_pattern, scopes_overlap,
 };
 pub use context::{
-    AncestorContextSlice, ContextPacket, DEFAULT_CONTEXT_TOKEN_BUDGET, SiblingTaskSlice,
-    UpstreamHandoffSlice, build_context_packet, estimate_tokens, score_doc_relevance,
-    select_relevant_doc_ids,
+    AncestorContextSlice, ContextPacket, ContextSectionTokens, DEFAULT_CONTEXT_TOKEN_BUDGET,
+    SiblingTaskSlice, UpstreamHandoffSlice, build_context_packet, derive_prompt_cache_key,
+    estimate_tokens, render_layered_context_sections, sanitize_context_summary,
+    score_doc_relevance, select_relevant_doc_ids, truncate_to_token_budget,
 };
 pub use model::*;
 pub use policy::{

@@ -397,6 +397,89 @@ pub struct TelemetrySessionSummary {
     pub recent_calls: Vec<TelemetryRecentCall>,
 }
 
+/// Single-turn input growth threshold (in tokens) counted as a context spike burst.
+pub const CONTEXT_SPIKE_DELTA_THRESHOLD: u64 = 12_000;
+
+/// Inter-turn idle gap threshold (in seconds) above which a mid-session KV-cache drop
+/// is classified as an `idle_ttl_gap` expiration.
+pub const CACHE_IDLE_TTL_GAP_SECONDS: i64 = 240;
+
+/// Root-cause classification for a mid-session KV-cache invalidation drop.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheDropReason {
+    ModelSwitch,
+    IdleTtlGap,
+    PrefixInvalidation,
+}
+
+impl CacheDropReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelSwitch => "model_switch",
+            Self::IdleTtlGap => "idle_ttl_gap",
+            Self::PrefixInvalidation => "prefix_invalidation",
+        }
+    }
+}
+
+/// Counts and wasted uncached tokens across the three mid-session KV-cache drop root causes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CacheDropBreakdown {
+    pub model_switch_drops: u64,
+    pub model_switch_wasted_tokens: u64,
+    pub idle_ttl_gap_drops: u64,
+    pub idle_ttl_gap_wasted_tokens: u64,
+    pub prefix_invalidation_drops: u64,
+    pub prefix_invalidation_wasted_tokens: u64,
+    pub total_drops: u64,
+    pub total_wasted_tokens: u64,
+}
+
+/// Repeated high-cost context or KV-cache anti-pattern observed across historical turns.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ContextPatternHotspot {
+    pub kind: String,
+    pub pattern: String,
+    pub occurrences: u64,
+    pub tokens_impact: u64,
+}
+
+/// Structured, actionable context / KV-cache optimization recommendation.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ContextOptimizationRecommendation {
+    pub code: String,
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    pub estimated_recoverable_tokens: u64,
+}
+
+/// Aggregated historical context growth & KV-cache invalidation diagnostics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct ContextCacheDiagnostics {
+    pub analyzed_sessions: u64,
+    pub analyzed_turns: u64,
+    pub total_input_tokens: u64,
+    pub total_uncached_input_tokens: u64,
+    pub cold_start_uncached_tokens: u64,
+    pub mid_session_drop_uncached_tokens: u64,
+    pub steady_delta_uncached_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_session_drop_share_pct: Option<f64>,
+    pub cache_drops: CacheDropBreakdown,
+    pub peak_context_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_context_session_id: Option<String>,
+    pub single_turn_spike_count: u64,
+    pub single_turn_spike_threshold: u64,
+    pub max_single_turn_delta: u64,
+    #[serde(default)]
+    pub repeated_patterns: Vec<ContextPatternHotspot>,
+    #[serde(default)]
+    pub recommendations: Vec<ContextOptimizationRecommendation>,
+}
+
 /// Complete aggregated telemetry snapshot returned by `GET /api/v1/workspaces/{id}/dashboard`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct DashboardSnapshot {
@@ -421,6 +504,8 @@ pub struct DashboardSnapshot {
     pub task_usage_rank: Vec<RankedMetricItem>,
     #[serde(default)]
     pub sessions: Vec<TelemetrySessionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_diagnostics: Option<ContextCacheDiagnostics>,
 }
 
 /// Options controlling [`build_dashboard_snapshot`] windowing and filtering.
@@ -1766,6 +1851,9 @@ pub fn build_dashboard_snapshot(
         pinned_docs_tokens,
     };
 
+    let context_diagnostics =
+        Some(analyze_context_cache_diagnostics_refs(&scoped_records, docs));
+
     DashboardSnapshot {
         workspace_id: workspace_id.to_string(),
         generated_at: now,
@@ -1785,6 +1873,407 @@ pub fn build_dashboard_snapshot(
         tool_calls_rank,
         task_usage_rank,
         sessions,
+        context_diagnostics,
+    }
+}
+
+/// Analyzes historical [`LlmUsageRecord`] telemetry and [`MasterContextDoc`] state to decompose
+/// uncached input tokens, classify mid-session KV-cache drops (`model_switch`, `idle_ttl_gap`,
+/// `prefix_invalidation`), detect single-turn context spikes, and emit structured recommendations.
+pub fn analyze_context_cache_diagnostics(
+    records: &[LlmUsageRecord],
+    docs: &[MasterContextDoc],
+) -> ContextCacheDiagnostics {
+    let refs: Vec<&LlmUsageRecord> = records.iter().collect();
+    analyze_context_cache_diagnostics_refs(&refs, docs)
+}
+
+fn parse_explicit_drop_reason(meta: &Value) -> Option<CacheDropReason> {
+    match meta
+        .get("cache_drop_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some("model_switch") => Some(CacheDropReason::ModelSwitch),
+        Some("idle_ttl_gap") => Some(CacheDropReason::IdleTtlGap),
+        Some("prefix_invalidation") => Some(CacheDropReason::PrefixInvalidation),
+        _ => None,
+    }
+}
+
+fn analyze_context_cache_diagnostics_refs(
+    records: &[&LlmUsageRecord],
+    docs: &[MasterContextDoc],
+) -> ContextCacheDiagnostics {
+    let mut sessions: BTreeMap<String, Vec<&LlmUsageRecord>> = BTreeMap::new();
+    for r in records {
+        let key = r
+            .metadata
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|cid| format!("conv:{cid}"))
+            .or_else(|| {
+                r.task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|tid| format!("task:{tid}"))
+            })
+            .or_else(|| {
+                r.run_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|rid| format!("run:{rid}"))
+            })
+            .unwrap_or_else(|| format!("call:{}", r.id));
+        sessions.entry(key).or_default().push(*r);
+    }
+
+    let mut total_input_tokens: u64 = 0;
+    let mut total_uncached_input_tokens: u64 = 0;
+    let mut cold_start_uncached_tokens: u64 = 0;
+    let mut mid_session_drop_uncached_tokens: u64 = 0;
+    let mut steady_delta_uncached_tokens: u64 = 0;
+    let mut drops = CacheDropBreakdown::default();
+    let mut peak_context_tokens: u64 = 0;
+    let mut peak_context_session_id: Option<String> = None;
+    let mut single_turn_spike_count: u64 = 0;
+    let mut max_single_turn_delta: u64 = 0;
+    let mut analyzed_turns: u64 = 0;
+
+    // (kind, pattern) -> (occurrences, tokens_impact)
+    let mut pattern_acc: HashMap<(String, String), (u64, u64)> = HashMap::new();
+
+    for (session_id, mut turns) in sessions {
+        turns.sort_by(|a, b| {
+            let sa = a.metadata.get("step_index").and_then(Value::as_u64);
+            let sb = b.metadata.get("step_index").and_then(Value::as_u64);
+            match (sa, sb) {
+                (Some(ia), Some(ib)) => ia.cmp(&ib).then_with(|| a.created_at.cmp(&b.created_at)),
+                _ => a.created_at.cmp(&b.created_at),
+            }
+            .then_with(|| a.id.cmp(&b.id))
+        });
+
+        for (idx, turn) in turns.iter().enumerate() {
+            analyzed_turns += 1;
+            let turn_in = turn.total_input_tokens();
+            let turn_uncached = turn.input_tokens;
+            total_input_tokens = total_input_tokens.saturating_add(turn_in);
+            total_uncached_input_tokens = total_uncached_input_tokens.saturating_add(turn_uncached);
+
+            let ctx_len = turn
+                .context_used_tokens
+                .unwrap_or_else(|| turn.total_tokens())
+                .max(turn_in);
+            if ctx_len > peak_context_tokens {
+                peak_context_tokens = ctx_len;
+                peak_context_session_id = Some(session_id.clone());
+            }
+
+            if idx == 0 {
+                cold_start_uncached_tokens =
+                    cold_start_uncached_tokens.saturating_add(turn_uncached);
+                continue;
+            }
+
+            let prev = turns[idx - 1];
+            let prev_in = prev.total_input_tokens();
+            let delta_in = turn_in.saturating_sub(prev_in);
+            if delta_in > max_single_turn_delta {
+                max_single_turn_delta = delta_in;
+            }
+
+            if delta_in > CONTEXT_SPIKE_DELTA_THRESHOLD {
+                single_turn_spike_count += 1;
+                let mut tagged_tool = false;
+                if let Some(names) = turn.metadata.get("tool_names").and_then(Value::as_array) {
+                    let mut seen_in_turn = std::collections::HashSet::new();
+                    for name in names.iter().filter_map(Value::as_str) {
+                        let clean = name.trim();
+                        if !clean.is_empty() && seen_in_turn.insert(clean) {
+                            tagged_tool = true;
+                            let entry = pattern_acc
+                                .entry(("context_spike_tool".to_string(), clean.to_string()))
+                                .or_insert((0, 0));
+                            entry.0 += 1;
+                            entry.1 = entry.1.saturating_add(delta_in);
+                        }
+                    }
+                }
+                if !tagged_tool {
+                    let entry = pattern_acc
+                        .entry((
+                            "context_spike_phase".to_string(),
+                            if turn.phase.trim().is_empty() {
+                                "unknown".to_string()
+                            } else {
+                                turn.phase.trim().to_string()
+                            },
+                        ))
+                        .or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 = entry.1.saturating_add(delta_in);
+                }
+            }
+
+            let recomputed_prefix = turn_uncached.saturating_sub(delta_in);
+            let explicit_reason = parse_explicit_drop_reason(&turn.metadata);
+            let is_mid_session_drop = (explicit_reason.is_some() && recomputed_prefix > 0)
+                || (prev_in > 0
+                    && recomputed_prefix >= 500
+                    && (turn.cache_read_tokens == 0
+                        || recomputed_prefix.saturating_mul(5) >= prev_in));
+
+            if is_mid_session_drop {
+                let wasted = recomputed_prefix.min(turn_uncached);
+                let steady = turn_uncached.saturating_sub(wasted);
+                mid_session_drop_uncached_tokens =
+                    mid_session_drop_uncached_tokens.saturating_add(wasted);
+                steady_delta_uncached_tokens = steady_delta_uncached_tokens.saturating_add(steady);
+
+                let prev_model = prev.model.trim();
+                let curr_model = turn.model.trim();
+                let model_switched = turn
+                    .metadata
+                    .get("model_switched")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || (!prev_model.is_empty()
+                        && !curr_model.is_empty()
+                        && !prev_model.eq_ignore_ascii_case(curr_model));
+
+                let gap_sec = turn
+                    .metadata
+                    .get("prev_turn_gap_sec")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| (turn.created_at - prev.created_at).num_seconds().max(0));
+
+                let reason = if explicit_reason == Some(CacheDropReason::ModelSwitch)
+                    || model_switched
+                {
+                    CacheDropReason::ModelSwitch
+                } else if explicit_reason == Some(CacheDropReason::IdleTtlGap)
+                    || gap_sec > CACHE_IDLE_TTL_GAP_SECONDS
+                {
+                    CacheDropReason::IdleTtlGap
+                } else {
+                    CacheDropReason::PrefixInvalidation
+                };
+
+                drops.total_drops += 1;
+                drops.total_wasted_tokens = drops.total_wasted_tokens.saturating_add(wasted);
+                match reason {
+                    CacheDropReason::ModelSwitch => {
+                        drops.model_switch_drops += 1;
+                        drops.model_switch_wasted_tokens =
+                            drops.model_switch_wasted_tokens.saturating_add(wasted);
+                        let transition = format!(
+                            "{} -> {}",
+                            if prev_model.is_empty() { "unknown" } else { prev_model },
+                            if curr_model.is_empty() { "unknown" } else { curr_model }
+                        );
+                        let entry = pattern_acc
+                            .entry(("model_switch".to_string(), transition))
+                            .or_insert((0, 0));
+                        entry.0 += 1;
+                        entry.1 = entry.1.saturating_add(wasted);
+                    }
+                    CacheDropReason::IdleTtlGap => {
+                        drops.idle_ttl_gap_drops += 1;
+                        drops.idle_ttl_gap_wasted_tokens =
+                            drops.idle_ttl_gap_wasted_tokens.saturating_add(wasted);
+                        let entry = pattern_acc
+                            .entry(("idle_ttl_gap".to_string(), format!("gap>{CACHE_IDLE_TTL_GAP_SECONDS}s")))
+                            .or_insert((0, 0));
+                        entry.0 += 1;
+                        entry.1 = entry.1.saturating_add(wasted);
+                    }
+                    CacheDropReason::PrefixInvalidation => {
+                        drops.prefix_invalidation_drops += 1;
+                        drops.prefix_invalidation_wasted_tokens =
+                            drops.prefix_invalidation_wasted_tokens.saturating_add(wasted);
+                        let label = if curr_model.is_empty() {
+                            "same-model prefix change".to_string()
+                        } else {
+                            format!("{curr_model} prefix change")
+                        };
+                        let entry = pattern_acc
+                            .entry(("prefix_invalidation".to_string(), label))
+                            .or_insert((0, 0));
+                        entry.0 += 1;
+                        entry.1 = entry.1.saturating_add(wasted);
+                    }
+                }
+            } else {
+                steady_delta_uncached_tokens =
+                    steady_delta_uncached_tokens.saturating_add(turn_uncached);
+            }
+        }
+    }
+
+    let analyzed_sessions = {
+        let mut unique = std::collections::HashSet::new();
+        for r in records {
+            let key = r
+                .metadata
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|cid| format!("conv:{cid}"))
+                .or_else(|| {
+                    r.task_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|tid| format!("task:{tid}"))
+                })
+                .or_else(|| {
+                    r.run_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|rid| format!("run:{rid}"))
+                })
+                .unwrap_or_else(|| format!("call:{}", r.id));
+            unique.insert(key);
+        }
+        unique.len() as u64
+    };
+
+    let mut repeated_patterns: Vec<ContextPatternHotspot> = pattern_acc
+        .into_iter()
+        .map(|((kind, pattern), (occurrences, tokens_impact))| ContextPatternHotspot {
+            kind,
+            pattern,
+            occurrences,
+            tokens_impact,
+        })
+        .collect();
+    repeated_patterns.sort_by(|a, b| {
+        b.tokens_impact
+            .cmp(&a.tokens_impact)
+            .then_with(|| b.occurrences.cmp(&a.occurrences))
+            .then_with(|| a.pattern.cmp(&b.pattern))
+    });
+    repeated_patterns.truncate(8);
+
+    let mut recommendations = Vec::new();
+
+    if docs.is_empty() {
+        recommendations.push(ContextOptimizationRecommendation {
+            code: "EMPTY_MASTER_CONTEXT".to_string(),
+            severity: "high".to_string(),
+            title: "Pin a compact Workspace Architecture & Hot-File Map".to_string(),
+            detail: "Workspace has 0 Master Context docs; sessions repeatedly cold-scan large source files and MCP schemas. Pin a compact architecture & hot-file index doc (800-1,200 tokens).".to_string(),
+            estimated_recoverable_tokens: cold_start_uncached_tokens / 3,
+        });
+    }
+
+    if drops.model_switch_drops > 0 {
+        recommendations.push(ContextOptimizationRecommendation {
+            code: "DYNAMIC_MODEL_SWITCH_DROPS".to_string(),
+            severity: "high".to_string(),
+            title: "Lock sessions to a cache-stable single model".to_string(),
+            detail: format!(
+                "{} mid-session KV-cache drops ({} wasted uncached tokens) were caused by dynamic model switches. Enable cache-stable single-model locking (e.g., gemini-4-neon-high) instead of dynamic orchestrator routing.",
+                drops.model_switch_drops, drops.model_switch_wasted_tokens
+            ),
+            estimated_recoverable_tokens: drops.model_switch_wasted_tokens,
+        });
+    }
+
+    if drops.prefix_invalidation_drops > 0 {
+        recommendations.push(ContextOptimizationRecommendation {
+            code: "PREFIX_INVALIDATION_DROPS".to_string(),
+            severity: "high".to_string(),
+            title: "Strictly separate static prefix from volatile runtime deltas".to_string(),
+            detail: format!(
+                "{} same-model mid-session KV-cache invalidations ({} wasted uncached tokens) occurred within the TTL window. Keep volatile sibling status, handoffs, leases, and channel messages out of the static system prefix.",
+                drops.prefix_invalidation_drops, drops.prefix_invalidation_wasted_tokens
+            ),
+            estimated_recoverable_tokens: drops.prefix_invalidation_wasted_tokens,
+        });
+    }
+
+    if drops.idle_ttl_gap_drops > 0 {
+        recommendations.push(ContextOptimizationRecommendation {
+            code: "IDLE_TTL_CACHE_EXPIRY".to_string(),
+            severity: "medium".to_string(),
+            title: "Extend prompt cache retention or reduce inter-turn idle gaps".to_string(),
+            detail: format!(
+                "{} KV-cache drops ({} wasted uncached tokens) followed idle gaps >{}s. Configure extended prompt_cache_retention or batch sibling turns closer together.",
+                drops.idle_ttl_gap_drops, drops.idle_ttl_gap_wasted_tokens, CACHE_IDLE_TTL_GAP_SECONDS
+            ),
+            estimated_recoverable_tokens: drops.idle_ttl_gap_wasted_tokens,
+        });
+    }
+
+    if peak_context_tokens >= 120_000 {
+        recommendations.push(ContextOptimizationRecommendation {
+            code: "LONG_SESSION_COMPACTION".to_string(),
+            severity: if peak_context_tokens >= 250_000 {
+                "high".to_string()
+            } else {
+                "medium".to_string()
+            },
+            title: "Enable bounded history compaction for long sessions".to_string(),
+            detail: format!(
+                "Peak session context reached {} tokens{}. Apply bounded sliding-window turn compaction and token-budgeted context slicing to prevent quadratic input growth.",
+                peak_context_tokens,
+                peak_context_session_id
+                    .as_deref()
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default()
+            ),
+            estimated_recoverable_tokens: steady_delta_uncached_tokens / 4,
+        });
+    }
+
+    if single_turn_spike_count > 0 {
+        recommendations.push(ContextOptimizationRecommendation {
+            code: "CONTEXT_SPIKE_BURSTS".to_string(),
+            severity: if single_turn_spike_count >= 3 {
+                "medium".to_string()
+            } else {
+                "info".to_string()
+            },
+            title: "Curb single-turn context spikes from bulk file reads".to_string(),
+            detail: format!(
+                "{} turn(s) increased input context by >{} tokens (max single-turn delta: {} tokens). Use targeted line-range reads and Planner file-scope hints.",
+                single_turn_spike_count, CONTEXT_SPIKE_DELTA_THRESHOLD, max_single_turn_delta
+            ),
+            estimated_recoverable_tokens: max_single_turn_delta.saturating_sub(CONTEXT_SPIKE_DELTA_THRESHOLD),
+        });
+    }
+
+    let mid_session_drop_share_pct = (total_uncached_input_tokens > 0).then(|| {
+        round_pct(
+            mid_session_drop_uncached_tokens as f64 / total_uncached_input_tokens as f64 * 100.0,
+        )
+    });
+
+    ContextCacheDiagnostics {
+        analyzed_sessions,
+        analyzed_turns,
+        total_input_tokens,
+        total_uncached_input_tokens,
+        cold_start_uncached_tokens,
+        mid_session_drop_uncached_tokens,
+        steady_delta_uncached_tokens,
+        mid_session_drop_share_pct,
+        cache_drops: drops,
+        peak_context_tokens,
+        peak_context_session_id,
+        single_turn_spike_count,
+        single_turn_spike_threshold: CONTEXT_SPIKE_DELTA_THRESHOLD,
+        max_single_turn_delta,
+        repeated_patterns,
+        recommendations,
     }
 }
 
