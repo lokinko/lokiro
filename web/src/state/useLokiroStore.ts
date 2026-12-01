@@ -165,6 +165,10 @@ export function useLokiroStore() {
   const taskMutationGenRef = useRef<number>(0);
   const activeTabRef = useRef<ConsoleTab>(activeTab);
   activeTabRef.current = activeTab;
+  const liveDashboardRef = useRef<DashboardSnapshot | null>(liveDashboard);
+  liveDashboardRef.current = liveDashboard;
+  const dashboardReqGenRef = useRef<number>(0);
+  const dashboardVisibleInFlightRef = useRef<number>(0);
   const wsRefreshTimerRef = useRef<number | null>(null);
   const pendingWsRefreshRef = useRef<{
     tasks: boolean;
@@ -271,13 +275,16 @@ export function useLokiroStore() {
       if (backendMode !== "live" || !activeWorkspaceId) return;
       const reqWsId = activeWorkspaceId;
       const reqSwitchGen = wsSyncRef.current.switchGen;
+      const reqGen = ++dashboardReqGenRef.current;
       const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
+      const isLatest = () => isCurrentWs() && dashboardReqGenRef.current === reqGen;
       const effRange = overrides?.range ?? dashboardRange;
       const effDate =
         overrides && "dateFilter" in overrides
           ? overrides.dateFilter
           : dashboardDateFilter;
       if (!overrides?.silent) {
+        dashboardVisibleInFlightRef.current += 1;
         setDashboardLoading(true);
         setDashboardError(null);
       }
@@ -286,7 +293,7 @@ export function useLokiroStore() {
           range: effRange,
           date: effDate ?? undefined,
         });
-        if (!isCurrentWs()) return;
+        if (!isLatest()) return;
         if (!snap || typeof snap !== "object" || !("kpis" in snap) || !("date_range" in snap)) {
           throw new Error(
             tr(
@@ -298,8 +305,8 @@ export function useLokiroStore() {
         setLiveDashboard(snap);
         setDashboardError(null);
       } catch (err) {
-        if (!isCurrentWs()) return;
-        if (!overrides?.silent || liveDashboard === null) {
+        if (!isLatest()) return;
+        if (!overrides?.silent || liveDashboardRef.current === null) {
           setDashboardError(
             err instanceof Error
               ? err.message
@@ -310,10 +317,18 @@ export function useLokiroStore() {
           );
         }
       } finally {
-        if (!overrides?.silent && isCurrentWs()) setDashboardLoading(false);
+        if (!overrides?.silent) {
+          dashboardVisibleInFlightRef.current = Math.max(
+            0,
+            dashboardVisibleInFlightRef.current - 1
+          );
+          if (isCurrentWs() && dashboardVisibleInFlightRef.current === 0) {
+            setDashboardLoading(false);
+          }
+        }
       }
     },
-    [activeWorkspaceId, backendMode, dashboardDateFilter, dashboardRange, liveDashboard]
+    [activeWorkspaceId, backendMode, dashboardDateFilter, dashboardRange]
   );
 
   const loadWorkspaceData = useCallback(
@@ -761,7 +776,7 @@ export function useLokiroStore() {
   // Fetch dashboard when live workspace / range / filter / active tab changes
   useEffect(() => {
     if (backendMode !== "live" || !activeWorkspaceId) return;
-    if (activeTab !== "dashboard" && liveDashboard !== null) return;
+    if (activeTab !== "dashboard" && liveDashboardRef.current !== null) return;
     void refreshDashboard();
   }, [
     backendMode,
@@ -937,7 +952,10 @@ export function useLokiroStore() {
       setSelectedTaskId(null);
       setLastCompiledPlan(null);
       setDecomposingTaskIds({});
+      dashboardReqGenRef.current += 1;
+      dashboardVisibleInFlightRef.current = 0;
       setLiveDashboard(null);
+      setDashboardLoading(false);
       setDashboardError(null);
     },
     [cancelPendingWsRefresh]
