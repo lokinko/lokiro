@@ -4151,3 +4151,174 @@ async fn shared_sessions_queries_filter_strictly_by_scope_and_workspace() {
     assert_eq!(ws2_sessions.len(), 2);
     assert!(ws2_sessions.iter().all(|r| r.parent_task_id == "t-s2"));
 }
+
+#[tokio::test]
+async fn wave_unlock_and_run_transitions_emit_task_updated_and_progress_guards_terminal_tasks() {
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-sync-ev", "/tmp/ws-sync-ev"))
+        .await
+        .unwrap();
+
+    let parent = make_task(
+        "p-ev",
+        "ws-sync-ev",
+        TaskStatus::Backlog,
+        IsolationMode::SharedLock,
+        &[],
+    );
+    let mut child = make_task(
+        "c-ev",
+        "ws-sync-ev",
+        TaskStatus::Backlog,
+        IsolationMode::GitWorktree,
+        &["src/child.rs"],
+    );
+    child.parent_task_id = Some("p-ev".to_string());
+    child.approval_policy = ApprovalPolicy::OnComplete;
+
+    let mut done_parent = make_task(
+        "p-done-ev",
+        "ws-sync-ev",
+        TaskStatus::Done,
+        IsolationMode::SharedLock,
+        &[],
+    );
+    done_parent.parent_task_id = None;
+
+    let p = store.create_task(parent).await.unwrap();
+    let c = store.create_task(child).await.unwrap();
+    let _ = store.create_task(done_parent).await.unwrap();
+
+    let edge = store
+        .create_edge(TaskEdge {
+            id: "e-p-c".to_string(),
+            workspace_id: "ws-sync-ev".to_string(),
+            from_task_id: p.id.clone(),
+            to_task_id: c.id.clone(),
+            kind: EdgeKind::HardDependency,
+            condition: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let plan = compile_workflow(
+        &[p.clone(), c.clone()],
+        &[edge],
+        &[],
+        &CompileOptions {
+            entry_task_ids: vec![p.id.clone()],
+            max_parallel_per_wave: None,
+            include_pinned_context: false,
+        },
+    )
+    .unwrap();
+
+    let (run, _, _) = store
+        .start_run("ws-sync-ev", plan.clone(), "human_director")
+        .await
+        .unwrap();
+
+    // 1. start_run must emit task.updated events for Backlog -> Ready/Blocked transitions
+    let all_start_events = store
+        .list_timeline("ws-sync-ev", None, None, None, Some(100))
+        .await
+        .unwrap();
+    let start_events = store
+        .list_timeline("ws-sync-ev", Some(&run.id), None, Some("task.updated"), Some(50))
+        .await
+        .unwrap();
+    assert!(
+        start_events.iter().any(|ev| {
+            ev.task_id.as_deref() == Some("c-ev")
+                && ev.payload["status"] == "ready"
+                && ev.payload["previous_status"] == "backlog"
+        }),
+        "expected task.updated ready for child on start_run; got: {start_events:?}; all={all_start_events:?}; waves={:?}",
+        plan.waves
+    );
+    assert!(
+        start_events.iter().any(|ev| {
+            ev.task_id.as_deref() == Some("p-ev")
+                && ev.payload["status"] == "blocked"
+                && ev.payload["previous_status"] == "backlog"
+        }),
+        "expected task.updated blocked for parent on start_run; got: {start_events:?}"
+    );
+
+    // 2. Claim child, report active progress, handoff to in_review -> subsequent progress must be rejected
+    store
+        .register_agent(make_agent("ag-ev", "ws-sync-ev"))
+        .await
+        .unwrap();
+    store
+        .claim_task_atomic("ws-sync-ev", Some(&run.id), "c-ev", "ag-ev", Some(120))
+        .await
+        .unwrap();
+    store
+        .report_task_progress("ws-sync-ev", Some(&run.id), "c-ev", "ag-ev", Some(40), "working")
+        .await
+        .unwrap();
+    let handoff = store
+        .submit_task_handoff(
+            "ws-sync-ev",
+            Some(&run.id),
+            "c-ev",
+            "ag-ev",
+            "child done",
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(handoff.task_status, TaskStatus::InReview);
+
+    let err_in_review = store
+        .report_task_progress(
+            "ws-sync-ev",
+            Some(&run.id),
+            "c-ev",
+            "ag-ev",
+            Some(90),
+            "stale progress",
+        )
+        .await
+        .expect_err("report_task_progress must reject in_review tasks");
+    assert!(matches!(err_in_review, LokiroError::Conflict(_)));
+
+    // 3. Approve child -> advance_run_waves unlocks parent wave 1 and emits task.updated (reason=wave_unlocked)
+    let app_id = handoff.approval_id.expect("approval id");
+    store
+        .resolve_approval(&app_id, true, "human_director", Some("LGTM"))
+        .await
+        .unwrap();
+
+    let err_done = store
+        .report_task_progress(
+            "ws-sync-ev",
+            Some(&run.id),
+            "c-ev",
+            "ag-ev",
+            Some(99),
+            "stale progress after done",
+        )
+        .await
+        .expect_err("report_task_progress must reject done tasks");
+    assert!(matches!(err_done, LokiroError::Conflict(_)));
+
+    let all_updates = store
+        .list_timeline("ws-sync-ev", Some(&run.id), None, Some("task.updated"), Some(100))
+        .await
+        .unwrap();
+    assert!(
+        all_updates.iter().any(|ev| {
+            ev.task_id.as_deref() == Some("p-ev")
+                && ev.payload["status"] == "ready"
+                && ev.payload["previous_status"] == "blocked"
+                && ev.payload["wave_index"] == 1
+                && ev.payload["reason"] == "wave_unlocked"
+        }),
+        "expected task.updated wave_unlocked for parent; got: {all_updates:?}"
+    );
+}
