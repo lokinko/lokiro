@@ -7830,3 +7830,527 @@ async fn e2e_live_joint_two_agent_conflict_resolution_via_antigravity_stub() {
 
     ls_handle.abort();
 }
+
+#[tokio::test]
+async fn e2e_live_conflict_skips_phase1_with_handoff_and_incrementally_retries_round2() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let tmp = TempDirGuard::new("lokiro-e2e-incremental-retry");
+    let repo_dir = tmp.path.clone();
+    init_git_repo(&repo_dir);
+    std::fs::write(repo_dir.join("keep_r1.txt"), "base_r1\n").unwrap();
+    std::fs::write(repo_dir.join("fix_r2.txt"), "base_r2\n").unwrap();
+    Command::new(resolve_git_binary())
+        .args(["add", "-A"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    Command::new(resolve_git_binary())
+        .args(["commit", "-m", "add two files"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "incremental-live-ws",
+            "root_path": repo_dir.to_string_lossy(),
+            "default_isolation": "git_worktree"
+        })),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+    let seq = Arc::new(AtomicUsize::new(0));
+    let in_round = Arc::new(AtomicUsize::new(0));
+    let signoff_round = Arc::new(AtomicUsize::new(0));
+    let round2_preserved_r1_edit = Arc::new(AtomicBool::new(false));
+    let conv_summaries: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let phases_seen: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let seq_srv = Arc::clone(&seq);
+    let in_round_srv = Arc::clone(&in_round);
+    let signoff_round_srv = Arc::clone(&signoff_round);
+    let preserved_srv = Arc::clone(&round2_preserved_r1_edit);
+    let sum_srv = Arc::clone(&conv_summaries);
+    let phases_srv = Arc::clone(&phases_seen);
+
+    let ls_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else {
+                break;
+            };
+            let seq_ref = Arc::clone(&seq_srv);
+            let in_round_ref = Arc::clone(&in_round_srv);
+            let signoff_round_ref = Arc::clone(&signoff_round_srv);
+            let preserved_ref = Arc::clone(&preserved_srv);
+            let sum_ref = Arc::clone(&sum_srv);
+            let phases_ref = Arc::clone(&phases_srv);
+
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else { return; };
+                    if n == 0 { return; }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let req_headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len = req_headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            val.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = sock.read(&mut chunk).await else { return; };
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let body_raw = &raw[header_end..(header_end + content_len).min(raw.len())];
+                let body_json: Value = serde_json::from_slice(body_raw).unwrap_or(Value::Null);
+
+                let resp_body = if req_headers.contains("CreateConversation") {
+                    let idx = seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    let cid = format!("conv-incr-{idx}");
+                    let prompt_text = body_json["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+
+                    let summary = if prompt_text.contains("Counterparty Agent")
+                        && prompt_text.contains("Read-Only Advisory")
+                    {
+                        phases_ref.lock().unwrap().push("cp_proposal".to_string());
+                        "Unexpected live proposal".to_string()
+                    } else if prompt_text.contains("Incoming Agent")
+                        && prompt_text.contains("Your worktree")
+                    {
+                        let r = in_round_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                        phases_ref.lock().unwrap().push(format!("in_resolve_{r}"));
+                        if let Some(start) = prompt_text.find("Your worktree `") {
+                            let rest = &prompt_text[start + "Your worktree `".len()..];
+                            if let Some(end) = rest.find('`') {
+                                let wt = PathBuf::from(&rest[..end]);
+                                if r == 1 {
+                                    // Round 1: cleanly resolves keep_r1.txt, but omits counterparty line in fix_r2.txt.
+                                    std::fs::write(
+                                        wt.join("keep_r1.txt"),
+                                        "base_r1\nr1 from A\nr1 from B\n",
+                                    )
+                                    .unwrap();
+                                    std::fs::write(wt.join("fix_r2.txt"), "base_r2\nr2 from B\n")
+                                        .unwrap();
+                                } else {
+                                    // Round 2: verify keep_r1.txt STILL has Round 1's resolution (not reset by abort!).
+                                    let existing_r1 =
+                                        std::fs::read_to_string(wt.join("keep_r1.txt"))
+                                            .unwrap_or_default();
+                                    if existing_r1 == "base_r1\nr1 from A\nr1 from B\n"
+                                        && !existing_r1.contains("<<<<<<<")
+                                    {
+                                        preserved_ref.store(true, Ordering::SeqCst);
+                                    }
+                                    // Incrementally fix ONLY fix_r2.txt without rewriting keep_r1.txt.
+                                    std::fs::write(
+                                        wt.join("fix_r2.txt"),
+                                        "base_r2\nr2 from A\nr2 from B\n",
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                        }
+                        format!("Incoming resolution round {r}")
+                    } else if prompt_text.contains("Counterparty Agent")
+                        && prompt_text.contains("Proposed Resolution Diff")
+                    {
+                        let r = signoff_round_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                        phases_ref.lock().unwrap().push(format!("cp_signoff_{r}"));
+                        if r == 1 {
+                            r#"{"approved": false, "feedback": "Missing 'r2 from A' in fix_r2.txt; keep keep_r1.txt intact."}"#
+                                .to_string()
+                        } else {
+                            r#"{"approved": true, "feedback": "Incremental Round 2 fix approved."}"#
+                                .to_string()
+                        }
+                    } else {
+                        "Generic summary".to_string()
+                    };
+
+                    sum_ref.lock().unwrap().insert(cid.clone(), summary);
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "updateTime": "2026-11-30T00:00:00Z",
+                                "summary": ""
+                            }
+                        }
+                    })
+                } else {
+                    let cid = body_json["conversationId"].as_str().unwrap_or("unknown");
+                    let summary = sum_ref
+                        .lock()
+                        .unwrap()
+                        .get(cid)
+                        .cloned()
+                        .unwrap_or_else(|| "Idle".to_string());
+                    json!({
+                        "conversation": {
+                            "id": cid,
+                            "state": {
+                                "runState": "RUN_STATE_IDLE",
+                                "updateTime": "2026-11-30T00:00:05Z",
+                                "summary": summary
+                            }
+                        }
+                    })
+                };
+
+                let body_str = serde_json::to_string(&resp_body).unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "csrf-incr",
+            None,
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    for aid in ["incr-ag-a", "incr-ag-b"] {
+        srv.state
+            .store
+            .register_agent(AgentInfo {
+                id: aid.to_string(),
+                workspace_id: ws_id.clone(),
+                name: aid.to_string(),
+                provider: AgentProvider::Antigravity,
+                transport: AgentTransport::AntigravityConversation,
+                status: AgentStatus::Idle,
+                capabilities: vec![],
+                current_task_id: None,
+                last_heartbeat_at: chrono::Utc::now(),
+                metadata: json!({}),
+                registered_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let t_a = srv
+        .state
+        .store
+        .create_task(lokiro_core::TaskNode {
+            id: "task-a-incr".to_string(),
+            workspace_id: ws_id.clone(),
+            title: "Incr Task A".to_string(),
+            description: "Merged task with handoff context".to_string(),
+            status: TaskStatus::Ready,
+            priority: 10,
+            isolation_mode: lokiro_core::IsolationMode::GitWorktree,
+            approval_policy: lokiro_core::ApprovalPolicy::None,
+            discovery_policy: lokiro_core::DiscoveryPolicy::default(),
+            write_scope: vec!["keep_r1.txt".to_string(), "fix_r2.txt".to_string()],
+            read_scope: vec![],
+            context_doc_ids: vec![],
+            assigned_agent_id: Some("incr-ag-a".to_string()),
+            preferred_provider: Some(AgentProvider::Antigravity),
+            created_by_type: lokiro_core::TaskAuthorType::Human,
+            created_by_id: "human_director".to_string(),
+            parent_task_id: None,
+            kanban_column: "ready".to_string(),
+            position_x: 0.0,
+            position_y: 0.0,
+            version: 1,
+            metadata: json!({}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let t_b = srv
+        .state
+        .store
+        .create_task(lokiro_core::TaskNode {
+            id: "task-b-incr".to_string(),
+            workspace_id: ws_id.clone(),
+            title: "Incr Task B".to_string(),
+            description: "Incoming task needing incremental retry".to_string(),
+            status: TaskStatus::InReview,
+            priority: 10,
+            isolation_mode: lokiro_core::IsolationMode::GitWorktree,
+            approval_policy: lokiro_core::ApprovalPolicy::OnComplete,
+            discovery_policy: lokiro_core::DiscoveryPolicy::default(),
+            write_scope: vec!["keep_r1.txt".to_string(), "fix_r2.txt".to_string()],
+            read_scope: vec![],
+            context_doc_ids: vec![],
+            assigned_agent_id: Some("incr-ag-b".to_string()),
+            preferred_provider: Some(AgentProvider::Antigravity),
+            created_by_type: lokiro_core::TaskAuthorType::Human,
+            created_by_id: "human_director".to_string(),
+            parent_task_id: None,
+            kanban_column: "in_review".to_string(),
+            position_x: 0.0,
+            position_y: 0.0,
+            version: 1,
+            metadata: json!({}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let plan = lokiro_core::compile_workflow(
+        &[t_a.clone(), t_b.clone()],
+        &[],
+        &[t_a.id.clone(), t_b.id.clone()],
+        &lokiro_core::CompileOptions {
+            entry_task_ids: vec![t_a.id.clone(), t_b.id.clone()],
+            max_parallel_per_wave: None,
+            include_pinned_context: true,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = srv
+        .state
+        .store
+        .start_run(&ws_id, plan, "human_director")
+        .await
+        .unwrap();
+
+    // Claim & submit handoff for Task A so its `run_steps` row has persisted handoff_summary + diff_summary.
+    srv.state
+        .store
+        .claim_task_atomic(&ws_id, Some(&run.id), &t_a.id, "incr-ag-a", Some(60))
+        .await
+        .unwrap();
+    srv.state
+        .store
+        .submit_task_handoff(
+            &ws_id,
+            Some(&run.id),
+            &t_a.id,
+            "incr-ag-a",
+            "Must preserve 'r1 from A' in keep_r1.txt and 'r2 from A' in fix_r2.txt.",
+            Some("diff --git a/keep_r1.txt b/keep_r1.txt\n+r1 from A\n+r2 from A"),
+            Some(false),
+        )
+        .await
+        .unwrap();
+
+    let base_branch = String::from_utf8_lossy(
+        &Command::new(resolve_git_binary())
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let wt_a = srv
+        .state
+        .worktree_mgr
+        .create_worktree(&repo_dir, &run.id, &t_a.id, Some(&base_branch))
+        .await
+        .unwrap();
+    let wt_b = srv
+        .state
+        .worktree_mgr
+        .create_worktree(&repo_dir, &run.id, &t_b.id, Some(&base_branch))
+        .await
+        .unwrap();
+
+    std::fs::write(wt_a.worktree_path.join("keep_r1.txt"), "base_r1\nr1 from A\n").unwrap();
+    std::fs::write(wt_a.worktree_path.join("fix_r2.txt"), "base_r2\nr2 from A\n").unwrap();
+    srv.state
+        .worktree_mgr
+        .commit_worktree_changes(&wt_a.worktree_path, "feat: A edits both files")
+        .await
+        .unwrap();
+    let merge_a_sha = srv
+        .state
+        .worktree_mgr
+        .merge_worktree_to_base(&repo_dir, &wt_a.branch, &base_branch)
+        .await
+        .unwrap();
+    srv.state
+        .worktree_mgr
+        .cleanup_worktree(&repo_dir, &wt_a.worktree_path, Some(&wt_a.branch))
+        .await
+        .unwrap();
+    srv.state
+        .store
+        .append_audit_event(
+            &ws_id,
+            Some(&run.id),
+            Some(&t_a.id),
+            Some("incr-ag-a"),
+            "worktree.merged",
+            "system",
+            json!({
+                "branch": wt_a.branch,
+                "target_branch": base_branch,
+                "merge_sha": merge_a_sha,
+                "agent_id": "incr-ag-a",
+                "changed_files": ["keep_r1.txt", "fix_r2.txt"],
+            }),
+        )
+        .await
+        .unwrap();
+
+    std::fs::write(wt_b.worktree_path.join("keep_r1.txt"), "base_r1\nr1 from B\n").unwrap();
+    std::fs::write(wt_b.worktree_path.join("fix_r2.txt"), "base_r2\nr2 from B\n").unwrap();
+    srv.state
+        .worktree_mgr
+        .commit_worktree_changes(&wt_b.worktree_path, "feat: B edits both files")
+        .await
+        .unwrap();
+
+    srv.state
+        .store
+        .upsert_pending_worktree_merge(lokiro_store::PendingWorktreeMergeRecord {
+            run_id: run.id.clone(),
+            task_id: t_b.id.clone(),
+            repo_root: repo_dir.to_string_lossy().to_string(),
+            worktree_path: wt_b.worktree_path.to_string_lossy().to_string(),
+            branch: wt_b.branch.clone(),
+            target_branch: base_branch.clone(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    let app_b = srv
+        .state
+        .store
+        .create_approval(lokiro_core::ApprovalRequest {
+            id: Uuid::new_v4().to_string(),
+            workspace_id: ws_id.clone(),
+            run_id: Some(run.id.clone()),
+            task_id: Some(t_b.id.clone()),
+            agent_id: Some("incr-ag-b".to_string()),
+            kind: ApprovalKind::TaskCompletion,
+            title: "Approve Incr Task B".to_string(),
+            description: "Triggers optimized live joint conflict resolution".to_string(),
+            payload: json!({}),
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decision_note: None,
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+        })
+        .await
+        .unwrap();
+
+    let res_b = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/approvals/{}/resolve", app_b.id),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(res_b.status, 200, "{}", res_b.text());
+
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let channel_id = loop {
+        let conflicts = http_request(
+            addr,
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/worktree-conflicts?run_id={}", run.id),
+            None,
+        )
+        .await
+        .json();
+        if conflicts
+            .as_array()
+            .is_some_and(|c| !c.is_empty() && c[0]["status"] == "resolved")
+        {
+            break conflicts[0]["conflict_channel_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for incremental conflict resolution: {conflicts}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    // 1. Phase 1 live LLM turn was skipped because Task A already had handoff/diff context.
+    let seen = phases_seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            "in_resolve_1".to_string(),
+            "cp_signoff_1".to_string(),
+            "in_resolve_2".to_string(),
+            "cp_signoff_2".to_string(),
+        ]
+    );
+
+    // 2. Round 2 preserved Round 1's clean keep_r1.txt edit in the worktree (no abort wipe!).
+    assert!(
+        round2_preserved_r1_edit.load(Ordering::SeqCst),
+        "Round 2 should preserve Round 1's resolved keep_r1.txt for incremental repair"
+    );
+
+    // 3. Conflict channel contains the synthesized preservation constraints from Task A's handoff.
+    let msgs = srv
+        .state
+        .store
+        .list_discussion_messages(&channel_id, None, Some(50))
+        .await
+        .unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.content.contains("[Structured Preservation Constraints]")),
+        "expected synthesized preservation constraints in conflict channel: {msgs:?}"
+    );
+
+    // 4. Both files merged cleanly with both parties' edits preserved.
+    let final_r1 = std::fs::read_to_string(repo_dir.join("keep_r1.txt")).unwrap();
+    let final_r2 = std::fs::read_to_string(repo_dir.join("fix_r2.txt")).unwrap();
+    assert!(final_r1.contains("r1 from A") && final_r1.contains("r1 from B"));
+    assert!(final_r2.contains("r2 from A") && final_r2.contains("r2 from B"));
+    assert!(!final_r1.contains("<<<<<<<") && !final_r2.contains("<<<<<<<"));
+
+    ls_handle.abort();
+}
