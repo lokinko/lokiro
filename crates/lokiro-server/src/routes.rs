@@ -2110,17 +2110,19 @@ async fn retry_worktree_conflict(
     body: Option<Json<RetryWorktreeConflictRequest>>,
 ) -> ApiResult<Json<WorktreeMergeConflictRecord>> {
     let rec = state.store.get_worktree_merge_conflict(&conflict_id).await?;
-    let guidance = body
-        .and_then(|Json(r)| r.guidance)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let _ = state
-        .orchestrator_tx
-        .send(OrchestratorCommand::RetryConflictResolution {
-            conflict_id: conflict_id.clone(),
-            human_guidance: guidance,
-        })
-        .await;
+    if rec.status != lokiro_store::WorktreeConflictStatus::Resolved {
+        let guidance = body
+            .and_then(|Json(r)| r.guidance)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let _ = state
+            .orchestrator_tx
+            .send(OrchestratorCommand::RetryConflictResolution {
+                conflict_id: conflict_id.clone(),
+                human_guidance: guidance,
+            })
+            .await;
+    }
     Ok(Json(rec))
 }
 
@@ -2345,10 +2347,40 @@ async fn resolve_approval(
         }
         ApprovalResolutionKind::Approved | ApprovalResolutionKind::Rejected => {
             let approve = matches!(resolution, ApprovalResolutionKind::Approved);
-            let updated = state
+            // Guard against concurrent wave advancement between marking a TaskCompletion task
+            // `Done` and finishing its deferred Git worktree merge / conflict resolution.
+            let pending_merge_key = if approve {
+                state
+                    .store
+                    .get_approval(&approval_id)
+                    .await
+                    .ok()
+                    .and_then(|a| {
+                        if a.kind == lokiro_core::ApprovalKind::TaskCompletion {
+                            a.run_id.zip(a.task_id)
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+            if let Some((ref rid, ref tid)) = pending_merge_key {
+                crate::orchestrator::mark_approval_merge_pending(rid, tid).await;
+            }
+            let updated = match state
                 .store
                 .resolve_approval_with_options(&approval_id, approve, decided_by, note, false)
-                .await?;
+                .await
+            {
+                Ok(u) => u,
+                Err(err) => {
+                    if let Some((ref rid, ref tid)) = pending_merge_key {
+                        crate::orchestrator::clear_approval_merge_pending(rid, tid).await;
+                    }
+                    return Err(err.into());
+                }
+            };
             state.reconcile_workspace_leases(&updated.workspace_id).await;
 
             // Immediately wake any waiting runtime adapter oneshot channel and notify orchestrator
