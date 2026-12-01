@@ -77,6 +77,7 @@ import {
   findWorkspaceByWorkingPath,
   normalizeWorkingPath,
 } from "../utils/workspacePath";
+import { collectCascadeDeleteTaskIds } from "../utils/taskHierarchy";
 import {
   applyAuditEventToRunSteps,
   applyAuditEventToTasks,
@@ -201,6 +202,10 @@ export function useLokiroStore() {
   activeRunIdRef.current = activeRunId;
   const runsRef = useRef<WorkflowRun[]>(runs);
   runsRef.current = runs;
+  const tasksRef = useRef<TaskNode[]>(tasks);
+  tasksRef.current = tasks;
+  const edgesRef = useRef<TaskEdge[]>(edges);
+  edgesRef.current = edges;
   const taskMutationGenRef = useRef<number>(0);
   const activeTabRef = useRef<ConsoleTab>(activeTab);
   activeTabRef.current = activeTab;
@@ -746,6 +751,8 @@ export function useLokiroStore() {
                   if (!isCurrentWs()) return;
                   if (taskMutationGenRef.current === reqGen) {
                     setTasks(rows);
+                    const liveTaskIds = new Set(rows.map((t) => t.id));
+                    setSelectedTaskId((prev) => (prev && !liveTaskIds.has(prev) ? null : prev));
                   } else {
                     scheduleStaleTaskResync();
                   }
@@ -2300,37 +2307,103 @@ export function useLokiroStore() {
 
   const deleteTask = useCallback(
     async (taskId: string) => {
+      const preTasks = tasksRef.current;
+      const preEdges = edgesRef.current;
+      const preDeletedIds = collectCascadeDeleteTaskIds(taskId, preTasks, preEdges);
+
       if (backendMode === "live") {
         await lokiroApi.deleteTask(taskId);
         taskMutationGenRef.current += 1;
       }
-      setTasks((prev) =>
-        prev
-          .filter((t) => t.id !== taskId)
-          .map((t) => (t.parent_task_id === taskId ? { ...t, parent_task_id: null } : t))
+
+      const currentTasks = tasksRef.current;
+      const currentEdges = edgesRef.current;
+      const postDeletedIds = collectCascadeDeleteTaskIds(taskId, currentTasks, currentEdges);
+      const deletedIds = Array.from(new Set([...preDeletedIds, ...postDeletedIds]));
+      const deletedSet = new Set(deletedIds);
+      const cascadedChildIds = deletedIds.filter((id) => id !== taskId);
+      const descendantCount = cascadedChildIds.length;
+      const taskById = new Map<string, TaskNode>();
+      for (const item of preTasks) taskById.set(item.id, item);
+      for (const item of currentTasks) taskById.set(item.id, item);
+      const nowIso = new Date().toISOString();
+
+      setTasks((prev) => prev.filter((t) => !deletedSet.has(t.id)));
+      setEdges((prev) =>
+        prev.filter((e) => !deletedSet.has(e.from_task_id) && !deletedSet.has(e.to_task_id))
       );
-      setEdges((prev) => prev.filter((e) => e.from_task_id !== taskId && e.to_task_id !== taskId));
-      setRunSteps((prev) => prev.filter((s) => s.task_id !== taskId));
-      setLeases((prev) => prev.filter((l) => l.task_id !== taskId));
+      setRunSteps((prev) => prev.filter((s) => !deletedSet.has(s.task_id)));
+      setLeases((prev) => prev.filter((l) => !deletedSet.has(l.task_id)));
+      setDecomposingTaskIds((prev) => {
+        let changed = false;
+        for (const id of deletedIds) {
+          if (id in prev) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return prev;
+        const next = { ...prev };
+        for (const id of deletedIds) {
+          delete next[id];
+        }
+        return next;
+      });
       setAgents((prev) =>
         prev.map((a) =>
-          a.current_task_id === taskId ? { ...a, status: "idle", current_task_id: null } : a
+          a.current_task_id && deletedSet.has(a.current_task_id)
+            ? { ...a, status: "idle", current_task_id: null }
+            : a
         )
       );
       setApprovals((prev) =>
         prev.map((a) =>
-          a.task_id === taskId && a.status === "pending"
-            ? { ...a, status: "expired", decided_by: "human_director", decided_at: new Date().toISOString() }
+          a.task_id && deletedSet.has(a.task_id) && a.status === "pending"
+            ? { ...a, status: "expired", decided_by: "human_director", decided_at: nowIso }
             : a
         )
       );
       if (backendMode !== "live") {
-        appendLocalAudit("task.deleted", "human_director", { task_id: taskId }, { task_id: taskId });
+        for (const childId of cascadedChildIds) {
+          const childTask = taskById.get(childId);
+          appendLocalAudit(
+            "task.deleted",
+            "human_director",
+            {
+              task_id: childId,
+              title: childTask?.title ?? childId,
+              parent_task_id: childTask?.parent_task_id ?? null,
+              cascaded_from_task_id: taskId,
+            },
+            { task_id: childId }
+          );
+        }
+        const rootTask = taskById.get(taskId);
+        appendLocalAudit(
+          "task.deleted",
+          "human_director",
+          {
+            task_id: taskId,
+            title: rootTask?.title ?? taskId,
+            parent_task_id: rootTask?.parent_task_id ?? null,
+            deleted_task_ids: deletedIds,
+            cascaded_child_ids: cascadedChildIds,
+          },
+          { task_id: taskId }
+        );
       }
-      if (selectedTaskId === taskId) setSelectedTaskId(null);
-      notify("info", tr("已删除任务。", "Task deleted."));
+      setSelectedTaskId((prev) => (prev && deletedSet.has(prev) ? null : prev));
+      notify(
+        "info",
+        descendantCount > 0
+          ? tr(
+              `已删除任务及 ${descendantCount} 个子节点。`,
+              `Deleted task and ${descendantCount} child node(s).`
+            )
+          : tr("已删除任务。", "Task deleted.")
+      );
     },
-    [appendLocalAudit, backendMode, notify, selectedTaskId]
+    [appendLocalAudit, backendMode, edges, notify, tasks]
   );
 
   const createEdge = useCallback(

@@ -9857,33 +9857,61 @@ async fn parent_worktree_merge_lifecycle_and_rollup_optimizing_sessions_e2e() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
 
-    // Write real commits into both child worktrees so deferred merges execute real merges
-    let pending_merges = srv
-        .state
-        .store
-        .take_all_pending_worktree_merges_for_run(&run_id)
-        .await
-        .unwrap();
-    assert_eq!(pending_merges.len(), 2, "expected 2 pending child merges");
-    for pm in pending_merges {
-        let fname = if pm.task_id == c1_id {
-            "alpha.txt"
-        } else {
-            "beta.txt"
-        };
-        std::fs::write(
-            std::path::Path::new(&pm.worktree_path).join(fname),
-            format!("deliverable for {}\n", pm.task_id),
-        )
-        .unwrap();
+    // Provision real child worktrees with commits so deferred merges execute real merges
+    // (`StoreMockCallbacks` cleans up empty mock worktrees that had no commits).
+    let base_branch = String::from_utf8(
+        Command::new(resolve_git_binary())
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let run_short: String = run_id.chars().take(8).collect();
+    for (cid, fname) in [(&c1_id, "alpha.txt"), (&c2_id, "beta.txt")] {
+        let task_short: String = cid.chars().take(8).collect();
+        let branch_name = format!("lokiro/{run_short}/{task_short}");
+        let old_wt = repo_dir
+            .join(".lokiro")
+            .join("worktrees")
+            .join(&run_short)
+            .join(&task_short);
+        if old_wt.exists() {
+            let _ = Command::new(resolve_git_binary())
+                .args(["worktree", "remove", "--force", &old_wt.to_string_lossy()])
+                .current_dir(&repo_dir)
+                .output();
+        }
+        let _ = Command::new(resolve_git_binary())
+            .args(["branch", "-D", &branch_name])
+            .current_dir(&repo_dir)
+            .output();
+        let wt = srv
+            .state
+            .worktree_mgr
+            .create_worktree(&repo_dir, &run_id, cid, Some(&base_branch))
+            .await
+            .unwrap();
+        std::fs::write(wt.worktree_path.join(fname), format!("deliverable for {cid}\n")).unwrap();
         srv.state
             .worktree_mgr
-            .commit_worktree_changes(std::path::Path::new(&pm.worktree_path), "feat: child work")
+            .commit_worktree_changes(&wt.worktree_path, "feat: child work")
             .await
             .unwrap();
         srv.state
             .store
-            .upsert_pending_worktree_merge(pm)
+            .upsert_pending_worktree_merge(lokiro_store::PendingWorktreeMergeRecord {
+                run_id: run_id.clone(),
+                task_id: cid.clone(),
+                repo_root: wt.repo_root.to_string_lossy().to_string(),
+                worktree_path: wt.worktree_path.to_string_lossy().to_string(),
+                branch: wt.branch,
+                target_branch: base_branch.clone(),
+                created_at: chrono::Utc::now(),
+            })
             .await
             .unwrap();
     }

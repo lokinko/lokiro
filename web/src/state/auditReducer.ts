@@ -189,13 +189,23 @@ export function applyAuditEventToSnapshot(
         };
       }
       break;
-    case "task.deleted":
-      if (taskId) {
-        releaseTaskResources(taskId, ev.agent_id);
-        expireTaskApprovals(taskId, true);
-        delete next.tasks[taskId];
+    case "task.deleted": {
+      const idsToDelete = new Set<string>();
+      if (taskId) idsToDelete.add(taskId);
+      if (Array.isArray(payload.deleted_task_ids)) {
+        for (const item of payload.deleted_task_ids) {
+          if (typeof item === "string" && item.trim().length > 0) {
+            idsToDelete.add(item);
+          }
+        }
+      }
+      for (const id of idsToDelete) {
+        releaseTaskResources(id, id === taskId ? ev.agent_id : null);
+        expireTaskApprovals(id, true);
+        delete next.tasks[id];
       }
       break;
+    }
     case "task.updated":
       if (taskId) {
         const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "ready" };
