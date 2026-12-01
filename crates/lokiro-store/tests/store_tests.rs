@@ -954,18 +954,65 @@ async fn delete_edge_clears_parent_task_id_and_delete_task_emits_audit() {
         .expect("slot must be freed after delete_edge");
     assert_eq!(replacement.remaining_child_slots, 0);
 
-    // Deleting parent clears remaining children's parent_task_id and emits task.deleted audit event
-    store.delete_task("parent-1").await.unwrap();
-    assert_eq!(store.get_task(&child_ids[1]).await.unwrap().parent_task_id, None);
+    // Deleting parent must cascade-delete all remaining attached children while preserving detached child 0.
+    let outcome = store.delete_task("parent-1").await.unwrap();
+    assert_eq!(outcome.workspace_id, "ws-del");
+    assert!(outcome.deleted_task_ids.contains(&"parent-1".to_string()));
+    assert!(outcome.deleted_task_ids.contains(&child_ids[1]));
+    assert!(outcome.deleted_task_ids.contains(&child_ids[2]));
+    assert!(outcome.deleted_task_ids.contains(&replacement.task.id));
+    assert!(!outcome.deleted_task_ids.contains(&child_ids[0]));
+
+    assert!(matches!(
+        store.get_task("parent-1").await,
+        Err(LokiroError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.get_task(&child_ids[1]).await,
+        Err(LokiroError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.get_task(&child_ids[2]).await,
+        Err(LokiroError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.get_task(&replacement.task.id).await,
+        Err(LokiroError::NotFound(_))
+    ));
+    // Detached child 0 must still exist with parent_task_id == None.
+    let surviving_detached = store.get_task(&child_ids[0]).await.unwrap();
+    assert_eq!(surviving_detached.parent_task_id, None);
 
     let events = store
         .list_timeline("ws-del", None, Some(0), None, Some(100))
         .await
         .unwrap();
     assert!(events.iter().any(|e| e.event_type == "task.edge_deleted"));
-    assert!(events
+    let root_del = events
         .iter()
-        .any(|e| e.event_type == "task.deleted" && e.task_id.as_deref() == Some("parent-1")));
+        .find(|e| e.event_type == "task.deleted" && e.task_id.as_deref() == Some("parent-1"))
+        .expect("root task.deleted event must be emitted");
+    assert_eq!(
+        root_del.payload["deleted_task_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        root_del.payload["cascaded_child_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    for cid in [&child_ids[1], &child_ids[2], &replacement.task.id] {
+        let child_ev = events
+            .iter()
+            .find(|e| e.event_type == "task.deleted" && e.task_id.as_deref() == Some(cid.as_str()))
+            .expect("cascaded child task.deleted event must be emitted");
+        assert_eq!(child_ev.payload["cascaded_from_task_id"], "parent-1");
+    }
 }
 
 #[tokio::test]
@@ -4150,4 +4197,524 @@ async fn shared_sessions_queries_filter_strictly_by_scope_and_workspace() {
     let ws2_sessions = store.list_shared_sessions_for_workspace(&ws2.id).await.unwrap();
     assert_eq!(ws2_sessions.len(), 2);
     assert!(ws2_sessions.iter().all(|r| r.parent_task_id == "t-s2"));
+}
+
+#[tokio::test]
+async fn delete_task_cascades_multilevel_tree_and_pure_edge_branches() {
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-cascade-tree", "/tmp/cascade-tree"))
+        .await
+        .unwrap();
+
+    // Multi-level tree: root -> child -> grandchild + cancelled_child
+    let root = make_task(
+        "t-root",
+        "ws-cascade-tree",
+        TaskStatus::Blocked,
+        IsolationMode::SharedLock,
+        &[],
+    );
+    let mut child = make_task(
+        "t-child",
+        "ws-cascade-tree",
+        TaskStatus::Blocked,
+        IsolationMode::SharedLock,
+        &[],
+    );
+    child.parent_task_id = Some("t-root".to_string());
+    let mut grandchild = make_task(
+        "t-grandchild",
+        "ws-cascade-tree",
+        TaskStatus::Ready,
+        IsolationMode::SharedLock,
+        &[],
+    );
+    grandchild.parent_task_id = Some("t-child".to_string());
+    let mut cancelled_child = make_task(
+        "t-cancelled",
+        "ws-cascade-tree",
+        TaskStatus::Cancelled,
+        IsolationMode::SharedLock,
+        &[],
+    );
+    cancelled_child.parent_task_id = Some("t-root".to_string());
+
+    // Pure-edge branch (parent_task_id = None): t-root -> t-edge-c1 -> t-edge-g1
+    let edge_c1 = make_task(
+        "t-edge-c1",
+        "ws-cascade-tree",
+        TaskStatus::Ready,
+        IsolationMode::SharedLock,
+        &[],
+    );
+    let edge_g1 = make_task(
+        "t-edge-g1",
+        "ws-cascade-tree",
+        TaskStatus::Ready,
+        IsolationMode::SharedLock,
+        &[],
+    );
+    // Standalone unrelated node must survive
+    let standalone = make_task(
+        "t-standalone",
+        "ws-cascade-tree",
+        TaskStatus::Ready,
+        IsolationMode::SharedLock,
+        &[],
+    );
+
+    for t in [
+        root,
+        child,
+        grandchild,
+        cancelled_child,
+        edge_c1,
+        edge_g1,
+        standalone,
+    ] {
+        store.create_task(t).await.unwrap();
+    }
+
+    for (eid, from, to) in [
+        ("e-rc", "t-root", "t-child"),
+        ("e-cg", "t-child", "t-grandchild"),
+        ("e-rx", "t-root", "t-cancelled"),
+        ("e-re1", "t-root", "t-edge-c1"),
+        ("e-e1g1", "t-edge-c1", "t-edge-g1"),
+    ] {
+        store
+            .create_edge(TaskEdge {
+                id: eid.to_string(),
+                workspace_id: "ws-cascade-tree".to_string(),
+                from_task_id: from.to_string(),
+                to_task_id: to.to_string(),
+                kind: EdgeKind::HardDependency,
+                condition: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let outcome = store.delete_task("t-root").await.unwrap();
+    assert_eq!(outcome.workspace_id, "ws-cascade-tree");
+    assert_eq!(outcome.deleted_task_ids[0], "t-root");
+    assert_eq!(outcome.deleted_task_ids.len(), 6);
+    for id in [
+        "t-root",
+        "t-child",
+        "t-grandchild",
+        "t-cancelled",
+        "t-edge-c1",
+        "t-edge-g1",
+    ] {
+        assert!(outcome.deleted_task_ids.iter().any(|d| d == id));
+        assert!(matches!(
+            store.get_task(id).await,
+            Err(LokiroError::NotFound(_))
+        ));
+    }
+    assert!(store.get_task("t-standalone").await.is_ok());
+    assert!(store.list_edges("ws-cascade-tree").await.unwrap().is_empty());
+
+    let timeline = store
+        .list_timeline("ws-cascade-tree", None, Some(0), None, Some(50))
+        .await
+        .unwrap();
+    let root_ev = timeline
+        .iter()
+        .find(|e| e.event_type == "task.deleted" && e.task_id.as_deref() == Some("t-root"))
+        .expect("root task.deleted event");
+    assert_eq!(root_ev.payload["deleted_task_ids"].as_array().unwrap().len(), 6);
+    assert_eq!(root_ev.payload["cascaded_child_ids"].as_array().unwrap().len(), 5);
+    let gc_ev = timeline
+        .iter()
+        .find(|e| e.event_type == "task.deleted" && e.task_id.as_deref() == Some("t-grandchild"))
+        .expect("grandchild task.deleted event");
+    assert_eq!(gc_ev.payload["parent_task_id"], "t-child");
+    assert_eq!(gc_ev.payload["cascaded_from_task_id"], "t-root");
+}
+
+#[tokio::test]
+async fn delete_task_protects_diamond_shared_node_until_common_ancestor_deleted() {
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-diamond-1", "/tmp/diamond-1"))
+        .await
+        .unwrap();
+
+    // Diamond 1: p1 -> shared, p2 -> shared (shared.parent_task_id = None).
+    // Deleting p1 alone must preserve shared because p2 still depends on it.
+    for id in ["d1-p1", "d1-p2", "d1-shared"] {
+        store
+            .create_task(make_task(
+                id,
+                "ws-diamond-1",
+                TaskStatus::Ready,
+                IsolationMode::SharedLock,
+                &[],
+            ))
+            .await
+            .unwrap();
+    }
+    for (eid, from, to) in [("ed1-1", "d1-p1", "d1-shared"), ("ed1-2", "d1-p2", "d1-shared")] {
+        store
+            .create_edge(TaskEdge {
+                id: eid.to_string(),
+                workspace_id: "ws-diamond-1".to_string(),
+                from_task_id: from.to_string(),
+                to_task_id: to.to_string(),
+                kind: EdgeKind::HardDependency,
+                condition: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let out1 = store.delete_task("d1-p1").await.unwrap();
+    assert_eq!(out1.deleted_task_ids, vec!["d1-p1".to_string()]);
+    assert!(store.get_task("d1-shared").await.is_ok());
+    assert!(store.get_task("d1-p2").await.is_ok());
+
+    // Diamond 2: top -> p1, top -> p2, p1 -> shared, p2 -> shared.
+    // Deleting common ancestor top must cascade p1, p2, AND shared together.
+    store
+        .create_workspace(make_workspace("ws-diamond-2", "/tmp/diamond-2"))
+        .await
+        .unwrap();
+    for id in ["d2-top", "d2-p1", "d2-p2", "d2-shared"] {
+        store
+            .create_task(make_task(
+                id,
+                "ws-diamond-2",
+                TaskStatus::Ready,
+                IsolationMode::SharedLock,
+                &[],
+            ))
+            .await
+            .unwrap();
+    }
+    for (eid, from, to) in [
+        ("ed2-1", "d2-top", "d2-p1"),
+        ("ed2-2", "d2-top", "d2-p2"),
+        ("ed2-3", "d2-p1", "d2-shared"),
+        ("ed2-4", "d2-p2", "d2-shared"),
+    ] {
+        store
+            .create_edge(TaskEdge {
+                id: eid.to_string(),
+                workspace_id: "ws-diamond-2".to_string(),
+                from_task_id: from.to_string(),
+                to_task_id: to.to_string(),
+                kind: EdgeKind::HardDependency,
+                condition: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let out2 = store.delete_task("d2-top").await.unwrap();
+    assert_eq!(out2.deleted_task_ids.len(), 4);
+    for id in ["d2-top", "d2-p1", "d2-p2", "d2-shared"] {
+        assert!(matches!(
+            store.get_task(id).await,
+            Err(LokiroError::NotFound(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn delete_task_terminates_safely_on_cyclic_edges() {
+    use lokiro_store::repo::collect_cascade_delete_task_ids;
+
+    // Pure algorithm checks on cycles and self-loops
+    let tasks = vec![
+        ("a".to_string(), None),
+        ("b".to_string(), None),
+        ("c".to_string(), None),
+    ];
+    // Attached cycle a -> b, b -> c, c -> b: b has surviving incoming parent c, terminates cleanly.
+    let attached_cycle = vec![
+        ("a".to_string(), "b".to_string()),
+        ("b".to_string(), "c".to_string()),
+        ("c".to_string(), "b".to_string()),
+        ("a".to_string(), "a".to_string()),
+    ];
+    assert_eq!(
+        collect_cascade_delete_task_ids("a", &tasks, &attached_cycle),
+        vec!["a".to_string()]
+    );
+
+    // Parent-id cycle: p1.parent = p2, p2.parent = p1
+    let parent_cycle = vec![
+        ("p1".to_string(), Some("p2".to_string())),
+        ("p2".to_string(), Some("p1".to_string())),
+    ];
+    assert_eq!(
+        collect_cascade_delete_task_ids("p1", &parent_cycle, &[]),
+        vec!["p1".to_string(), "p2".to_string()]
+    );
+
+    // SQLite store check with mutual 2-cycle a -> b -> a
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-cycle", "/tmp/cycle"))
+        .await
+        .unwrap();
+    for id in ["cyc-a", "cyc-b"] {
+        store
+            .create_task(make_task(
+                id,
+                "ws-cycle",
+                TaskStatus::Ready,
+                IsolationMode::SharedLock,
+                &[],
+            ))
+            .await
+            .unwrap();
+    }
+    store
+        .create_edge(TaskEdge {
+            id: "e-ab".to_string(),
+            workspace_id: "ws-cycle".to_string(),
+            from_task_id: "cyc-a".to_string(),
+            to_task_id: "cyc-b".to_string(),
+            kind: EdgeKind::HardDependency,
+            condition: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    store
+        .create_edge(TaskEdge {
+            id: "e-ba".to_string(),
+            workspace_id: "ws-cycle".to_string(),
+            from_task_id: "cyc-b".to_string(),
+            to_task_id: "cyc-a".to_string(),
+            kind: EdgeKind::SoftContext,
+            condition: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let outcome = store.delete_task("cyc-a").await.unwrap();
+    assert_eq!(
+        outcome.deleted_task_ids,
+        vec!["cyc-a".to_string(), "cyc-b".to_string()]
+    );
+    assert!(store.list_tasks("ws-cycle", None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delete_parent_cascades_child_resources_and_advances_active_run() {
+    use lokiro_store::{PendingWorktreeMergeRecord, SharedSessionRecord};
+
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-res-1", "/tmp/res-1"))
+        .await
+        .unwrap();
+    store
+        .create_workspace(make_workspace("ws-res-2", "/tmp/res-2"))
+        .await
+        .unwrap();
+    store
+        .register_agent(make_agent("ag-child", "ws-res-1"))
+        .await
+        .unwrap();
+
+    // Graph in ws-res-1: ext-parent -> sub-parent -> sub-child
+    // Deleting sub-parent cascades sub-child, cleans child's agent/approval/lease/worktree/shared_sessions,
+    // and advances the active workflow run to unlock ext-parent!
+    let mut ext_parent = make_task(
+        "ext-parent",
+        "ws-res-1",
+        TaskStatus::Ready,
+        IsolationMode::SharedLock,
+        &["src/ext.rs"],
+    );
+    ext_parent.approval_policy = ApprovalPolicy::None;
+    let mut sub_parent = make_task(
+        "sub-parent",
+        "ws-res-1",
+        TaskStatus::Ready,
+        IsolationMode::SharedLock,
+        &["src/sub_p.rs"],
+    );
+    sub_parent.parent_task_id = Some("ext-parent".to_string());
+    let mut sub_child = make_task(
+        "sub-child",
+        "ws-res-1",
+        TaskStatus::Ready,
+        IsolationMode::SharedLock,
+        &["src/sub_c.rs"],
+    );
+    sub_child.parent_task_id = Some("sub-parent".to_string());
+    store.create_task(ext_parent).await.unwrap();
+    store.create_task(sub_parent).await.unwrap();
+    store.create_task(sub_child).await.unwrap();
+
+    for (eid, from, to) in [
+        ("e-ext-subp", "ext-parent", "sub-parent"),
+        ("e-subp-subc", "sub-parent", "sub-child"),
+    ] {
+        store
+            .create_edge(TaskEdge {
+                id: eid.to_string(),
+                workspace_id: "ws-res-1".to_string(),
+                from_task_id: from.to_string(),
+                to_task_id: to.to_string(),
+                kind: EdgeKind::HardDependency,
+                condition: None,
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let tasks = store.list_tasks("ws-res-1", None).await.unwrap();
+    let edges = store.list_edges("ws-res-1").await.unwrap();
+    let plan = compile_workflow(
+        &tasks,
+        &edges,
+        &["ext-parent".to_string()],
+        &CompileOptions {
+            entry_task_ids: vec!["ext-parent".to_string()],
+            max_parallel_per_wave: None,
+            include_pinned_context: false,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = store
+        .start_run("ws-res-1", plan, "human_director")
+        .await
+        .unwrap();
+
+    // Claim sub-child (Wave 0): makes ag-child busy and creates an active file lease.
+    store
+        .claim_task_atomic("ws-res-1", Some(&run.id), "sub-child", "ag-child", Some(120))
+        .await
+        .unwrap();
+
+    // Create pending approval on sub-child.
+    let child_app = store
+        .create_approval(lokiro_core::ApprovalRequest {
+            id: "app-sub-child".to_string(),
+            workspace_id: "ws-res-1".to_string(),
+            run_id: Some(run.id.clone()),
+            task_id: Some("sub-child".to_string()),
+            agent_id: Some("ag-child".to_string()),
+            kind: lokiro_core::ApprovalKind::CommandExecution,
+            title: "Child command approval".to_string(),
+            description: String::new(),
+            payload: json!({}),
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decision_note: None,
+            created_at: Utc::now(),
+            decided_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Persist pending worktree merge record for sub-child.
+    let now = Utc::now();
+    store
+        .upsert_pending_worktree_merge(PendingWorktreeMergeRecord {
+            run_id: run.id.clone(),
+            task_id: "sub-child".to_string(),
+            repo_root: "/tmp/res-1".to_string(),
+            worktree_path: "/tmp/res-1/.lokiro/worktrees/sub-child".to_string(),
+            branch: "lokiro/sub-child".to_string(),
+            target_branch: "main".to_string(),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Persist shared_sessions for sub-parent across all ws-res-1 scope formats + an unrelated ws-res-2 session.
+    for (scope, parent, cid) in [
+        ("ws:ws-res-1".to_string(), "sub-parent", "conv-ws1-base"),
+        (
+            format!("ws:ws-res-1:run:{}", run.id),
+            "sub-parent",
+            "conv-ws1-nsrun",
+        ),
+        (run.id.clone(), "sub-parent", "conv-ws1-legacy-run"),
+        ("ws:ws-res-2".to_string(), "sub-parent", "conv-ws2-keep"),
+    ] {
+        store
+            .upsert_shared_session(SharedSessionRecord {
+                scope_key: scope,
+                parent_task_id: parent.to_string(),
+                conversation_id: cid.to_string(),
+                provider: AgentProvider::Codex,
+                transport: AgentTransport::McpStreamableHttp,
+                model: None,
+                turns_json: json!([]),
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    let outcome = store.delete_task("sub-parent").await.unwrap();
+    assert_eq!(outcome.workspace_id, "ws-res-1");
+    assert_eq!(
+        outcome.deleted_task_ids,
+        vec!["sub-parent".to_string(), "sub-child".to_string()]
+    );
+    assert_eq!(outcome.expired_approval_ids, vec![child_app.id.clone()]);
+    assert_eq!(outcome.orphaned_worktrees.len(), 1);
+    assert_eq!(outcome.orphaned_worktrees[0].task_id, "sub-child");
+
+    // Both sub-parent and sub-child are gone; ext-parent remains and is unlocked to Ready!
+    assert!(matches!(
+        store.get_task("sub-parent").await,
+        Err(LokiroError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.get_task("sub-child").await,
+        Err(LokiroError::NotFound(_))
+    ));
+    assert_eq!(
+        store.get_task("ext-parent").await.unwrap().status,
+        TaskStatus::Ready
+    );
+
+    // Agent freed, approval expired, leases & pending worktrees cleared, ws-res-1 shared sessions removed.
+    let agent = store.get_agent("ag-child").await.unwrap();
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert_eq!(agent.current_task_id, None);
+    assert_eq!(
+        store.get_approval(&child_app.id).await.unwrap().status,
+        ApprovalStatus::Expired
+    );
+    assert!(store.list_active_leases("ws-res-1").await.unwrap().is_empty());
+    assert!(store
+        .take_pending_worktree_merge(&run.id, "sub-child")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .list_shared_sessions_for_workspace("ws-res-1")
+        .await
+        .unwrap()
+        .is_empty());
+    // Unrelated workspace's shared_session must be untouched!
+    let ws2_sessions = store
+        .list_shared_sessions_for_workspace("ws-res-2")
+        .await
+        .unwrap();
+    assert_eq!(ws2_sessions.len(), 1);
+    assert_eq!(ws2_sessions[0].conversation_id, "conv-ws2-keep");
+
+    // Active run advanced cleanly past deleted Wave 0 (sub-child) and Wave 1 (sub-parent) to Wave 2 (ext-parent).
+    let run_after = store.get_run(&run.id).await.unwrap();
+    assert_eq!(run_after.status, RunStatus::Running);
+    assert_eq!(run_after.current_wave, 2);
 }

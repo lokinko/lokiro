@@ -280,6 +280,16 @@ pub struct PendingWorktreeMergeRecord {
     pub created_at: DateTime<Utc>,
 }
 
+/// Summary of cascaded database deletions and runtime resources that callers must clean up
+/// after [`Store::delete_task`] commits.
+#[derive(Debug, Clone)]
+pub struct DeleteTaskOutcome {
+    pub workspace_id: String,
+    pub deleted_task_ids: Vec<String>,
+    pub expired_approval_ids: Vec<String>,
+    pub orphaned_worktrees: Vec<PendingWorktreeMergeRecord>,
+}
+
 /// Persisted shared conversation session keyed by `(scope_key, parent_task_id)`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SharedSessionRecord {
@@ -2328,11 +2338,11 @@ impl Store {
         }
     }
 
-    pub async fn delete_task(&self, task_id: &str) -> LokiroResult<()> {
+    pub async fn delete_task(&self, task_id: &str) -> LokiroResult<DeleteTaskOutcome> {
         let mut conn = begin_immediate(&self.pool).await?;
         let now = Utc::now();
         let now_str = fmt_dt(now);
-        let res: LokiroResult<(Vec<AuditEvent>, Vec<String>)> = async {
+        let res: LokiroResult<(Vec<AuditEvent>, Vec<String>, DeleteTaskOutcome)> = async {
             let task_row = sqlx::query("SELECT * FROM tasks WHERE id = ?")
                 .bind(task_id)
                 .fetch_optional(&mut *conn)
@@ -2341,90 +2351,212 @@ impl Store {
                 .ok_or_else(|| LokiroError::NotFound(format!("task '{task_id}'")))?;
             let task = row_to_task(&task_row)?;
 
-            // Capture active runs and parent edges before ON DELETE CASCADE removes them.
-            let active_run_rows = sqlx::query(
-                r#"
-                SELECT rs.run_id, wr.status AS run_status
-                FROM run_steps rs
-                INNER JOIN workflow_runs wr ON wr.id = rs.run_id
-                WHERE rs.task_id = ?
-                  AND wr.status IN ('running', 'waiting_approval', 'paused')
-                "#,
+            // Collect the full cycle-safe cascade delete set within the same workspace.
+            let ws_task_rows = sqlx::query(
+                "SELECT id, title, parent_task_id FROM tasks WHERE workspace_id = ? ORDER BY created_at ASC, id ASC",
             )
-            .bind(task_id)
+            .bind(&task.workspace_id)
             .fetch_all(&mut *conn)
             .await
             .map_err(map_sqlx_err)?;
+
+            let mut task_hierarchy_inputs: Vec<(String, Option<String>)> =
+                Vec::with_capacity(ws_task_rows.len());
+            let mut task_meta_by_id: HashMap<String, (String, Option<String>)> =
+                HashMap::with_capacity(ws_task_rows.len());
+            for r in &ws_task_rows {
+                let id: String = r.get("id");
+                let title: String = r.get("title");
+                let parent_task_id: Option<String> = r.get("parent_task_id");
+                task_meta_by_id.insert(id.clone(), (title, parent_task_id.clone()));
+                task_hierarchy_inputs.push((id, parent_task_id));
+            }
+
+            let ws_edge_rows = sqlx::query(
+                "SELECT from_task_id, to_task_id FROM task_edges WHERE workspace_id = ?",
+            )
+            .bind(&task.workspace_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+            let edge_inputs: Vec<(String, String)> = ws_edge_rows
+                .iter()
+                .map(|r| (r.get("from_task_id"), r.get("to_task_id")))
+                .collect();
+
+            let deleted_task_ids =
+                collect_cascade_delete_task_ids(task_id, &task_hierarchy_inputs, &edge_inputs);
+            let delete_set: HashSet<&str> = deleted_task_ids.iter().map(String::as_str).collect();
+
+            // Capture active/suspended runs, surviving external parents, pending worktrees,
+            // and pending approval IDs BEFORE ON DELETE CASCADE / SET NULL mutates them.
+            let mut has_active_or_paused_run = false;
             let mut affected_active_runs = Vec::new();
-            for rrow in &active_run_rows {
-                let rid: String = rrow.get("run_id");
-                let rstatus: String = rrow.get("run_status");
-                if rstatus != "paused" {
-                    affected_active_runs.push(rid);
+            let mut seen_active_runs = HashSet::new();
+            let mut orphaned_worktrees = Vec::new();
+            let mut expired_approval_ids = Vec::new();
+            let mut seen_expired_approvals = HashSet::new();
+
+            for tid in &deleted_task_ids {
+                let active_run_rows = sqlx::query(
+                    r#"
+                    SELECT rs.run_id, wr.status AS run_status
+                    FROM run_steps rs
+                    INNER JOIN workflow_runs wr ON wr.id = rs.run_id
+                    WHERE rs.task_id = ?
+                      AND wr.status IN ('running', 'waiting_approval', 'paused')
+                    "#,
+                )
+                .bind(tid)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+                for rrow in &active_run_rows {
+                    has_active_or_paused_run = true;
+                    let rid: String = rrow.get("run_id");
+                    let rstatus: String = rrow.get("run_status");
+                    if rstatus != "paused" && seen_active_runs.insert(rid.clone()) {
+                        affected_active_runs.push(rid);
+                    }
+                }
+
+                let wt_rows =
+                    sqlx::query("SELECT * FROM pending_worktree_merges WHERE task_id = ?")
+                        .bind(tid)
+                        .fetch_all(&mut *conn)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                for wrow in &wt_rows {
+                    orphaned_worktrees.push(row_to_pending_worktree_merge(wrow)?);
+                }
+
+                let app_rows = sqlx::query(
+                    "SELECT id FROM approvals WHERE task_id = ? AND status = 'pending'",
+                )
+                .bind(tid)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+                for arow in &app_rows {
+                    let aid: String = arow.get("id");
+                    if seen_expired_approvals.insert(aid.clone()) {
+                        expired_approval_ids.push(aid);
+                    }
                 }
             }
 
-            let parent_rows = sqlx::query(
-                "SELECT DISTINCT from_task_id FROM task_edges WHERE workspace_id = ? AND to_task_id = ?",
-            )
-            .bind(&task.workspace_id)
-            .bind(task_id)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(map_sqlx_err)?;
-            let parent_ids: Vec<String> = parent_rows.iter().map(|r| r.get("from_task_id")).collect();
+            let mut external_parent_ids = Vec::new();
+            let mut seen_external_parents = HashSet::new();
+            for (from_id, to_id) in &edge_inputs {
+                if delete_set.contains(to_id.as_str())
+                    && !delete_set.contains(from_id.as_str())
+                    && seen_external_parents.insert(from_id.clone())
+                {
+                    external_parent_ids.push(from_id.clone());
+                }
+            }
 
-            // Free busy agents and expire pending approvals BEFORE ON DELETE SET NULL orphans them.
-            sqlx::query(
-                "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE current_task_id = ?",
-            )
-            .bind(&now_str)
-            .bind(task_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(map_sqlx_err)?;
-
-            sqlx::query(
-                r#"
-                UPDATE approvals
-                SET status = 'expired',
-                    decided_by = 'human_director',
-                    decision_note = 'task deleted',
-                    decided_at = ?
-                WHERE task_id = ? AND status = 'pending'
-                "#,
-            )
-            .bind(&now_str)
-            .bind(task_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(map_sqlx_err)?;
-
-            sqlx::query(
-                "UPDATE tasks SET parent_task_id = NULL, version = version + 1, updated_at = ? WHERE workspace_id = ? AND parent_task_id = ?",
-            )
-            .bind(&now_str)
-            .bind(&task.workspace_id)
-            .bind(task_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(map_sqlx_err)?;
-
-            let del = sqlx::query("DELETE FROM tasks WHERE id = ?")
-                .bind(task_id)
+            // Free busy agents, expire pending approvals, and remove workspace-scoped shared
+            // sessions BEFORE deleting tasks (and triggering ON DELETE SET NULL / CASCADE).
+            let ws_scope = format!("ws:{}", task.workspace_id);
+            let ws_prefix = format!("ws:{}:%", task.workspace_id);
+            for tid in &deleted_task_ids {
+                sqlx::query(
+                    "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE current_task_id = ?",
+                )
+                .bind(&now_str)
+                .bind(tid)
                 .execute(&mut *conn)
                 .await
                 .map_err(map_sqlx_err)?;
-            if del.rows_affected() == 0 {
+
+                sqlx::query(
+                    r#"
+                    UPDATE approvals
+                    SET status = 'expired',
+                        decided_by = 'human_director',
+                        decision_note = 'task deleted',
+                        decided_at = ?
+                    WHERE task_id = ? AND status = 'pending'
+                    "#,
+                )
+                .bind(&now_str)
+                .bind(tid)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+
+                sqlx::query(
+                    r#"
+                    DELETE FROM shared_sessions
+                    WHERE parent_task_id = ?
+                      AND (
+                          scope_key = ?
+                          OR scope_key LIKE ?
+                          OR scope_key IN (SELECT id FROM workflow_runs WHERE workspace_id = ?)
+                      )
+                    "#,
+                )
+                .bind(tid)
+                .bind(&ws_scope)
+                .bind(&ws_prefix)
+                .bind(&task.workspace_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+
+            // Delete descendants first, then root task, inside the same transaction.
+            let mut root_deleted = false;
+            for tid in deleted_task_ids.iter().rev() {
+                let del = sqlx::query("DELETE FROM tasks WHERE id = ?")
+                    .bind(tid)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                if tid == task_id && del.rows_affected() > 0 {
+                    root_deleted = true;
+                }
+            }
+            if !root_deleted {
                 return Err(LokiroError::NotFound(format!("task '{task_id}'")));
             }
 
+            let cascaded_child_ids: Vec<String> =
+                deleted_task_ids.iter().skip(1).cloned().collect();
+            let primary_run_id = affected_active_runs.first().map(String::as_str);
             let mut events = Vec::new();
+
+            for child_id in &cascaded_child_ids {
+                let (child_title, child_parent_id) = task_meta_by_id
+                    .get(child_id)
+                    .cloned()
+                    .unwrap_or_else(|| (child_id.clone(), None));
+                events.push(
+                    insert_audit_tx(
+                        &mut conn,
+                        &task.workspace_id,
+                        primary_run_id,
+                        Some(child_id.as_str()),
+                        None,
+                        "task.deleted",
+                        "human_director",
+                        json!({
+                            "task_id": child_id,
+                            "title": child_title,
+                            "parent_task_id": child_parent_id,
+                            "cascaded_from_task_id": task_id,
+                        }),
+                    )
+                    .await?,
+                );
+            }
+
             events.push(
                 insert_audit_tx(
                     &mut conn,
                     &task.workspace_id,
-                    affected_active_runs.first().map(String::as_str),
+                    primary_run_id,
                     Some(task_id),
                     None,
                     "task.deleted",
@@ -2433,14 +2565,17 @@ impl Store {
                         "task_id": task_id,
                         "title": task.title,
                         "parent_task_id": task.parent_task_id,
+                        "deleted_task_ids": deleted_task_ids,
+                        "cascaded_child_ids": cascaded_child_ids,
                     }),
                 )
                 .await?,
             );
 
-            // If outside any active run, unlock parents whose remaining hard prerequisites are now satisfied.
-            if active_run_rows.is_empty() {
-                for parent_id in &parent_ids {
+            // If outside any active run, unlock surviving external parents whose remaining
+            // hard prerequisites are now satisfied.
+            if !has_active_or_paused_run {
+                for parent_id in &external_parent_ids {
                     let unmet: i64 = sqlx::query_scalar(
                         r#"
                         SELECT COUNT(*)
@@ -2506,18 +2641,25 @@ impl Store {
                 }
             }
 
-            Ok((events, affected_active_runs))
+            let outcome = DeleteTaskOutcome {
+                workspace_id: task.workspace_id.clone(),
+                deleted_task_ids,
+                expired_approval_ids,
+                orphaned_worktrees,
+            };
+
+            Ok((events, affected_active_runs, outcome))
         }
         .await;
 
         match res {
-            Ok((events, affected_runs)) => {
+            Ok((events, affected_runs, outcome)) => {
                 commit_tx(conn).await?;
                 self.broadcast_events(events);
                 for rid in affected_runs {
                     let _ = self.advance_run_waves(&rid).await;
                 }
-                Ok(())
+                Ok(outcome)
             }
             Err(e) => {
                 rollback_tx(conn).await;
@@ -8981,4 +9123,60 @@ fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
     out.push_str(&input[..end]);
     out.push_str(SUFFIX);
     out
+}
+
+/// Computes the deterministic, cycle-safe cascade deletion set starting from `root_task_id`
+/// within a single workspace.
+///
+/// Starting with `delete_set = { root_task_id }`, repeats until fixed point:
+/// - If `t.parent_task_id` is in `delete_set`, `t.id` is added.
+/// - If `t.parent_task_id` is `None` (or empty) and `t.id` has at least one non-self-loop
+///   incoming edge `from_task_id -> t.id` where every non-self-loop incoming parent is in
+///   `delete_set`, `t.id` is added.
+///
+/// This cascades multi-level subtrees (including cancelled nodes) and pure-edge branches,
+/// protects detached nodes and diamond-shared nodes that still have a surviving external parent,
+/// and terminates safely even when cyclic edges exist.
+pub fn collect_cascade_delete_task_ids(
+    root_task_id: &str,
+    tasks: &[(String, Option<String>)],
+    edges: &[(String, String)],
+) -> Vec<String> {
+    let mut incoming_parents: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (from_id, to_id) in edges {
+        if from_id == to_id {
+            continue;
+        }
+        incoming_parents
+            .entry(to_id.as_str())
+            .or_default()
+            .insert(from_id.as_str());
+    }
+
+    let mut delete_set: HashSet<String> = HashSet::new();
+    delete_set.insert(root_task_id.to_string());
+    let mut ordered: Vec<String> = vec![root_task_id.to_string()];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (id, parent_task_id) in tasks {
+            if delete_set.contains(id.as_str()) {
+                continue;
+            }
+            let should_delete = match parent_task_id.as_deref().filter(|pid| !pid.is_empty()) {
+                Some(pid) => delete_set.contains(pid),
+                None => incoming_parents.get(id.as_str()).is_some_and(|parents| {
+                    !parents.is_empty() && parents.iter().all(|p| delete_set.contains(*p))
+                }),
+            };
+            if should_delete {
+                delete_set.insert(id.clone());
+                ordered.push(id.clone());
+                changed = true;
+            }
+        }
+    }
+
+    ordered
 }

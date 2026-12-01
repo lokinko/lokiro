@@ -8572,3 +8572,260 @@ async fn e2e_workspace_path_resolution_tasks_by_path_and_isolated_sessions() {
         "expected discussion.message_posted audit event in task session detail"
     );
 }
+
+#[tokio::test]
+async fn delete_parent_task_cascades_children_and_cleans_runtime_resources() {
+    use chrono::Utc;
+    use lokiro_core::{
+        ApprovalPolicy, ApprovalRequest, CompileOptions, DiscoveryPolicy, EdgeKind, IsolationMode,
+        TaskAuthorType, TaskEdge, TaskNode, Workspace, compile_workflow,
+    };
+    use lokiro_store::PendingWorktreeMergeRecord;
+
+    let tmp = TempDirGuard::new("lokiro-e2e-cascade-del");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let head_out = Command::new(resolve_git_binary())
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(head_out.status.success());
+    let base_branch = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let store = Store::in_memory().await.unwrap();
+    let (state, _cmd_rx) = AppState::new(store.clone());
+
+    let app = build_app(state.clone(), None, None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let now = Utc::now();
+    let ws_id = "ws-e2e-cascade";
+    store
+        .create_workspace(Workspace {
+            id: ws_id.to_string(),
+            name: "Cascade Delete E2E".to_string(),
+            root_path: repo_dir.to_string_lossy().to_string(),
+            description: None,
+            default_isolation: IsolationMode::SharedLock,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    store
+        .register_agent(AgentInfo {
+            id: "ag-e2e-child".to_string(),
+            workspace_id: ws_id.to_string(),
+            name: "Child Worker".to_string(),
+            provider: AgentProvider::Codex,
+            transport: AgentTransport::McpStreamableHttp,
+            status: AgentStatus::Idle,
+            capabilities: Vec::new(),
+            current_task_id: None,
+            last_heartbeat_at: now,
+            metadata: json!({}),
+            registered_at: now,
+        })
+        .await
+        .unwrap();
+
+    let make_node = |id: &str, parent_task_id: Option<&str>, scope: &[&str]| TaskNode {
+        id: id.to_string(),
+        workspace_id: ws_id.to_string(),
+        title: format!("Task {id}"),
+        description: String::new(),
+        status: TaskStatus::Ready,
+        priority: 10,
+        isolation_mode: IsolationMode::SharedLock,
+        approval_policy: ApprovalPolicy::None,
+        discovery_policy: DiscoveryPolicy::default(),
+        write_scope: scope.iter().map(|s| s.to_string()).collect(),
+        read_scope: Vec::new(),
+        context_doc_ids: Vec::new(),
+        assigned_agent_id: None,
+        preferred_provider: None,
+        created_by_type: TaskAuthorType::Human,
+        created_by_id: "human_director".to_string(),
+        parent_task_id: parent_task_id.map(ToString::to_string),
+        kanban_column: "ready".to_string(),
+        position_x: 0.0,
+        position_y: 0.0,
+        version: 1,
+        metadata: json!({}),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let parent = make_node("e2e-parent", None, &["src/parent.rs"]);
+    let child = make_node("e2e-child", Some("e2e-parent"), &["src/child.rs"]);
+    let grandchild = make_node("e2e-grandchild", Some("e2e-child"), &["src/grandchild.rs"]);
+    let unrelated = make_node("e2e-unrelated", None, &["src/other.rs"]);
+    for t in [parent, child, grandchild, unrelated] {
+        store.create_task(t).await.unwrap();
+    }
+
+    for (eid, from, to) in [
+        ("edge-p-c", "e2e-parent", "e2e-child"),
+        ("edge-c-gc", "e2e-child", "e2e-grandchild"),
+    ] {
+        store
+            .create_edge(TaskEdge {
+                id: eid.to_string(),
+                workspace_id: ws_id.to_string(),
+                from_task_id: from.to_string(),
+                to_task_id: to.to_string(),
+                kind: EdgeKind::HardDependency,
+                condition: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    let all_tasks = store.list_tasks(ws_id, None).await.unwrap();
+    let all_edges = store.list_edges(ws_id).await.unwrap();
+    let plan = compile_workflow(
+        &all_tasks,
+        &all_edges,
+        &["e2e-parent".to_string()],
+        &CompileOptions {
+            entry_task_ids: vec!["e2e-parent".to_string()],
+            max_parallel_per_wave: None,
+            include_pinned_context: false,
+        },
+    )
+    .unwrap();
+    let (run, _, _) = store
+        .start_run(ws_id, plan, "human_director")
+        .await
+        .unwrap();
+
+    // 1. Claim grandchild and mirror its active lease into AppState's in-memory LeaseManager.
+    let claimed = store
+        .claim_task_atomic(
+            ws_id,
+            Some(&run.id),
+            "e2e-grandchild",
+            "ag-e2e-child",
+            Some(120),
+        )
+        .await
+        .unwrap();
+    state.track_leases(&claimed.leases);
+    assert_eq!(
+        state.lease_mgr.active_leases(ws_id, Utc::now()).unwrap().len(),
+        1
+    );
+
+    // 2. Register a pending approval for grandchild + runtime approval oneshot channel.
+    let runtime_app = store
+        .create_approval(ApprovalRequest {
+            id: "app-e2e-grandchild".to_string(),
+            workspace_id: ws_id.to_string(),
+            run_id: Some(run.id.clone()),
+            task_id: Some("e2e-grandchild".to_string()),
+            agent_id: Some("ag-e2e-child".to_string()),
+            kind: ApprovalKind::CommandExecution,
+            title: "Run child command".to_string(),
+            description: String::new(),
+            payload: json!({}),
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decision_note: None,
+            created_at: now,
+            decided_at: None,
+        })
+        .await
+        .unwrap();
+    let (approval_tx, approval_rx) = tokio::sync::oneshot::channel();
+    state
+        .register_runtime_approval(runtime_app.id.clone(), approval_tx)
+        .await;
+
+    // 3. Populate in_flight_steps with deleted child + grandchild AND an unrelated surviving task.
+    {
+        let mut in_flight = state.in_flight_steps.lock().await;
+        in_flight.insert((run.id.clone(), "e2e-child".to_string()));
+        in_flight.insert((run.id.clone(), "e2e-grandchild".to_string()));
+        in_flight.insert((run.id.clone(), "e2e-unrelated".to_string()));
+    }
+
+    // 4. Create a real Git worktree on disk for e2e-child and persist PendingWorktreeMergeRecord.
+    let wt_info = state
+        .worktree_mgr
+        .create_worktree(&repo_dir, &run.id, "e2e-child", Some(&base_branch))
+        .await
+        .unwrap();
+    assert!(wt_info.worktree_path.exists());
+    store
+        .upsert_pending_worktree_merge(PendingWorktreeMergeRecord {
+            run_id: run.id.clone(),
+            task_id: "e2e-child".to_string(),
+            repo_root: wt_info.repo_root.to_string_lossy().to_string(),
+            worktree_path: wt_info.worktree_path.to_string_lossy().to_string(),
+            branch: wt_info.branch.clone(),
+            target_branch: base_branch.clone(),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Execute HTTP DELETE on parent task.
+    let del_res = http_request(addr, "DELETE", "/api/v1/tasks/e2e-parent", None).await;
+    assert_eq!(del_res.status, 204, "{}", del_res.text());
+
+    // Parent, child, and grandchild must all be deleted; unrelated task survives.
+    for deleted_id in ["e2e-parent", "e2e-child", "e2e-grandchild"] {
+        let get_res = http_request(addr, "GET", &format!("/api/v1/tasks/{deleted_id}"), None).await;
+        assert_eq!(get_res.status, 404, "expected {deleted_id} to be deleted");
+    }
+    let keep_res = http_request(addr, "GET", "/api/v1/tasks/e2e-unrelated", None).await;
+    assert_eq!(keep_res.status, 200, "{}", keep_res.text());
+
+    // In-memory LeaseManager must have immediately released grandchild's lease.
+    assert!(
+        state
+            .lease_mgr
+            .active_leases(ws_id, Utc::now())
+            .unwrap()
+            .is_empty(),
+        "child/grandchild leases must be released from LeaseManager immediately"
+    );
+
+    // Grandchild's approval must be expired in SQLite and declined over the runtime channel.
+    assert_eq!(
+        store.get_approval(&runtime_app.id).await.unwrap().status,
+        ApprovalStatus::Expired
+    );
+    let decision = tokio::time::timeout(Duration::from_secs(2), approval_rx)
+        .await
+        .expect("runtime approval must resolve promptly")
+        .expect("runtime approval sender must not be dropped without decision");
+    assert_eq!(decision, ApprovalDecision::Decline);
+
+    // in_flight_steps must drop deleted child/grandchild entries while preserving unrelated task.
+    {
+        let in_flight = state.in_flight_steps.lock().await;
+        assert!(!in_flight.contains(&(run.id.clone(), "e2e-child".to_string())));
+        assert!(!in_flight.contains(&(run.id.clone(), "e2e-grandchild".to_string())));
+        assert!(in_flight.contains(&(run.id.clone(), "e2e-unrelated".to_string())));
+    }
+
+    // Pending worktree directory on disk must be cleaned up and record removed.
+    assert!(
+        !wt_info.worktree_path.exists(),
+        "orphaned child worktree directory must be removed from disk"
+    );
+    assert!(store
+        .take_pending_worktree_merge(&run.id, "e2e-child")
+        .await
+        .unwrap()
+        .is_none());
+}

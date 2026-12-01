@@ -1642,17 +1642,30 @@ async fn delete_task(
     State(state): State<AppState>,
     AxumPath(task_id): AxumPath<String>,
 ) -> ApiResult<StatusCode> {
-    let workspace_id = state
-        .store
-        .get_task(&task_id)
-        .await
-        .ok()
-        .map(|t| t.workspace_id);
-    state.store.delete_task(&task_id).await?;
-    let _ = state.lease_mgr.release_for_task(&task_id);
-    if let Some(ws_id) = workspace_id {
-        state.reconcile_workspace_leases(&ws_id).await;
+    let outcome = state.store.delete_task(&task_id).await?;
+    for tid in &outcome.deleted_task_ids {
+        let _ = state.lease_mgr.release_for_task(tid);
     }
+    state.reconcile_workspace_leases(&outcome.workspace_id).await;
+
+    for approval_id in &outcome.expired_approval_ids {
+        let _ = state.relay_runtime_approval(approval_id, false).await;
+    }
+
+    if !outcome.deleted_task_ids.is_empty() {
+        let deleted_set: std::collections::HashSet<&str> = outcome
+            .deleted_task_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut in_flight = state.in_flight_steps.lock().await;
+        in_flight.retain(|(_run_id, tid)| !deleted_set.contains(tid.as_str()));
+    }
+
+    if !outcome.orphaned_worktrees.is_empty() {
+        orchestrator::cleanup_orphaned_worktree_records(&state, outcome.orphaned_worktrees).await;
+    }
+
     Ok(StatusCode::NO_CONTENT)
 }
 

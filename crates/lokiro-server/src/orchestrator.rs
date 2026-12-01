@@ -5621,6 +5621,25 @@ async fn cleanup_worktree_only(
     Ok(())
 }
 
+/// Best-effort cleanup of persisted pending Git worktrees orphaned by task deletion.
+pub(crate) async fn cleanup_orphaned_worktree_records(
+    state: &AppState,
+    records: Vec<PendingWorktreeMergeRecord>,
+) {
+    for rec in records {
+        let item = record_to_pending_merge(rec);
+        if let Err(err) = cleanup_worktree_only(state, &item).await {
+            tracing::warn!(
+                run_id = %item.run_id,
+                task_id = %item.task_id,
+                worktree_path = %item.worktree.worktree_path.display(),
+                error = %err,
+                "best-effort cleanup of orphaned worktree failed after task deletion"
+            );
+        }
+    }
+}
+
 fn read_git_head_fast(dir: &Path) -> Option<(bool, Option<String>)> {
     let git_dir = dir.join(".git");
     if !git_dir.is_dir() {
