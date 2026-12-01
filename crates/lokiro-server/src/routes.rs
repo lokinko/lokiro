@@ -36,6 +36,10 @@ use lokiro_store::{
 
 use crate::orchestrator;
 use crate::state::{AppState, OrchestratorCommand, OrchestratorModelOverride};
+use crate::workspace_path::{
+    find_workspace_by_path_key, normalize_workspace_root_path, resolve_local_workspace_root_path,
+    resolve_or_create_workspace_in_store, workspace_path_key,
+};
 
 /// Registers all `/health` and `/api/v1/*` routes.
 pub fn router() -> Router<AppState> {
@@ -43,6 +47,8 @@ pub fn router() -> Router<AppState> {
         .route("/health", get(health))
         // Workspaces
         .route("/api/v1/workspaces", get(list_workspaces).post(create_workspace))
+        .route("/api/v1/workspaces/resolve", post(resolve_workspace))
+        .route("/api/v1/workspaces/sessions", get(list_workspace_sessions))
         .route("/api/v1/workspaces/{id}", get(get_workspace))
         // Master Context
         .route("/api/v1/workspaces/{id}/context", get(get_workspace_context))
@@ -68,9 +74,15 @@ pub fn router() -> Router<AppState> {
             "/api/v1/workspaces/{id}/tasks",
             get(list_tasks).post(create_task),
         )
+        .route("/api/v1/tasks/by-path", post(create_task_by_path))
         .route(
             "/api/v1/tasks/{task_id}",
             get(get_task).patch(update_task).delete(delete_task),
+        )
+        .route("/api/v1/tasks/{task_id}/session", get(get_task_session))
+        .route(
+            "/api/v1/tasks/{task_id}/session/message",
+            post(post_task_session_message),
         )
         .route(
             "/api/v1/tasks/{parent_task_id}/subtasks",
@@ -245,7 +257,7 @@ async fn health(State(state): State<AppState>) -> ApiResult<Json<HealthResponse>
 }
 
 // =============================================================================
-// Workspaces
+// Workspaces & Workspace-Grouped Multi-Task Sessions
 // =============================================================================
 
 #[derive(Debug, Deserialize)]
@@ -254,6 +266,143 @@ struct CreateWorkspaceRequest {
     root_path: String,
     description: Option<String>,
     default_isolation: Option<IsolationMode>,
+    #[serde(default)]
+    resolve_existing: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveWorkspaceRequest {
+    root_path: String,
+    name: Option<String>,
+    description: Option<String>,
+    default_isolation: Option<IsolationMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ResolveWorkspaceResponse {
+    workspace: Workspace,
+    created: bool,
+    normalized_root_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceSessionsQuery {
+    include_done: Option<bool>,
+    limit_per_workspace: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WorkspaceTaskCounts {
+    total: usize,
+    active: usize,
+    in_review: usize,
+    done: usize,
+    blocked: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TaskSessionSummary {
+    task: TaskNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
+    #[serde(default)]
+    active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<AgentProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transport: Option<AgentTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default)]
+    shared_conversation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_parent_task_id: Option<String>,
+    #[serde(default)]
+    child_count: usize,
+    #[serde(default)]
+    pending_approvals: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_summary: Option<String>,
+    last_activity_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkspaceSessionGroup {
+    workspace: Workspace,
+    normalized_root_path: String,
+    task_counts: WorkspaceTaskCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_run_id: Option<String>,
+    tasks: Vec<TaskSessionSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkspaceSessionsResponse {
+    workspaces: Vec<WorkspaceSessionGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TaskSharedSessionInfo {
+    scope_key: String,
+    parent_task_id: String,
+    conversation_id: String,
+    provider: AgentProvider,
+    transport: AgentTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TaskSessionDetailResponse {
+    workspace: Workspace,
+    task: TaskNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_task: Option<TaskNode>,
+    child_tasks: Vec<TaskNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_session: Option<TaskSharedSessionInfo>,
+    channels: Vec<DiscussionChannel>,
+    messages: Vec<DiscussionMessage>,
+    events: Vec<AuditEvent>,
+    pending_approvals: Vec<ApprovalRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PostTaskSessionMessageRequest {
+    content: String,
+    sender_name: Option<String>,
+    channel_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PostTaskSessionMessageResponse {
+    channel: DiscussionChannel,
+    message: DiscussionMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTaskByPathRequest {
+    working_path: String,
+    workspace_name: Option<String>,
+    workspace_description: Option<String>,
+    default_isolation: Option<IsolationMode>,
+    #[serde(flatten)]
+    task: CreateTaskRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CreateTaskByPathResponse {
+    workspace: Workspace,
+    workspace_created: bool,
+    normalized_root_path: String,
+    task: TaskNode,
 }
 
 async fn list_workspaces(State(state): State<AppState>) -> ApiResult<Json<Vec<Workspace>>> {
@@ -270,11 +419,23 @@ async fn create_workspace(
     if req.root_path.trim().is_empty() {
         return Err(LokiroError::Validation("workspace root_path must not be empty".into()).into());
     }
+    let normalized = resolve_local_workspace_root_path(&req.root_path);
+    let target_key = workspace_path_key(&normalized);
+    if let Some(existing) = find_workspace_by_path_key(&state.store, &target_key).await? {
+        if req.resolve_existing {
+            return Ok((StatusCode::OK, Json(existing)));
+        }
+        return Err(LokiroError::Conflict(format!(
+            "workspace already exists for root_path '{normalized}' (existing id '{}')",
+            existing.id
+        ))
+        .into());
+    }
     let now = Utc::now();
     let ws = Workspace {
         id: Uuid::new_v4().to_string(),
         name: req.name.trim().to_string(),
-        root_path: req.root_path.trim().to_string(),
+        root_path: normalized,
         description: req.description,
         default_isolation: req.default_isolation.unwrap_or(IsolationMode::GitWorktree),
         created_at: now,
@@ -284,11 +445,597 @@ async fn create_workspace(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+async fn resolve_workspace(
+    State(state): State<AppState>,
+    Json(req): Json<ResolveWorkspaceRequest>,
+) -> ApiResult<(StatusCode, Json<ResolveWorkspaceResponse>)> {
+    if req.root_path.trim().is_empty() {
+        return Err(LokiroError::Validation("workspace root_path must not be empty".into()).into());
+    }
+    let (workspace, created, normalized_root_path) = resolve_or_create_workspace_in_store(
+        &state.store,
+        &req.root_path,
+        req.name.as_deref(),
+        req.description.as_deref(),
+        req.default_isolation,
+    )
+    .await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(ResolveWorkspaceResponse {
+            workspace,
+            created,
+            normalized_root_path,
+        }),
+    ))
+}
+
 async fn get_workspace(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Workspace>> {
     Ok(Json(state.store.get_workspace(&id).await?))
+}
+
+fn read_nonempty_str(val: &Value, key: &str) -> Option<String> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn parse_provider_field(val: &Value, key: &str) -> Option<AgentProvider> {
+    read_nonempty_str(val, key).and_then(|s| s.parse::<AgentProvider>().ok())
+}
+
+fn parse_transport_field(val: &Value, key: &str) -> Option<AgentTransport> {
+    read_nonempty_str(val, key).and_then(|s| s.parse::<AgentTransport>().ok())
+}
+
+async fn lookup_task_shared_session(
+    store: &lokiro_store::Store,
+    workspace_id: &str,
+    runs: &[WorkflowRun],
+    task: &TaskNode,
+) -> Option<TaskSharedSessionInfo> {
+    let mut scopes = Vec::new();
+    for run in runs {
+        if run.compiled_plan.included_task_ids.iter().any(|id| id == &task.id) {
+            scopes.push(AppState::workspace_session_scope(workspace_id, Some(&run.id)));
+            scopes.push(run.id.clone());
+        }
+    }
+    scopes.push(AppState::workspace_session_scope(workspace_id, None));
+
+    let mut parent_keys = Vec::new();
+    if let Some(ref pid) = task.parent_task_id {
+        parent_keys.push(pid.as_str());
+    }
+    if let Some(group) = read_nonempty_str(&task.metadata, "shared_context_group")
+        && !parent_keys.iter().any(|k| *k == group.as_str())
+    {
+        // checked below
+        for scope in &scopes {
+            if let Ok(Some(rec)) = store.get_shared_session(scope, &group).await {
+                return Some(TaskSharedSessionInfo {
+                    scope_key: rec.scope_key,
+                    parent_task_id: rec.parent_task_id,
+                    conversation_id: rec.conversation_id,
+                    provider: rec.provider,
+                    transport: rec.transport,
+                    model: rec.model,
+                    updated_at: rec.updated_at,
+                });
+            }
+        }
+    }
+    parent_keys.push(task.id.as_str());
+
+    for scope in &scopes {
+        for pkey in &parent_keys {
+            if let Ok(Some(rec)) = store.get_shared_session(scope, pkey).await {
+                return Some(TaskSharedSessionInfo {
+                    scope_key: rec.scope_key,
+                    parent_task_id: rec.parent_task_id,
+                    conversation_id: rec.conversation_id,
+                    provider: rec.provider,
+                    transport: rec.transport,
+                    model: rec.model,
+                    updated_at: rec.updated_at,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn is_task_channel(channel: &DiscussionChannel, task_id: &str) -> bool {
+    if channel.participant_task_ids.iter().any(|id| id == task_id) {
+        return true;
+    }
+    if channel.name == format!("task:{task_id}") {
+        return true;
+    }
+    if channel.name.starts_with(&format!("handoff:{task_id}->"))
+        || channel.name.ends_with(&format!("->{task_id}"))
+    {
+        return true;
+    }
+    false
+}
+
+async fn list_workspace_sessions(
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceSessionsQuery>,
+) -> ApiResult<Json<WorkspaceSessionsResponse>> {
+    let include_done = q.include_done.unwrap_or(true);
+    let workspaces = state.store.list_workspaces().await?;
+    let mut groups_with_ts: Vec<(DateTime<Utc>, WorkspaceSessionGroup)> =
+        Vec::with_capacity(workspaces.len());
+
+    for ws in workspaces {
+        let normalized_root_path = normalize_workspace_root_path(&ws.root_path);
+        let tasks = state.store.list_tasks(&ws.id, None).await?;
+        let runs = state.store.list_runs(&ws.id).await?;
+        let pending_approvals = state
+            .store
+            .list_approvals(&ws.id, Some(ApprovalStatus::Pending))
+            .await?;
+        let recent_events = state
+            .store
+            .list_latest_timeline(&ws.id, None, None, None, Some(400))
+            .await?;
+        let active_jobs = state
+            .store
+            .list_active_runtime_jobs(Some(&ws.id))
+            .await
+            .unwrap_or_default();
+
+        let active_run_id = runs
+            .iter()
+            .filter(|r| matches!(r.status, RunStatus::Running | RunStatus::WaitingApproval))
+            .max_by_key(|r| r.created_at)
+            .or_else(|| runs.iter().max_by_key(|r| r.created_at))
+            .map(|r| r.id.clone());
+
+        let mut child_counts: HashMap<String, usize> = HashMap::new();
+        for t in &tasks {
+            if t.status != TaskStatus::Cancelled
+                && let Some(ref pid) = t.parent_task_id
+            {
+                *child_counts.entry(pid.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let mut approvals_by_task: HashMap<&str, usize> = HashMap::new();
+        for appr in &pending_approvals {
+            if let Some(ref tid) = appr.task_id {
+                *approvals_by_task.entry(tid.as_str()).or_insert(0) += 1;
+            }
+        }
+
+        let mut events_by_task: HashMap<&str, Vec<&AuditEvent>> = HashMap::new();
+        for ev in &recent_events {
+            if let Some(ref tid) = ev.task_id {
+                events_by_task.entry(tid.as_str()).or_default().push(ev);
+            }
+        }
+
+        let mut jobs_by_task: HashMap<&str, &lokiro_store::RuntimeJob> = HashMap::new();
+        for job in &active_jobs {
+            jobs_by_task
+                .entry(job.task_id.as_str())
+                .and_modify(|prev| {
+                    if job.updated_at > prev.updated_at {
+                        *prev = job;
+                    }
+                })
+                .or_insert(job);
+        }
+
+        let mut counts = WorkspaceTaskCounts::default();
+        let mut summaries: Vec<TaskSessionSummary> = Vec::with_capacity(tasks.len());
+        let mut ws_last_activity = ws.updated_at;
+
+        for task in tasks {
+            let task_events = events_by_task
+                .get(task.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let active_job = jobs_by_task.get(task.id.as_str()).copied();
+
+            let mut conversation_id = active_job.and_then(|j| j.conversation_id.clone());
+            let mut conversation_state: Option<String> = None;
+            let mut phase: Option<String> = active_job.map(|j| match j.job_kind {
+                lokiro_store::RuntimeJobKind::Decompose => "decomposing".to_string(),
+                lokiro_store::RuntimeJobKind::Step | lokiro_store::RuntimeJobKind::SharedGroup => {
+                    "executing".to_string()
+                }
+            });
+            let mut active = active_job.is_some();
+            let mut provider = active_job.and_then(|j| j.provider).or(task.preferred_provider);
+            let mut transport = active_job.and_then(|j| j.transport);
+            let mut model = active_job
+                .and_then(|j| j.model.clone())
+                .or_else(|| read_nonempty_str(&task.metadata, "model"));
+            let mut shared_conversation =
+                read_nonempty_str(&task.metadata, "shared_conversation_id").is_some()
+                    || read_nonempty_str(&task.metadata, "parent_conversation_id").is_some();
+            let mut shared_parent_task_id =
+                read_nonempty_str(&task.metadata, "shared_context_group")
+                    .or_else(|| task.parent_task_id.clone());
+            let mut latest_summary = read_nonempty_str(&task.metadata, "decomposition_summary");
+            let mut last_activity_at = task.updated_at;
+
+            if let Some(job) = active_job
+                && job.updated_at > last_activity_at
+            {
+                last_activity_at = job.updated_at;
+            }
+
+            for ev in task_events {
+                if ev.created_at > last_activity_at {
+                    last_activity_at = ev.created_at;
+                }
+                if let Some(cid) = read_nonempty_str(&ev.payload, "conversation_id") {
+                    conversation_id = Some(cid);
+                }
+                if let Some(p) = parse_provider_field(&ev.payload, "provider") {
+                    provider = Some(p);
+                }
+                if let Some(tr) = parse_transport_field(&ev.payload, "transport") {
+                    transport = Some(tr);
+                }
+                if let Some(m) = read_nonempty_str(&ev.payload, "actual_model")
+                    .or_else(|| read_nonempty_str(&ev.payload, "effective_model"))
+                    .or_else(|| read_nonempty_str(&ev.payload, "model"))
+                {
+                    model = Some(m);
+                }
+                if ev
+                    .payload
+                    .get("shared_conversation")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    shared_conversation = true;
+                }
+                if let Some(pid) = read_nonempty_str(&ev.payload, "shared_parent_task_id") {
+                    shared_parent_task_id = Some(pid);
+                }
+                if let Some(s) = read_nonempty_str(&ev.payload, "summary")
+                    .or_else(|| read_nonempty_str(&ev.payload, "handoff_summary"))
+                    .or_else(|| read_nonempty_str(&ev.payload, "message"))
+                {
+                    latest_summary = Some(s);
+                }
+
+                match ev.event_type.as_str() {
+                    "task.decompose_dispatched" => {
+                        phase = Some("decomposing".to_string());
+                        active = true;
+                        conversation_state = Some("starting".to_string());
+                    }
+                    "task.decompose_completed" => {
+                        phase = Some("decomposing".to_string());
+                        active = false;
+                        conversation_state = Some("RUN_STATE_IDLE".to_string());
+                    }
+                    "task.decompose_failed" => {
+                        phase = Some("decomposing".to_string());
+                        active = false;
+                        conversation_state = Some("failed".to_string());
+                    }
+                    "orchestrator.step_dispatched" | "task.claimed" => {
+                        phase = Some("executing".to_string());
+                        active = true;
+                        conversation_state = Some("starting".to_string());
+                    }
+                    "task.conversation_state" | "agent.conversation_state" => {
+                        if let Some(st) = read_nonempty_str(&ev.payload, "run_state")
+                            .or_else(|| read_nonempty_str(&ev.payload, "state"))
+                        {
+                            active = st == "RUN_STATE_RUNNING" || st == "starting";
+                            conversation_state = Some(st);
+                        }
+                    }
+                    "task.handoff" | "task.released" | "task.completed" => {
+                        active = false;
+                        conversation_state = Some("RUN_STATE_IDLE".to_string());
+                    }
+                    "task.failed" => {
+                        active = false;
+                        conversation_state = Some("failed".to_string());
+                    }
+                    _ => {}
+                }
+            }
+
+            if conversation_id.is_none() {
+                conversation_id = read_nonempty_str(&task.metadata, "shared_conversation_id")
+                    .or_else(|| read_nonempty_str(&task.metadata, "parent_conversation_id"))
+                    .or_else(|| read_nonempty_str(&task.metadata, "decomposition_conversation_id"));
+            }
+            if provider.is_none() {
+                provider = parse_provider_field(&task.metadata, "shared_conversation_provider");
+            }
+            if transport.is_none() {
+                transport = parse_transport_field(&task.metadata, "shared_conversation_transport");
+            }
+
+            // Reconcile active flag with authoritative task status.
+            if matches!(task.status, TaskStatus::Claimed | TaskStatus::Running) {
+                active = true;
+                if phase.is_none() {
+                    phase = Some("executing".to_string());
+                }
+                if conversation_state.is_none() {
+                    conversation_state = Some("RUN_STATE_RUNNING".to_string());
+                }
+            } else if matches!(
+                task.status,
+                TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Failed
+            ) {
+                active = false;
+                if task.status == TaskStatus::Failed {
+                    conversation_state = Some("failed".to_string());
+                } else if task.status == TaskStatus::Cancelled {
+                    conversation_state = Some("RUN_STATE_CANCELLING".to_string());
+                } else if conversation_state.is_some() {
+                    conversation_state = Some("RUN_STATE_IDLE".to_string());
+                }
+            } else if active_job.is_none() && phase.as_deref() == Some("executing") {
+                active = false;
+                if conversation_state.as_deref() == Some("RUN_STATE_RUNNING")
+                    || conversation_state.as_deref() == Some("starting")
+                {
+                    conversation_state = Some("RUN_STATE_IDLE".to_string());
+                }
+            }
+
+            if last_activity_at > ws_last_activity {
+                ws_last_activity = last_activity_at;
+            }
+
+            counts.total += 1;
+            if active || matches!(task.status, TaskStatus::Claimed | TaskStatus::Running) {
+                counts.active += 1;
+            }
+            if task.status == TaskStatus::InReview {
+                counts.in_review += 1;
+            }
+            if task.status == TaskStatus::Done {
+                counts.done += 1;
+            }
+            if task.status == TaskStatus::Blocked {
+                counts.blocked += 1;
+            }
+
+            if !include_done && matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                continue;
+            }
+
+            let child_count = child_counts.get(task.id.as_str()).copied().unwrap_or(0);
+            let pending_count = approvals_by_task.get(task.id.as_str()).copied().unwrap_or(0);
+
+            summaries.push(TaskSessionSummary {
+                task,
+                conversation_id,
+                conversation_state,
+                phase,
+                active,
+                provider,
+                transport,
+                model,
+                shared_conversation,
+                shared_parent_task_id,
+                child_count,
+                pending_approvals: pending_count,
+                latest_summary,
+                last_activity_at,
+            });
+        }
+
+        summaries.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.last_activity_at.cmp(&a.last_activity_at))
+                .then_with(|| b.task.priority.cmp(&a.task.priority))
+        });
+        if let Some(limit) = q.limit_per_workspace {
+            summaries.truncate(limit);
+        }
+
+        groups_with_ts.push((
+            ws_last_activity,
+            WorkspaceSessionGroup {
+                workspace: ws,
+                normalized_root_path,
+                task_counts: counts,
+                active_run_id,
+                tasks: summaries,
+            },
+        ));
+    }
+
+    groups_with_ts.sort_by(|a, b| b.0.cmp(&a.0));
+    let groups = groups_with_ts.into_iter().map(|(_, g)| g).collect();
+    Ok(Json(WorkspaceSessionsResponse { workspaces: groups }))
+}
+
+async fn get_task_session(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+) -> ApiResult<Json<TaskSessionDetailResponse>> {
+    let task = state.store.get_task(&task_id).await?;
+    let workspace = state.store.get_workspace(&task.workspace_id).await?;
+    let all_tasks = state.store.list_tasks(&workspace.id, None).await?;
+    let runs = state.store.list_runs(&workspace.id).await?;
+
+    let parent_task = task
+        .parent_task_id
+        .as_deref()
+        .and_then(|pid| all_tasks.iter().find(|t| t.id == pid).cloned());
+    let child_tasks: Vec<TaskNode> = all_tasks
+        .iter()
+        .filter(|t| {
+            t.parent_task_id.as_deref() == Some(task.id.as_str())
+                && t.status != TaskStatus::Cancelled
+        })
+        .cloned()
+        .collect();
+
+    let shared_session =
+        lookup_task_shared_session(&state.store, &workspace.id, &runs, &task).await;
+
+    let all_events = state
+        .store
+        .list_latest_timeline(&workspace.id, None, None, None, Some(400))
+        .await?;
+    let events: Vec<AuditEvent> = all_events
+        .into_iter()
+        .filter(|ev| ev.task_id.as_deref() == Some(task.id.as_str()))
+        .collect();
+
+    let active_jobs = state
+        .store
+        .list_active_runtime_jobs(Some(&workspace.id))
+        .await
+        .unwrap_or_default();
+    let active_conversation_id = active_jobs
+        .iter()
+        .filter(|j| j.task_id == task.id)
+        .max_by_key(|j| j.updated_at)
+        .and_then(|j| j.conversation_id.clone())
+        .or_else(|| {
+            events
+                .iter()
+                .rev()
+                .find_map(|ev| read_nonempty_str(&ev.payload, "conversation_id"))
+        })
+        .or_else(|| shared_session.as_ref().map(|s| s.conversation_id.clone()))
+        .or_else(|| read_nonempty_str(&task.metadata, "shared_conversation_id"))
+        .or_else(|| read_nonempty_str(&task.metadata, "parent_conversation_id"))
+        .or_else(|| read_nonempty_str(&task.metadata, "decomposition_conversation_id"));
+
+    let all_channels = state.store.list_channels(&workspace.id, None).await?;
+    let channels: Vec<DiscussionChannel> = all_channels
+        .into_iter()
+        .filter(|ch| is_task_channel(ch, &task.id))
+        .collect();
+
+    let mut messages = Vec::new();
+    for ch in &channels {
+        let mut ch_msgs = state
+            .store
+            .list_discussion_messages(&ch.id, None, Some(200))
+            .await?;
+        messages.append(&mut ch_msgs);
+    }
+    messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+
+    let pending_approvals: Vec<ApprovalRequest> = state
+        .store
+        .list_approvals(&workspace.id, Some(ApprovalStatus::Pending))
+        .await?
+        .into_iter()
+        .filter(|a| a.task_id.as_deref() == Some(task.id.as_str()))
+        .collect();
+
+    Ok(Json(TaskSessionDetailResponse {
+        workspace,
+        task,
+        parent_task,
+        child_tasks,
+        active_conversation_id,
+        shared_session,
+        channels,
+        messages,
+        events,
+        pending_approvals,
+    }))
+}
+
+async fn post_task_session_message(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+    Json(req): Json<PostTaskSessionMessageRequest>,
+) -> ApiResult<(StatusCode, Json<PostTaskSessionMessageResponse>)> {
+    if req.content.trim().is_empty() {
+        return Err(LokiroError::Validation("message content must not be empty".into()).into());
+    }
+    let task = state.store.get_task(&task_id).await?;
+    let sender_name = req
+        .sender_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Human Director")
+        .to_string();
+
+    let channel = if let Some(ref ch_id) = req.channel_id {
+        let ch = state.store.get_channel(ch_id).await?;
+        if ch.workspace_id != task.workspace_id {
+            return Err(LokiroError::PolicyViolation(format!(
+                "channel '{}' belongs to workspace '{}', not task workspace '{}'",
+                ch.id, ch.workspace_id, task.workspace_id
+            ))
+            .into());
+        }
+        ch
+    } else {
+        let all_channels = state.store.list_channels(&task.workspace_id, None).await?;
+        let canonical_name = format!("task:{}", task.id);
+        if let Some(existing) = all_channels
+            .iter()
+            .find(|c| c.name == canonical_name)
+            .or_else(|| {
+                all_channels
+                    .iter()
+                    .find(|c| c.participant_task_ids.iter().any(|id| id == &task.id))
+            })
+            .cloned()
+        {
+            existing
+        } else {
+            let new_channel = DiscussionChannel {
+                id: Uuid::new_v4().to_string(),
+                workspace_id: task.workspace_id.clone(),
+                run_id: None,
+                name: canonical_name,
+                topic: format!("Session channel for task '{}'", task.title),
+                participant_task_ids: vec![task.id.clone()],
+                message_budget: 100,
+                created_at: Utc::now(),
+            };
+            state.store.create_channel(new_channel).await?
+        }
+    };
+
+    let sender_id = format!("human:{sender_name}");
+    let (message, _) = state
+        .store
+        .post_discussion_message(
+            &channel.id,
+            &sender_id,
+            &sender_name,
+            SenderType::HumanDirector,
+            Some(&task.id),
+            req.content.trim(),
+            None,
+        )
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(PostTaskSessionMessageResponse { channel, message }),
+    ))
 }
 
 // =============================================================================
@@ -574,12 +1321,11 @@ struct CreateTaskRequest {
     parent_task_id: Option<String>,
 }
 
-async fn create_task(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<CreateTaskRequest>,
-) -> ApiResult<(StatusCode, Json<TaskNode>)> {
-    let ws = state.store.get_workspace(&id).await?;
+async fn create_task_in_workspace(
+    state: &AppState,
+    ws: &Workspace,
+    req: CreateTaskRequest,
+) -> ApiResult<TaskNode> {
     if req.title.trim().is_empty() {
         return Err(LokiroError::Validation("task title must not be empty".into()).into());
     }
@@ -595,7 +1341,7 @@ async fn create_task(
     let now = Utc::now();
     let task = TaskNode {
         id: Uuid::new_v4().to_string(),
-        workspace_id: id,
+        workspace_id: ws.id.clone(),
         title: req.title,
         description: req.description,
         status,
@@ -621,8 +1367,48 @@ async fn create_task(
         created_at: now,
         updated_at: now,
     };
-    let created = state.store.create_task(task).await?;
+    Ok(state.store.create_task(task).await?)
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateTaskRequest>,
+) -> ApiResult<(StatusCode, Json<TaskNode>)> {
+    let ws = state.store.get_workspace(&id).await?;
+    let created = create_task_in_workspace(&state, &ws, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn create_task_by_path(
+    State(state): State<AppState>,
+    Json(req): Json<CreateTaskByPathRequest>,
+) -> ApiResult<(StatusCode, Json<CreateTaskByPathResponse>)> {
+    if req.working_path.trim().is_empty() {
+        return Err(LokiroError::Validation("working_path must not be empty".into()).into());
+    }
+    if req.task.title.trim().is_empty() {
+        return Err(LokiroError::Validation("task title must not be empty".into()).into());
+    }
+    let (workspace, workspace_created, normalized_root_path) =
+        resolve_or_create_workspace_in_store(
+            &state.store,
+            &req.working_path,
+            req.workspace_name.as_deref(),
+            req.workspace_description.as_deref(),
+            req.default_isolation,
+        )
+        .await?;
+    let task = create_task_in_workspace(&state, &workspace, req.task).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateTaskByPathResponse {
+            workspace,
+            workspace_created,
+            normalized_root_path,
+            task,
+        }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]

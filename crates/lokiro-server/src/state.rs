@@ -247,6 +247,15 @@ impl AppState {
             .clone()
     }
 
+    /// Formats a workspace-namespaced shared session scope key so multi-task sessions
+    /// never collide or leak across different workspaces.
+    pub fn workspace_session_scope(workspace_id: &str, run_id: Option<&str>) -> String {
+        match run_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(rid) => format!("ws:{workspace_id}:run:{rid}"),
+            None => format!("ws:{workspace_id}"),
+        }
+    }
+
     /// Acquires or creates a per-`(scope_key, parent_task_id)` mutex to serialize multi-turn
     /// session resumption across siblings sharing the same provider thread.
     pub async fn parent_session_lock(
@@ -259,6 +268,19 @@ impl AppState {
             .entry((scope_key, parent_task_id))
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    /// Acquires or creates a workspace-isolated parent session lock keyed by
+    /// `(ws:<workspace_id>[:run:<run_id>], parent_task_id)`.
+    pub async fn workspace_parent_session_lock(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        parent_task_id: &str,
+    ) -> Arc<Mutex<()>> {
+        let scope_key = Self::workspace_session_scope(workspace_id, run_id);
+        self.parent_session_lock(scope_key, parent_task_id.to_string())
+            .await
     }
 
     /// Mirrors newly acquired SQLite file leases into the in-memory `LeaseManager`.

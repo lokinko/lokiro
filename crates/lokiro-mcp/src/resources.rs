@@ -97,7 +97,10 @@ pub async fn list_resources(store: &Store) -> LokiroResult<ListResourcesResult> 
                 format!("workspace:{}:master-context", ws.name),
             )
             .with_title(format!("{} Master Context", ws.name))
-            .with_description("Index of Master Context documents and full pinned contents")
+            .with_description(format!(
+                "Workspace '{}' ({}) — Index of Master Context documents and full pinned contents",
+                ws.name, ws.root_path
+            ))
             .with_mime_type("application/json"),
         );
 
@@ -109,8 +112,11 @@ pub async fn list_resources(store: &Store) -> LokiroResult<ListResourcesResult> 
                     format!("lokiro://runs/{}/plan", run.id),
                     format!("run:{}:plan", run.id),
                 )
-                .with_title(format!("Run {} Plan", run.id))
-                .with_description("Immutable CompiledPlan and live RunStep statuses")
+                .with_title(format!("[{}] Run {} Plan", ws.name, run.id))
+                .with_description(format!(
+                    "Workspace '{}' ({}) — Immutable CompiledPlan and live RunStep statuses",
+                    ws.name, ws.root_path
+                ))
                 .with_mime_type("application/json"),
             );
         }
@@ -123,8 +129,11 @@ pub async fn list_resources(store: &Store) -> LokiroResult<ListResourcesResult> 
                     format!("lokiro://tasks/{}/packet", task.id),
                     format!("task:{}:packet", task.id),
                 )
-                .with_title(format!("Task '{}' Context Packet", task.title))
-                .with_description("Live bounded ContextPacket for task execution")
+                .with_title(format!("[{}] Task '{}' Context Packet", ws.name, task.title))
+                .with_description(format!(
+                    "Workspace '{}' ({}) — Live bounded ContextPacket for task execution",
+                    ws.name, ws.root_path
+                ))
                 .with_mime_type("application/json"),
             );
         }
@@ -173,6 +182,8 @@ struct MasterContextIndexEntry<'a> {
 #[derive(Serialize)]
 struct MasterContextResourcePayload<'a> {
     workspace_id: &'a str,
+    workspace_name: &'a str,
+    workspace_root_path: &'a str,
     docs_index: Vec<MasterContextIndexEntry<'a>>,
     pinned_docs: Vec<&'a MasterContextDoc>,
 }
@@ -181,6 +192,8 @@ struct MasterContextResourcePayload<'a> {
 struct RunPlanResourcePayload {
     run_id: String,
     workspace_id: String,
+    workspace_name: String,
+    workspace_root_path: String,
     status: RunStatus,
     current_wave: usize,
     plan_hash: String,
@@ -213,6 +226,8 @@ pub async fn read_resource(store: &Store, uri: &str) -> Result<ReadResourceResul
             let pinned_docs = docs.iter().filter(|d| d.pinned).collect();
             let payload = MasterContextResourcePayload {
                 workspace_id: &ws.id,
+                workspace_name: &ws.name,
+                workspace_root_path: &ws.root_path,
                 docs_index,
                 pinned_docs,
             };
@@ -220,10 +235,13 @@ pub async fn read_resource(store: &Store, uri: &str) -> Result<ReadResourceResul
         }
         LokiroResourceUri::RunPlan(run_id) => {
             let run = store.get_run(run_id).await.map_err(map_err)?;
+            let ws = store.get_workspace(&run.workspace_id).await.map_err(map_err)?;
             let steps = store.list_run_steps(run_id).await.map_err(map_err)?;
             let payload = RunPlanResourcePayload {
                 run_id: run.id,
                 workspace_id: run.workspace_id,
+                workspace_name: ws.name,
+                workspace_root_path: ws.root_path,
                 status: run.status,
                 current_wave: run.current_wave,
                 plan_hash: run.plan_hash,
@@ -474,7 +492,7 @@ pub async fn assemble_context_packet(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
     };
-    let shared_conversation_id = read_nonempty_meta("shared_conversation_id")
+    let mut shared_conversation_id = read_nonempty_meta("shared_conversation_id")
         .or_else(|| read_nonempty_meta("parent_conversation_id"))
         .or_else(|| {
             ancestors_rev
@@ -483,6 +501,33 @@ pub async fn assemble_context_packet(
         });
     let shared_context_group =
         read_nonempty_meta("shared_context_group").or_else(|| task.parent_task_id.clone());
+
+    if shared_conversation_id.is_none() {
+        let mut scope_candidates = Vec::new();
+        if let Some(rid) = run_id {
+            scope_candidates.push(format!("ws:{workspace_id}:run:{rid}"));
+            scope_candidates.push(rid.to_string());
+        }
+        scope_candidates.push(format!("ws:{workspace_id}"));
+
+        let mut parent_candidates = Vec::new();
+        if let Some(ref group_id) = shared_context_group {
+            parent_candidates.push(group_id.as_str());
+        }
+        parent_candidates.push(task.id.as_str());
+
+        'session_lookup: for scope in &scope_candidates {
+            for parent_key in &parent_candidates {
+                if let Ok(Some(rec)) = store.get_shared_session(scope, parent_key).await {
+                    let cid = rec.conversation_id.trim();
+                    if !cid.is_empty() {
+                        shared_conversation_id = Some(cid.to_string());
+                        break 'session_lookup;
+                    }
+                }
+            }
+        }
+    }
 
     Ok(packet.with_hierarchy(
         ancestors_rev,

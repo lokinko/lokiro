@@ -3404,3 +3404,125 @@ async fn api_adapters_cache_retention_gemini_history_compaction_cached_content_f
         ]
     );
 }
+
+#[tokio::test]
+async fn antigravity_conversation_injects_workspace_tag_and_title_prefix() {
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_create = Arc::new(std::sync::Mutex::new(Option::<Value>::None));
+    let captured_srv = Arc::clone(&captured_create);
+
+    let srv = tokio::spawn(async move {
+        for req_idx in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    break;
+                }
+            }
+            let body_start = header_end.unwrap();
+            let headers = String::from_utf8_lossy(&raw[..body_start]).to_string();
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < body_start + content_len {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body_json: Value =
+                serde_json::from_slice(&raw[body_start..body_start + content_len])
+                    .unwrap_or(Value::Null);
+
+            let resp_body = if req_idx == 0 {
+                *captured_srv.lock().unwrap() = Some(body_json);
+                json!({
+                    "conversation": {
+                        "id": "conv-ws-tag-1",
+                        "state": {
+                            "runState": "RUN_STATE_RUNNING",
+                            "updateTime": "2026-12-01T00:00:00Z",
+                            "summary": ""
+                        }
+                    }
+                })
+            } else {
+                json!({
+                    "conversation": {
+                        "id": "conv-ws-tag-1",
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "updateTime": "2026-12-01T00:00:02Z",
+                            "summary": "Done"
+                        }
+                    }
+                })
+            };
+            let body_str = serde_json::to_string(&resp_body).unwrap();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            sock.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let adapter =
+        AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-ws", None)
+            .with_poll_interval(Duration::from_millis(20));
+
+    let task = sample_task("t-ws-tag", vec!["src/**"], IsolationMode::SharedLock);
+    let mut ctx = sample_ctx(PathBuf::from("/tmp/atlas-payments"), task);
+    ctx.workspace_id = "abcdef12-9999-4444-8888-000000000001".to_string();
+
+    let (tx, _rx) = mpsc::channel(32);
+    let outcome = adapter.execute(ctx, tx).await.unwrap();
+    assert_eq!(outcome.summary, "Done");
+
+    let create_req = captured_create
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("CreateConversation payload should be captured");
+    let tags: Vec<&str> = create_req["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        tags.contains(&"workspace:abcdef12"),
+        "expected workspace:<short_id> tag, got {tags:?}"
+    );
+    let title = create_req["title"].as_str().unwrap();
+    assert!(
+        title.starts_with("[atlas-payments] "),
+        "expected workspace title prefix, got '{title}'"
+    );
+
+    srv.await.unwrap();
+}
