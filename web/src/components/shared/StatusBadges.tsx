@@ -6,6 +6,8 @@ import {
   Cpu,
   Eye,
   GitFork,
+  GitMerge,
+  Loader2,
   Lock,
   PauseCircle,
   PlayCircle,
@@ -101,8 +103,114 @@ export function TaskStatusPill({ status }: { status: TaskStatus }) {
     <span
       className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}
     >
-      <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}`} />
+      {status === "done" ? (
+        <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
+      ) : (
+        <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}`} />
+      )}
       {taskStatusLabel(status, true)}
+    </span>
+  );
+}
+
+export type TaskPhasePillKind =
+  | "decomposing"
+  | "merging"
+  | "conflict_resolving"
+  | "merge_escalated"
+  | "merge_failed"
+  | "merged"
+  | "optimizing"
+  | "optimized"
+  | "parent_rollup";
+
+export function TaskPhasePill({
+  kind,
+  progress,
+  compact = false,
+}: {
+  kind: TaskPhasePillKind;
+  progress?: { done: number; total: number } | null;
+  compact?: boolean;
+}) {
+  const { t, taskPhaseLabel } = useI18n();
+  const progressSuffix =
+    progress && progress.total > 0 ? ` (${progress.done}/${progress.total})` : "";
+
+  const cfg: Record<
+    TaskPhasePillKind,
+    { cls: string; label: string; icon: "spin" | "merge" | "alert" | "error" | "sparkles" | "check" }
+  > = {
+    decomposing: {
+      cls: "border border-violet-300/70 bg-violet-500/10 text-violet-700 dark:border-violet-500/40 dark:bg-violet-500/15 dark:text-violet-200",
+      label: taskPhaseLabel("decomposing"),
+      icon: "spin",
+    },
+    merging: {
+      cls: "border border-cyan-300/80 bg-cyan-500/10 text-cyan-800 dark:border-cyan-500/45 dark:bg-cyan-500/15 dark:text-cyan-200",
+      label: `${taskPhaseLabel("merging")}${progressSuffix}`,
+      icon: "spin",
+    },
+    conflict_resolving: {
+      cls: "border border-amber-300/80 bg-amber-500/12 text-amber-800 dark:border-amber-500/45 dark:bg-amber-500/20 dark:text-amber-200",
+      label: `${taskPhaseLabel("merging", "conflict_resolving")}${progressSuffix}`,
+      icon: "spin",
+    },
+    merge_escalated: {
+      cls: "border border-rose-300/80 bg-rose-500/10 text-rose-700 dark:border-rose-500/45 dark:bg-rose-500/15 dark:text-rose-200",
+      label: taskPhaseLabel("merging", "escalated"),
+      icon: "alert",
+    },
+    merge_failed: {
+      cls: "border border-rose-300/80 bg-rose-500/10 text-rose-700 dark:border-rose-500/45 dark:bg-rose-500/15 dark:text-rose-200",
+      label: taskPhaseLabel("merging", "failed"),
+      icon: "error",
+    },
+    merged: {
+      cls: "border border-teal-300/70 bg-teal-500/10 text-teal-700 dark:border-teal-500/40 dark:bg-teal-500/15 dark:text-teal-200",
+      label: `${taskPhaseLabel("merging", "merged")}${progressSuffix}`,
+      icon: "merge",
+    },
+    optimizing: {
+      cls: "border border-sky-300/80 bg-sky-500/10 text-sky-800 dark:border-sky-500/45 dark:bg-sky-500/15 dark:text-sky-200",
+      label: taskPhaseLabel("optimizing"),
+      icon: "spin",
+    },
+    optimized: {
+      cls: "border border-emerald-300/70 bg-emerald-500/10 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200",
+      label: taskPhaseLabel("optimized"),
+      icon: "check",
+    },
+    parent_rollup: {
+      cls: "border border-sky-300/60 bg-sky-500/8 text-sky-700 dark:border-sky-500/35 dark:bg-sky-500/12 dark:text-sky-300",
+      label: t("父节点合并优化", "Parent Rollup"),
+      icon: "merge",
+    },
+  };
+
+  const meta = cfg[kind];
+  const iconCls = compact ? "h-2.5 w-2.5 shrink-0" : "h-3 w-3 shrink-0";
+
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full font-medium ${
+        compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-0.5 text-[11px]"
+      } ${meta.cls}`}
+    >
+      {meta.icon === "spin" ? (
+        <Loader2 className={`${iconCls} animate-spin`} />
+      ) : meta.icon === "merge" ? (
+        <GitMerge className={iconCls} />
+      ) : meta.icon === "alert" ? (
+        <AlertTriangle className={iconCls} />
+      ) : meta.icon === "error" ? (
+        <XCircle className={iconCls} />
+      ) : meta.icon === "sparkles" ? (
+        <Sparkles className={iconCls} />
+      ) : (
+        <CheckCircle2 className={iconCls} />
+      )}
+      <span>{meta.label}</span>
     </span>
   );
 }

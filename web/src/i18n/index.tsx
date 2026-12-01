@@ -19,6 +19,7 @@ interface I18nContextValue {
   t: (zh: string, en: string) => string;
   tr: (zh: string, en: string) => string;
   taskStatusLabel: (status: TaskStatus, short?: boolean) => string;
+  taskPhaseLabel: (phase: string, mergeStatus?: string) => string;
   runStatusLabel: (status: RunStatus) => string;
   isolationLabel: (mode: IsolationMode) => string;
   edgeKindLabel: (kind: EdgeKind) => string;
@@ -80,6 +81,21 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     const entry = map[status] ?? map.backlog;
     if (locale === "zh") return short ? entry[0] : entry[1];
     return short ? entry[2] : entry[3];
+  };
+
+  const taskPhaseLabel = (phase: string, mergeStatus?: string): string => {
+    if (phase === "decomposing") return t("拆解中", "Decomposing");
+    if (phase === "merging") {
+      if (mergeStatus === "conflict_resolving") return t("合并冲突协同中", "Resolving Conflict");
+      if (mergeStatus === "escalated") return t("合并待介入", "Merge Escalated");
+      if (mergeStatus === "failed") return t("合并失败", "Merge Failed");
+      if (mergeStatus === "merged") return t("子分支已合并", "Branches Merged");
+      return t("合并中", "Merging");
+    }
+    if (phase === "optimizing") return t("合并优化中", "Optimizing & Rolling Up");
+    if (phase === "optimized") return t("优化完成", "Optimized");
+    if (phase === "parent_rollup") return t("父节点合并优化", "Parent Rollup");
+    return t("执行中", "Executing");
   };
 
   const runStatusLabel = (status: RunStatus): string => {
@@ -166,6 +182,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
         t,
         tr: t,
         taskStatusLabel,
+        taskPhaseLabel,
         runStatusLabel,
         isolationLabel,
         edgeKindLabel,

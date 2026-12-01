@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   CornerDownRight,
@@ -18,12 +19,24 @@ import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import {
   MAX_CHILDREN_PER_PARENT,
+  type ApprovalRequest,
   type EdgeKind,
+  type RunStep,
   type TaskEdge,
   type TaskNode,
+  type TaskStatus,
+  type WorktreeMergeConflict,
 } from "../../types";
-import { TASK_STATUS_META } from "../shared/StatusBadges";
-import { TaskConversationBadge } from "../shared/TaskConversationBadge";
+import {
+  TASK_STATUS_META,
+  TaskPhasePill,
+  TaskStatusPill,
+  type TaskPhasePillKind,
+} from "../shared/StatusBadges";
+import {
+  TaskConversationBadge,
+  type LiveActivityView,
+} from "../shared/TaskConversationBadge";
 
 type TreeOrientation = "horizontal" | "outline";
 
@@ -101,6 +114,103 @@ export function TaskTreeView({
     () => new Map(store.tasks.map((task) => [task.id, task])),
     [store.tasks]
   );
+
+  const activeLiveRun = useMemo(() => {
+    const selected = store.activeRunId
+      ? store.runs.find((r) => r.id === store.activeRunId)
+      : undefined;
+    if (selected && (selected.status === "running" || selected.status === "waiting_approval")) {
+      return selected;
+    }
+    return store.runs.find(
+      (r) => r.status === "running" || r.status === "waiting_approval"
+    );
+  }, [store.activeRunId, store.runs]);
+
+  const runStepByTaskId = useMemo(() => {
+    const map = new Map<string, RunStep>();
+    if (!activeLiveRun) return map;
+    for (const step of store.runSteps) {
+      if (step.run_id === activeLiveRun.id) {
+        map.set(step.task_id, step);
+      }
+    }
+    return map;
+  }, [activeLiveRun, store.runSteps]);
+
+  const pendingApprovalByTaskId = useMemo(() => {
+    const map = new Map<string, ApprovalRequest>();
+    for (const appr of store.approvals) {
+      if (
+        appr.status === "pending" &&
+        appr.kind === "task_completion" &&
+        appr.task_id &&
+        (!activeLiveRun || !appr.run_id || appr.run_id === activeLiveRun.id)
+      ) {
+        map.set(appr.task_id, appr);
+      }
+    }
+    return map;
+  }, [activeLiveRun, store.approvals]);
+
+  const { activeConflictsByTaskId, childConflictsByParentId } = useMemo(() => {
+    const byTask = new Map<string, WorktreeMergeConflict[]>();
+    const byParent = new Map<string, WorktreeMergeConflict[]>();
+    for (const conflict of store.worktreeConflicts) {
+      if (conflict.status === "resolved") continue;
+      const list = byTask.get(conflict.incoming_task_id) ?? [];
+      list.push(conflict);
+      byTask.set(conflict.incoming_task_id, list);
+
+      const childTask = taskMap.get(conflict.incoming_task_id);
+      if (childTask?.parent_task_id) {
+        const pList = byParent.get(childTask.parent_task_id) ?? [];
+        pList.push(conflict);
+        byParent.set(childTask.parent_task_id, pList);
+      }
+    }
+    return { activeConflictsByTaskId: byTask, childConflictsByParentId: byParent };
+  }, [store.worktreeConflicts, taskMap]);
+
+  const resolveEffectiveStatus = (task: TaskNode): TaskStatus => {
+    let st: TaskStatus = task.status;
+    if (activeLiveRun) {
+      const step = runStepByTaskId.get(task.id);
+      if (step && step.status !== st) {
+        const progressRank: Record<TaskStatus, number> = {
+          backlog: 0,
+          blocked: 1,
+          ready: 2,
+          claimed: 3,
+          running: 4,
+          in_review: 5,
+          done: 6,
+          failed: 6,
+          cancelled: 6,
+        };
+        // Smoothly align when active runStep transitioned ahead of task list refresh
+        if (
+          step.status === "in_review" ||
+          step.status === "done" ||
+          step.status === "failed" ||
+          (step.status === "running" && progressRank[st] < progressRank.running) ||
+          (step.status === "claimed" && progressRank[st] < progressRank.claimed) ||
+          (step.status === "ready" && (st === "blocked" || st === "backlog"))
+        ) {
+          if (progressRank[step.status] >= progressRank[st]) {
+            st = step.status;
+          }
+        }
+      }
+    }
+    if (
+      pendingApprovalByTaskId.has(task.id) &&
+      (st === "claimed" || st === "running" || st === "ready")
+    ) {
+      st = "in_review";
+    }
+    return st;
+  };
 
   const cycleTaskIds = useMemo(() => {
     const set = new Set<string>();
@@ -424,16 +534,23 @@ export function TaskTreeView({
   }, [linkingParentId, childrenMap, store.tasks]);
 
   const renderNodeCard = (task: TaskNode, depth: number, isReferenceCopy = false) => {
-    const meta = TASK_STATUS_META[task.status] ?? TASK_STATUS_META.backlog;
+    const effectiveStatus = resolveEffectiveStatus(task);
+    const meta = TASK_STATUS_META[effectiveStatus] ?? TASK_STATUS_META.backlog;
     const selected = store.selectedTaskId === task.id;
     const isCycleNode = cycleTaskIds.has(task.id);
     const links = childrenMap.get(task.id) ?? [];
-    const nonCancelledKids = links.filter(
-      (l) => taskMap.get(l.childId)?.status !== "cancelled"
-    );
-    const doneKidsCount = nonCancelledKids.filter(
-      (l) => taskMap.get(l.childId)?.status === "done"
-    ).length;
+    const nonCancelledKids = links.filter((l) => {
+      const child = taskMap.get(l.childId);
+      return child && resolveEffectiveStatus(child) !== "cancelled";
+    });
+    const doneKidsCount = nonCancelledKids.filter((l) => {
+      const child = taskMap.get(l.childId);
+      return child && resolveEffectiveStatus(child) === "done";
+    }).length;
+    const inReviewKidsCount = nonCancelledKids.filter((l) => {
+      const child = taskMap.get(l.childId);
+      return child && resolveEffectiveStatus(child) === "in_review";
+    }).length;
     const childCount = nonCancelledKids.length;
     const isHuman = (task.created_by_type ?? "human") === "human";
     const remainingSlots = Math.max(0, MAX_CHILDREN_PER_PARENT - childCount);
@@ -443,36 +560,113 @@ export function TaskTreeView({
       isLeaf ||
       task.approval_policy === "on_complete" ||
       task.approval_policy === "always";
-    const activity = store.taskActivityById[task.id];
+    const hasPendingApproval = pendingApprovalByTaskId.has(task.id);
+    const rawActivity = store.taskActivityById[task.id];
+    const activity = rawActivity as LiveActivityView | undefined;
+    const taskConflicts = activeConflictsByTaskId.get(task.id) ?? [];
+    const childConflicts = childConflictsByParentId.get(task.id) ?? [];
+    const relevantConflicts = childCount > 0 ? [...childConflicts, ...taskConflicts] : taskConflicts;
+    const hasResolvingConflict = relevantConflicts.some((c) => c.status === "resolving");
+    const hasEscalatedConflict = relevantConflicts.some((c) => c.status === "escalated");
+    const hasFailedConflict = relevantConflicts.some((c) => c.status === "failed");
+
     const isDecomposing =
       Boolean(store.decomposingTaskIds[task.id]) ||
       Boolean(activity?.phase === "decomposing" && activity.active);
+
+    const parentStage: TaskPhasePillKind | null = (() => {
+      if (isDecomposing) return "decomposing";
+      if (
+        (activity?.phase === "optimizing" && activity.active) ||
+        (childCount > 0 && (effectiveStatus === "running" || effectiveStatus === "claimed"))
+      ) {
+        return "optimizing";
+      }
+      if (hasResolvingConflict || (activity?.phase === "merging" && activity.mergeStatus === "conflict_resolving")) {
+        return "conflict_resolving";
+      }
+      if (hasEscalatedConflict || (activity?.phase === "merging" && activity.mergeStatus === "escalated")) {
+        return "merge_escalated";
+      }
+      if (hasFailedConflict || (activity?.phase === "merging" && activity.mergeStatus === "failed")) {
+        return "merge_failed";
+      }
+      if (activity?.phase === "merging" && (activity.active || activity.mergeStatus === "merging")) {
+        return "merging";
+      }
+      if (activity?.phase === "optimizing" && effectiveStatus === "done") {
+        return "optimized";
+      }
+      if (activity?.phase === "merging" && activity.mergeStatus === "merged" && effectiveStatus !== "done") {
+        return "merged";
+      }
+      return null;
+    })();
+
+    const mergeProgress =
+      typeof activity?.mergedChildCount === "number" &&
+      typeof activity?.totalChildCount === "number" &&
+      activity.totalChildCount > 0
+        ? { done: activity.mergedChildCount, total: activity.totalChildCount }
+        : childCount > 0 && (parentStage === "merging" || parentStage === "conflict_resolving" || parentStage === "merged")
+        ? { done: doneKidsCount, total: childCount }
+        : null;
+
     const isConvRunning = Boolean(activity?.active) || isDecomposing;
+
+    const cardFrameClass = isCycleNode
+      ? "border-rose-500 shadow-sm ring-2 ring-rose-500/20"
+      : selected
+      ? "border-indigo-500 shadow-sm ring-2 ring-indigo-500/20"
+      : parentStage === "conflict_resolving"
+      ? "border-amber-400/90 shadow-sm ring-2 ring-amber-500/25 dark:border-amber-500/75"
+      : parentStage === "merge_escalated" || parentStage === "merge_failed"
+      ? "border-rose-400/90 shadow-sm ring-2 ring-rose-500/20 dark:border-rose-500/70"
+      : parentStage === "merging"
+      ? "border-cyan-400/90 shadow-sm ring-2 ring-cyan-500/25 dark:border-cyan-500/70"
+      : parentStage === "optimizing"
+      ? "border-sky-400/90 shadow-sm ring-2 ring-sky-500/25 dark:border-sky-500/70"
+      : isDecomposing
+      ? "border-violet-400/90 shadow-sm ring-2 ring-violet-500/20 dark:border-violet-500/70"
+      : isConvRunning
+      ? "border-indigo-400/80 shadow-sm ring-1 ring-indigo-500/20 dark:border-indigo-500/60"
+      : effectiveStatus === "done"
+      ? "border-emerald-300/80 shadow-2xs hover:border-emerald-400 hover:shadow-sm dark:border-emerald-500/40 dark:hover:border-emerald-500/60"
+      : effectiveStatus === "in_review"
+      ? "border-violet-300/80 shadow-2xs hover:border-violet-400 hover:shadow-sm dark:border-violet-500/45"
+      : `${meta.borderClass} shadow-2xs hover:border-zinc-300 hover:shadow-sm dark:hover:border-zinc-700`;
 
     return (
       <div
         onClick={() => store.setSelectedTaskId(task.id)}
         className={`group relative cursor-pointer rounded-2xl border bg-white p-3.5 transition dark:bg-zinc-900 ${
-          orientation === "horizontal" ? "w-68 shrink-0" : "w-full max-w-2xl"
-        } ${
-          isCycleNode
-            ? "border-rose-500 shadow-sm ring-2 ring-rose-500/20"
-            : selected
-            ? "border-indigo-500 shadow-sm ring-2 ring-indigo-500/20"
-            : isDecomposing
-            ? "border-violet-400/90 shadow-sm ring-2 ring-violet-500/20 dark:border-violet-500/70"
-            : isConvRunning
-            ? "border-indigo-400/80 shadow-sm ring-1 ring-indigo-500/20 dark:border-indigo-500/60"
-            : `${meta.borderClass} shadow-2xs hover:border-zinc-300 hover:shadow-sm dark:hover:border-zinc-700`
-        } ${isReferenceCopy ? "border-dashed opacity-80" : ""}`}
+          orientation === "horizontal" ? "w-72 shrink-0" : "w-full max-w-2xl"
+        } ${cardFrameClass} ${isReferenceCopy ? "border-dashed opacity-80" : ""}`}
       >
-        {/* Top row: status dot + title + collapse toggle */}
+        {/* Top row: status dot/check + title + collapse toggle */}
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-start gap-2">
-            <span
-              title={taskStatusLabel(task.status, false)}
-              className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`}
-            />
+            {effectiveStatus === "done" ? (
+              <span
+                title={taskStatusLabel(effectiveStatus, false)}
+                className="mt-0.5 inline-flex shrink-0"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+              </span>
+            ) : (
+              <span
+                title={taskStatusLabel(effectiveStatus, false)}
+                className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                  parentStage === "merging"
+                    ? "bg-cyan-400 animate-pulse"
+                    : parentStage === "conflict_resolving"
+                    ? "bg-amber-400 animate-pulse"
+                    : parentStage === "optimizing"
+                    ? "bg-sky-400 animate-pulse"
+                    : meta.dotClass
+                }`}
+              />
+            )}
             <div className="min-w-0 flex-1">
               <h4 className="line-clamp-2 text-[13px] font-medium leading-snug text-zinc-900 dark:text-zinc-100">
                 {task.title}
@@ -521,21 +715,28 @@ export function TaskTreeView({
           </p>
         )}
 
-        {/* Quiet single metadata row */}
+        {/* Prominent status pill + parent merge/optimize phase pill + quiet metadata */}
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5 pl-4 text-[11px] text-zinc-400">
-          <span>{taskStatusLabel(task.status, true)}</span>
-          <span>·</span>
-          <span>
+          <TaskStatusPill status={effectiveStatus} />
+          {parentStage && (
+            <TaskPhasePill kind={parentStage} progress={mergeProgress} compact />
+          )}
+          {effectiveStatus === "in_review" && hasPendingApproval && (
+            <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+              <ShieldCheck className="h-2.5 w-2.5" />
+              {t("待验收", "Needs Review")}
+            </span>
+          )}
+          <span className="text-[10px] text-zinc-400">
             {authorLabel(task.created_by_type)}
             {isHuman ? ` ${childCount}/${MAX_CHILDREN_PER_PARENT}` : ""}
           </span>
           {task.preferred_provider && (
-            <>
-              <span>·</span>
-              <span className="capitalize">{task.preferred_provider}</span>
-            </>
+            <span className="text-[10px] capitalize text-zinc-400">
+              · {task.preferred_provider}
+            </span>
           )}
-          {requiresHumanConfirm && (
+          {requiresHumanConfirm && effectiveStatus !== "in_review" && (
             <span
               title={t("叶子节点完成后需人工验收", "Requires human confirmation")}
               className="inline-flex items-center text-amber-500"
@@ -555,23 +756,47 @@ export function TaskTreeView({
           )}
         </div>
 
-        {/* Subtle progress hairline for parents with children */}
+        {/* Child completion roll-up summary + segmented progress bar for parents */}
         {childCount > 0 && (
-          <div className="mt-2.5 pl-4">
-            <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+          <div className="mt-2.5 space-y-1 pl-4">
+            <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+              <span className="font-medium text-zinc-500 dark:text-zinc-400">
+                {t(`已完成 ${doneKidsCount}/${childCount}`, `Done ${doneKidsCount}/${childCount}`)}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {inReviewKidsCount > 0 && (
+                  <span className="font-medium text-violet-600 dark:text-violet-300">
+                    {t(`待验收 ${inReviewKidsCount}`, `Review ${inReviewKidsCount}`)}
+                  </span>
+                )}
+                {childConflicts.length > 0 && (
+                  <span className="font-medium text-amber-600 dark:text-amber-300">
+                    {t(`冲突 ${childConflicts.length}`, `Conflicts ${childConflicts.length}`)}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
               <div
-                className="h-full rounded-full bg-emerald-500 transition-all"
+                className="h-full bg-emerald-500 transition-all duration-300"
                 style={{ width: `${Math.round((doneKidsCount / childCount) * 100)}%` }}
               />
+              {inReviewKidsCount > 0 && (
+                <div
+                  className="h-full bg-violet-400/80 transition-all duration-300"
+                  style={{ width: `${Math.round((inReviewKidsCount / childCount) * 100)}%` }}
+                />
+              )}
             </div>
           </div>
         )}
 
-        {/* Linked Agent Decomposition & Conversation State */}
+        {/* Linked Agent Decomposition, Merge & Conversation State */}
         {activity && (
           <div className="pl-4">
             <TaskConversationBadge
               activity={activity}
+              taskStatus={effectiveStatus}
               variant="compact"
               onCopied={(convId) =>
                 store.notify(
@@ -687,6 +912,27 @@ export function TaskTreeView({
                   primaryParentMap.get(link.childId) !== undefined &&
                   primaryParentMap.get(link.childId) !== taskId;
                 const colors = edgeColorClasses(link.kind, isCycle);
+                const childTask = taskMap.get(link.childId);
+                const childEffectiveStatus = childTask
+                  ? resolveEffectiveStatus(childTask)
+                  : undefined;
+                const parentAct = store.taskActivityById[taskId] as LiveActivityView | undefined;
+                const childAct = store.taskActivityById[link.childId] as LiveActivityView | undefined;
+                const isChildMerging =
+                  Boolean(parentAct?.activeMergeTaskIds?.includes(link.childId)) ||
+                  (childAct?.phase === "merging" && Boolean(childAct.active));
+                const hasChildConflict = (activeConflictsByTaskId.get(link.childId)?.length ?? 0) > 0;
+                const branchLineClass = isCycle
+                  ? colors.line
+                  : hasChildConflict
+                  ? "bg-amber-400/90 dark:bg-amber-400/80"
+                  : isChildMerging
+                  ? "bg-cyan-400/90 dark:bg-cyan-400/80 animate-pulse"
+                  : childEffectiveStatus === "done"
+                  ? "bg-emerald-400/80 dark:bg-emerald-500/65"
+                  : childEffectiveStatus === "in_review"
+                  ? "bg-violet-400/75 dark:bg-violet-500/60"
+                  : colors.line;
                 const showEdgePill = link.kind !== "hard_dependency" || isCycle;
 
                 return (
@@ -710,7 +956,7 @@ export function TaskTreeView({
                       className={`absolute left-0 top-1/2 h-px w-20 -translate-y-1/2 ${
                         link.kind === "soft_context"
                           ? "border-t border-dashed border-sky-400 bg-transparent"
-                          : colors.line
+                          : branchLineClass
                       }`}
                     />
 
@@ -900,6 +1146,33 @@ export function TaskTreeView({
             <div className="flex items-center gap-2">
               <span className="inline-block h-0.5 w-5 border-t-2 border-dashed border-sky-400" />
               <span>{t("软上下文", "Soft Context")}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="inline-block h-0.5 w-5 bg-emerald-500" />
+              <span>{t("已完成子分支", "Completed Branch")}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="inline-block h-0.5 w-5 bg-cyan-400" />
+              <span>{t("正在合并子分支", "Active Merge Flow")}</span>
+            </div>
+          </div>
+          <div className="mt-2.5 border-t border-zinc-100 pt-2 dark:border-zinc-800">
+            <div className="mb-1.5 font-medium text-zinc-700 dark:text-zinc-200">
+              {t("父节点阶段边框", "Parent Phase Rings")}
+            </div>
+            <div className="space-y-1 text-zinc-500 dark:text-zinc-400">
+              <div className="flex items-center gap-2">
+                <span className="inline-block h-2.5 w-2.5 rounded-full border-2 border-cyan-400" />
+                <span>{t("青色：合并子分支中", "Cyan: Merging Branches")}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="inline-block h-2.5 w-2.5 rounded-full border-2 border-amber-400" />
+                <span>{t("琥珀：合并冲突协同中", "Amber: Resolving Conflict")}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="inline-block h-2.5 w-2.5 rounded-full border-2 border-sky-400" />
+                <span>{t("天蓝：父节点合并优化中", "Sky: Optimizing Rollup")}</span>
+              </div>
             </div>
           </div>
           <p className="mt-2 border-t border-zinc-100 pt-2 text-[10px] text-zinc-400 dark:border-zinc-800">

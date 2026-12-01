@@ -25,8 +25,14 @@ import {
   ModelTelemetryBadges,
   ProviderBadge,
   RunStatusPill,
+  TaskPhasePill,
   TaskStatusPill,
+  type TaskPhasePillKind,
 } from "../shared/StatusBadges";
+import {
+  TaskConversationBadge,
+  type LiveActivityView,
+} from "../shared/TaskConversationBadge";
 
 interface WavesViewProps {
   store: LokiroStore;
@@ -400,11 +406,76 @@ export function WavesView({ store }: WavesViewProps) {
                       const agent = agentId ? agentMap.get(agentId) : undefined;
                       const runActivity = store.runTaskActivityByKey[`${run.id}:${lane.task_id}`];
                       const taskActivity = store.taskActivityById[lane.task_id];
-                      const activity =
-                        runActivity ??
+                      const activity = (runActivity ??
                         (taskActivity && (!taskActivity.runId || taskActivity.runId === run.id)
                           ? taskActivity
-                          : undefined);
+                          : undefined)) as LiveActivityView | undefined;
+                      const stepStatus = step?.status ?? task?.status ?? "backlog";
+                      const childTasks = store.tasks.filter(
+                        (item) => item.parent_task_id === lane.task_id && item.status !== "cancelled"
+                      );
+                      const isParentRollup =
+                        (!lane.is_leaf && childTasks.length > 0) ||
+                        activity?.stepRole === "parent_rollup" ||
+                        activity?.phase === "optimizing";
+                      const childConflicts = store.worktreeConflicts.filter(
+                        (c) =>
+                          c.status !== "resolved" &&
+                          childTasks.some((ct) => ct.id === c.incoming_task_id)
+                      );
+                      const wavePhaseKind: TaskPhasePillKind | null = (() => {
+                        if (
+                          (activity?.phase === "optimizing" && activity.active) ||
+                          (isParentRollup && (stepStatus === "running" || stepStatus === "claimed"))
+                        ) {
+                          return "optimizing";
+                        }
+                        if (
+                          childConflicts.some((c) => c.status === "resolving") ||
+                          (activity?.phase === "merging" &&
+                            activity.mergeStatus === "conflict_resolving")
+                        ) {
+                          return "conflict_resolving";
+                        }
+                        if (
+                          childConflicts.some((c) => c.status === "escalated") ||
+                          (activity?.phase === "merging" && activity.mergeStatus === "escalated")
+                        ) {
+                          return "merge_escalated";
+                        }
+                        if (
+                          childConflicts.some((c) => c.status === "failed") ||
+                          (activity?.phase === "merging" && activity.mergeStatus === "failed")
+                        ) {
+                          return "merge_failed";
+                        }
+                        if (
+                          activity?.phase === "merging" &&
+                          (activity.active || activity.mergeStatus === "merging")
+                        ) {
+                          return "merging";
+                        }
+                        if (isParentRollup && stepStatus === "done") {
+                          return "optimized";
+                        }
+                        if (isParentRollup) {
+                          return "parent_rollup";
+                        }
+                        return null;
+                      })();
+                      const waveMergeProgress =
+                        typeof activity?.mergedChildCount === "number" &&
+                        typeof activity?.totalChildCount === "number" &&
+                        activity.totalChildCount > 0
+                          ? { done: activity.mergedChildCount, total: activity.totalChildCount }
+                          : childTasks.length > 0 &&
+                            (wavePhaseKind === "merging" ||
+                              wavePhaseKind === "conflict_resolving")
+                          ? {
+                              done: childTasks.filter((ct) => ct.status === "done").length,
+                              total: childTasks.length,
+                            }
+                          : null;
                       const resolvedProvider = (step?.provider ??
                         activity?.provider ??
                         agent?.provider ??
@@ -462,10 +533,17 @@ export function WavesView({ store }: WavesViewProps) {
                             <span className="text-[13px] font-medium leading-snug text-zinc-900 dark:text-zinc-100">
                               {task?.title ?? lane.task_id}
                             </span>
-                            <TaskStatusPill status={step?.status ?? task?.status ?? "backlog"} />
+                            <TaskStatusPill status={stepStatus} />
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5">
+                            {wavePhaseKind && (
+                              <TaskPhasePill
+                                kind={wavePhaseKind}
+                                progress={waveMergeProgress}
+                                compact
+                              />
+                            )}
                             <AuthorBadge authorType={lane.created_by_type ?? task?.created_by_type} />
                             {requiresConfirm && <HumanConfirmBadge />}
                             <IsolationBadge mode={lane.isolation_mode} />
@@ -486,6 +564,26 @@ export function WavesView({ store }: WavesViewProps) {
                               </span>
                             )}
                           </div>
+
+                          {activity &&
+                            (activity.phase === "merging" ||
+                              activity.phase === "optimizing" ||
+                              activity.active) && (
+                              <TaskConversationBadge
+                                activity={activity}
+                                taskStatus={stepStatus}
+                                variant="compact"
+                                onCopied={(convId) =>
+                                  store.notify(
+                                    "info",
+                                    t(
+                                      `已复制对话 ID ${convId.slice(0, 8)}`,
+                                      `Copied conversation ID ${convId.slice(0, 8)}`
+                                    )
+                                  )
+                                }
+                              />
+                            )}
 
                           {(modelInfo.primaryModel ||
                             modelInfo.fallbackUsed ||

@@ -99,14 +99,23 @@ function describeAuditEvent(
         detail: str("working_path") ? `${t("工作路径", "Path")}: ${str("working_path")}` : str("title"),
         tone: "neutral",
       };
-    case "orchestrator.step_dispatched":
+    case "orchestrator.step_dispatched": {
+      const isRollup =
+        str("step_role") === "parent_rollup" || str("phase") === "optimizing";
       return {
-        title: t("已调度执行", "Execution dispatched"),
-        detail: [str("provider"), str("model"), str("conversation_id") ? `#${str("conversation_id")!.slice(0, 8)}` : undefined]
+        title: isRollup
+          ? t("已调度父节点合并优化", "Parent rollup optimization dispatched")
+          : t("已调度执行", "Execution dispatched"),
+        detail: [
+          str("provider"),
+          str("model"),
+          str("conversation_id") ? `#${str("conversation_id")!.slice(0, 8)}` : undefined,
+        ]
           .filter(Boolean)
           .join(" · "),
         tone: "info",
       };
+    }
     case "task.decompose_dispatched":
       return {
         title: t("启动 AI 拆解", "AI decomposition started"),
@@ -167,14 +176,75 @@ function describeAuditEvent(
         tone: str("decision") === "rejected" ? "error" : "success",
       };
     case "worktree.created":
-    case "worktree.merged":
+      return {
+        title: t("工作树已创建", "Worktree created"),
+        detail: str("branch") ?? str("worktree_path"),
+        tone: "info",
+      };
+    case "worktree.merge_started": {
+      const merged = typeof p.merged_child_count === "number" ? p.merged_child_count : undefined;
+      const total = typeof p.total_child_count === "number" ? p.total_child_count : undefined;
+      const progress =
+        merged !== undefined && total !== undefined && total > 0 ? ` (${merged}/${total})` : "";
+      const route =
+        str("branch") && str("target_branch")
+          ? `${str("branch")} → ${str("target_branch")}`
+          : str("branch");
+      return {
+        title: `${t("开始合并子分支", "Worktree merge started")}${progress}`,
+        detail: route,
+        tone: "info",
+      };
+    }
+    case "worktree.merged": {
+      const merged = typeof p.merged_child_count === "number" ? p.merged_child_count : undefined;
+      const total = typeof p.total_child_count === "number" ? p.total_child_count : undefined;
+      const progress =
+        merged !== undefined && total !== undefined && total > 0 ? ` (${merged}/${total})` : "";
+      const route =
+        str("branch") && str("target_branch")
+          ? `${str("branch")} → ${str("target_branch")}`
+          : str("branch");
+      return {
+        title: `${t("子分支合并完成", "Worktree merged")}${progress}`,
+        detail: [route, str("merge_sha") ? `#${str("merge_sha")!.slice(0, 8)}` : undefined]
+          .filter(Boolean)
+          .join(" · "),
+        tone: "success",
+      };
+    }
     case "worktree.merge_conflict":
+      return {
+        title: t("检测到合并冲突", "Merge conflict detected"),
+        detail:
+          (Array.isArray(p.conflicted_files) && p.conflicted_files.length > 0
+            ? (p.conflicted_files as string[]).join(", ")
+            : undefined) ?? str("branch"),
+        tone: "warning",
+      };
+    case "worktree.conflict_party_responded":
+      return {
+        title: t("冲突协同响应", "Conflict party responded"),
+        detail: str("summary") ?? str("role"),
+        tone: "info",
+      };
     case "worktree.merge_conflict_resolved":
+      return {
+        title: t("合并冲突已解决", "Merge conflict resolved"),
+        detail: str("summary") ?? str("merge_sha"),
+        tone: "success",
+      };
     case "worktree.merge_conflict_escalated":
       return {
-        title: `${t("工作树", "Worktree")}: ${ev.event_type.replace("worktree.", "")}`,
-        detail: str("summary") ?? str("error") ?? str("branch") ?? str("worktree_path"),
-        tone: ev.event_type.includes("conflict") && !ev.event_type.includes("resolved") ? "warning" : "info",
+        title: t("合并冲突升级人工介入", "Merge conflict escalated"),
+        detail: str("error") ?? str("summary"),
+        tone: "error",
+      };
+    case "worktree.merge_failed":
+      return {
+        title: t("分支合并失败", "Worktree merge failed"),
+        detail: str("error") ?? str("branch"),
+        tone: "error",
       };
     case "discussion.message_posted":
       return {
@@ -290,6 +360,11 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
     void fetchSessionDetail(focusedTaskId);
   }, [focusedTaskId, fetchSessionDetail]);
 
+  const latestAuditSeq =
+    store.auditEvents.length > 0
+      ? store.auditEvents[store.auditEvents.length - 1].seq
+      : 0;
+
   // Quietly refresh detail when live audit events / channels / approvals update in active workspace
   useEffect(() => {
     if (!focusedTaskId) return;
@@ -300,9 +375,10 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
   }, [
     focusedTaskId,
     fetchSessionDetail,
-    store.auditEvents.length,
-    store.approvals.length,
+    latestAuditSeq,
+    store.approvals,
     store.tasks,
+    store.worktreeConflicts,
     store.messagesByChannel,
   ]);
 
@@ -782,7 +858,11 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
 
                                   {liveAct && (
                                     <div className="pl-3.5">
-                                      <TaskConversationBadge activity={liveAct} variant="compact" />
+                                      <TaskConversationBadge
+                                        activity={liveAct}
+                                        taskStatus={item.task.status}
+                                        variant="compact"
+                                      />
                                     </div>
                                   )}
                                 </button>
@@ -990,6 +1070,7 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                 <div className="mt-3">
                   <TaskConversationBadge
                     activity={focusedActivity}
+                    taskStatus={focusedTask.status}
                     variant="detailed"
                     onCopied={(cid) =>
                       store.notify(
