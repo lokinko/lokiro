@@ -12,6 +12,8 @@ import type {
   CreateEdgeRequest,
   CreateSubtaskRequest,
   CreateSubtaskResponse,
+  CreateTaskByPathRequest,
+  CreateTaskByPathResponse,
   CreateTaskRequest,
   CreateWorkspaceRequest,
   DashboardRange,
@@ -30,8 +32,12 @@ import type {
   MasterContextDoc,
   MasterContextRevision,
   PostChannelMessageRequest,
+  PostTaskSessionMessageRequest,
+  PostTaskSessionMessageResponse,
   ResolveApprovalRequest,
   ResolvePatchProposalRequest,
+  ResolveWorkspaceRequest,
+  ResolveWorkspaceResult,
   RunStep,
   StartRunRequest,
   SummarizeApprovalRequest,
@@ -40,6 +46,7 @@ import type {
   SummarizePendingApprovalsResponse,
   TaskEdge,
   TaskNode,
+  TaskSessionDetail,
   UpdateConnectorProfileRequest,
   UpdateContextDocRequest,
   UpdateTaskRequest,
@@ -47,6 +54,8 @@ import type {
   WorkflowRunDetail,
   Workspace,
   WorkspaceContextResponse,
+  WorkspaceSessionGroup,
+  WorkspaceSessionsResponse,
   WorktreeMergeConflict,
 } from "../types";
 
@@ -156,6 +165,47 @@ export const lokiroApi = {
 
   getWorkspace: (id: string) =>
     request<Workspace>(`/api/v1/workspaces/${encodeURIComponent(id)}`),
+
+  resolveWorkspaceByPath: (payload: ResolveWorkspaceRequest) =>
+    request<ResolveWorkspaceResult>("/api/v1/workspaces/resolve", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  createTaskByPath: (payload: CreateTaskByPathRequest) =>
+    request<CreateTaskByPathResponse>("/api/v1/tasks/by-path", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listWorkspaceSessions: async (
+    params: { include_done?: boolean; limit_per_workspace?: number } = {}
+  ): Promise<WorkspaceSessionGroup[]> => {
+    const qs = new URLSearchParams();
+    if (params.include_done !== undefined) {
+      qs.set("include_done", String(params.include_done));
+    }
+    if (params.limit_per_workspace !== undefined) {
+      qs.set("limit_per_workspace", String(params.limit_per_workspace));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await request<WorkspaceSessionsResponse | WorkspaceSessionGroup[]>(
+      `/api/v1/workspaces/sessions${suffix}`
+    );
+    return unwrapArray<WorkspaceSessionGroup>(res, "workspaces");
+  },
+
+  getTaskSession: (taskId: string) =>
+    request<TaskSessionDetail>(`/api/v1/tasks/${encodeURIComponent(taskId)}/session`),
+
+  postTaskSessionMessage: (taskId: string, payload: PostTaskSessionMessageRequest) =>
+    request<PostTaskSessionMessageResponse>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/session/message`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
 
   // Master Context
   getContext: async (workspaceId: string): Promise<WorkspaceContextResponse> => {

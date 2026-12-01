@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   BookOpen,
@@ -8,6 +8,7 @@ import {
   History,
   Layers,
   MessageSquare,
+  MessagesSquare,
   Moon,
   Plug,
   Plus,
@@ -19,6 +20,11 @@ import {
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { ConsoleTab, IsolationMode } from "../../types";
+import {
+  deriveWorkspaceNameFromPath,
+  findWorkspaceByWorkingPath,
+  normalizeWorkingPath,
+} from "../../utils/workspacePath";
 
 interface HeaderProps {
   store: LokiroStore;
@@ -46,6 +52,7 @@ export function Header({ store }: HeaderProps) {
     badge?: number;
   }> = [
     { id: "board", label: t("任务板", "Board"), Icon: GitBranch },
+    { id: "sessions", label: t("会话", "Sessions"), Icon: MessagesSquare },
     { id: "dashboard", label: t("看板", "Dashboard"), Icon: BarChart3 },
     { id: "waves", label: t("波次", "Waves"), Icon: Workflow },
     {
@@ -77,14 +84,24 @@ export function Header({ store }: HeaderProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [showNewWs]);
 
+  const normalizedWsPath = useMemo(() => normalizeWorkingPath(wsPath), [wsPath]);
+  const existingSamePathWs = useMemo(
+    () => findWorkspaceByWorkingPath(store.workspaces, wsPath),
+    [store.workspaces, wsPath]
+  );
+  const derivedWsName = useMemo(
+    () => deriveWorkspaceNameFromPath(normalizedWsPath),
+    [normalizedWsPath]
+  );
+
   const handleCreateWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!wsName.trim() || !wsPath.trim()) return;
+    if (!normalizedWsPath) return;
     setCreating(true);
     try {
-      await store.createWorkspace({
-        name: wsName.trim(),
-        root_path: wsPath.trim(),
+      await store.resolveOrCreateWorkspaceByPath({
+        root_path: normalizedWsPath,
+        name: wsName.trim() || undefined,
         description: wsDesc.trim() || undefined,
         default_isolation: wsIso,
       });
@@ -132,14 +149,18 @@ export function Header({ store }: HeaderProps) {
               <div className="relative flex items-center">
                 <select
                   aria-label={t("当前工作区", "Active Workspace")}
-                  title={store.activeWorkspace?.root_path ?? t("选择工作区", "Select workspace")}
+                  title={
+                    store.activeWorkspace
+                      ? `${store.activeWorkspace.name} (${normalizeWorkingPath(store.activeWorkspace.root_path)})`
+                      : t("选择工作区", "Select workspace")
+                  }
                   value={store.activeWorkspaceId}
                   onChange={(e) => void store.selectWorkspace(e.target.value)}
-                  className="max-w-[120px] appearance-none truncate rounded-lg border border-transparent bg-transparent py-1 pl-2 pr-6 text-xs font-medium text-zinc-700 outline-none transition hover:bg-zinc-100 focus:border-zinc-300 sm:max-w-[170px] dark:text-zinc-200 dark:hover:bg-zinc-900 dark:focus:border-zinc-700"
+                  className="max-w-[140px] appearance-none truncate rounded-lg border border-transparent bg-transparent py-1 pl-2 pr-6 text-xs font-medium text-zinc-700 outline-none transition hover:bg-zinc-100 focus:border-zinc-300 sm:max-w-[200px] dark:text-zinc-200 dark:hover:bg-zinc-900 dark:focus:border-zinc-700"
                 >
                   {store.workspaces.map((ws) => (
                     <option key={ws.id} value={ws.id} className="bg-white dark:bg-zinc-900">
-                      {ws.name}
+                      {ws.name} — {normalizeWorkingPath(ws.root_path)}
                     </option>
                   ))}
                 </select>
@@ -305,28 +326,56 @@ export function Header({ store }: HeaderProps) {
             <div className="space-y-3.5 text-xs">
               <div>
                 <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">
-                  {t("名称", "Name")}
+                  {t("仓库根目录 / 工作路径", "Repository Path / Working Directory")}
                 </label>
                 <input
                   required
                   autoFocus
-                  value={wsName}
-                  onChange={(e) => setWsName(e.target.value)}
-                  placeholder="e.g. lokiro-backend"
-                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">
-                  {t("仓库根目录", "Repository Path")}
-                </label>
-                <input
-                  required
                   value={wsPath}
                   onChange={(e) => setWsPath(e.target.value)}
                   placeholder="e.g. D:/workspace/lokiro"
                   className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+                {normalizedWsPath && (
+                  <div
+                    className={`mt-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                      existingSamePathWs
+                        ? "border-indigo-200 bg-indigo-50/70 text-indigo-800 dark:border-indigo-500/35 dark:bg-indigo-950/30 dark:text-indigo-200"
+                        : "border-zinc-200/80 bg-zinc-50 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-300"
+                    }`}
+                  >
+                    {existingSamePathWs ? (
+                      <>
+                        <span className="font-semibold">
+                          {t(
+                            `已存在同路径工作区 "${existingSamePathWs.name}"，提交将直接复用并切换`,
+                            `Existing workspace "${existingSamePathWs.name}" matches this path — submitting will reuse & switch to it`
+                          )}
+                        </span>
+                        <div className="mt-0.5 font-mono text-[10px] opacity-80">
+                          {normalizedWsPath}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="font-mono text-[10px]">
+                        {t("规范化路径: ", "Normalized: ")}
+                        {normalizedWsPath}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">
+                  {t("名称（可选，默认取目录名）", "Name (optional, defaults to folder name)")}
+                </label>
+                <input
+                  value={wsName}
+                  onChange={(e) => setWsName(e.target.value)}
+                  placeholder={derivedWsName || "e.g. lokiro-backend"}
+                  disabled={Boolean(existingSamePathWs)}
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none transition focus:border-indigo-500 disabled:opacity-55 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 />
               </div>
 
@@ -389,10 +438,14 @@ export function Header({ store }: HeaderProps) {
               </button>
               <button
                 type="submit"
-                disabled={creating}
+                disabled={creating || !normalizedWsPath}
                 className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
               >
-                {creating ? t("创建中...", "Creating...") : t("创建", "Create")}
+                {creating
+                  ? t("处理中...", "Working...")
+                  : existingSamePathWs
+                  ? t("切换到工作区", "Switch to Workspace")
+                  : t("创建", "Create")}
               </button>
             </div>
           </form>

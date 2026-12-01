@@ -427,6 +427,105 @@ export interface CreateWorkspaceRequest {
   root_path: string;
   description?: string;
   default_isolation?: IsolationMode;
+  resolve_existing?: boolean;
+}
+
+export interface ResolveWorkspaceRequest {
+  root_path: string;
+  name?: string;
+  description?: string;
+  default_isolation?: IsolationMode;
+}
+
+export interface ResolveWorkspaceResult {
+  workspace: Workspace;
+  created: boolean;
+  normalized_root_path: string;
+}
+
+export interface WorkspaceTaskCounts {
+  total: number;
+  active: number;
+  in_review: number;
+  done: number;
+  blocked: number;
+}
+
+export interface TaskSessionSummary {
+  task: TaskNode;
+  conversation_id?: string | null;
+  conversation_state?: ConversationRunState | string | null;
+  phase?: "decomposing" | "executing" | string | null;
+  active: boolean;
+  provider?: AgentProvider | null;
+  transport?: AgentTransport | null;
+  model?: string | null;
+  shared_conversation: boolean;
+  shared_parent_task_id?: string | null;
+  child_count: number;
+  pending_approvals: number;
+  latest_summary?: string | null;
+  last_activity_at: string;
+}
+
+export interface WorkspaceSessionGroup {
+  workspace: Workspace;
+  normalized_root_path: string;
+  task_counts: WorkspaceTaskCounts;
+  active_run_id?: string | null;
+  tasks: TaskSessionSummary[];
+}
+
+export interface WorkspaceSessionsResponse {
+  workspaces: WorkspaceSessionGroup[];
+}
+
+export interface CreateTaskByPathRequest extends CreateTaskRequest {
+  working_path: string;
+  workspace_name?: string;
+  workspace_description?: string;
+  default_isolation?: IsolationMode;
+}
+
+export interface CreateTaskByPathResponse {
+  workspace: Workspace;
+  workspace_created: boolean;
+  normalized_root_path?: string;
+  task: TaskNode;
+}
+
+export interface TaskSharedSessionInfo {
+  scope_key: string;
+  parent_task_id: string;
+  conversation_id: string;
+  provider: AgentProvider;
+  transport: AgentTransport;
+  model?: string | null;
+  updated_at: string;
+}
+
+export interface TaskSessionDetail {
+  workspace: Workspace;
+  task: TaskNode;
+  parent_task?: TaskNode | null;
+  child_tasks: TaskNode[];
+  active_conversation_id?: string | null;
+  shared_session?: TaskSharedSessionInfo | null;
+  channels: DiscussionChannel[];
+  messages: DiscussionMessage[];
+  events: AuditEvent[];
+  pending_approvals: ApprovalRequest[];
+}
+
+export interface PostTaskSessionMessageRequest {
+  content: string;
+  sender_name?: string;
+  channel_id?: string;
+}
+
+export interface PostTaskSessionMessageResponse {
+  channel: DiscussionChannel;
+  message: DiscussionMessage;
 }
 
 export interface WorkspaceContextResponse {
@@ -763,6 +862,7 @@ export interface InitConnectorsResponse {
 
 export type ConsoleTab =
   | "board"
+  | "sessions"
   | "dashboard"
   | "waves"
   | "context"
