@@ -203,6 +203,34 @@ fn effective_write_scope(task: &TaskNode) -> Vec<String> {
     }
 }
 
+fn short_task_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn format_task_label(task: &TaskNode) -> String {
+    let short_id = short_task_id(&task.id);
+    let title = task.title.trim();
+    if title.is_empty() {
+        short_id
+    } else {
+        format!("{title} ({short_id})")
+    }
+}
+
+fn preview_worktree_branch(wave_index: usize, task_id: &str) -> String {
+    let sanitized: String = task_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(8)
+        .collect();
+    let short_id = if sanitized.is_empty() {
+        "task".to_string()
+    } else {
+        sanitized
+    };
+    format!("lokiro/w{wave_index}/{short_id}")
+}
+
 fn extract_cycle_path(
     remaining: &BTreeSet<String>,
     adj: &HashMap<String, BTreeSet<String>>,
@@ -390,7 +418,8 @@ pub fn compile_workflow_with_docs(
                             severity: DiagnosticSeverity::Info,
                             message: format!(
                                 "skipped cancelled downstream task '{}' reachable from '{}'",
-                                target.id, u
+                                format_task_label(target),
+                                format_task_label(task_map[&u])
                             ),
                             task_ids: vec![target.id.clone()],
                         });
@@ -410,7 +439,8 @@ pub fn compile_workflow_with_docs(
                 code: "DONE_TASK_SATISFIED".to_string(),
                 severity: DiagnosticSeverity::Info,
                 message: format!(
-                    "downstream task '{id}' is already done and remains satisfied without re-execution"
+                    "downstream task '{}' is already done and remains satisfied without re-execution",
+                    format_task_label(task_map[id])
                 ),
                 task_ids: vec![id.clone()],
             });
@@ -445,6 +475,7 @@ pub fn compile_workflow_with_docs(
     }
 
     for (parent_id, children) in &children_by_parent {
+        let parent_task = task_map[parent_id];
         if children.len() > MAX_CHILDREN_PER_PARENT {
             has_errors = true;
             let mut tids = vec![parent_id.clone()];
@@ -453,13 +484,13 @@ pub fn compile_workflow_with_docs(
                 code: "HIERARCHY_MAX_CHILDREN_EXCEEDED".to_string(),
                 severity: DiagnosticSeverity::Error,
                 message: format!(
-                    "task '{parent_id}' has {} child nodes, exceeding max {MAX_CHILDREN_PER_PARENT} per layer",
+                    "task '{}' has {} child nodes, exceeding max {MAX_CHILDREN_PER_PARENT} per layer",
+                    format_task_label(parent_task),
                     children.len()
                 ),
                 task_ids: tids,
             });
         }
-        let parent_task = task_map[parent_id];
         if parent_task.created_by_type == TaskAuthorType::Agent {
             for child_id in children {
                 let child_task = task_map[child_id];
@@ -469,7 +500,9 @@ pub fn compile_workflow_with_docs(
                         code: "AGENT_SUBTASK_DEPTH_EXCEEDED".to_string(),
                         severity: DiagnosticSeverity::Error,
                         message: format!(
-                            "agent-created task '{parent_id}' cannot have agent-created child '{child_id}' (agents may only create 1 layer beneath human-created nodes)"
+                            "agent-created task '{}' cannot have agent-created child '{}' (agents may only create 1 layer beneath human-created nodes)",
+                            format_task_label(parent_task),
+                            format_task_label(child_task)
                         ),
                         task_ids: vec![parent_id.clone(), child_id.clone()],
                     });
@@ -593,7 +626,8 @@ pub fn compile_workflow_with_docs(
                 code: "EMPTY_WRITE_SCOPE_WILDCARD".to_string(),
                 severity: DiagnosticSeverity::Warning,
                 message: format!(
-                    "shared_lock task '{id}' has empty write_scope; conservatively treated as '**/*'"
+                    "shared_lock task '{}' has empty write_scope; conservatively treated as '**/*'",
+                    format_task_label(task)
                 ),
                 task_ids: vec![id.clone()],
             });
@@ -655,7 +689,8 @@ pub fn compile_workflow_with_docs(
                                     severity: DiagnosticSeverity::Warning,
                                     message: format!(
                                         "git_worktree tasks '{}' and '{}' have overlapping write_scope; plan merge reconciliation",
-                                        pair.0, pair.1
+                                        format_task_label(task_map[&pair.0]),
+                                        format_task_label(task_map[&pair.1])
                                     ),
                                     task_ids: vec![pair.0, pair.1],
                                 });
@@ -697,13 +732,17 @@ pub fn compile_workflow_with_docs(
                     let reason = if conflict_ids.is_empty() {
                         format!(
                             "max_parallel_per_wave limit ({max_parallel}) reached; deferred '{}'",
-                            task.id
+                            format_task_label(task)
                         )
                     } else {
+                        let conflict_labels: Vec<String> = conflict_ids
+                            .iter()
+                            .map(|cid| format_task_label(task_map[cid]))
+                            .collect();
                         format!(
                             "write_scope overlap between '{}' and [{}]",
-                            task.id,
-                            conflict_ids.join(", ")
+                            format_task_label(task),
+                            conflict_labels.join(", ")
                         )
                     };
                     diagnostics.push(CompilerDiagnostic {
@@ -727,13 +766,18 @@ pub fn compile_workflow_with_docs(
                 .enumerate()
                 .map(|(lane_index, t)| {
                     task_wave_index.insert(t.id.clone(), wave_index);
+                    let worktree_branch = if t.isolation_mode == IsolationMode::GitWorktree {
+                        Some(preview_worktree_branch(wave_index, &t.id))
+                    } else {
+                        None
+                    };
                     WaveLane {
                         lane_index,
                         task_id: t.id.clone(),
                         isolation_mode: t.isolation_mode,
                         write_scope: t.write_scope.clone(),
                         assigned_agent_id: t.assigned_agent_id.clone(),
-                        worktree_branch: None,
+                        worktree_branch,
                         is_leaf: leaf_set.contains(&t.id),
                         requires_human_confirmation: human_confirm_set.contains(&t.id),
                         created_by_type: t.created_by_type,
@@ -799,9 +843,13 @@ pub fn compile_workflow_with_docs(
                     if u != id {
                         peers.insert(u.clone());
                         let h = format!("handoff:{u}->{id}");
-                        channel_topics
-                            .entry(h.clone())
-                            .or_insert_with(|| format!("Handoff coordination {u} -> {id}"));
+                        channel_topics.entry(h.clone()).or_insert_with(|| {
+                            format!(
+                                "Handoff coordination {} -> {}",
+                                format_task_label(task_map[u]),
+                                format_task_label(t)
+                            )
+                        });
                         chs.insert(h);
                     }
                 }
@@ -809,9 +857,13 @@ pub fn compile_workflow_with_docs(
                     if v != id {
                         peers.insert(v.clone());
                         let h = format!("handoff:{id}->{v}");
-                        channel_topics
-                            .entry(h.clone())
-                            .or_insert_with(|| format!("Handoff coordination {id} -> {v}"));
+                        channel_topics.entry(h.clone()).or_insert_with(|| {
+                            format!(
+                                "Handoff coordination {} -> {}",
+                                format_task_label(t),
+                                format_task_label(task_map[v])
+                            )
+                        });
                         chs.insert(h);
                     }
                 }
@@ -833,9 +885,13 @@ pub fn compile_workflow_with_docs(
                     if u != id {
                         peers.insert(u.clone());
                         let h = format!("handoff:{u}->{id}");
-                        channel_topics
-                            .entry(h.clone())
-                            .or_insert_with(|| format!("Handoff coordination {u} -> {id}"));
+                        channel_topics.entry(h.clone()).or_insert_with(|| {
+                            format!(
+                                "Handoff coordination {} -> {}",
+                                format_task_label(task_map[u]),
+                                format_task_label(t)
+                            )
+                        });
                         chs.insert(h);
                     }
                 }
@@ -843,9 +899,13 @@ pub fn compile_workflow_with_docs(
                     if v != id {
                         peers.insert(v.clone());
                         let h = format!("handoff:{id}->{v}");
-                        channel_topics
-                            .entry(h.clone())
-                            .or_insert_with(|| format!("Handoff coordination {id} -> {v}"));
+                        channel_topics.entry(h.clone()).or_insert_with(|| {
+                            format!(
+                                "Handoff coordination {} -> {}",
+                                format_task_label(t),
+                                format_task_label(task_map[v])
+                            )
+                        });
                         chs.insert(h);
                     }
                 }
