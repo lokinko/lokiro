@@ -23,7 +23,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 use lokiro_core::{
     AgentProvider, AgentTransport, LlmUsageStats, LokiroError, LokiroResult, ReasoningEffort,
-    TaskNode, default_context_window, estimate_tokens, extract_usage_from_json,
+    TaskNode, default_context_window, default_workspace_name_from_path, estimate_tokens,
+    extract_usage_from_json, normalize_workspace_root_path, workspace_path_key,
 };
 
 use crate::adapter::{
@@ -424,6 +425,49 @@ impl AntigravityCliAdapter {
     }
 }
 
+/// Environment action taken for `ANTIGRAVITY_PROJECT_ID` when spawning `agy` CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliProjectEnvAction {
+    /// Explicitly set `ANTIGRAVITY_PROJECT_ID` to the bound workspace project ID.
+    Set(String),
+    /// Remove inherited `ANTIGRAVITY_PROJECT_ID` so non-host workspaces never leak the host project.
+    Remove,
+    /// Inherit the current process environment (host workspace matches or no host root known).
+    Inherit,
+}
+
+impl AntigravityCliAdapter {
+    /// Determines how `ANTIGRAVITY_PROJECT_ID` should be configured for an `agy` child process.
+    pub fn resolve_project_env_action(
+        ctx: &ExecutionContext,
+        host_workspace_root_override: Option<&Path>,
+    ) -> CliProjectEnvAction {
+        if let Some(explicit) = extract_explicit_project_id(&ctx.metadata) {
+            return CliProjectEnvAction::Set(explicit);
+        }
+        let host_root = extract_metadata_str(&ctx.metadata, "host_workspace_root")
+            .map(PathBuf::from)
+            .or_else(|| host_workspace_root_override.map(Path::to_path_buf))
+            .or_else(default_host_workspace_root);
+        let Some(host_root) = host_root else {
+            return CliProjectEnvAction::Inherit;
+        };
+        let host_norm = resolve_workspace_root_for_comparison(&host_root.to_string_lossy(), None);
+        let ws_norm = resolve_effective_workspace_root(
+            &ctx.workspace_root,
+            &ctx.metadata,
+            Some(Path::new(&host_norm)),
+        );
+        let host_key = workspace_path_key(&host_norm);
+        let ws_key = workspace_path_key(&ws_norm);
+        if !host_key.is_empty() && !ws_key.is_empty() && host_key != ws_key {
+            CliProjectEnvAction::Remove
+        } else {
+            CliProjectEnvAction::Inherit
+        }
+    }
+}
+
 impl RuntimeAdapter for AntigravityCliAdapter {
     fn name(&self) -> &'static str {
         "antigravity-cli"
@@ -466,15 +510,24 @@ impl RuntimeAdapter for AntigravityCliAdapter {
                 })
                 .await;
 
-            let mut child = Command::new(&self.agy_bin)
-                .args(&args)
+            let mut cmd = Command::new(&self.agy_bin);
+            cmd.args(&args)
                 .current_dir(&ctx.working_dir)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|err| {
-                    LokiroError::Runtime(format!("failed to spawn '{}': {err}", self.agy_bin))
-                })?;
+                .stderr(Stdio::piped());
+            match Self::resolve_project_env_action(&ctx, None) {
+                CliProjectEnvAction::Set(pid) => {
+                    cmd.env("ANTIGRAVITY_PROJECT_ID", pid);
+                }
+                CliProjectEnvAction::Remove => {
+                    cmd.env_remove("ANTIGRAVITY_PROJECT_ID");
+                }
+                CliProjectEnvAction::Inherit => {}
+            }
+
+            let mut child = cmd.spawn().map_err(|err| {
+                LokiroError::Runtime(format!("failed to spawn '{}': {err}", self.agy_bin))
+            })?;
 
             let (cancel_tx, mut cancel_rx) = oneshot::channel();
             self.cancellations
@@ -1195,6 +1248,431 @@ fn infer_antigravity_tier_hint(lower: &str) -> Option<AntigravityModelTier> {
     None
 }
 
+/// Metadata describing an Antigravity project discovered from the local Language Server.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityProjectInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub workspace_paths: Vec<String>,
+}
+
+/// Deterministic project resolution outcome for a target Lokiro workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityProjectResolution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_path: Option<String>,
+    pub workspace_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mismatch_reason: Option<String>,
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_rooted_path_str(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Normalizes a filesystem path or `file://` / `file:///` URI reported by Antigravity into
+/// Lokiro's canonical lexical workspace path form.
+///
+/// Decodes percent-encoding (e.g. `%3A`, `%20`), strips leading slashes before Windows drive
+/// letters (`/D:/...` -> `D:/...`), preserves UNC paths (`file://server/share/...` -> `//server/share/...`),
+/// and delegates lexical normalization to [`lokiro_core::normalize_workspace_root_path`].
+pub fn normalize_antigravity_project_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let candidate = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let after_scheme = &trimmed[7..];
+        let (is_unc_host, body) = if after_scheme.starts_with('/') {
+            (false, after_scheme)
+        } else if after_scheme.len() >= 10
+            && after_scheme[..10].eq_ignore_ascii_case("localhost/")
+        {
+            (false, &after_scheme[9..])
+        } else if after_scheme.eq_ignore_ascii_case("localhost") {
+            (false, "/")
+        } else {
+            (true, after_scheme)
+        };
+
+        let decoded = percent_decode_utf8(body).replace('\\', "/");
+        if is_unc_host {
+            format!("//{}", decoded.trim_start_matches('/'))
+        } else {
+            let without_leading = decoded.trim_start_matches('/');
+            let bytes = without_leading.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                without_leading.to_string()
+            } else {
+                decoded
+            }
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    normalize_workspace_root_path(&candidate)
+}
+
+/// Performs strict canonical path-key equality between a workspace root and a candidate
+/// Antigravity project path so parent/child directories never false-match by prefix.
+pub fn antigravity_project_path_matches(workspace_root: &str, candidate_path: &str) -> bool {
+    let left_key = workspace_path_key(&normalize_antigravity_project_path(workspace_root));
+    let right_key = workspace_path_key(&normalize_antigravity_project_path(candidate_path));
+    !left_key.is_empty() && left_key == right_key
+}
+
+fn default_host_workspace_root() -> Option<PathBuf> {
+    for var in ["ANTIGRAVITY_WORKSPACE_ROOT", "ANTIGRAVITY_PROJECT_ROOT"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    std::env::current_dir().ok()
+}
+
+fn resolve_workspace_root_for_comparison(raw: &str, base_dir: Option<&Path>) -> String {
+    let norm = normalize_antigravity_project_path(raw);
+    if norm.is_empty() {
+        return String::new();
+    }
+    if is_rooted_path_str(&norm) {
+        return norm;
+    }
+    if let Some(base) = base_dir
+        && !base.as_os_str().is_empty()
+    {
+        let base_norm = normalize_antigravity_project_path(&base.to_string_lossy());
+        if !base_norm.is_empty() {
+            let joined = PathBuf::from(&base_norm).join(&norm);
+            return normalize_antigravity_project_path(&joined.to_string_lossy());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let joined = cwd.join(&norm);
+        return normalize_antigravity_project_path(&joined.to_string_lossy());
+    }
+    norm
+}
+
+fn extract_metadata_str(metadata: &Value, key: &str) -> Option<String> {
+    metadata
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_explicit_project_id(metadata: &Value) -> Option<String> {
+    extract_metadata_str(metadata, "antigravity_project_id")
+        .or_else(|| extract_metadata_str(metadata, "project_id"))
+}
+
+fn resolve_effective_workspace_root(
+    workspace_root: &Path,
+    metadata: &Value,
+    host_root_for_relative: Option<&Path>,
+) -> String {
+    let raw_from_path = workspace_root.to_string_lossy();
+    let norm_from_path = normalize_antigravity_project_path(&raw_from_path);
+    if is_rooted_path_str(&norm_from_path) {
+        return norm_from_path;
+    }
+    if let Some(meta_root) = extract_metadata_str(metadata, "workspace_root") {
+        let norm_meta = normalize_antigravity_project_path(&meta_root);
+        if is_rooted_path_str(&norm_meta) {
+            return norm_meta;
+        }
+    }
+    resolve_workspace_root_for_comparison(&raw_from_path, host_root_for_relative)
+}
+
+fn is_connect_unimplemented_error(status: StatusCode, body: &str) -> bool {
+    if matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED | StatusCode::METHOD_NOT_ALLOWED
+    ) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("\"code\":\"unimplemented\"")
+        || lower.contains("\"code\": \"unimplemented\"")
+        || lower.contains("unimplemented")
+        || lower.contains("unknown service")
+        || lower.contains("unknown method")
+}
+
+fn collect_paths_from_value(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            let norm = normalize_antigravity_project_path(s);
+            if !norm.is_empty() {
+                let key = workspace_path_key(&norm);
+                if !out.iter().any(|existing| workspace_path_key(existing) == key) {
+                    out.push(norm);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_paths_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for key in [
+                "workspacePaths",
+                "workspace_paths",
+                "workspaceUris",
+                "workspace_uris",
+                "workspacePath",
+                "workspace_path",
+                "workspaceUri",
+                "workspace_uri",
+                "rootPath",
+                "root_path",
+                "rootUri",
+                "root_uri",
+                "path",
+                "uri",
+                "directory",
+                "dir",
+                "cwd",
+                "folders",
+                "roots",
+                "paths",
+                "directories",
+            ] {
+                if let Some(child) = map.get(key) {
+                    collect_paths_from_value(child, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_project_info(val: &Value) -> Option<AntigravityProjectInfo> {
+    let map = val.as_object()?;
+    let id = map
+        .get("id")
+        .or_else(|| map.get("projectId"))
+        .or_else(|| map.get("project_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let mut workspace_paths = Vec::new();
+    collect_paths_from_value(val, &mut workspace_paths);
+    if let Some(nested) = map.get("workspace").or_else(|| map.get("metadata")) {
+        collect_paths_from_value(nested, &mut workspace_paths);
+    }
+
+    let name = map
+        .get("name")
+        .or_else(|| map.get("displayName"))
+        .or_else(|| map.get("display_name"))
+        .or_else(|| map.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            workspace_paths
+                .first()
+                .map(|p| default_workspace_name_from_path(p))
+        })
+        .unwrap_or_else(|| id.clone());
+
+    Some(AntigravityProjectInfo {
+        id,
+        name,
+        workspace_paths,
+    })
+}
+
+fn parse_projects_list_response(payload: &Value) -> Vec<AntigravityProjectInfo> {
+    let arr = payload
+        .as_array()
+        .or_else(|| payload.get("projects").and_then(Value::as_array))
+        .or_else(|| payload.get("items").and_then(Value::as_array))
+        .or_else(|| payload.get("workspaces").and_then(Value::as_array))
+        .or_else(|| payload.get("data").and_then(Value::as_array));
+
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut results: Vec<AntigravityProjectInfo> = Vec::new();
+
+    for item in items {
+        let Some(info) = parse_project_info(item) else {
+            continue;
+        };
+        if let Some(&idx) = by_id.get(&info.id) {
+            let existing = &mut results[idx];
+            if existing.name == existing.id && info.name != info.id {
+                existing.name = info.name;
+            }
+            for path in info.workspace_paths {
+                let key = workspace_path_key(&path);
+                if !existing
+                    .workspace_paths
+                    .iter()
+                    .any(|p| workspace_path_key(p) == key)
+                {
+                    existing.workspace_paths.push(path);
+                }
+            }
+        } else {
+            by_id.insert(info.id.clone(), results.len());
+            results.push(info);
+        }
+    }
+
+    results
+}
+
+fn parse_projects_from_conversations_response(payload: &Value) -> Vec<AntigravityProjectInfo> {
+    let arr = payload
+        .as_array()
+        .or_else(|| payload.get("conversations").and_then(Value::as_array))
+        .or_else(|| payload.get("items").and_then(Value::as_array))
+        .or_else(|| payload.get("data").and_then(Value::as_array));
+
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut results: Vec<AntigravityProjectInfo> = Vec::new();
+
+    for item in items {
+        let conv = item.get("conversation").unwrap_or(item);
+        let Some(map) = conv.as_object() else {
+            continue;
+        };
+
+        let project_obj = map.get("project");
+        let id = project_obj
+            .and_then(|p| {
+                p.get("id")
+                    .or_else(|| p.get("projectId"))
+                    .or_else(|| p.get("project_id"))
+            })
+            .or_else(|| map.get("projectId"))
+            .or_else(|| map.get("project_id"))
+            .or_else(|| {
+                map.get("metadata")
+                    .and_then(|m| m.get("projectId").or_else(|| m.get("project_id")))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let Some(id) = id else {
+            continue;
+        };
+
+        let mut workspace_paths = Vec::new();
+        if let Some(p) = project_obj {
+            collect_paths_from_value(p, &mut workspace_paths);
+        }
+        collect_paths_from_value(conv, &mut workspace_paths);
+        if let Some(meta) = map.get("metadata") {
+            collect_paths_from_value(meta, &mut workspace_paths);
+        }
+
+        let name = project_obj
+            .and_then(|p| {
+                p.get("name")
+                    .or_else(|| p.get("displayName"))
+                    .or_else(|| p.get("display_name"))
+            })
+            .or_else(|| map.get("projectName").or_else(|| map.get("project_name")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                workspace_paths
+                    .first()
+                    .map(|p| default_workspace_name_from_path(p))
+            })
+            .unwrap_or_else(|| id.clone());
+
+        if let Some(&idx) = by_id.get(&id) {
+            let existing = &mut results[idx];
+            if existing.name == existing.id && name != id {
+                existing.name = name;
+            }
+            for path in workspace_paths {
+                let key = workspace_path_key(&path);
+                if !existing
+                    .workspace_paths
+                    .iter()
+                    .any(|p| workspace_path_key(p) == key)
+                {
+                    existing.workspace_paths.push(path);
+                }
+            }
+        } else {
+            by_id.insert(id.clone(), results.len());
+            results.push(AntigravityProjectInfo {
+                id,
+                name,
+                workspace_paths,
+            });
+        }
+    }
+
+    results
+}
+
 /// Official Antigravity local `ConversationService` Connect HTTP+JSON adapter.
 ///
 /// Reads ONLY the official environment variables injected by an active Antigravity session
@@ -1205,6 +1683,8 @@ pub struct AntigravityConversationAdapter {
     base_url: String,
     csrf_token: String,
     project_id: Option<String>,
+    host_workspace_root: Option<PathBuf>,
+    auto_resolve_project: bool,
     poll_interval: Duration,
     waiting_state_max_polls: u32,
     brain_dir: Option<PathBuf>,
@@ -1233,11 +1713,14 @@ impl AntigravityConversationAdapter {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let host_workspace_root = default_host_workspace_root();
 
         Some(Self {
             base_url,
             csrf_token: token_trimmed.to_string(),
             project_id,
+            host_workspace_root,
+            auto_resolve_project: true,
             poll_interval: Duration::from_secs(2),
             waiting_state_max_polls: DEFAULT_WAITING_STATE_MAX_POLLS,
             brain_dir: None,
@@ -1257,6 +1740,8 @@ impl AntigravityConversationAdapter {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             csrf_token: csrf_token.into(),
             project_id,
+            host_workspace_root: None,
+            auto_resolve_project: false,
             poll_interval: Duration::from_secs(2),
             waiting_state_max_polls: DEFAULT_WAITING_STATE_MAX_POLLS,
             brain_dir: None,
@@ -1264,6 +1749,33 @@ impl AntigravityConversationAdapter {
             client: crate::local_http_client(),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Overrides the host Antigravity workspace root used to detect cross-workspace dispatches.
+    pub fn with_host_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.host_workspace_root = Some(root.into());
+        self
+    }
+
+    /// Enables or disables automatic project discovery/creation via Connect RPC for non-host workspaces.
+    pub fn with_auto_resolve_project(mut self, enabled: bool) -> Self {
+        self.auto_resolve_project = enabled;
+        self
+    }
+
+    /// Returns the configured host Antigravity workspace root, if known.
+    pub fn host_workspace_root(&self) -> Option<&Path> {
+        self.host_workspace_root.as_deref()
+    }
+
+    /// Returns the default (host session) Antigravity project ID, if configured.
+    pub fn default_project_id(&self) -> Option<&str> {
+        self.project_id.as_deref()
+    }
+
+    /// Returns the Connect HTTP+JSON base URL of the local Antigravity Language Server.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     /// Overrides the `GetConversation` polling interval (useful in fast automated tests).
@@ -1490,6 +2002,284 @@ impl AntigravityConversationAdapter {
         None
     }
 
+    /// Extracts the `projectId` / `project_id` reported on a `CreateConversation` or
+    /// `GetConversation` Connect JSON response payload when present.
+    pub fn extract_conversation_project_id(payload: &Value) -> Option<String> {
+        let extract_from = |obj: &Value| -> Option<String> {
+            let map = obj.as_object()?;
+            for key in ["projectId", "project_id"] {
+                if let Some(val) = map
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(val.to_string());
+                }
+            }
+            if let Some(proj) = map.get("project").and_then(Value::as_object) {
+                for key in ["id", "projectId", "project_id"] {
+                    if let Some(val) = proj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+            for nested in ["state", "metadata"] {
+                if let Some(sub) = map.get(nested).and_then(Value::as_object) {
+                    for key in ["projectId", "project_id"] {
+                        if let Some(val) = sub
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(val.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let conv = payload.get("conversation").unwrap_or(payload);
+        if let Some(pid) = extract_from(conv) {
+            return Some(pid);
+        }
+        if !std::ptr::eq(conv, payload) {
+            return extract_from(payload);
+        }
+        None
+    }
+
+    /// Discovers Antigravity projects from the local Language Server using official Connect HTTP+JSON
+    /// endpoints (`ProjectService/ListProjects`, falling back to `ConversationService/ListProjects`
+    /// and `ConversationService/ListConversations` on 404/Unimplemented).
+    pub async fn list_projects(&self) -> LokiroResult<Vec<AntigravityProjectInfo>> {
+        match self
+            .call_connect_method("product.v1.ProjectService", "ListProjects", &json!({}))
+            .await
+        {
+            Ok(val) => return Ok(parse_projects_list_response(&val)),
+            Err((status, msg)) if is_connect_unimplemented_error(status, &msg) => {}
+            Err((_, msg)) => return Err(LokiroError::Runtime(msg)),
+        }
+
+        match self
+            .call_connect_method("product.v1.ConversationService", "ListProjects", &json!({}))
+            .await
+        {
+            Ok(val) => return Ok(parse_projects_list_response(&val)),
+            Err((status, msg)) if is_connect_unimplemented_error(status, &msg) => {}
+            Err((_, msg)) => return Err(LokiroError::Runtime(msg)),
+        }
+
+        match self
+            .call_connect_method(
+                "product.v1.ConversationService",
+                "ListConversations",
+                &json!({}),
+            )
+            .await
+        {
+            Ok(val) => Ok(parse_projects_from_conversations_response(&val)),
+            Err((status, msg)) if is_connect_unimplemented_error(status, &msg) => Ok(Vec::new()),
+            Err((_, msg)) => Err(LokiroError::Runtime(msg)),
+        }
+    }
+
+    /// Attempts to create an Antigravity project via `product.v1.ProjectService/CreateProject`
+    /// bound to `root_path`. Gracefully returns `Ok(None)` when the endpoint is 404/Unimplemented.
+    pub async fn create_project(
+        &self,
+        name: &str,
+        root_path: &Path,
+    ) -> LokiroResult<Option<AntigravityProjectInfo>> {
+        let normalized_root = normalize_antigravity_project_path(&root_path.to_string_lossy());
+        if normalized_root.is_empty() {
+            return Ok(None);
+        }
+        let clean_name = name.trim();
+        let effective_name = if clean_name.is_empty() {
+            default_workspace_name_from_path(&normalized_root)
+        } else {
+            clean_name.to_string()
+        };
+        let body = json!({
+            "name": effective_name,
+            "displayName": effective_name,
+            "rootPath": normalized_root,
+            "workspacePaths": [normalized_root],
+        });
+
+        match self
+            .call_connect_method("product.v1.ProjectService", "CreateProject", &body)
+            .await
+        {
+            Ok(val) => {
+                let candidate = val.get("project").unwrap_or(&val);
+                let Some(mut info) = parse_project_info(candidate) else {
+                    return Ok(None);
+                };
+                if info.workspace_paths.is_empty() {
+                    info.workspace_paths.push(normalized_root);
+                }
+                Ok(Some(info))
+            }
+            Err((status, msg)) if is_connect_unimplemented_error(status, &msg) => Ok(None),
+            Err((_, msg)) => Err(LokiroError::Runtime(msg)),
+        }
+    }
+
+    /// Resolves which Antigravity `projectId` should own a conversation for `workspace_root`.
+    ///
+    /// Deterministic priority:
+    /// 1. Explicit workspace binding (`metadata["antigravity_project_id"]` or `metadata["project_id"]`)
+    /// 2. Host workspace fast path (target path key == host workspace path key -> reuse `self.project_id`)
+    /// 3. Automatic discovery/creation via LS (`list_projects` exact path match -> `create_project`)
+    /// 4. Cross-workspace anti-leak guard: refuses silently reusing host `ANTIGRAVITY_PROJECT_ID`
+    ///    for a different workspace unless `metadata["allow_host_project_fallback"] == true`.
+    pub async fn resolve_project_for_workspace(
+        &self,
+        workspace_root: &Path,
+        workspace_name: Option<&str>,
+        metadata: &Value,
+    ) -> LokiroResult<AntigravityProjectResolution> {
+        let host_root_path = extract_metadata_str(metadata, "host_workspace_root")
+            .map(PathBuf::from)
+            .or_else(|| self.host_workspace_root.clone());
+        let host_root_norm = host_root_path
+            .as_deref()
+            .map(|p| resolve_workspace_root_for_comparison(&p.to_string_lossy(), None))
+            .filter(|s| !s.is_empty());
+
+        let resolved_ws_root = resolve_effective_workspace_root(
+            workspace_root,
+            metadata,
+            host_root_norm.as_deref().map(Path::new),
+        );
+        let ws_key = workspace_path_key(&resolved_ws_root);
+        let host_key = host_root_norm.as_deref().map(workspace_path_key);
+        let is_host_matched = host_key
+            .as_deref()
+            .is_some_and(|hk| !hk.is_empty() && !ws_key.is_empty() && hk == ws_key);
+        let is_cross_workspace = host_key
+            .as_deref()
+            .is_some_and(|hk| !hk.is_empty() && !ws_key.is_empty() && hk != ws_key);
+
+        // Priority 1: explicit workspace binding (0 extra RPCs).
+        if let Some(explicit_pid) = extract_explicit_project_id(metadata) {
+            return Ok(AntigravityProjectResolution {
+                project_id: Some(explicit_pid),
+                source: "workspace_binding".to_string(),
+                matched_path: (!resolved_ws_root.is_empty()).then(|| resolved_ws_root.clone()),
+                workspace_root: resolved_ws_root,
+                host_workspace_root: host_root_norm,
+                mismatch_reason: None,
+            });
+        }
+
+        // Priority 2: host workspace matches target workspace (0 extra RPCs).
+        if is_host_matched && let Some(host_pid) = self.project_id.clone() {
+            return Ok(AntigravityProjectResolution {
+                project_id: Some(host_pid),
+                source: "host_env_matched".to_string(),
+                matched_path: host_root_norm.clone(),
+                workspace_root: resolved_ws_root,
+                host_workspace_root: host_root_norm,
+                mismatch_reason: None,
+            });
+        }
+
+        // Priority 3: automatic project discovery & creation for non-host workspaces.
+        if self.auto_resolve_project && !ws_key.is_empty() {
+            if let Ok(projects) = self.list_projects().await {
+                for project in projects {
+                    if let Some(matched_path) = project
+                        .workspace_paths
+                        .iter()
+                        .find(|candidate| antigravity_project_path_matches(&resolved_ws_root, candidate))
+                    {
+                        return Ok(AntigravityProjectResolution {
+                            project_id: Some(project.id),
+                            source: "ls_project_match".to_string(),
+                            matched_path: Some(normalize_antigravity_project_path(matched_path)),
+                            workspace_root: resolved_ws_root,
+                            host_workspace_root: host_root_norm,
+                            mismatch_reason: None,
+                        });
+                    }
+                }
+            }
+
+            let derived_name = workspace_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| extract_metadata_str(metadata, "workspace_name"))
+                .unwrap_or_else(|| default_workspace_name_from_path(&resolved_ws_root));
+
+            if let Ok(Some(created)) = self
+                .create_project(&derived_name, Path::new(&resolved_ws_root))
+                .await
+            {
+                return Ok(AntigravityProjectResolution {
+                    project_id: Some(created.id),
+                    source: "ls_project_created".to_string(),
+                    matched_path: Some(resolved_ws_root.clone()),
+                    workspace_root: resolved_ws_root,
+                    host_workspace_root: host_root_norm,
+                    mismatch_reason: None,
+                });
+            }
+        }
+
+        // Priority 4: cross-workspace anti-leak guard.
+        if is_cross_workspace && let Some(host_pid) = self.project_id.clone() {
+            let allow_fallback = metadata
+                .get("allow_host_project_fallback")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let host_display = host_root_norm.as_deref().unwrap_or("<unknown>");
+            let reason = format!(
+                "Target workspace '{resolved_ws_root}' does not match host Antigravity workspace '{host_display}' (host projectId '{host_pid}')"
+            );
+            if allow_fallback {
+                return Ok(AntigravityProjectResolution {
+                    project_id: Some(host_pid),
+                    source: "host_fallback_allowed".to_string(),
+                    matched_path: None,
+                    workspace_root: resolved_ws_root,
+                    host_workspace_root: host_root_norm,
+                    mismatch_reason: Some(reason),
+                });
+            }
+            return Err(LokiroError::Runtime(format!(
+                "Refusing to create Antigravity conversation in mismatched host project: {reason}. \
+                 Open '{resolved_ws_root}' in Antigravity so the Language Server registers its project, \
+                 or bind `antigravity_project_id` on this Lokiro workspace."
+            )));
+        }
+
+        let source = if self.project_id.is_some() {
+            "default_env"
+        } else {
+            "unresolved"
+        };
+        Ok(AntigravityProjectResolution {
+            project_id: self.project_id.clone(),
+            source: source.to_string(),
+            matched_path: None,
+            workspace_root: resolved_ws_root,
+            host_workspace_root: host_root_norm,
+            mismatch_reason: None,
+        })
+    }
+
     /// Calls `ConversationService/GetConversation` for an existing `conversation_id`.
     pub async fn get_conversation(&self, conversation_id: &str) -> LokiroResult<Value> {
         self.call_service("GetConversation", &json!({ "conversationId": conversation_id }))
@@ -1611,6 +2401,7 @@ impl AntigravityConversationAdapter {
             .await?
         };
 
+        let returned_project_id = Self::extract_conversation_project_id(&final_conv);
         let meta = ConversationOutcomeMeta {
             configured_model: fallback_hint,
             requested_model,
@@ -1619,6 +2410,15 @@ impl AntigravityConversationAdapter {
             fallback_tier: None,
             fallback_used: false,
             prompt_for_estimate: "",
+            project_id: returned_project_id.clone(),
+            project_resolution_source: None,
+            returned_project_id,
+            project_mismatch: false,
+            workspace_root: None,
+            host_workspace_root: self
+                .host_workspace_root
+                .as_deref()
+                .map(|p| normalize_antigravity_project_path(&p.to_string_lossy())),
         };
 
         Ok(self
@@ -1922,6 +2722,27 @@ impl AntigravityConversationAdapter {
         };
 
         let generated_title = extract_generated_conversation_title(&final_conv);
+        let returned_project_id = meta
+            .returned_project_id
+            .clone()
+            .or_else(|| Self::extract_conversation_project_id(&final_conv));
+        let mut project_mismatch = meta.project_mismatch;
+        if !project_mismatch
+            && let (Some(expected), Some(actual)) =
+                (meta.project_id.as_deref(), returned_project_id.as_deref())
+            && expected != actual
+        {
+            project_mismatch = true;
+            let _ = events
+                .send(AdapterEvent::Progress {
+                    step_id: step_id.clone(),
+                    percent: Some(95),
+                    message: format!(
+                        "Warning: Antigravity conversation {conv_id} belongs to project '{actual}', expected '{expected}'"
+                    ),
+                })
+                .await;
+        }
 
         let mut telemetry_output = json!({
             "conversation_id": conv_id,
@@ -1931,6 +2752,12 @@ impl AntigravityConversationAdapter {
             "resolved_model": meta.resolved_model,
             "fallback_tier": meta.fallback_tier,
             "fallback_used": meta.fallback_used,
+            "project_id": meta.project_id,
+            "project_resolution_source": meta.project_resolution_source,
+            "returned_project_id": returned_project_id,
+            "project_mismatch": project_mismatch,
+            "workspace_root": meta.workspace_root,
+            "host_workspace_root": meta.host_workspace_root,
             "conversation": final_conv,
         });
         if let Some(ref title) = generated_title
@@ -2006,7 +2833,18 @@ impl AntigravityConversationAdapter {
     }
 
     async fn call_service(&self, method: &str, body: &Value) -> Result<Value, (StatusCode, String)> {
-        let url = format!("{}/product.v1.ConversationService/{method}", self.base_url);
+        self.call_connect_method("product.v1.ConversationService", method, body)
+            .await
+    }
+
+    async fn call_connect_method(
+        &self,
+        service: &str,
+        method: &str,
+        body: &Value,
+    ) -> Result<Value, (StatusCode, String)> {
+        let url = format!("{}/{service}/{method}", self.base_url);
+        let short_service = service.rsplit('.').next().unwrap_or(service);
         let resp = self
             .client
             .post(&url)
@@ -2024,7 +2862,7 @@ impl AntigravityConversationAdapter {
                 };
                 (
                     StatusCode::BAD_GATEWAY,
-                    format!("ConversationService/{method} request failed: {err}{suffix}"),
+                    format!("{short_service}/{method} request failed: {err}{suffix}"),
                 )
             })?;
 
@@ -2033,14 +2871,14 @@ impl AntigravityConversationAdapter {
         if !status.is_success() {
             return Err((
                 status,
-                format!("ConversationService/{method} HTTP {status}: {text}"),
+                format!("{short_service}/{method} HTTP {status}: {text}"),
             ));
         }
 
         serde_json::from_str::<Value>(&text).map_err(|err| {
             (
                 StatusCode::BAD_GATEWAY,
-                format!("ConversationService/{method} invalid JSON: {err}"),
+                format!("{short_service}/{method} invalid JSON: {err}"),
             )
         })
     }
@@ -2054,6 +2892,12 @@ struct ConversationOutcomeMeta<'a> {
     fallback_tier: Option<String>,
     fallback_used: bool,
     prompt_for_estimate: &'a str,
+    project_id: Option<String>,
+    project_resolution_source: Option<String>,
+    returned_project_id: Option<String>,
+    project_mismatch: bool,
+    workspace_root: Option<String>,
+    host_workspace_root: Option<String>,
 }
 
 impl RuntimeAdapter for AntigravityConversationAdapter {
@@ -2150,6 +2994,31 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 }
             }
 
+            let ws_label = ctx
+                .metadata
+                .get("workspace_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    ctx.workspace_root
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| ws_short.clone());
+
+            let project_resolution = adapter
+                .resolve_project_for_workspace(
+                    &ctx.workspace_root,
+                    Some(ws_label.as_str()),
+                    &ctx.metadata,
+                )
+                .await?;
+
             let effective_prompt =
                 Self::compose_prompt_with_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt);
 
@@ -2161,7 +3030,7 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
             if let Some(ref title) = explicit_title {
                 create_body["title"] = json!(title);
             }
-            if let Some(pid) = adapter.project_id.as_deref() {
+            if let Some(pid) = project_resolution.project_id.as_deref() {
                 create_body["projectId"] = json!(pid);
             }
 
@@ -2320,6 +3189,52 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 })
                 .await;
 
+            let returned_project_id_initial = Self::extract_conversation_project_id(&created);
+            let is_cross_workspace = project_resolution
+                .host_workspace_root
+                .as_deref()
+                .map(workspace_path_key)
+                .is_some_and(|hk| {
+                    let wk = workspace_path_key(&project_resolution.workspace_root);
+                    !hk.is_empty() && !wk.is_empty() && hk != wk
+                });
+            let mut project_mismatch = project_resolution.mismatch_reason.is_some();
+            let mut mismatch_detail: Option<String> = project_resolution.mismatch_reason.clone();
+            if let Some(ref actual_pid) = returned_project_id_initial {
+                if let Some(expected_pid) = project_resolution.project_id.as_deref() {
+                    if actual_pid != expected_pid {
+                        project_mismatch = true;
+                        mismatch_detail = Some(format!(
+                            "Antigravity conversation {conv_id} was created in project '{actual_pid}', expected '{expected_pid}' for workspace '{}'",
+                            project_resolution.workspace_root
+                        ));
+                    }
+                } else if is_cross_workspace
+                    && adapter.project_id.as_deref() == Some(actual_pid.as_str())
+                {
+                    project_mismatch = true;
+                    mismatch_detail = Some(format!(
+                        "Antigravity conversation {conv_id} for non-host workspace '{}' landed in host project '{actual_pid}'",
+                        project_resolution.workspace_root
+                    ));
+                }
+            }
+            if project_mismatch {
+                let warn_msg = mismatch_detail.clone().unwrap_or_else(|| {
+                    format!(
+                        "Warning: Antigravity conversation {conv_id} project mismatch for workspace '{}'",
+                        project_resolution.workspace_root
+                    )
+                });
+                let _ = events
+                    .send(AdapterEvent::Progress {
+                        step_id: step_id.clone(),
+                        percent: Some(32),
+                        message: format!("Warning: {warn_msg}"),
+                    })
+                    .await;
+            }
+
             let initial_conv_state = if initial_run_state == "RUN_STATE_RUNNING" {
                 "RUN_STATE_RUNNING".to_string()
             } else {
@@ -2350,6 +3265,27 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 )
                 .await?;
 
+            let returned_project_id = Self::extract_conversation_project_id(&final_conv)
+                .or(returned_project_id_initial);
+            if !project_mismatch
+                && let Some(ref actual_pid) = returned_project_id
+                && is_cross_workspace
+                && project_resolution.source != "workspace_binding"
+                && adapter.project_id.as_deref() == Some(actual_pid.as_str())
+            {
+                project_mismatch = true;
+                let _ = events
+                    .send(AdapterEvent::Progress {
+                        step_id: step_id.clone(),
+                        percent: Some(95),
+                        message: format!(
+                            "Warning: Antigravity conversation {conv_id} for non-host workspace '{}' belongs to host project '{actual_pid}'",
+                            project_resolution.workspace_root
+                        ),
+                    })
+                    .await;
+            }
+
             let meta = ConversationOutcomeMeta {
                 configured_model: resolution.configured_model,
                 requested_model,
@@ -2358,6 +3294,13 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 fallback_tier: Some(fallback_tier),
                 fallback_used,
                 prompt_for_estimate: &effective_prompt,
+                project_id: project_resolution.project_id,
+                project_resolution_source: Some(project_resolution.source),
+                returned_project_id,
+                project_mismatch,
+                workspace_root: (!project_resolution.workspace_root.is_empty())
+                    .then_some(project_resolution.workspace_root),
+                host_workspace_root: project_resolution.host_workspace_root,
             };
 
             Ok(adapter
