@@ -18,6 +18,7 @@ import type {
   WorktreeMergeConflict,
 } from "../types";
 import { deriveTaskActivities } from "../state/taskActivity";
+import { resolveReadableTaskTitle } from "./taskTitle";
 import { normalizeWorkingPath } from "./workspacePath";
 
 /**
@@ -316,8 +317,11 @@ export function filterWorkspaceSessionGroups(
           return false;
         }
         if (!q || wsMatches) return true;
+        const resolved = resolveReadableTaskTitle(item.task);
         return (
           item.task.title.toLowerCase().includes(q) ||
+          resolved.displayTitle.toLowerCase().includes(q) ||
+          resolved.fullTitle.toLowerCase().includes(q) ||
           item.task.id.toLowerCase().includes(q) ||
           item.task.description.toLowerCase().includes(q) ||
           (item.conversation_id?.toLowerCase().includes(q) ?? false) ||

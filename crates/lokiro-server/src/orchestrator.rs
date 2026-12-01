@@ -14432,6 +14432,16 @@ pub async fn generate_concise_task_title(
 
     match adapter.execute(ctx, events_tx).await {
         Ok(outcome) => {
+            record_antigravity_project_outcome(
+                state,
+                &workspace.id,
+                None,
+                None,
+                Some("title-generator"),
+                "title_generation",
+                &outcome,
+            )
+            .await;
             let eff_model = outcome
                 .raw_output
                 .as_ref()

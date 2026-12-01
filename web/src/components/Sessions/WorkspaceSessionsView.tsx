@@ -1424,31 +1424,35 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                     sessionDetail.child_tasks.length > 0 ||
                     sessionDetail.shared_session) && (
                   <div className="rounded-xl border border-zinc-200/80 bg-white p-4 shadow-2xs dark:border-zinc-800/80 dark:bg-zinc-900/60">
-                    {sessionDetail.parent_task && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 text-xs">
-                        <div className="flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
-                          <CornerDownRight className="h-3.5 w-3.5" />
-                          <span>{t("继承自父任务:", "Inherited from parent:")}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleSelectTask(
-                                sessionDetail.parent_task!.workspace_id,
-                                sessionDetail.parent_task!.id
-                              )
-                            }
-                            className="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                          >
-                            {sessionDetail.parent_task.title}
-                          </button>
+                    {sessionDetail.parent_task && (() => {
+                      const parentResolved = resolveReadableTaskTitle(sessionDetail.parent_task);
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 text-xs">
+                          <div className="flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+                            <CornerDownRight className="h-3.5 w-3.5" />
+                            <span>{t("继承自父任务:", "Inherited from parent:")}</span>
+                            <button
+                              type="button"
+                              title={parentResolved.fullTitle}
+                              onClick={() =>
+                                void handleSelectTask(
+                                  sessionDetail.parent_task!.workspace_id,
+                                  sessionDetail.parent_task!.id
+                                )
+                              }
+                              className="max-w-[320px] truncate font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                            >
+                              {parentResolved.displayTitle}
+                            </button>
+                          </div>
+                          {sessionDetail.shared_session && (
+                            <span className="rounded-md bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
+                              {t("共享作用域", "Shared scope")}: {sessionDetail.shared_session.scope_key}
+                            </span>
+                          )}
                         </div>
-                        {sessionDetail.shared_session && (
-                          <span className="rounded-md bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">
-                            {t("共享作用域", "Shared scope")}: {sessionDetail.shared_session.scope_key}
-                          </span>
-                        )}
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {sessionDetail.child_tasks.length > 0 && (
                       <div className={sessionDetail.parent_task ? "border-t border-zinc-200/70 pt-2.5 dark:border-zinc-800" : ""}>
@@ -1461,15 +1465,17 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                         <div className="flex flex-wrap gap-1.5">
                           {sessionDetail.child_tasks.map((child) => {
                             const cMeta = TASK_STATUS_META[child.status] ?? TASK_STATUS_META.backlog;
+                            const childResolved = resolveReadableTaskTitle(child);
                             return (
                               <button
                                 key={child.id}
                                 type="button"
+                                title={childResolved.fullTitle}
                                 onClick={() => void handleSelectTask(child.workspace_id, child.id)}
                                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-zinc-50 px-2.5 py-1 text-xs text-zinc-700 transition hover:border-indigo-300 hover:bg-white dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:border-indigo-500/50"
                               >
                                 <span className={`h-1.5 w-1.5 rounded-full ${cMeta.dotClass}`} />
-                                <span className="max-w-[220px] truncate">{child.title}</span>
+                                <span className="max-w-[220px] truncate">{childResolved.displayTitle}</span>
                               </button>
                             );
                           })}

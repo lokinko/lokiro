@@ -91,8 +91,11 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
           .filter((item) => {
             if (!col.matchStatuses.includes(item.status)) return false;
             if (!normalizedQuery) return true;
+            const resolved = resolveReadableTaskTitle(item);
             return (
               item.title.toLowerCase().includes(normalizedQuery) ||
+              resolved.displayTitle.toLowerCase().includes(normalizedQuery) ||
+              resolved.fullTitle.toLowerCase().includes(normalizedQuery) ||
               item.description.toLowerCase().includes(normalizedQuery) ||
               item.id.toLowerCase().includes(normalizedQuery)
             );

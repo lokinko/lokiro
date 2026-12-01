@@ -342,8 +342,11 @@ export function TaskTreeView({
       if (!task) return false;
       const nextStack = new Set(stack);
       nextStack.add(id);
+      const resolved = resolveReadableTaskTitle(task);
       const selfHit =
         task.title.toLowerCase().includes(q) ||
+        resolved.displayTitle.toLowerCase().includes(q) ||
+        resolved.fullTitle.toLowerCase().includes(q) ||
         task.description.toLowerCase().includes(q) ||
         task.id.toLowerCase().includes(q);
       let childHit = false;
@@ -1428,9 +1431,17 @@ export function TaskTreeView({
                 <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                   {t("关联已有任务", "Link Existing Task")}
                 </h3>
-                <p className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-                  {linkingParentTask.title}
-                </p>
+                {(() => {
+                  const parentResolved = resolveReadableTaskTitle(linkingParentTask);
+                  return (
+                    <p
+                      title={parentResolved.fullTitle}
+                      className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400"
+                    >
+                      {parentResolved.displayTitle}
+                    </p>
+                  );
+                })()}
               </div>
               <button
                 type="button"
@@ -1458,11 +1469,14 @@ export function TaskTreeView({
                     className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                   >
                     <option value="">{t("请选择...", "Choose a task...")}</option>
-                    {linkCandidates.map((cand) => (
-                      <option key={cand.id} value={cand.id}>
-                        {cand.title}
-                      </option>
-                    ))}
+                    {linkCandidates.map((cand) => {
+                      const candResolved = resolveReadableTaskTitle(cand);
+                      return (
+                        <option key={cand.id} value={cand.id} title={candResolved.fullTitle}>
+                          {candResolved.displayTitle}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
                 <div>
