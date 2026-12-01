@@ -23,6 +23,7 @@ import {
   type TaskStatus,
 } from "../../types";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
+import { countCascadeDescendants } from "../../utils/taskHierarchy";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
 import { AuthorBadge, TaskStatusPill } from "../shared/StatusBadges";
 import { TaskConversationBadge } from "../shared/TaskConversationBadge";
@@ -154,6 +155,10 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   );
   const childrenCount = childTaskIds.length;
   const remainingSlots = Math.max(0, MAX_CHILDREN_PER_PARENT - childrenCount);
+  const cascadeDescendantCount = useMemo(
+    () => countCascadeDescendants(task.id, store.tasks, store.edges),
+    [task.id, store.tasks, store.edges]
+  );
   const isHumanCreated = (task.created_by_type ?? "human") === "human";
   const parentTask = task.parent_task_id ? taskMap.get(task.parent_task_id) : undefined;
 
@@ -1170,44 +1175,61 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
         </div>
 
         {/* Sticky Minimal Footer */}
-        <div className="flex items-center justify-between gap-2 border-t border-zinc-200/80 px-4 py-3 dark:border-zinc-800/80">
-          {confirmDelete ? (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => void handleDelete()}
-                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-rose-500 disabled:opacity-50"
-              >
-                {deleting ? t("删除中...", "Deleting...") : t("确认删除", "Confirm")}
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => setConfirmDelete(false)}
-                className="rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
-              >
-                {t("取消", "Cancel")}
-              </button>
+        <div className="border-t border-zinc-200/80 px-4 py-3 dark:border-zinc-800/80">
+          {confirmDelete && cascadeDescendantCount > 0 && (
+            <div className="mb-2.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+              {t(
+                `将同步删除 ${cascadeDescendantCount} 个子节点`,
+                `Will also delete ${cascadeDescendantCount} child node(s)`
+              )}
             </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmDelete(true)}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 transition hover:bg-rose-500/10 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {t("删除", "Delete")}
-            </button>
           )}
-          <button
-            type="submit"
-            disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
-          >
-            <Save className="h-3.5 w-3.5" />
-            {saving ? t("保存中...", "Saving...") : t("保存修改", "Save Changes")}
-          </button>
+          <div className="flex items-center justify-between gap-2">
+            {confirmDelete ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => void handleDelete()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-rose-500 disabled:opacity-50"
+                >
+                  {deleting
+                    ? t("删除中...", "Deleting...")
+                    : cascadeDescendantCount > 0
+                    ? t(
+                        `全部删除 (${cascadeDescendantCount + 1})`,
+                        `Delete All (${cascadeDescendantCount + 1})`
+                      )
+                    : t("确认删除", "Confirm")}
+                </button>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => setConfirmDelete(false)}
+                  className="rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                >
+                  {t("取消", "Cancel")}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 transition hover:bg-rose-500/10 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {t("删除", "Delete")}
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {saving ? t("保存中...", "Saving...") : t("保存修改", "Save Changes")}
+            </button>
+          </div>
         </div>
       </form>
       </aside>
