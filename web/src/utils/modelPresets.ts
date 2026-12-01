@@ -709,15 +709,49 @@ export function mergeTelemetryFields(
   };
 }
 
+function parseActivityPhase(v: unknown): TaskLiveActivity["phase"] | undefined {
+  const s = readStr(v);
+  if (s === "decomposing" || s === "executing" || s === "merging" || s === "optimizing") {
+    return s;
+  }
+  return undefined;
+}
+
+function parseStepRole(v: unknown): TaskLiveActivity["stepRole"] | undefined {
+  const s = readStr(v);
+  if (s === "leaf" || s === "parent_rollup") return s;
+  return undefined;
+}
+
+function readNum(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function readStrArray(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out = v
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter((s) => s.length > 0);
+  return out.length > 0 ? out : undefined;
+}
+
+export interface ActivityEventOptions {
+  isParentTask?: boolean;
+  targetTaskId?: string;
+  fallbackTotalChildCount?: number;
+}
+
 export function applyAuditEventToActivity(
   prev: TaskLiveActivity | undefined,
-  ev: AuditEvent
+  ev: AuditEvent,
+  options?: ActivityEventOptions
 ): TaskLiveActivity | undefined {
-  const taskId = ev.task_id;
+  const taskId = options?.targetTaskId ?? ev.task_id;
   if (!taskId) return prev;
   const payload = (ev.payload ?? {}) as Record<string, unknown>;
   const tel = extractModelTelemetryFromEvent(ev);
   const runId = readStr(ev.run_id) ?? prev?.runId;
+  const isParentTask = Boolean(options?.isParentTask);
   const sharedContext = {
     sharedConversation:
       typeof payload.shared_conversation === "boolean"
@@ -739,6 +773,14 @@ export function applyAuditEventToActivity(
     sharedSiblingCount: sharedContext.sharedSiblingCount ?? base?.sharedSiblingCount,
     inheritedFromParent: sharedContext.inheritedFromParent ?? base?.inheritedFromParent,
   });
+  const carryMergeMeta = (base?: TaskLiveActivity) => ({
+    stepRole: base?.stepRole,
+    mergeStatus: base?.mergeStatus,
+    mergedChildCount: base?.mergedChildCount,
+    totalChildCount: base?.totalChildCount,
+    activeMergeTaskIds: base?.activeMergeTaskIds,
+    conflictedFiles: base?.conflictedFiles,
+  });
 
   switch (ev.event_type) {
     case "task.decompose_dispatched": {
@@ -748,6 +790,12 @@ export function applyAuditEventToActivity(
         runId,
         phase: "decomposing",
         active: true,
+        stepRole: undefined,
+        mergeStatus: undefined,
+        mergedChildCount: undefined,
+        totalChildCount: undefined,
+        activeMergeTaskIds: undefined,
+        conflictedFiles: undefined,
         provider: tel.provider ?? prev?.provider,
         transport: tel.transport ?? prev?.transport,
         model: tel.displayModel ?? requestedModel,
@@ -771,13 +819,31 @@ export function applyAuditEventToActivity(
       };
     }
     case "orchestrator.step_dispatched": {
-      const isSameExec = prev?.phase === "executing" && (!ev.run_id || prev.runId === ev.run_id);
+      const explicitPhase = parseActivityPhase(payload.phase);
+      const explicitRole = parseStepRole(payload.step_role);
+      const stepRole: TaskLiveActivity["stepRole"] =
+        explicitRole ??
+        (explicitPhase === "optimizing" || isParentTask ? "parent_rollup" : "leaf");
+      const phase: TaskLiveActivity["phase"] =
+        explicitPhase ?? (stepRole === "parent_rollup" ? "optimizing" : "executing");
+      const isSameExec =
+        prev?.phase === phase && (!ev.run_id || prev.runId === ev.run_id);
       const requestedModel = tel.requestedModel;
       return {
         taskId,
         runId,
-        phase: "executing",
+        phase,
         active: true,
+        stepRole,
+        mergeStatus: prev?.mergeStatus === "merged" ? "merged" : undefined,
+        mergedChildCount: prev?.mergedChildCount,
+        totalChildCount:
+          prev?.totalChildCount ??
+          (Array.isArray(payload.child_task_ids) && payload.child_task_ids.length > 0
+            ? payload.child_task_ids.length
+            : options?.fallbackTotalChildCount),
+        activeMergeTaskIds: undefined,
+        conflictedFiles: undefined,
         provider: tel.provider ?? prev?.provider,
         transport: tel.transport ?? prev?.transport,
         model: tel.displayModel ?? requestedModel,
@@ -802,8 +868,9 @@ export function applyAuditEventToActivity(
       return {
         taskId,
         runId,
-        phase: prev?.phase ?? "executing",
+        phase: prev?.phase ?? (isParentTask ? "optimizing" : "executing"),
         active: false,
+        ...carryMergeMeta(prev),
         ...merged,
         conversationState: prev?.conversationState,
         summary: prev?.summary,
@@ -815,11 +882,13 @@ export function applyAuditEventToActivity(
       };
     }
     case "task.conversation_state": {
-      const phaseRaw = readStr(payload.phase);
-      const phase: "decomposing" | "executing" =
-        phaseRaw === "decomposing" || phaseRaw === "executing"
-          ? phaseRaw
-          : prev?.phase ?? "executing";
+      const explicitPhase = parseActivityPhase(payload.phase);
+      const phase: TaskLiveActivity["phase"] =
+        explicitPhase ?? prev?.phase ?? (isParentTask ? "optimizing" : "executing");
+      const stepRole =
+        parseStepRole(payload.step_role) ??
+        prev?.stepRole ??
+        (phase === "optimizing" ? "parent_rollup" : undefined);
       const runState = (readStr(payload.run_state) ??
         prev?.conversationState ??
         "starting") as ConversationRunState;
@@ -831,6 +900,8 @@ export function applyAuditEventToActivity(
         runId,
         phase,
         active,
+        ...carryMergeMeta(prev),
+        stepRole,
         ...merged,
         conversationState: runState,
         summary: readStr(payload.summary) ?? prev?.summary,
@@ -854,8 +925,9 @@ export function applyAuditEventToActivity(
       return {
         taskId,
         runId,
-        phase: prev?.phase ?? "executing",
+        phase: prev?.phase ?? (isParentTask ? "optimizing" : "executing"),
         active: fallbackActive,
+        ...carryMergeMeta(prev),
         ...merged,
         conversationState: fallbackState,
         summary: prev?.summary,
@@ -878,6 +950,7 @@ export function applyAuditEventToActivity(
         runId,
         phase: "decomposing",
         active: false,
+        ...carryMergeMeta(prev),
         ...merged,
         conversationState: "RUN_STATE_IDLE",
         summary: readStr(payload.summary) ?? prev?.summary,
@@ -896,6 +969,7 @@ export function applyAuditEventToActivity(
         runId,
         phase: "decomposing",
         active: false,
+        ...carryMergeMeta(prev),
         ...merged,
         conversationState: "failed",
         summary: prev?.summary,
@@ -908,12 +982,27 @@ export function applyAuditEventToActivity(
     }
     case "task.claimed":
     case "run.step_started": {
+      const explicitPhase = parseActivityPhase(payload.phase);
+      const explicitRole = parseStepRole(payload.step_role);
+      const isRollup =
+        explicitPhase === "optimizing" ||
+        explicitRole === "parent_rollup" ||
+        prev?.phase === "optimizing" ||
+        isParentTask;
+      const phase: TaskLiveActivity["phase"] =
+        explicitPhase ?? (isRollup ? "optimizing" : "executing");
+      const stepRole: TaskLiveActivity["stepRole"] =
+        explicitRole ?? (isRollup ? "parent_rollup" : prev?.stepRole ?? "leaf");
       const merged = mergeTelemetryFields(prev, tel);
       return {
         taskId,
         runId,
-        phase: "executing",
+        phase,
         active: true,
+        ...carryMergeMeta(prev),
+        stepRole,
+        activeMergeTaskIds: undefined,
+        conflictedFiles: undefined,
         ...merged,
         conversationState:
           prev?.conversationState === "RUN_STATE_RUNNING"
@@ -924,6 +1013,221 @@ export function applyAuditEventToActivity(
         createdSubtasks: prev?.createdSubtasks,
         ...carryShared(prev),
         error: undefined,
+        updatedAt: ev.created_at,
+      };
+    }
+    case "worktree.merge_started": {
+      const childId = readStr(payload.incoming_task_id) ?? readStr(ev.task_id);
+      const prevIds = prev?.activeMergeTaskIds ?? [];
+      const activeMergeTaskIds =
+        childId && !prevIds.includes(childId) ? [...prevIds, childId] : [...prevIds];
+      const mergedChildCount = readNum(payload.merged_child_count) ?? prev?.mergedChildCount;
+      const totalChildCount =
+        readNum(payload.total_child_count) ??
+        prev?.totalChildCount ??
+        options?.fallbackTotalChildCount;
+      const branch = readStr(payload.branch);
+      const targetBranch = readStr(payload.target_branch);
+      const msg =
+        branch && targetBranch
+          ? `Merging ${branch} -> ${targetBranch}`
+          : "Merging worktree branch";
+      return {
+        ...prev,
+        taskId,
+        runId,
+        phase: "merging",
+        active: true,
+        stepRole: isParentTask ? "parent_rollup" : prev?.stepRole,
+        mergeStatus: "merging",
+        mergedChildCount,
+        totalChildCount,
+        activeMergeTaskIds: activeMergeTaskIds.length > 0 ? activeMergeTaskIds : undefined,
+        conflictedFiles: undefined,
+        conversationState: "RUN_STATE_RUNNING",
+        message: msg,
+        error: undefined,
+        updatedAt: ev.created_at,
+      };
+    }
+    case "worktree.merge_conflict": {
+      const childId = readStr(payload.incoming_task_id) ?? readStr(ev.task_id);
+      const prevIds = prev?.activeMergeTaskIds ?? [];
+      const activeMergeTaskIds =
+        childId && !prevIds.includes(childId) ? [...prevIds, childId] : [...prevIds];
+      const conflictedFiles = readStrArray(payload.conflicted_files) ?? prev?.conflictedFiles;
+      const mergedChildCount = readNum(payload.merged_child_count) ?? prev?.mergedChildCount;
+      const totalChildCount =
+        readNum(payload.total_child_count) ??
+        prev?.totalChildCount ??
+        options?.fallbackTotalChildCount;
+      const msg = conflictedFiles?.length
+        ? `Resolving merge conflict: ${conflictedFiles.join(", ")}`
+        : "Resolving worktree merge conflict";
+      return {
+        ...prev,
+        taskId,
+        runId,
+        phase: "merging",
+        active: true,
+        stepRole: isParentTask ? "parent_rollup" : prev?.stepRole,
+        mergeStatus: "conflict_resolving",
+        mergedChildCount,
+        totalChildCount,
+        activeMergeTaskIds: activeMergeTaskIds.length > 0 ? activeMergeTaskIds : undefined,
+        conflictedFiles,
+        conversationState: "RUN_STATE_RUNNING",
+        message: msg,
+        error: undefined,
+        updatedAt: ev.created_at,
+      };
+    }
+    case "worktree.conflict_party_responded": {
+      const childId = readStr(payload.incoming_task_id) ?? readStr(ev.task_id);
+      const prevIds = prev?.activeMergeTaskIds ?? [];
+      const activeMergeTaskIds =
+        childId && !prevIds.includes(childId) ? [...prevIds, childId] : [...prevIds];
+      const summary = readStr(payload.summary);
+      return {
+        ...prev,
+        taskId,
+        runId,
+        phase: "merging",
+        active: true,
+        stepRole: isParentTask ? "parent_rollup" : prev?.stepRole,
+        mergeStatus: "conflict_resolving",
+        mergedChildCount: prev?.mergedChildCount,
+        totalChildCount: prev?.totalChildCount ?? options?.fallbackTotalChildCount,
+        activeMergeTaskIds: activeMergeTaskIds.length > 0 ? activeMergeTaskIds : undefined,
+        conflictedFiles: prev?.conflictedFiles,
+        conversationState: "RUN_STATE_RUNNING",
+        summary: summary ?? prev?.summary,
+        message: summary ?? prev?.message ?? "Conflict party responded",
+        error: undefined,
+        updatedAt: ev.created_at,
+      };
+    }
+    case "worktree.merge_conflict_resolved": {
+      const childId = readStr(payload.incoming_task_id) ?? readStr(ev.task_id);
+      const remainingIds = (prev?.activeMergeTaskIds ?? []).filter((id) => id !== childId);
+      const stillMerging = remainingIds.length > 0;
+      const mergedChildCount = readNum(payload.merged_child_count) ?? prev?.mergedChildCount;
+      const totalChildCount =
+        readNum(payload.total_child_count) ??
+        prev?.totalChildCount ??
+        options?.fallbackTotalChildCount;
+      const summary = readStr(payload.summary) ?? "Merge conflict resolved";
+      return {
+        ...prev,
+        taskId,
+        runId,
+        phase: "merging",
+        active: stillMerging,
+        stepRole: isParentTask ? "parent_rollup" : prev?.stepRole,
+        mergeStatus: stillMerging ? "merging" : "merged",
+        mergedChildCount,
+        totalChildCount,
+        activeMergeTaskIds: stillMerging ? remainingIds : undefined,
+        conflictedFiles: undefined,
+        conversationState: stillMerging ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
+        summary,
+        message: summary,
+        error: undefined,
+        updatedAt: ev.created_at,
+      };
+    }
+    case "worktree.merged": {
+      const childId = readStr(payload.incoming_task_id) ?? readStr(ev.task_id);
+      const remainingIds = (prev?.activeMergeTaskIds ?? []).filter((id) => id !== childId);
+      const stillMerging = remainingIds.length > 0;
+      const payloadMerged = readNum(payload.merged_child_count);
+      const mergedChildCount =
+        payloadMerged !== undefined
+          ? payloadMerged
+          : isParentTask
+          ? (prev?.mergedChildCount ?? 0) + 1
+          : prev?.mergedChildCount;
+      const totalChildCount =
+        readNum(payload.total_child_count) ??
+        prev?.totalChildCount ??
+        options?.fallbackTotalChildCount;
+      const branch = readStr(payload.branch);
+      const targetBranch = readStr(payload.target_branch);
+      const msg =
+        branch && targetBranch
+          ? `Merged ${branch} -> ${targetBranch}`
+          : "Worktree branch merged";
+      return {
+        ...prev,
+        taskId,
+        runId,
+        phase: "merging",
+        active: stillMerging,
+        stepRole: isParentTask ? "parent_rollup" : prev?.stepRole,
+        mergeStatus: stillMerging ? "merging" : "merged",
+        mergedChildCount,
+        totalChildCount,
+        activeMergeTaskIds: stillMerging ? remainingIds : undefined,
+        conflictedFiles: stillMerging ? prev?.conflictedFiles : undefined,
+        conversationState: stillMerging ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
+        message: msg,
+        error: undefined,
+        updatedAt: ev.created_at,
+      };
+    }
+    case "worktree.merge_conflict_escalated": {
+      const childId = readStr(payload.incoming_task_id) ?? readStr(ev.task_id);
+      const remainingIds = (prev?.activeMergeTaskIds ?? []).filter((id) => id !== childId);
+      const conflictedFiles = readStrArray(payload.conflicted_files) ?? prev?.conflictedFiles;
+      const mergedChildCount = readNum(payload.merged_child_count) ?? prev?.mergedChildCount;
+      const totalChildCount =
+        readNum(payload.total_child_count) ??
+        prev?.totalChildCount ??
+        options?.fallbackTotalChildCount;
+      const errMsg =
+        readStr(payload.error) ?? "Merge conflict escalated for human intervention";
+      return {
+        ...prev,
+        taskId,
+        runId,
+        phase: "merging",
+        active: false,
+        stepRole: isParentTask ? "parent_rollup" : prev?.stepRole,
+        mergeStatus: "escalated",
+        mergedChildCount,
+        totalChildCount,
+        activeMergeTaskIds: remainingIds.length > 0 ? remainingIds : undefined,
+        conflictedFiles,
+        conversationState: "failed",
+        message: errMsg,
+        error: errMsg,
+        updatedAt: ev.created_at,
+      };
+    }
+    case "worktree.merge_failed": {
+      const childId = readStr(payload.incoming_task_id) ?? readStr(ev.task_id);
+      const remainingIds = (prev?.activeMergeTaskIds ?? []).filter((id) => id !== childId);
+      const mergedChildCount = readNum(payload.merged_child_count) ?? prev?.mergedChildCount;
+      const totalChildCount =
+        readNum(payload.total_child_count) ??
+        prev?.totalChildCount ??
+        options?.fallbackTotalChildCount;
+      const errMsg = readStr(payload.error) ?? "Worktree merge failed";
+      return {
+        ...prev,
+        taskId,
+        runId,
+        phase: "merging",
+        active: false,
+        stepRole: isParentTask ? "parent_rollup" : prev?.stepRole,
+        mergeStatus: "failed",
+        mergedChildCount,
+        totalChildCount,
+        activeMergeTaskIds: remainingIds.length > 0 ? remainingIds : undefined,
+        conflictedFiles: prev?.conflictedFiles,
+        conversationState: "failed",
+        message: errMsg,
+        error: errMsg,
         updatedAt: ev.created_at,
       };
     }
@@ -939,7 +1243,12 @@ export function applyAuditEventToActivity(
         };
       }
       if (nextStatus === "ready" || nextStatus === "backlog") {
-        if (prev.phase === "executing" || prev.conversationState === "failed" || prev.error) {
+        if (
+          prev.phase === "executing" ||
+          prev.phase === "optimizing" ||
+          prev.conversationState === "failed" ||
+          prev.error
+        ) {
           return {
             ...prev,
             active: false,
@@ -960,9 +1269,19 @@ export function applyAuditEventToActivity(
           prev.phase === "decomposing" &&
           prev.active &&
           (nextStatus === "done" || nextStatus === "cancelled");
-        const shouldClearExecuting = prev.phase === "executing" && prev.active;
+        const shouldClearExecuting =
+          (prev.phase === "executing" || prev.phase === "optimizing") && prev.active;
+        const shouldClearMerging =
+          prev.phase === "merging" &&
+          prev.active &&
+          (nextStatus === "done" || nextStatus === "cancelled");
         const shouldClearFailed = prev.conversationState === "failed" || Boolean(prev.error);
-        if (shouldClearDecompose || shouldClearExecuting || shouldClearFailed) {
+        if (
+          shouldClearDecompose ||
+          shouldClearExecuting ||
+          shouldClearMerging ||
+          shouldClearFailed
+        ) {
           return {
             ...prev,
             active: false,
@@ -980,7 +1299,7 @@ export function applyAuditEventToActivity(
       const decision = readStr(payload.status);
       const isSupplement = payload.action === "continue_with_supplement";
       if (
-        (prev.phase === "executing" && prev.active) ||
+        ((prev.phase === "executing" || prev.phase === "optimizing") && prev.active) ||
         ((decision === "approved" || isSupplement) &&
           (prev.conversationState === "failed" || Boolean(prev.error)))
       ) {
@@ -995,6 +1314,7 @@ export function applyAuditEventToActivity(
       return prev;
     }
     case "task.handoff":
+    case "task.completed":
     case "run.step_completed":
     case "run.step_recovered":
     case "task.released": {
@@ -1003,7 +1323,7 @@ export function applyAuditEventToActivity(
         if (!prev) return prev;
         return {
           ...prev,
-          phase: "executing",
+          phase: prev.phase === "optimizing" ? "optimizing" : "executing",
           active: false,
           ...merged,
           conversationState: "RUN_STATE_IDLE",
@@ -1016,8 +1336,9 @@ export function applyAuditEventToActivity(
       return {
         taskId,
         runId,
-        phase: prev?.phase ?? "executing",
+        phase: prev?.phase ?? (isParentTask ? "optimizing" : "executing"),
         active: false,
+        ...carryMergeMeta(prev),
         ...merged,
         conversationState: "RUN_STATE_IDLE",
         summary: readStr(payload.summary) ?? readStr(payload.handoff_summary) ?? prev?.summary,
@@ -1034,8 +1355,9 @@ export function applyAuditEventToActivity(
       return {
         taskId,
         runId,
-        phase: prev?.phase ?? "executing",
+        phase: prev?.phase ?? (isParentTask ? "optimizing" : "executing"),
         active: false,
+        ...carryMergeMeta(prev),
         ...merged,
         conversationState: "failed",
         summary: prev?.summary,

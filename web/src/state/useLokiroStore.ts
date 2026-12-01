@@ -77,7 +77,11 @@ import {
   findWorkspaceByWorkingPath,
   normalizeWorkingPath,
 } from "../utils/workspacePath";
-import { deriveTaskActivities } from "./taskActivity";
+import {
+  applyAuditEventToRunSteps,
+  applyAuditEventToTasks,
+  deriveTaskActivities,
+} from "./taskActivity";
 import {
   DEFAULT_MAX_CACHED_AUDIT_EVENTS,
   mergeWorkspaceAuditEvents,
@@ -195,6 +199,8 @@ export function useLokiroStore() {
   const wsSyncRef = useRef<WorkspaceSwitchCoordinator>(new WorkspaceSwitchCoordinator());
   const activeRunIdRef = useRef<string | null>(activeRunId);
   activeRunIdRef.current = activeRunId;
+  const runsRef = useRef<WorkflowRun[]>(runs);
+  runsRef.current = runs;
   const taskMutationGenRef = useRef<number>(0);
   const activeTabRef = useRef<ConsoleTab>(activeTab);
   activeTabRef.current = activeTab;
@@ -203,6 +209,7 @@ export function useLokiroStore() {
   const dashboardReqGenRef = useRef<number>(0);
   const dashboardVisibleInFlightRef = useRef<number>(0);
   const wsRefreshTimerRef = useRef<number | null>(null);
+  const staleTaskResyncTimerRef = useRef<number | null>(null);
   const pendingWsRefreshRef = useRef<{
     tasks: boolean;
     approvals: boolean;
@@ -216,6 +223,10 @@ export function useLokiroStore() {
     if (wsRefreshTimerRef.current !== null) {
       window.clearTimeout(wsRefreshTimerRef.current);
       wsRefreshTimerRef.current = null;
+    }
+    if (staleTaskResyncTimerRef.current !== null) {
+      window.clearTimeout(staleTaskResyncTimerRef.current);
+      staleTaskResyncTimerRef.current = null;
     }
     pendingWsRefreshRef.current = {
       tasks: false,
@@ -555,6 +566,9 @@ export function useLokiroStore() {
       if (wsRefreshTimerRef.current !== null) {
         window.clearTimeout(wsRefreshTimerRef.current);
       }
+      if (staleTaskResyncTimerRef.current !== null) {
+        window.clearTimeout(staleTaskResyncTimerRef.current);
+      }
     };
   }, []);
 
@@ -573,11 +587,34 @@ export function useLokiroStore() {
         wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
 
       const et = ev.event_type;
+
+      // Switch viewed run when a fresh workflow run starts and the currently viewed run is absent or finished
+      if (et === "run.started" && ev.run_id) {
+        const curRunId = activeRunIdRef.current;
+        const curRun = curRunId ? runsRef.current.find((r) => r.id === curRunId) : undefined;
+        const curRunFinished =
+          !curRunId ||
+          (curRun !== undefined &&
+            (curRun.status === "completed" ||
+              curRun.status === "failed" ||
+              curRun.status === "cancelled"));
+        if (curRunFinished && curRunId !== ev.run_id) {
+          activeRunIdRef.current = ev.run_id;
+          setActiveRunId(ev.run_id);
+        }
+      }
+
+      // Immediately patch task & runStep state from authoritative lifecycle events so the DAG
+      // updates synchronously without waiting for the debounced REST refresh.
+      setTasks((prev) => applyAuditEventToTasks(prev, ev));
+      setRunSteps((prev) => applyAuditEventToRunSteps(prev, ev, activeRunIdRef.current));
+
       const progressTransitioned =
         et === "task.progress" &&
         (ev.payload?.transitioned_to_running === true || ev.payload?.status === "running");
       const shouldRefreshTasks =
         et.startsWith("run.") ||
+        et === "orchestrator.step_dispatched" ||
         et === "task.created" ||
         et === "task.subtask_created" ||
         et === "task.updated" ||
@@ -585,6 +622,7 @@ export function useLokiroStore() {
         et === "task.edge_deleted" ||
         et === "task.claimed" ||
         et === "task.handoff" ||
+        et === "task.completed" ||
         et === "task.released" ||
         et === "task.failed" ||
         et === "task.decompose_completed" ||
@@ -593,6 +631,13 @@ export function useLokiroStore() {
         et === "approval.resolved" ||
         et === "approval.summarized" ||
         et === "approval.continued" ||
+        et === "worktree.merge_started" ||
+        et === "worktree.merged" ||
+        et === "worktree.merge_conflict" ||
+        et === "worktree.merge_conflict_resolved" ||
+        et === "worktree.merge_conflict_escalated" ||
+        et === "worktree.merge_failed" ||
+        et === "worktree.removed" ||
         progressTransitioned;
 
       const shouldRefreshApprovals =
@@ -609,6 +654,7 @@ export function useLokiroStore() {
         et.startsWith("lease.") ||
         et === "task.claimed" ||
         et === "task.handoff" ||
+        et === "task.completed" ||
         et === "task.released" ||
         et === "task.failed" ||
         et === "task.updated" ||
@@ -623,6 +669,7 @@ export function useLokiroStore() {
         et.startsWith("agent.") ||
         et === "task.claimed" ||
         et === "task.handoff" ||
+        et === "task.completed" ||
         et === "task.released" ||
         et === "task.failed" ||
         et === "task.updated" ||
@@ -650,6 +697,35 @@ export function useLokiroStore() {
         if (shouldRefreshLeases) batch.leases = true;
         if (shouldRefreshAgents) batch.agents = true;
 
+        const scheduleStaleTaskResync = () => {
+          if (!isCurrentWs() || staleTaskResyncTimerRef.current !== null) return;
+          staleTaskResyncTimerRef.current = window.setTimeout(() => {
+            staleTaskResyncTimerRef.current = null;
+            if (!isCurrentWs()) return;
+            const retryGen = taskMutationGenRef.current;
+            void lokiroApi
+              .listTasks(reqWsId)
+              .then((rows) => {
+                if (!isCurrentWs()) return;
+                if (taskMutationGenRef.current === retryGen) {
+                  setTasks(rows);
+                } else {
+                  scheduleStaleTaskResync();
+                }
+              })
+              .catch(() => {});
+            void lokiroApi
+              .listEdges(reqWsId)
+              .then((rows) => {
+                if (!isCurrentWs()) return;
+                if (taskMutationGenRef.current === retryGen) {
+                  setEdges(rows);
+                }
+              })
+              .catch(() => {});
+          }, 220);
+        };
+
         if (wsRefreshTimerRef.current === null) {
           wsRefreshTimerRef.current = window.setTimeout(() => {
             wsRefreshTimerRef.current = null;
@@ -667,16 +743,22 @@ export function useLokiroStore() {
               void lokiroApi
                 .listTasks(reqWsId)
                 .then((rows) => {
-                  if (isCurrentWs() && taskMutationGenRef.current === reqGen) {
+                  if (!isCurrentWs()) return;
+                  if (taskMutationGenRef.current === reqGen) {
                     setTasks(rows);
+                  } else {
+                    scheduleStaleTaskResync();
                   }
                 })
                 .catch(() => {});
               void lokiroApi
                 .listEdges(reqWsId)
                 .then((rows) => {
-                  if (isCurrentWs() && taskMutationGenRef.current === reqGen) {
+                  if (!isCurrentWs()) return;
+                  if (taskMutationGenRef.current === reqGen) {
                     setEdges(rows);
+                  } else {
+                    scheduleStaleTaskResync();
                   }
                 })
                 .catch(() => {});
@@ -872,7 +954,11 @@ export function useLokiroStore() {
         const prevState = prevWsStateRef.current;
         prevWsStateRef.current = nextState;
         setWsState(nextState);
-        if (nextState === "connected" && prevState === "reconnecting" && isCurrentWs()) {
+        if (
+          nextState === "connected" &&
+          (prevState === "reconnecting" || prevState === "offline") &&
+          isCurrentWs()
+        ) {
           void lokiroApi
             .listTasks(reqWsId)
             .then((rows) => {
@@ -907,6 +993,12 @@ export function useLokiroStore() {
             .listLeases(reqWsId)
             .then((rows) => {
               if (isCurrentWs()) setLeases(rows);
+            })
+            .catch(() => {});
+          void lokiroApi
+            .listWorktreeConflicts(reqWsId)
+            .then((rows) => {
+              if (isCurrentWs()) setWorktreeConflicts(rows);
             })
             .catch(() => {});
           const viewedRunId = activeRunIdRef.current;
@@ -2459,6 +2551,16 @@ export function useLokiroStore() {
 
         // Step wave-by-wave simulation
         let delay = 700;
+        const demoChildIdsByParent = new Map<string, string[]>();
+        for (const t of effectiveTasks) {
+          if (t.parent_task_id && t.status !== "cancelled") {
+            const list = demoChildIdsByParent.get(t.parent_task_id) ?? [];
+            list.push(t.id);
+            demoChildIdsByParent.set(t.parent_task_id, list);
+          }
+        }
+        const mergedCountByParent = new Map<string, number>();
+
         plan.waves.forEach((wave, wIdx) => {
           const waveStartTimer = window.setTimeout(() => {
             setRuns((prev) =>
@@ -2476,6 +2578,10 @@ export function useLokiroStore() {
                 laneTask?.metadata?.model ?? req.default_model ?? "mock-wave-runner";
               const laneProvider =
                 laneTask?.preferred_provider ?? req.default_provider ?? "mock";
+              const childIds = demoChildIdsByParent.get(lane.task_id) ?? [];
+              const isParentRollup = !lane.is_leaf && childIds.length > 0;
+              const stepPhase = isParentRollup ? "optimizing" : "executing";
+              const stepRole = isParentRollup ? "parent_rollup" : "leaf";
               setRunSteps((prev) =>
                 prev.map((s) =>
                   s.run_id === runId && s.task_id === lane.task_id
@@ -2498,11 +2604,28 @@ export function useLokiroStore() {
                 )
               );
               appendLocalAudit(
+                "orchestrator.step_dispatched",
+                "system",
+                {
+                  wave_index: wave.wave_index,
+                  lane_index: lane.lane_index,
+                  phase: stepPhase,
+                  step_role: stepRole,
+                  child_task_ids: childIds,
+                  provider: laneProvider,
+                  requested_model: laneModel,
+                  model: laneModel,
+                },
+                { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" }
+              );
+              appendLocalAudit(
                 "run.step_started",
                 "agent:agent-mock-1",
                 {
                   wave_index: wave.wave_index,
                   lane_index: lane.lane_index,
+                  phase: stepPhase,
+                  step_role: stepRole,
                   provider: laneProvider,
                   requested_model: laneModel,
                   model: laneModel,
@@ -2515,6 +2638,11 @@ export function useLokiroStore() {
 
           delay += 1400;
 
+          const mergeableLanes = wave.lanes.filter((lane) => {
+            const laneTask = effectiveTasks.find((t) => t.id === lane.task_id);
+            return Boolean(laneTask?.parent_task_id);
+          });
+
           const waveDoneTimer = window.setTimeout(() => {
             for (const lane of wave.lanes) {
               const laneTask = effectiveTasks.find((t) => t.id === lane.task_id);
@@ -2522,6 +2650,8 @@ export function useLokiroStore() {
                 laneTask?.metadata?.model ?? req.default_model ?? "mock-wave-runner";
               const laneProvider =
                 laneTask?.preferred_provider ?? req.default_provider ?? "mock";
+              const childIds = demoChildIdsByParent.get(lane.task_id) ?? [];
+              const isParentRollup = !lane.is_leaf && childIds.length > 0;
               setRunSteps((prev) =>
                 prev.map((s) =>
                   s.run_id === runId && s.task_id === lane.task_id
@@ -2532,7 +2662,9 @@ export function useLokiroStore() {
                         effective_model: laneModel,
                         actual_model: laneModel,
                         diff_summary: `${lane.write_scope[0] ?? "workspace"} | 42 +++`,
-                        handoff_summary: `Mock agent completed Wave ${wave.wave_index} Lane ${lane.lane_index}.`,
+                        handoff_summary: isParentRollup
+                          ? `Parent rollup optimization completed in Wave ${wave.wave_index}.`
+                          : `Mock agent completed Wave ${wave.wave_index} Lane ${lane.lane_index}.`,
                         finished_at: new Date().toISOString(),
                       }
                     : s
@@ -2553,10 +2685,30 @@ export function useLokiroStore() {
                   provider: laneProvider,
                   actual_model: laneModel,
                   effective_model: laneModel,
-                  handoff_summary: `Completed Wave ${wave.wave_index} Lane ${lane.lane_index}`,
+                  handoff_summary: isParentRollup
+                    ? `Completed parent rollup optimization in Wave ${wave.wave_index}`
+                    : `Completed Wave ${wave.wave_index} Lane ${lane.lane_index}`,
                 },
                 { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" }
               );
+              if (laneTask?.parent_task_id) {
+                const pid = laneTask.parent_task_id;
+                const totalChildren = (demoChildIdsByParent.get(pid) ?? []).length;
+                const prevMerged = mergedCountByParent.get(pid) ?? 0;
+                appendLocalAudit(
+                  "worktree.merge_started",
+                  "system",
+                  {
+                    branch: `lokiro/${runId.slice(0, 8)}/${lane.task_id.slice(0, 8)}`,
+                    target_branch: "main",
+                    parent_task_id: pid,
+                    merged_child_count: prevMerged,
+                    total_child_count: totalChildren,
+                    agent_id: "agent-mock-1",
+                  },
+                  { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" }
+                );
+              }
               // Record synthetic usage telemetry for the simulated step so Demo Dashboard stays live
               const synthIn = 1800 + ((wave.wave_index + lane.lane_index) % 4) * 420;
               const synthCacheRead = 11200 + wave.wave_index * 3600 + lane.lane_index * 1100;
@@ -2580,7 +2732,7 @@ export function useLokiroStore() {
                   provider: laneProvider,
                   transport: "in_process",
                   model: laneModel,
-                  phase: "executing",
+                  phase: isParentRollup ? "optimizing" : "executing",
                   input_tokens: synthIn,
                   cache_read_tokens: synthCacheRead,
                   cache_write_tokens: synthCacheWrite,
@@ -2615,6 +2767,35 @@ export function useLokiroStore() {
             }
           }, delay);
           mockTimersRef.current.push(waveDoneTimer);
+
+          if (mergeableLanes.length > 0 && wIdx < plan.waves.length - 1) {
+            delay += 450;
+            const waveMergedTimer = window.setTimeout(() => {
+              for (const lane of mergeableLanes) {
+                const laneTask = effectiveTasks.find((t) => t.id === lane.task_id);
+                if (!laneTask?.parent_task_id) continue;
+                const pid = laneTask.parent_task_id;
+                const totalChildren = (demoChildIdsByParent.get(pid) ?? []).length;
+                const nextMerged = (mergedCountByParent.get(pid) ?? 0) + 1;
+                mergedCountByParent.set(pid, nextMerged);
+                appendLocalAudit(
+                  "worktree.merged",
+                  "system",
+                  {
+                    branch: `lokiro/${runId.slice(0, 8)}/${lane.task_id.slice(0, 8)}`,
+                    target_branch: "main",
+                    merge_sha: makeId("sha"),
+                    parent_task_id: pid,
+                    merged_child_count: nextMerged,
+                    total_child_count: totalChildren,
+                    changed_files: lane.write_scope,
+                  },
+                  { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" }
+                );
+              }
+            }, delay);
+            mockTimersRef.current.push(waveMergedTimer);
+          }
 
           delay += 500;
         });
@@ -3509,8 +3690,8 @@ export function useLokiroStore() {
   );
 
   const { taskActivityById, runTaskActivityByKey } = useMemo(
-    () => deriveTaskActivities(auditEvents, decomposingTaskIds, tasks, runs),
-    [auditEvents, decomposingTaskIds, runs, tasks]
+    () => deriveTaskActivities(auditEvents, decomposingTaskIds, tasks, runs, worktreeConflicts),
+    [auditEvents, decomposingTaskIds, runs, tasks, worktreeConflicts]
   );
 
   const demoDashboard = useMemo(() => {
@@ -3556,6 +3737,7 @@ export function useLokiroStore() {
         approvals: isCurrent ? approvals : slice?.approvals ?? [],
         auditEvents: isCurrent ? auditEvents : slice?.auditEvents ?? [],
         decomposingTaskIds: isCurrent ? decomposingTaskIds : {},
+        worktreeConflicts: isCurrent ? worktreeConflicts : [],
       };
     });
     return buildFallbackWorkspaceSessionGroups(sources, { includeDone: true });
@@ -3569,7 +3751,23 @@ export function useLokiroStore() {
     runs,
     tasks,
     workspaces,
+    worktreeConflicts,
   ]);
+
+  const latestAuditSeq =
+    auditEvents.length > 0 ? auditEvents[auditEvents.length - 1].seq : 0;
+  const tasksStatusSignature = useMemo(
+    () => tasks.map((t) => `${t.id}:${t.status}:${t.version}`).join("|"),
+    [tasks]
+  );
+  const approvalsSignature = useMemo(
+    () => approvals.map((a) => `${a.id}:${a.status}`).join("|"),
+    [approvals]
+  );
+  const conflictsSignature = useMemo(
+    () => worktreeConflicts.map((c) => `${c.id}:${c.status}:${c.updated_at}`).join("|"),
+    [worktreeConflicts]
+  );
 
   useEffect(() => {
     if (backendMode !== "live" || activeTab !== "sessions") return;
@@ -3585,11 +3783,12 @@ export function useLokiroStore() {
     return () => window.clearTimeout(timer);
   }, [
     activeTab,
-    approvals.length,
-    auditEvents.length,
+    approvalsSignature,
     backendMode,
+    conflictsSignature,
+    latestAuditSeq,
     refreshWorkspaceSessions,
-    tasks.length,
+    tasksStatusSignature,
   ]);
 
   const workspaceSessionGroups =

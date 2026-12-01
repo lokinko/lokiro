@@ -455,7 +455,7 @@ export interface TaskSessionSummary {
   task: TaskNode;
   conversation_id?: string | null;
   conversation_state?: ConversationRunState | string | null;
-  phase?: "decomposing" | "executing" | string | null;
+  phase?: TaskActivityPhase | string | null;
   active: boolean;
   provider?: AgentProvider | null;
   transport?: AgentTransport | null;
@@ -1128,11 +1128,28 @@ export type ConversationRunState =
   | "RUN_STATE_CANCELLING"
   | "failed";
 
+export type TaskActivityPhase = "decomposing" | "executing" | "merging" | "optimizing";
+
+export type TaskMergeStage =
+  | "merging"
+  | "conflict_resolving"
+  | "escalated"
+  | "merged"
+  | "failed";
+
+export type TaskStepRole = "leaf" | "parent_rollup";
+
 export interface TaskLiveActivity {
   taskId: string;
   runId?: string;
-  phase: "decomposing" | "executing";
+  phase: TaskActivityPhase;
   active: boolean;
+  stepRole?: TaskStepRole;
+  mergeStatus?: TaskMergeStage;
+  mergedChildCount?: number;
+  totalChildCount?: number;
+  activeMergeTaskIds?: string[];
+  conflictedFiles?: string[];
   provider?: string;
   transport?: string;
   model?: string;

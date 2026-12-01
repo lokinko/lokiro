@@ -171,3 +171,110 @@ test("buildFallbackTaskSessionDetail & isSessionEndpointUnsupported handle grace
   assert.equal(isSessionEndpointUnsupported({ status: 409 }), false);
   assert.equal(isSessionEndpointUnsupported({ status: 500 }), false);
 });
+
+test("buildFallbackWorkspaceSessionGroups & summaryToLiveActivity preserve merging and optimizing parent phases", () => {
+  const ws = {
+    id: "ws-merge-opt",
+    name: "MergeOpt WS",
+    root_path: "/tmp/merge-opt",
+    default_isolation: "git_worktree",
+    created_at: "2026-11-30T10:00:00Z",
+    updated_at: "2026-11-30T10:00:00Z",
+  };
+  const parentMerging = {
+    id: "p-merge",
+    workspace_id: ws.id,
+    title: "Parent Merging",
+    description: "",
+    status: "blocked",
+    priority: 10,
+    isolation_mode: "shared_lock",
+    approval_policy: "none",
+    write_scope: [],
+    read_scope: [],
+    context_doc_ids: [],
+    parent_task_id: null,
+    kanban_column: "blocked",
+    position_x: 0,
+    position_y: 0,
+    version: 1,
+    metadata: {},
+    created_at: "2026-11-30T10:00:00Z",
+    updated_at: "2026-11-30T10:00:00Z",
+  };
+  const childMerging = {
+    ...parentMerging,
+    id: "c-merge",
+    title: "Child Merge",
+    status: "done",
+    parent_task_id: "p-merge",
+    isolation_mode: "git_worktree",
+    kanban_column: "done",
+  };
+  const parentOpt = {
+    ...parentMerging,
+    id: "p-opt",
+    title: "Parent Optimizing",
+    status: "running",
+    kanban_column: "running",
+  };
+  const childOpt = {
+    ...parentMerging,
+    id: "c-opt",
+    title: "Child Opt",
+    status: "done",
+    parent_task_id: "p-opt",
+    kanban_column: "done",
+  };
+
+  const groups = buildFallbackWorkspaceSessionGroups([
+    {
+      workspace: ws,
+      tasks: [parentMerging, childMerging, parentOpt, childOpt],
+      runs: [{ id: "run-1", workspace_id: ws.id, plan_hash: "h", compiled_plan: { plan_hash: "h", workspace_id: ws.id, entry_task_ids: [], included_task_ids: [], waves: [], channels: [], visibility_matrix: [], context_plan: [], diagnostics: [], has_errors: false, compiled_at: "2026-11-30T10:00:00Z" }, status: "running", current_wave: 0, triggered_by: "human", created_at: "2026-11-30T10:00:00Z" }],
+      approvals: [],
+      auditEvents: [
+        {
+          seq: 1,
+          id: "ev-1",
+          workspace_id: ws.id,
+          run_id: "run-1",
+          task_id: "c-merge",
+          event_type: "worktree.merge_started",
+          actor: "system",
+          payload: { branch: "b1", target_branch: "main", parent_task_id: "p-merge", merged_child_count: 0, total_child_count: 1 },
+          created_at: "2026-11-30T10:01:00Z",
+        },
+        {
+          seq: 2,
+          id: "ev-2",
+          workspace_id: ws.id,
+          run_id: "run-1",
+          task_id: "p-opt",
+          event_type: "orchestrator.step_dispatched",
+          actor: "system",
+          payload: { phase: "optimizing", step_role: "parent_rollup", child_task_ids: ["c-opt"], provider: "antigravity" },
+          created_at: "2026-11-30T10:02:00Z",
+        },
+      ],
+    },
+  ]);
+
+  assert.equal(groups.length, 1);
+  const pMergeSummary = groups[0].tasks.find((s) => s.task.id === "p-merge");
+  const pOptSummary = groups[0].tasks.find((s) => s.task.id === "p-opt");
+  assert.equal(pMergeSummary.phase, "merging");
+  assert.equal(pMergeSummary.active, true);
+  assert.equal(pOptSummary.phase, "optimizing");
+  assert.equal(pOptSummary.active, true);
+
+  const mergeAct = summaryToLiveActivity(pMergeSummary);
+  assert.equal(mergeAct.phase, "merging");
+  assert.equal(mergeAct.mergeStatus, "merging");
+  assert.equal(mergeAct.active, true);
+
+  const optAct = summaryToLiveActivity(pOptSummary);
+  assert.equal(optAct.phase, "optimizing");
+  assert.equal(optAct.stepRole, "parent_rollup");
+  assert.equal(optAct.active, true);
+});
