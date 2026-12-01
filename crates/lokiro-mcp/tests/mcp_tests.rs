@@ -76,6 +76,7 @@ async fn setup_workspace(store: &Store, root_path: &str) -> Workspace {
         root_path: root_path.to_string(),
         description: Some("Test workspace".to_string()),
         default_isolation: IsolationMode::SharedLock,
+        antigravity_project_id: None,
         created_at: now,
         updated_at: now,
     };

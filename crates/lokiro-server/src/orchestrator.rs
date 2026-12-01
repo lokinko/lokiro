@@ -277,20 +277,93 @@ async fn save_workspace_shared_session(
     }
 }
 
-fn enrich_workspace_exec_metadata(
+async fn resolve_effective_host_workspace_root(state: &AppState) -> Option<String> {
+    if let Some(ov) = state.antigravity_session_override.read().await.clone()
+        && let Some(root) = ov
+            .host_workspace_root
+            .as_deref()
+            .map(crate::workspace_path::resolve_local_workspace_root_path)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(root);
+    }
+    crate::workspace_path::resolve_host_workspace_root()
+}
+
+fn read_nonempty_json_str(val: &Value, key: &str) -> Option<String> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+async fn enrich_workspace_exec_metadata(
+    state: &AppState,
     meta: &mut Value,
     workspace_id: &str,
     workspace_root: &Path,
-) {
+) -> PathBuf {
     if !meta.is_object() {
         *meta = json!({});
     }
-    let normalized_root =
-        crate::workspace_path::normalize_workspace_root_path(&workspace_root.to_string_lossy());
+    let workspace = state.store.get_workspace(workspace_id).await.ok();
+    let raw_root_str = workspace_root.to_string_lossy();
+    let effective_raw_root = if raw_root_str.trim().is_empty() {
+        workspace
+            .as_ref()
+            .map(|w| w.root_path.as_str())
+            .unwrap_or("")
+    } else {
+        raw_root_str.as_ref()
+    };
+    let resolved_root = crate::workspace_path::resolve_local_workspace_root_path(effective_raw_root);
+    let resolved_root_buf = if resolved_root.is_empty() {
+        workspace_root.to_path_buf()
+    } else {
+        PathBuf::from(&resolved_root)
+    };
+
+    let workspace_name = workspace
+        .as_ref()
+        .map(|w| w.name.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::workspace_path::default_workspace_name_from_path(&resolved_root));
+
+    let mut bound_project_id = workspace
+        .as_ref()
+        .and_then(|w| w.antigravity_project_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if bound_project_id.is_none()
+        && let Ok(profiles) = state.store.list_connector_profiles(workspace_id).await
+    {
+        for prof in profiles {
+            if prof.enabled && prof.provider == AgentProvider::Antigravity {
+                if let Some(pid) = read_nonempty_json_str(&prof.extra_config, "antigravity_project_id")
+                    .or_else(|| read_nonempty_json_str(&prof.extra_config, "project_id"))
+                {
+                    bound_project_id = Some(pid);
+                    break;
+                }
+            }
+        }
+    }
+
+    let host_workspace_root = resolve_effective_host_workspace_root(state).await;
     let ws_tag = format!("workspace:{}", short_id(workspace_id));
     if let Some(obj) = meta.as_object_mut() {
         obj.insert("workspace_id".to_string(), json!(workspace_id));
-        obj.insert("workspace_root".to_string(), json!(normalized_root));
+        obj.insert("workspace_name".to_string(), json!(workspace_name));
+        obj.insert("workspace_root".to_string(), json!(resolved_root));
+        if let Some(ref host_root) = host_workspace_root {
+            obj.insert("host_workspace_root".to_string(), json!(host_root));
+        }
+        if let Some(ref pid) = bound_project_id {
+            obj.insert("antigravity_project_id".to_string(), json!(pid));
+        }
         let entry = obj
             .entry("conversation_tags".to_string())
             .or_insert_with(|| json!([]));
@@ -301,6 +374,101 @@ fn enrich_workspace_exec_metadata(
         } else {
             *entry = json!([ws_tag]);
         }
+    }
+
+    resolved_root_buf
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_antigravity_project_outcome(
+    state: &AppState,
+    workspace_id: &str,
+    run_id: Option<&str>,
+    task_id: Option<&str>,
+    agent_id: Option<&str>,
+    phase: &str,
+    outcome: &lokiro_runtime::ExecutionOutcome,
+) {
+    let Some(ref raw) = outcome.raw_output else {
+        return;
+    };
+    let project_id = read_nonempty_json_str(raw, "project_id");
+    let resolution_source = read_nonempty_json_str(raw, "project_resolution_source");
+    let returned_project_id = read_nonempty_json_str(raw, "returned_project_id");
+    let project_mismatch = raw
+        .get("project_mismatch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let conversation_id = read_nonempty_json_str(raw, "conversation_id");
+    let workspace_root = read_nonempty_json_str(raw, "workspace_root");
+    let host_workspace_root = read_nonempty_json_str(raw, "host_workspace_root");
+
+    if project_id.is_none()
+        && resolution_source.is_none()
+        && returned_project_id.is_none()
+        && !project_mismatch
+    {
+        return;
+    }
+
+    let event_type = if project_mismatch {
+        "antigravity.project_mismatch"
+    } else {
+        "antigravity.project_resolved"
+    };
+    let _ = state
+        .store
+        .append_audit_event(
+            workspace_id,
+            run_id,
+            task_id,
+            agent_id,
+            event_type,
+            "system",
+            json!({
+                "phase": phase,
+                "conversation_id": conversation_id,
+                "project_id": project_id,
+                "project_resolution_source": resolution_source,
+                "returned_project_id": returned_project_id,
+                "project_mismatch": project_mismatch,
+                "workspace_root": workspace_root,
+                "host_workspace_root": host_workspace_root,
+            }),
+        )
+        .await;
+
+    if !project_mismatch
+        && matches!(
+            resolution_source.as_deref(),
+            Some("ls_project_match" | "ls_project_created")
+        )
+        && let Some(ref resolved_pid) = project_id
+        && let Ok(ws) = state.store.get_workspace(workspace_id).await
+        && ws.antigravity_project_id.is_none()
+        && state
+            .store
+            .set_workspace_antigravity_project_id(workspace_id, Some(resolved_pid))
+            .await
+            .is_ok()
+    {
+        let _ = state
+            .store
+            .append_audit_event(
+                workspace_id,
+                run_id,
+                task_id,
+                agent_id,
+                "workspace.antigravity_project_bound",
+                "system",
+                json!({
+                    "workspace_id": workspace_id,
+                    "antigravity_project_id": resolved_pid,
+                    "source": resolution_source,
+                    "auto_writeback": true,
+                }),
+            )
+            .await;
     }
 }
 
@@ -3695,14 +3863,15 @@ async fn execute_mock_step(
         .await;
 
     let mut mock_meta = task.metadata.clone();
-    enrich_workspace_exec_metadata(&mut mock_meta, workspace_id, workspace_root);
+    let resolved_ws_root =
+        enrich_workspace_exec_metadata(state, &mut mock_meta, workspace_id, workspace_root).await;
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(),
         run_id: Some(run_id.to_string()),
         step_id: step_id.to_string(),
         agent_id,
         task: task.clone(),
-        workspace_root: workspace_root.to_path_buf(),
+        workspace_root: resolved_ws_root,
         working_dir,
         mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
         prompt: prompt.clone(),
@@ -4790,7 +4959,9 @@ async fn execute_conflict_turn(
         cid
     });
     let mut conflict_meta = task.metadata.clone();
-    enrich_workspace_exec_metadata(&mut conflict_meta, workspace_id, workspace_root);
+    let resolved_ws_root =
+        enrich_workspace_exec_metadata(state, &mut conflict_meta, workspace_id, workspace_root)
+            .await;
     if let Some(ref fb) = fallback_full_prompt
         && let Some(obj) = conflict_meta.as_object_mut()
     {
@@ -4809,7 +4980,7 @@ async fn execute_conflict_turn(
         step_id: step_id.to_string(),
         agent_id: agent_id.to_string(),
         task: task.clone(),
-        workspace_root: workspace_root.to_path_buf(),
+        workspace_root: resolved_ws_root,
         working_dir: working_dir.to_path_buf(),
         mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
         prompt,
@@ -9150,7 +9321,9 @@ async fn execute_live_step_with_session(
     };
 
     let mut exec_metadata = task.metadata.clone();
-    enrich_workspace_exec_metadata(&mut exec_metadata, workspace_id, workspace_root);
+    let resolved_ws_root =
+        enrich_workspace_exec_metadata(state, &mut exec_metadata, workspace_id, workspace_root)
+            .await;
     if let Some(obj) = exec_metadata.as_object_mut() {
         obj.insert(
             "fallback_full_prompt".to_string(),
@@ -9205,7 +9378,7 @@ async fn execute_live_step_with_session(
         step_id: step_id.to_string(),
         agent_id: agent_id.clone(),
         task: task.clone(),
-        workspace_root: workspace_root.to_path_buf(),
+        workspace_root: resolved_ws_root,
         working_dir: working_dir.clone(),
         mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
         prompt: effective_prompt.clone(),
@@ -9256,6 +9429,17 @@ async fn execute_live_step_with_session(
         }
         (telemetry, cid)
     };
+
+    record_antigravity_project_outcome(
+        state,
+        workspace_id,
+        Some(run_id),
+        Some(task_id),
+        Some(&agent_id),
+        step_phase,
+        &outcome,
+    )
+    .await;
 
     record_step_usage(
         state,
@@ -9657,7 +9841,8 @@ async fn execute_live_shared_group(
         );
         obj.insert("fallback_full_prompt".to_string(), json!(full_group_prompt));
     }
-    enrich_workspace_exec_metadata(&mut group_meta, workspace_id, workspace_root);
+    let resolved_ws_root =
+        enrich_workspace_exec_metadata(state, &mut group_meta, workspace_id, workspace_root).await;
 
     let mut group_anchor_task = parent_task.unwrap_or_else(|| lead.task.clone());
     if group_anchor_task.isolation_mode == IsolationMode::ReadOnly {
@@ -9682,8 +9867,8 @@ async fn execute_live_shared_group(
         step_id: step_id_for_usage.clone(),
         agent_id: lead.agent_id.clone(),
         task: group_anchor_task,
-        workspace_root: workspace_root.to_path_buf(),
-        working_dir: workspace_root.to_path_buf(),
+        workspace_root: resolved_ws_root.clone(),
+        working_dir: resolved_ws_root,
         mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
         prompt: effective_group_prompt,
         system_prompt: effective_group_sys_prompt,
@@ -9725,6 +9910,17 @@ async fn execute_live_shared_group(
         }
         (telemetry, cid)
     };
+
+    record_antigravity_project_outcome(
+        state,
+        workspace_id,
+        Some(run_id),
+        Some(parent_task_id),
+        Some(&lead.agent_id),
+        "executing",
+        &outcome,
+    )
+    .await;
 
     record_step_usage(
         state,
@@ -9988,6 +10184,7 @@ pub fn build_cacheable_context_prefix(
 ) -> String {
     build_static_context_prefix(
         workspace_id,
+        None,
         port,
         workspace_root,
         docs,
@@ -10065,6 +10262,7 @@ struct CacheablePrefixBundle {
 #[allow(clippy::too_many_arguments)]
 fn build_static_context_prefix(
     workspace_id: &str,
+    workspace_name: Option<&str>,
     port: u16,
     workspace_root: Option<&Path>,
     docs: &[MasterContextDoc],
@@ -10101,8 +10299,29 @@ fn build_static_context_prefix(
     };
     let execution_order_label =
         "Unified Bottom-Up (Leaf cases implemented & human-verified first, then parent roll-up)";
+    let resolved_root_str = workspace_root
+        .map(|r| crate::workspace_path::resolve_local_workspace_root_path(&r.to_string_lossy()))
+        .filter(|s| !s.is_empty());
+    let ws_name_clean = workspace_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            resolved_root_str
+                .as_deref()
+                .map(crate::workspace_path::default_workspace_name_from_path)
+        });
+    let workspace_identity_line = match (ws_name_clean.as_deref(), resolved_root_str.as_deref()) {
+        (Some(name), Some(root)) => {
+            format!("Workspace Name: `{name}` | Workspace Root Path: `{root}`\n")
+        }
+        (Some(name), None) => format!("Workspace Name: `{name}`\n"),
+        (None, Some(root)) => format!("Workspace Root Path: `{root}`\n"),
+        (None, None) => String::new(),
+    };
     let layer0 = format!(
         "Lokiro Workspace `{workspace_id}` | MCP Server URL: `http://127.0.0.1:{port}/mcp`\n\
+         {workspace_identity_line}\
          Workflow Execution Order: {execution_order_label}\n\n\
          ## Master Context\n\
          {ctx_section}"
@@ -10334,8 +10553,15 @@ async fn build_live_task_prompt_parts(
         None,
     );
 
+    let ws_name_opt = state
+        .store
+        .get_workspace(workspace_id)
+        .await
+        .ok()
+        .map(|w| w.name);
     let prefix_bundle = build_static_context_prefix(
         workspace_id,
+        ws_name_opt.as_deref(),
         state.http_port,
         Some(workspace_root),
         &docs,
@@ -10963,8 +11189,15 @@ async fn build_shared_group_prompt(
         .iter()
         .find(|t| t.id == parent_task_id)
         .unwrap_or(entries[0].0);
+    let ws_name_opt = state
+        .store
+        .get_workspace(workspace_id)
+        .await
+        .ok()
+        .map(|w| w.name);
     let prefix_bundle = build_static_context_prefix(
         workspace_id,
+        ws_name_opt.as_deref(),
         state.http_port,
         Some(workspace_root),
         &docs,
@@ -12125,8 +12358,18 @@ async fn decompose_task_top_down_inner(
         .map(|t| t.id.clone())
         .collect();
 
+    let ws_info = state.store.get_workspace(workspace_id).await.ok();
+    let resolved_ws_root_str =
+        crate::workspace_path::resolve_local_workspace_root_path(&workspace_root.to_string_lossy());
+    let ws_name_display = ws_info
+        .as_ref()
+        .map(|w| w.name.clone())
+        .unwrap_or_else(|| {
+            crate::workspace_path::default_workspace_name_from_path(&resolved_ws_root_str)
+        });
     let prefix_bundle = build_static_context_prefix(
         workspace_id,
+        Some(ws_name_display.as_str()),
         state.http_port,
         Some(workspace_root),
         &docs,
@@ -12165,6 +12408,8 @@ async fn decompose_task_top_down_inner(
 
     let delta_prompt = format!(
         "You are performing Top-Down planning & decomposition in Lokiro for human-created task `{parent_task_id}` (Workspace `{workspace_id}`).\n\
+         Workspace Name: {ws_name_display}\n\
+         Workspace Root Path: `{resolved_ws_root_str}`\n\
          Parent Title: {title}\n\
          Parent Description: {desc}\n\
          Existing children: {existing_count} / {MAX_CHILDREN_PER_PARENT} (you may create at most {target_count} more).\n\
@@ -12238,15 +12483,17 @@ async fn decompose_task_top_down_inner(
     let prompt_for_usage = full_prompt;
     let step_id_for_usage = format!("decompose-{}", short_id(parent_task_id));
     let mut decompose_meta = parent.metadata.clone();
-    enrich_workspace_exec_metadata(&mut decompose_meta, workspace_id, workspace_root);
+    let resolved_ws_root =
+        enrich_workspace_exec_metadata(state, &mut decompose_meta, workspace_id, workspace_root)
+            .await;
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(),
         run_id: run_id.map(ToString::to_string),
         step_id: step_id_for_usage.clone(),
         agent_id: agent_id.clone(),
         task: parent.clone(),
-        workspace_root: workspace_root.to_path_buf(),
-        working_dir: workspace_root.to_path_buf(),
+        workspace_root: resolved_ws_root.clone(),
+        working_dir: resolved_ws_root,
         mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
         prompt: effective_prompt.clone(),
         system_prompt: effective_sys_prompt,
@@ -12304,6 +12551,17 @@ async fn decompose_task_top_down_inner(
         (guard.telemetry.clone(), guard.conversation_id.clone())
     };
     let effective_model = final_telemetry.effective_model.clone();
+
+    record_antigravity_project_outcome(
+        state,
+        workspace_id,
+        run_id,
+        Some(parent_task_id),
+        Some(&agent_id),
+        "decomposing",
+        &outcome,
+    )
+    .await;
 
     record_step_usage(
         state,
@@ -13282,7 +13540,9 @@ pub async fn summarize_approval_with_model(
     let step_id = format!("summarize-{}", short_id(approval_id));
     let model_hint = binding.model.clone();
     let mut summarize_meta = Value::Object(Default::default());
-    enrich_workspace_exec_metadata(&mut summarize_meta, &workspace.id, workspace_root);
+    let resolved_ws_root =
+        enrich_workspace_exec_metadata(state, &mut summarize_meta, &workspace.id, workspace_root)
+            .await;
     let prompt_for_usage = format!("{static_system_prompt}\n\n{prompt}");
     let ctx = ExecutionContext {
         workspace_id: workspace.id.clone(),
@@ -13290,8 +13550,8 @@ pub async fn summarize_approval_with_model(
         step_id: step_id.clone(),
         agent_id: "approval-summarizer".to_string(),
         task: synthetic_task,
-        workspace_root: workspace_root.to_path_buf(),
-        working_dir: workspace_root.to_path_buf(),
+        workspace_root: resolved_ws_root.clone(),
+        working_dir: resolved_ws_root,
         mcp_server_url: None,
         prompt: prompt.clone(),
         system_prompt: Some(static_system_prompt),
@@ -13305,6 +13565,16 @@ pub async fn summarize_approval_with_model(
     };
 
     let outcome = adapter.execute(ctx, events_tx).await?;
+    record_antigravity_project_outcome(
+        state,
+        &workspace.id,
+        approval.run_id.as_deref(),
+        approval.task_id.as_deref(),
+        Some("approval-summarizer"),
+        "approval_summary",
+        &outcome,
+    )
+    .await;
     record_step_usage(
         state,
         &workspace.id,
@@ -13586,6 +13856,7 @@ fn earlier() -> Result<(), ()> {
                 root_path: "/tmp/ws-tl".to_string(),
                 description: None,
                 default_isolation: IsolationMode::GitWorktree,
+                antigravity_project_id: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -13716,6 +13987,7 @@ fn earlier() -> Result<(), ()> {
                 root_path: "/tmp/ws-rec".to_string(),
                 description: None,
                 default_isolation: IsolationMode::GitWorktree,
+                antigravity_project_id: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -13849,6 +14121,7 @@ fn earlier() -> Result<(), ()> {
                 root_path: "/tmp/ws-shared-relay".to_string(),
                 description: None,
                 default_isolation: IsolationMode::GitWorktree,
+                antigravity_project_id: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -14029,6 +14302,136 @@ fn earlier() -> Result<(), ()> {
             !has_event_for("c-review", "task.progress")
                 && !has_event_for("c-review", "task.conversation_state"),
             "in_review sibling must not be overwritten by shared group events"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrich_workspace_exec_metadata_and_auto_writeback_project_id() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, _rx) = AppState::new(store);
+        *state.antigravity_session_override.write().await =
+            Some(crate::state::AntigravitySessionOverride {
+                ls_base_url: None,
+                csrf_token: None,
+                host_project_id: Some("proj-lokiro-host".to_string()),
+                host_workspace_root: Some(r"D:\Users\Desktop\home\code\coding_space\lokiro".to_string()),
+            });
+
+        let now = Utc::now();
+        state
+            .store
+            .create_workspace(Workspace {
+                id: "ws-beluga".to_string(),
+                name: "beluga-claw".to_string(),
+                root_path: r"D:\Users\Desktop\home\code\coding_space".to_string(),
+                description: None,
+                default_isolation: IsolationMode::GitWorktree,
+                antigravity_project_id: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        // Connector profile fallback when workspace.antigravity_project_id is None
+        state
+            .store
+            .create_connector_profile(lokiro_core::ConnectorProfile {
+                id: "prof-agy-1".to_string(),
+                workspace_id: "ws-beluga".to_string(),
+                name: "AGY Beluga".to_string(),
+                provider: AgentProvider::Antigravity,
+                transport: AgentTransport::AntigravityConversation,
+                model: None,
+                effort: None,
+                roles: vec![],
+                mcp_server_name: "lokiro".to_string(),
+                custom_mcp_url: None,
+                extra_config: json!({ "antigravity_project_id": "proj-from-profile" }),
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let mut meta = json!({});
+        let resolved = enrich_workspace_exec_metadata(
+            &state,
+            &mut meta,
+            "ws-beluga",
+            Path::new(r"D:\Users\Desktop\home\code\coding_space"),
+        )
+        .await;
+        assert_eq!(resolved, PathBuf::from("D:/Users/Desktop/home/code/coding_space"));
+        assert_eq!(meta["workspace_name"], "beluga-claw");
+        assert_eq!(meta["workspace_root"], "D:/Users/Desktop/home/code/coding_space");
+        assert_eq!(
+            meta["host_workspace_root"],
+            "D:/Users/Desktop/home/code/coding_space/lokiro"
+        );
+        assert_eq!(meta["antigravity_project_id"], "proj-from-profile");
+
+        // Record auto-resolved LS match outcome -> writes back to workspaces.antigravity_project_id
+        let outcome = lokiro_runtime::ExecutionOutcome {
+            step_id: "step-1".to_string(),
+            summary: "Done".to_string(),
+            changed_files: vec![],
+            raw_output: Some(json!({
+                "conversation_id": "conv-auto-1",
+                "project_id": "proj-beluga-ls",
+                "project_resolution_source": "ls_project_match",
+                "returned_project_id": "proj-beluga-ls",
+                "project_mismatch": false,
+                "workspace_root": "D:/Users/Desktop/home/code/coding_space",
+                "host_workspace_root": "D:/Users/Desktop/home/code/coding_space/lokiro",
+            })),
+            usage: None,
+            completed_at: Utc::now(),
+        };
+        record_antigravity_project_outcome(
+            &state,
+            "ws-beluga",
+            None,
+            None,
+            Some("ag-1"),
+            "executing",
+            &outcome,
+        )
+        .await;
+
+        let updated_ws = state.store.get_workspace("ws-beluga").await.unwrap();
+        assert_eq!(
+            updated_ws.antigravity_project_id.as_deref(),
+            Some("proj-beluga-ls")
+        );
+
+        // Now workspace.antigravity_project_id takes priority over profile fallback
+        let mut meta2 = json!({});
+        let _ = enrich_workspace_exec_metadata(
+            &state,
+            &mut meta2,
+            "ws-beluga",
+            Path::new(r"D:\Users\Desktop\home\code\coding_space"),
+        )
+        .await;
+        assert_eq!(meta2["antigravity_project_id"], "proj-beluga-ls");
+
+        // Verify audit events were recorded
+        let timeline = state
+            .store
+            .list_timeline("ws-beluga", None, None, None, Some(50))
+            .await
+            .unwrap();
+        assert!(
+            timeline
+                .iter()
+                .any(|ev| ev.event_type == "antigravity.project_resolved")
+        );
+        assert!(
+            timeline
+                .iter()
+                .any(|ev| ev.event_type == "workspace.antigravity_project_bound")
         );
     }
 }

@@ -81,6 +81,16 @@ pub struct SharedConversationSession {
     pub seen_task_ids: Vec<String>,
 }
 
+/// Optional explicit Antigravity Language Server session settings (used in isolated tests
+/// instead of mutating process-global environment variables).
+#[derive(Debug, Clone, Default)]
+pub struct AntigravitySessionOverride {
+    pub ls_base_url: Option<String>,
+    pub csrf_token: Option<String>,
+    pub host_project_id: Option<String>,
+    pub host_workspace_root: Option<String>,
+}
+
 /// Shared control-plane state injected into Axum routers and background orchestrator tasks.
 ///
 /// Durable execution state (run dispatch mode, active jobs, pending worktree merges, and shared
@@ -95,6 +105,7 @@ pub struct AppState {
     pub orchestrator_tx: mpsc::Sender<OrchestratorCommand>,
     pub active_runs: Arc<RwLock<HashMap<String, JoinHandle<()>>>>,
     pub antigravity_conversation_override: Arc<RwLock<Option<AntigravityConversationAdapter>>>,
+    pub antigravity_session_override: Arc<RwLock<Option<AntigravitySessionOverride>>>,
     pub parent_session_locks: Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>,
     pub in_flight_steps: Arc<Mutex<HashSet<(String, String)>>>,
     pub in_flight_conflicts: Arc<Mutex<HashSet<String>>>,
@@ -130,6 +141,7 @@ impl AppState {
             orchestrator_tx,
             active_runs: Arc::new(RwLock::new(HashMap::new())),
             antigravity_conversation_override: Arc::new(RwLock::new(None)),
+            antigravity_session_override: Arc::new(RwLock::new(None)),
             parent_session_locks: Arc::new(Mutex::new(HashMap::new())),
             in_flight_steps: Arc::new(Mutex::new(HashSet::new())),
             in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),

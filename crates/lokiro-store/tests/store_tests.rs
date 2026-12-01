@@ -11,7 +11,9 @@ use lokiro_core::{
     MasterContextDoc, PatchStatus, ReasoningEffort, RunStatus, TaskAuthorType, TaskEdge,
     TaskNode, TaskStatus, Workspace, compile_workflow,
 };
-use lokiro_store::{ConnectorProfilePatch, CreateSubtaskInput, Store, TaskUpdatePatch};
+use lokiro_store::{
+    ConnectorProfilePatch, CreateSubtaskInput, Store, TaskUpdatePatch, WorkspaceUpdatePatch,
+};
 
 fn make_workspace(id: &str, root: &str) -> Workspace {
     let now = Utc::now();
@@ -21,6 +23,7 @@ fn make_workspace(id: &str, root: &str) -> Workspace {
         root_path: root.to_string(),
         description: Some("Test workspace".to_string()),
         default_isolation: IsolationMode::SharedLock,
+        antigravity_project_id: None,
         created_at: now,
         updated_at: now,
     }
@@ -5432,5 +5435,107 @@ async fn wave_unlock_and_run_transitions_emit_task_updated_and_progress_guards_t
                 && ev.payload["reason"] == "wave_unlocked"
         }),
         "expected task.updated wave_unlocked for parent; got: {all_updates:?}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_antigravity_project_id_persistence_update_and_consolidation() {
+    let store = Store::in_memory().await.unwrap();
+
+    // 1. Create workspace with antigravity_project_id and verify round-trip persistence.
+    let mut ws1 = make_workspace("ws-beluga", r"D:\Users\Desktop\home\code\coding_space");
+    ws1.name = "beluga-claw".to_string();
+    ws1.antigravity_project_id = Some("  proj-beluga-1  ".to_string());
+    let created = store.create_workspace(ws1).await.unwrap();
+    assert_eq!(
+        created.antigravity_project_id.as_deref(),
+        Some("proj-beluga-1")
+    );
+    let fetched = store.get_workspace("ws-beluga").await.unwrap();
+    assert_eq!(
+        fetched.antigravity_project_id.as_deref(),
+        Some("proj-beluga-1")
+    );
+
+    // 2. Create sibling child path workspace (must not collide with parent).
+    let mut ws2 = make_workspace("ws-lokiro", r"D:\Users\Desktop\home\code\coding_space\lokiro");
+    ws2.name = "lokiro".to_string();
+    store.create_workspace(ws2).await.unwrap();
+
+    // 3. update_workspace updates name, root_path (with uniqueness check), isolation, and project ID.
+    let conflict = store
+        .update_workspace(
+            "ws-beluga",
+            WorkspaceUpdatePatch {
+                root_path: Some("d:/users/desktop/home/code/coding_space/lokiro/".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("updating root_path to an existing workspace key must fail");
+    assert!(matches!(conflict, LokiroError::Conflict(_)));
+
+    let updated = store
+        .update_workspace(
+            "ws-beluga",
+            WorkspaceUpdatePatch {
+                name: Some("beluga-claw-renamed".to_string()),
+                description: Some(Some("Updated desc".to_string())),
+                default_isolation: Some(IsolationMode::GitWorktree),
+                antigravity_project_id: Some(Some("proj-beluga-2".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.name, "beluga-claw-renamed");
+    assert_eq!(updated.description.as_deref(), Some("Updated desc"));
+    assert_eq!(updated.default_isolation, IsolationMode::GitWorktree);
+    assert_eq!(
+        updated.antigravity_project_id.as_deref(),
+        Some("proj-beluga-2")
+    );
+
+    // 4. Clearing antigravity_project_id via set_workspace_antigravity_project_id(None) clears column.
+    let cleared = store
+        .set_workspace_antigravity_project_id("ws-beluga", None)
+        .await
+        .unwrap();
+    assert_eq!(cleared.antigravity_project_id, None);
+    let set_again = store
+        .set_workspace_antigravity_project_id("ws-beluga", Some("proj-beluga-3"))
+        .await
+        .unwrap();
+    assert_eq!(
+        set_again.antigravity_project_id.as_deref(),
+        Some("proj-beluga-3")
+    );
+
+    // 5. Consolidating duplicate-path workspaces preserves non-empty antigravity_project_id from duplicate.
+    let now_str = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO workspaces (id, name, root_path, description, default_isolation, antigravity_project_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind("ws-lokiro-dup")
+    .bind("lokiro-dup")
+    .bind(r"d:\USERS\Desktop\home\code\coding_space\lokiro\")
+    .bind(Option::<String>::None)
+    .bind("git_worktree")
+    .bind(Some("proj-lokiro-preserved"))
+    .bind(&now_str)
+    .bind(&now_str)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let count = store.consolidate_duplicate_path_workspaces().await.unwrap();
+    assert_eq!(count, 1);
+    let primary = store.get_workspace("ws-lokiro").await.unwrap();
+    assert_eq!(
+        primary.antigravity_project_id.as_deref(),
+        Some("proj-lokiro-preserved")
     );
 }

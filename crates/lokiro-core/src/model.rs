@@ -6,6 +6,46 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+/// Relationship between a Lokiro Workspace and an Antigravity Conversation Project.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceProjectBindingStatus {
+    Bound,
+    HostMatched,
+    Mismatch,
+    Unbound,
+}
+
+/// Metadata describing an Antigravity project discovered from the local Language Server.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AntigravityProjectDescriptor {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub workspace_paths: Vec<String>,
+}
+
+/// Evaluated Antigravity project binding status for a Lokiro Workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct WorkspaceAntigravityBinding {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub normalized_root_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_antigravity_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_project_name: Option<String>,
+    pub status: WorkspaceProjectBindingStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 /// A collaborative Lokiro working space bound to a repository root.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct Workspace {
@@ -15,6 +55,8 @@ pub struct Workspace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub default_isolation: IsolationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_project_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -68,6 +110,16 @@ pub struct WorkspaceSessionGroup {
     pub task_counts: WorkspaceTaskCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_antigravity_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_binding_status: Option<WorkspaceProjectBindingStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_binding_warning: Option<String>,
     #[serde(default)]
     pub tasks: Vec<TaskSessionSummary>,
 }

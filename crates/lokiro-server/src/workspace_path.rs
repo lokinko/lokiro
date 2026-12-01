@@ -8,7 +8,10 @@
 use chrono::Utc;
 use uuid::Uuid;
 
-use lokiro_core::{IsolationMode, LokiroError, LokiroResult, Workspace};
+use lokiro_core::{
+    AntigravityProjectDescriptor, IsolationMode, LokiroError, LokiroResult, Workspace,
+    WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus,
+};
 use lokiro_store::Store;
 
 /// Pure lexical normalization for a workspace `root_path`.
@@ -209,6 +212,226 @@ pub fn default_workspace_name_from_path(normalized: &str) -> String {
     }
 }
 
+/// Resolves the host Antigravity session workspace root from official env vars
+/// (`ANTIGRAVITY_WORKSPACE_ROOT`, `ANTIGRAVITY_PROJECT_ROOT`) or falls back to
+/// `std::env::current_dir()`, normalized via [`normalize_workspace_root_path`].
+pub fn resolve_host_workspace_root() -> Option<String> {
+    for var in ["ANTIGRAVITY_WORKSPACE_ROOT", "ANTIGRAVITY_PROJECT_ROOT"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let norm = resolve_local_workspace_root_path(trimmed);
+                if !norm.is_empty() {
+                    return Some(norm);
+                }
+            }
+        }
+    }
+    std::env::current_dir()
+        .ok()
+        .map(|p| normalize_workspace_root_path(&p.to_string_lossy()))
+        .filter(|s| !s.is_empty())
+}
+
+/// Reads the host session `ANTIGRAVITY_PROJECT_ID` env var when present and non-empty.
+pub fn host_antigravity_project_id() -> Option<String> {
+    std::env::var("ANTIGRAVITY_PROJECT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Normalizes an Antigravity project path or `file://` / `file:///` URI into canonical form.
+pub fn normalize_antigravity_project_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let candidate = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let after_scheme = &trimmed[7..];
+        let (is_unc_host, body) = if after_scheme.starts_with('/') {
+            (false, after_scheme)
+        } else if after_scheme.len() >= 10
+            && after_scheme[..10].eq_ignore_ascii_case("localhost/")
+        {
+            (false, &after_scheme[9..])
+        } else if after_scheme.eq_ignore_ascii_case("localhost") {
+            (false, "/")
+        } else {
+            (true, after_scheme)
+        };
+
+        let decoded = percent_decode_utf8(body).replace('\\', "/");
+        if is_unc_host {
+            format!("//{}", decoded.trim_start_matches('/'))
+        } else {
+            let without_leading = decoded.trim_start_matches('/');
+            let bytes = without_leading.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                without_leading.to_string()
+            } else {
+                decoded
+            }
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    normalize_workspace_root_path(&candidate)
+}
+
+/// Evaluates how a Lokiro [`Workspace`] corresponds to the active host Antigravity session
+/// and any discovered Antigravity projects, using strict canonical `workspace_path_key` equality.
+pub fn evaluate_workspace_antigravity_binding(
+    ws: &Workspace,
+    projects: &[AntigravityProjectDescriptor],
+    host_project_id: Option<&str>,
+    host_workspace_root: Option<&str>,
+) -> WorkspaceAntigravityBinding {
+    let normalized_root_path = resolve_local_workspace_root_path(&ws.root_path);
+    let ws_key = workspace_path_key(&normalized_root_path);
+    let host_root_norm = host_workspace_root
+        .map(resolve_local_workspace_root_path)
+        .filter(|s| !s.is_empty());
+    let host_key = host_root_norm.as_deref().map(workspace_path_key);
+    let host_pid = host_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let bound_pid = ws
+        .antigravity_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let matched_project = if ws_key.is_empty() {
+        None
+    } else {
+        projects.iter().find(|proj| {
+            proj.workspace_paths.iter().any(|candidate| {
+                let ckey = workspace_path_key(&normalize_antigravity_project_path(candidate));
+                !ckey.is_empty() && ckey == ws_key
+            })
+        })
+    };
+
+    let is_host_same = host_key
+        .as_deref()
+        .is_some_and(|hk| !hk.is_empty() && !ws_key.is_empty() && hk == ws_key);
+    let is_cross_host = host_key
+        .as_deref()
+        .is_some_and(|hk| !hk.is_empty() && !ws_key.is_empty() && hk != ws_key);
+
+    let (status, warning) = if let Some(ref pid) = bound_pid {
+        let bound_project_obj = projects.iter().find(|p| p.id == *pid);
+        let bound_path_conflicts = bound_project_obj.is_some_and(|p| {
+            !p.workspace_paths.is_empty()
+                && !p.workspace_paths.iter().any(|candidate| {
+                    let ckey = workspace_path_key(&normalize_antigravity_project_path(candidate));
+                    !ckey.is_empty() && ckey == ws_key
+                })
+        });
+        let bound_to_mismatched_host = is_cross_host
+            && host_pid.as_deref() == Some(pid.as_str())
+            && matched_project.is_none_or(|m| m.id != *pid);
+
+        if bound_path_conflicts || bound_to_mismatched_host {
+            let suggestion = matched_project
+                .map(|m| format!(" Discovered matching project '{}' ({}).", m.name, m.id))
+                .unwrap_or_default();
+            (
+                WorkspaceProjectBindingStatus::Mismatch,
+                Some(format!(
+                    "Workspace '{}' ({normalized_root_path}) is bound to Antigravity project '{pid}', which belongs to a different path.{suggestion}",
+                    ws.name
+                )),
+            )
+        } else {
+            (WorkspaceProjectBindingStatus::Bound, None)
+        }
+    } else if is_host_same {
+        if host_pid.is_some() {
+            (WorkspaceProjectBindingStatus::HostMatched, None)
+        } else {
+            (WorkspaceProjectBindingStatus::Unbound, None)
+        }
+    } else if is_cross_host {
+        if let Some(ref hpid) = host_pid {
+            let host_display = host_root_norm.as_deref().unwrap_or("<host>");
+            let suggestion = matched_project
+                .map(|m| {
+                    format!(
+                        " Matching Antigravity project '{}' ({}) was found — click Sync/Bind to attach it.",
+                        m.name, m.id
+                    )
+                })
+                .unwrap_or_else(|| {
+                    " Open this repository in Antigravity or bind `antigravity_project_id` to prevent conversations landing in the host project.".to_string()
+                });
+            (
+                WorkspaceProjectBindingStatus::Mismatch,
+                Some(format!(
+                    "Workspace '{}' ({normalized_root_path}) differs from host Antigravity session '{}' ({hpid}) and has no bound Antigravity project.{suggestion}",
+                    ws.name, host_display
+                )),
+            )
+        } else {
+            (
+                WorkspaceProjectBindingStatus::Unbound,
+                Some(format!(
+                    "Workspace '{}' ({normalized_root_path}) differs from host working directory and has no bound Antigravity project.",
+                    ws.name
+                )),
+            )
+        }
+    } else {
+        (WorkspaceProjectBindingStatus::Unbound, None)
+    };
+
+    WorkspaceAntigravityBinding {
+        workspace_id: ws.id.clone(),
+        workspace_name: ws.name.clone(),
+        normalized_root_path,
+        antigravity_project_id: bound_pid,
+        host_antigravity_project_id: host_pid,
+        host_workspace_root: host_root_norm,
+        matched_project_id: matched_project.map(|p| p.id.clone()),
+        matched_project_name: matched_project.map(|p| p.name.clone()),
+        status,
+        warning,
+    }
+}
+
 /// Finds an existing workspace in `store` whose normalized path key matches `target_key`.
 pub async fn find_workspace_by_path_key(
     store: &Store,
@@ -229,6 +452,7 @@ pub async fn resolve_or_create_workspace_in_store(
     name: Option<&str>,
     description: Option<&str>,
     default_isolation: Option<IsolationMode>,
+    antigravity_project_id: Option<&str>,
 ) -> LokiroResult<(Workspace, bool, String)> {
     let normalized = resolve_local_workspace_root_path(raw_path);
     if normalized.is_empty() {
@@ -236,9 +460,21 @@ pub async fn resolve_or_create_workspace_in_store(
             "workspace root_path must not be empty".to_string(),
         ));
     }
+    let clean_pid = antigravity_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let target_key = workspace_path_key(&normalized);
 
     if let Some(existing) = find_workspace_by_path_key(store, &target_key).await? {
+        if existing.antigravity_project_id.is_none()
+            && let Some(ref pid) = clean_pid
+            && let Ok(updated) = store
+                .set_workspace_antigravity_project_id(&existing.id, Some(pid))
+                .await
+        {
+            return Ok((updated, false, normalized));
+        }
         return Ok((existing, false, normalized));
     }
 
@@ -257,6 +493,7 @@ pub async fn resolve_or_create_workspace_in_store(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
         default_isolation: default_isolation.unwrap_or(IsolationMode::GitWorktree),
+        antigravity_project_id: clean_pid,
         created_at: now,
         updated_at: now,
     };

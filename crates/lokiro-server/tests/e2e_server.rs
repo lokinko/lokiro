@@ -5548,6 +5548,7 @@ async fn restart_recovers_interrupted_decomposition_reattaches_conversation_and_
                 root_path: repo_dir.to_string_lossy().to_string(),
                 description: None,
                 default_isolation: IsolationMode::SharedLock,
+                antigravity_project_id: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -5743,6 +5744,7 @@ async fn restart_preserves_pending_worktree_merge_across_approval() {
                 root_path: repo_dir.to_string_lossy().to_string(),
                 description: None,
                 default_isolation: IsolationMode::GitWorktree,
+                antigravity_project_id: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -5960,6 +5962,7 @@ async fn restart_recovers_interrupted_step_and_respects_retry_cap() {
             root_path: repo_dir.to_string_lossy().to_string(),
             description: None,
             default_isolation: IsolationMode::SharedLock,
+            antigravity_project_id: None,
             created_at: now,
             updated_at: now,
         })
@@ -8614,6 +8617,7 @@ async fn delete_parent_task_cascades_children_and_cleans_runtime_resources() {
             root_path: repo_dir.to_string_lossy().to_string(),
             description: None,
             default_isolation: IsolationMode::SharedLock,
+            antigravity_project_id: None,
             created_at: now,
             updated_at: now,
         })
@@ -11026,4 +11030,308 @@ async fn e2e_compile_preview_worktree_branches_readable_diagnostics_and_dirty_re
     assert!(dirty_msg2.contains("2 uncommitted/untracked path(s)"), "got: {dirty_msg2}");
     assert!(dirty_msg2.contains("README.md") && dirty_msg2.contains("dirty_01.txt"), "got: {dirty_msg2}");
     assert!(!dirty_msg2.contains("more"), "unexpected overflow suffix: {dirty_msg2}");
+}
+
+#[tokio::test]
+async fn workspace_antigravity_project_binding_discovery_resolve_and_orchestrator_propagation() {
+    use axum::routing::post;
+    use lokiro_runtime::AntigravityConversationAdapter;
+    use lokiro_server::state::AntigravitySessionOverride;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    // 1. Start mock Antigravity Language Server implementing Connect HTTP+JSON endpoints.
+    let captured_creates: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_creates_srv = captured_creates.clone();
+    let ls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = ls_listener.local_addr().unwrap();
+
+    let ls_router = Router::new()
+        .route(
+            "/product.v1.ProjectService/ListProjects",
+            post(|| async {
+                axum::Json(json!({
+                    "projects": [
+                        {
+                            "id": "proj-lokiro-host",
+                            "name": "lokiro",
+                            "workspacePaths": ["D:/Users/Desktop/home/code/coding_space/lokiro"]
+                        },
+                        {
+                            "id": "proj-beluga-ls",
+                            "name": "beluga-claw",
+                            "workspaceUris": ["file:///d%3A/Users/Desktop/home/code/coding_space/"]
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/product.v1.ProjectService/CreateProject",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                let name = body["name"].as_str().unwrap_or("created").to_string();
+                let root = body["rootPath"].as_str().unwrap_or("").to_string();
+                axum::Json(json!({
+                    "project": {
+                        "id": format!("proj-created-{name}"),
+                        "name": name,
+                        "workspacePaths": [root]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/product.v1.ConversationService/CreateConversation",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let captured = captured_creates_srv.clone();
+                async move {
+                    captured.lock().await.push(body);
+                    axum::Json(json!({
+                        "conversation": {
+                            "id": "conv-e2e-beluga-1",
+                            "state": {
+                                "runState": "RUN_STATE_RUNNING",
+                                "summary": ""
+                            }
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/product.v1.ConversationService/GetConversation",
+            post(|| async {
+                axum::Json(json!({
+                    "conversation": {
+                        "id": "conv-e2e-beluga-1",
+                        "state": {
+                            "runState": "RUN_STATE_IDLE",
+                            "updateTime": "2026-12-01T00:00:10Z",
+                            "summary": r#"{"subtasks":[{"title":"Leaf A","description":"Do A","write_scope":["src/a/**"]}]}"#
+                        }
+                    }
+                }))
+            }),
+        );
+
+    let ls_handle = tokio::spawn(async move {
+        let _ = axum::serve(ls_listener, ls_router).await;
+    });
+
+    // 2. Boot real Lokiro server pointing at mock LS + host workspace = lokiro.
+    let store = Store::in_memory().await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (state, _cmd_rx) = AppState::with_port(store, addr.port());
+    *state.antigravity_session_override.write().await = Some(AntigravitySessionOverride {
+        ls_base_url: Some(format!("http://{ls_addr}")),
+        csrf_token: Some("csrf-e2e-test".to_string()),
+        host_project_id: Some("proj-lokiro-host".to_string()),
+        host_workspace_root: Some(r"D:\Users\Desktop\home\code\coding_space\lokiro".to_string()),
+    });
+    *state.antigravity_conversation_override.write().await = Some(
+        AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "csrf-e2e-test",
+            Some("proj-lokiro-host".to_string()),
+        )
+        .with_poll_interval(Duration::from_millis(10)),
+    );
+
+    let app = build_app(state.clone(), None, None);
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 3. Create lokiro (child dir) and beluga-claw (parent dir) workspaces without project IDs.
+    let ws_lokiro_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "lokiro",
+            "root_path": r"D:\Users\Desktop\home\code\coding_space\lokiro"
+        })),
+    )
+    .await;
+    assert_eq!(ws_lokiro_res.status, 201, "{}", ws_lokiro_res.text());
+    let ws_lokiro_id = ws_lokiro_res.json()["id"].as_str().unwrap().to_string();
+
+    let ws_beluga_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/workspaces",
+        Some(json!({
+            "name": "beluga-claw",
+            "root_path": r"D:\Users\Desktop\home\code\coding_space"
+        })),
+    )
+    .await;
+    assert_eq!(ws_beluga_res.status, 201, "{}", ws_beluga_res.text());
+    let ws_beluga_id = ws_beluga_res.json()["id"].as_str().unwrap().to_string();
+
+    // 4. GET /api/v1/antigravity/projects distinguishes parent vs child strictly!
+    let projects_res = http_request(addr, "GET", "/api/v1/antigravity/projects", None).await;
+    assert_eq!(projects_res.status, 200, "{}", projects_res.text());
+    let projects_json = projects_res.json();
+    assert_eq!(projects_json["available"], true);
+    assert_eq!(projects_json["host_project_id"], "proj-lokiro-host");
+    assert_eq!(
+        projects_json["host_workspace_root"],
+        "D:/Users/Desktop/home/code/coding_space/lokiro"
+    );
+    let bindings = projects_json["workspace_bindings"].as_array().unwrap();
+    let lokiro_binding = bindings
+        .iter()
+        .find(|b| b["workspace_id"] == ws_lokiro_id)
+        .expect("lokiro binding");
+    assert_eq!(lokiro_binding["status"], "host_matched");
+    assert_eq!(lokiro_binding["matched_project_id"], "proj-lokiro-host");
+
+    let beluga_binding = bindings
+        .iter()
+        .find(|b| b["workspace_id"] == ws_beluga_id)
+        .expect("beluga binding");
+    assert_eq!(beluga_binding["status"], "mismatch");
+    assert_eq!(beluga_binding["matched_project_id"], "proj-beluga-ls");
+    assert!(beluga_binding["warning"].as_str().unwrap().contains("beluga-claw"));
+
+    // 5. GET /api/v1/workspaces/sessions & connectors/status expose binding status & mismatch warning.
+    let sessions_res = http_request(addr, "GET", "/api/v1/workspaces/sessions", None).await;
+    assert_eq!(sessions_res.status, 200, "{}", sessions_res.text());
+    let sess_groups = sessions_res.json()["workspaces"].as_array().unwrap().clone();
+    let beluga_grp = sess_groups
+        .iter()
+        .find(|g| g["workspace"]["id"] == ws_beluga_id)
+        .expect("beluga session group");
+    assert_eq!(beluga_grp["project_binding_status"], "mismatch");
+    assert_eq!(beluga_grp["host_antigravity_project_id"], "proj-lokiro-host");
+
+    let conn_res = http_request(
+        addr,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_beluga_id}/connectors/status"),
+        None,
+    )
+    .await;
+    assert_eq!(conn_res.status, 200, "{}", conn_res.text());
+    let conn_json = conn_res.json();
+    assert_eq!(conn_json["project_binding_status"], "mismatch");
+    assert_eq!(conn_json["host_antigravity_project_id"], "proj-lokiro-host");
+    assert_eq!(
+        conn_json["host_workspace_root"],
+        "D:/Users/Desktop/home/code/coding_space/lokiro"
+    );
+
+    // 6. POST /api/v1/workspaces/{id}/antigravity-project/resolve auto-matches beluga-claw & persists!
+    let resolve_beluga = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_beluga_id}/antigravity-project/resolve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(resolve_beluga.status, 200, "{}", resolve_beluga.text());
+    let resolve_json = resolve_beluga.json();
+    assert_eq!(resolve_json["resolved"], true);
+    assert_eq!(resolve_json["source"], "ls_project_match");
+    assert_eq!(resolve_json["workspace"]["antigravity_project_id"], "proj-beluga-ls");
+    assert_eq!(resolve_json["binding"]["status"], "bound");
+
+    // 7. Create a third workspace via /api/v1/tasks/by-path & resolve via CreateProject fallback.
+    let by_path_res = http_request(
+        addr,
+        "POST",
+        "/api/v1/tasks/by-path",
+        Some(json!({
+            "working_path": r"D:\Users\Desktop\home\code\gamma-app",
+            "workspace_name": "gamma-app",
+            "title": "Gamma Task"
+        })),
+    )
+    .await;
+    assert_eq!(by_path_res.status, 201, "{}", by_path_res.text());
+    let ws_gamma_id = by_path_res.json()["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resolve_gamma = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_gamma_id}/antigravity-project/resolve"),
+        Some(json!({ "create_if_missing": true })),
+    )
+    .await;
+    assert_eq!(resolve_gamma.status, 200, "{}", resolve_gamma.text());
+    let rg_json = resolve_gamma.json();
+    assert_eq!(rg_json["resolved"], true);
+    assert_eq!(rg_json["created_project"], true);
+    assert_eq!(rg_json["source"], "ls_project_created");
+    assert_eq!(
+        rg_json["workspace"]["antigravity_project_id"],
+        "proj-created-gamma-app"
+    );
+
+    // 8. PATCH /api/v1/workspaces/{id} updates fields and clears/sets antigravity_project_id.
+    let patch_res = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/v1/workspaces/{ws_gamma_id}"),
+        Some(json!({
+            "name": "gamma-app-v2",
+            "antigravity_project_id": null
+        })),
+    )
+    .await;
+    assert_eq!(patch_res.status, 200, "{}", patch_res.text());
+    let patched = patch_res.json();
+    assert_eq!(patched["name"], "gamma-app-v2");
+    assert!(patched.get("antigravity_project_id").is_none());
+
+    // 9. Trigger live decompose on beluga-claw: verify title uses `[beluga-claw]` (not `[coding_space]`)
+    //    and prompt includes Workspace Name & Workspace Root Path.
+    let task_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_beluga_id}/tasks"),
+        Some(json!({
+            "title": "Fix Beluga Routing",
+            "description": "Ensure tasks route to beluga-claw",
+            "preferred_provider": "antigravity"
+        })),
+    )
+    .await;
+    assert_eq!(task_res.status, 201, "{}", task_res.text());
+    let beluga_task_id = task_res.json()["id"].as_str().unwrap().to_string();
+
+    let dec_res = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{beluga_task_id}/decompose"),
+        Some(json!({
+            "use_mock": false,
+            "provider": "antigravity",
+            "max_subtasks": 1
+        })),
+    )
+    .await;
+    assert_eq!(dec_res.status, 200, "{}", dec_res.text());
+
+    let creates = captured_creates.lock().await;
+    assert_eq!(creates.len(), 1);
+    let create_title = creates[0]["title"].as_str().unwrap();
+    assert!(
+        create_title.starts_with("[beluga-claw]"),
+        "expected [beluga-claw] prefix, got: {create_title}"
+    );
+    let create_prompt = creates[0]["prompt"][0]["text"].as_str().unwrap();
+    assert!(
+        create_prompt.contains("Workspace Name: `beluga-claw`")
+            && create_prompt.contains("Workspace Root Path: `D:/Users/Desktop/home/code/coding_space`"),
+        "missing workspace identity in prompt: {create_prompt}"
+    );
+
+    srv_handle.abort();
+    ls_handle.abort();
 }
