@@ -2,12 +2,15 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 
 use lokiro_core::{
-    AncestorContextSlice, ApprovalPolicy, CompileOptions, DiscoveryMode, DiscoveryPolicy,
-    DiscussionChannel, EdgeKind, ExecutionOrder, IsolationMode, LokiroError, MasterContextDoc,
-    SenderType, SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus,
-    UpstreamHandoffSlice, allowed_peers, build_context_packet, can_direct_message, can_discover,
-    can_post_message, compile_workflow, compile_workflow_with_docs, remaining_budget,
-    scopes_overlap,
+    AgentProvider, AgentTransport, AncestorContextSlice, ApprovalPolicy, CompileOptions,
+    CompiledChannelSpec, DashboardQueryOptions, DiscoveryMode, DiscoveryPolicy, DiscussionChannel,
+    EdgeKind, ExecutionOrder, FileLease, IsolationMode, LlmUsageRecord, LokiroError,
+    MasterContextDoc, SenderType, SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus,
+    UpstreamHandoffSlice, allowed_peers, analyze_context_cache_diagnostics, build_context_packet,
+    build_dashboard_snapshot, can_direct_message, can_discover, can_post_message,
+    compile_workflow, compile_workflow_with_docs, derive_prompt_cache_key, estimate_tokens,
+    remaining_budget, render_layered_context_sections, sanitize_context_summary, scopes_overlap,
+    truncate_to_token_budget,
 };
 
 fn ts(sec: i64) -> chrono::DateTime<Utc> {
@@ -602,4 +605,396 @@ fn context_packet_with_hierarchy_updates_fields_tokens_and_hash() {
         enriched_a.total_estimated_tokens,
         enriched_b.total_estimated_tokens
     );
+}
+
+#[test]
+fn context_packet_enforces_full_section_budget_with_utf8_safety() {
+    let mut task = make_task(
+        "leaf-budget",
+        TaskStatus::Ready,
+        IsolationMode::GitWorktree,
+        &["crates/lokiro-core/**"],
+    );
+    task.context_doc_ids = vec!["doc-scoped-huge".to_string()];
+
+    let docs = vec![
+        MasterContextDoc {
+            id: "doc-pinned-huge".to_string(),
+            workspace_id: "ws-1".to_string(),
+            slug: "01-architecture".to_string(),
+            title: "核心架构规范".to_string(),
+            content: "中文架构说明🚀".repeat(200),
+            version: 1,
+            pinned: true,
+            tags: vec![],
+            updated_by: "human".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        },
+        MasterContextDoc {
+            id: "doc-scoped-huge".to_string(),
+            workspace_id: "ws-1".to_string(),
+            slug: "02-scoped".to_string(),
+            title: "Scoped Guide".to_string(),
+            content: "Scoped content ".repeat(300),
+            version: 1,
+            pinned: false,
+            tags: vec!["lokiro-core".to_string()],
+            updated_by: "human".to_string(),
+            created_at: ts(1),
+            updated_at: ts(1),
+        },
+    ];
+
+    let handoffs = vec![UpstreamHandoffSlice {
+        task_id: "up-1".to_string(),
+        task_title: "Upstream Core Parser".to_string(),
+        edge_kind: EdgeKind::ArtifactHandoff,
+        diff_summary: Some("diff --git a/src/lib.rs b/src/lib.rs ".repeat(120)),
+        handoff_summary: Some("已完成核心解析器优化🎯".repeat(120)),
+    }];
+
+    let leases = vec![FileLease {
+        id: "lease-1".to_string(),
+        workspace_id: "ws-1".to_string(),
+        run_id: Some("run-1".to_string()),
+        task_id: "leaf-other".to_string(),
+        agent_id: "agent-other".to_string(),
+        glob_pattern: "crates/lokiro-server/src/orchestrator.rs".to_string(),
+        exclusive: true,
+        acquired_at: ts(1),
+        expires_at: ts(600),
+    }];
+
+    let channels = vec![CompiledChannelSpec {
+        name: "core-sync".to_string(),
+        topic: "Synchronize core schema invariants".to_string(),
+        participant_task_ids: vec!["leaf-budget".to_string()],
+        message_budget: 10,
+    }];
+
+    let budget = 240usize;
+    let packet = build_context_packet(
+        &task,
+        Some("run-1"),
+        &docs,
+        handoffs,
+        leases,
+        channels,
+        Some(budget),
+    );
+    assert!(
+        packet.total_estimated_tokens <= budget,
+        "base packet exceeded budget: {} > {}",
+        packet.total_estimated_tokens,
+        budget
+    );
+    assert_eq!(packet.total_estimated_tokens, packet.section_tokens.total());
+
+    // Now attach large ancestors and siblings via with_hierarchy — must remain strictly <= budget.
+    let ancestors = vec![AncestorContextSlice {
+        task_id: "parent-1".to_string(),
+        title: "Parent Root Goal".to_string(),
+        description: "优化整个上下文与缓存流水线".repeat(80),
+        decomposition_summary: Some("拆解为三个子任务".repeat(80)),
+        shared_conversation_id: Some("conv-1".to_string()),
+    }];
+    let siblings = vec![SiblingTaskSlice {
+        task_id: "sib-1".to_string(),
+        title: "Sibling Runtime".to_string(),
+        status: TaskStatus::Running,
+        write_scope: vec!["crates/lokiro-runtime/**".to_string()],
+        handoff_summary: Some("运行时变更详情".repeat(100)),
+    }];
+
+    let enriched = packet.with_hierarchy(
+        ancestors,
+        siblings,
+        Some("conv-1".to_string()),
+        Some("parent-1".to_string()),
+    );
+    assert!(
+        enriched.total_estimated_tokens <= budget,
+        "enriched packet exceeded budget: {} > {}",
+        enriched.total_estimated_tokens,
+        budget
+    );
+    assert_eq!(enriched.total_estimated_tokens, enriched.section_tokens.total());
+    // Ensure UTF-8 truncation helper never exceeds token limit on multi-byte strings
+    let truncated = truncate_to_token_budget(&"汉字🔥测试".repeat(50), 15);
+    assert!(estimate_tokens(&truncated) <= 15);
+}
+
+#[test]
+fn stable_prefix_sha256_and_layered_render_stay_invariant_when_volatile_fields_change() {
+    let task_a = make_task("leaf-a", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/a/**"]);
+    let task_b = make_task("leaf-b", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/b/**"]);
+
+    let doc1 = MasterContextDoc {
+        id: "doc-1".to_string(),
+        workspace_id: "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string(),
+        slug: "01-arch".to_string(),
+        title: "Architecture".to_string(),
+        content: "Workspace layout & invariants.".to_string(),
+        version: 1,
+        pinned: true,
+        tags: vec![],
+        updated_by: "human".to_string(),
+        created_at: ts(1),
+        updated_at: ts(1),
+    };
+    let doc2 = MasterContextDoc {
+        id: "doc-2".to_string(),
+        workspace_id: "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string(),
+        slug: "02-conventions".to_string(),
+        title: "Conventions".to_string(),
+        content: "Deterministic builds and tests.".to_string(),
+        version: 1,
+        pinned: true,
+        tags: vec![],
+        updated_by: "human".to_string(),
+        created_at: ts(1),
+        updated_at: ts(1),
+    };
+
+    let mut t_a = task_a;
+    t_a.workspace_id = "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string();
+    let mut t_b = task_b;
+    t_b.workspace_id = "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string();
+
+    let ancestor = AncestorContextSlice {
+        task_id: "parent-root".to_string(),
+        title: "Optimize KV-Cache".to_string(),
+        description: "Separate stable prefix from volatile state.".to_string(),
+        decomposition_summary: Some("Initial plan".to_string()),
+        shared_conversation_id: Some("conv-1".to_string()),
+    };
+
+    let packet_1 = build_context_packet(
+        &t_a,
+        Some("run-111"),
+        &[doc2.clone(), doc1.clone()], // reversed doc order
+        vec![],
+        vec![],
+        vec![],
+        None,
+    )
+    .with_hierarchy(
+        vec![ancestor.clone()],
+        vec![SiblingTaskSlice {
+            task_id: "leaf-b".to_string(),
+            title: "Task leaf-b".to_string(),
+            status: TaskStatus::Ready,
+            write_scope: vec!["crates/b/**".to_string()],
+            handoff_summary: None,
+        }],
+        Some("conv-1".to_string()),
+        Some("parent-root".to_string()),
+    );
+
+    let mut ancestor_updated_summary = ancestor;
+    ancestor_updated_summary.decomposition_summary = Some("Updated later summary".to_string());
+    let packet_2 = build_context_packet(
+        &t_b,
+        Some("run-222"), // different run_id
+        &[doc1, doc2],
+        vec![UpstreamHandoffSlice {
+            task_id: "leaf-a".to_string(),
+            task_title: "Task leaf-a".to_string(),
+            edge_kind: EdgeKind::HardDependency,
+            diff_summary: Some("+42 -3".to_string()),
+            handoff_summary: Some("Completed leaf-a".to_string()),
+        }],
+        vec![FileLease {
+            id: "lease-live".to_string(),
+            workspace_id: "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string(),
+            run_id: Some("run-222".to_string()),
+            task_id: "leaf-b".to_string(),
+            agent_id: "agent-b".to_string(),
+            glob_pattern: "crates/b/**".to_string(),
+            exclusive: true,
+            acquired_at: ts(10),
+            expires_at: ts(300),
+        }],
+        vec![],
+        None,
+    )
+    .with_hierarchy(
+        vec![ancestor_updated_summary],
+        vec![SiblingTaskSlice {
+            task_id: "leaf-b".to_string(),
+            title: "Task leaf-b".to_string(),
+            status: TaskStatus::Done, // changed status!
+            write_scope: vec!["crates/b/**".to_string()],
+            handoff_summary: Some("Finished sibling work!".to_string()), // changed handoff!
+        }],
+        Some("conv-2".to_string()),
+        Some("parent-root".to_string()),
+    );
+
+    assert!(packet_1.stable_prefix_sha256.is_some());
+    assert_eq!(
+        packet_1.stable_prefix_sha256, packet_2.stable_prefix_sha256,
+        "stable_prefix_sha256 must stay byte-identical across run/lease/sibling status/handoff changes"
+    );
+    assert_eq!(packet_1.prompt_cache_key, packet_2.prompt_cache_key);
+    assert_ne!(packet_1.packet_sha256, packet_2.packet_sha256);
+
+    let key = packet_1.prompt_cache_key.as_deref().unwrap();
+    assert!(key.len() <= 64, "prompt_cache_key too long: {key}");
+    assert!(key.starts_with("lokiro:44b13fa6:"));
+
+    // Very long workspace IDs still produce <= 64 char deterministic cache key
+    let long_key = derive_prompt_cache_key(&"w".repeat(120), packet_1.stable_prefix_sha256.as_deref().unwrap());
+    assert!(long_key.len() <= 64);
+
+    let (stable_1, volatile_1) = render_layered_context_sections(&packet_1);
+    let (stable_2, volatile_2) = render_layered_context_sections(&packet_2);
+    assert_eq!(stable_1, stable_2, "rendered stable_prefix must remain byte-identical");
+    assert_ne!(volatile_1, volatile_2, "rendered volatile_delta must reflect live changes");
+    assert!(volatile_2.contains("Finished sibling work!"));
+    assert!(!stable_2.contains("Finished sibling work!"));
+}
+
+#[test]
+fn sanitize_context_summary_filters_prompt_echoes_and_enforces_token_cap() {
+    let pure_echo = "Lokiro Workspace `44b13fa6-6df1-46a7-8768-0955d21c8f7d` | MCP Server URL: `http://127.0.0.1:7420/mcp`\n\
+                     Workflow Execution Order: Unified Bottom-Up\n\n\
+                     ## Master Context\n\
+                     (No pinned context docs)\n\n\
+                     ## Inherited Ancestor & Parent Context\n\
+                     - Inherited Parent Understanding: Lokiro Workspace `44b13fa6`";
+    assert_eq!(sanitize_context_summary(pure_echo, 256), "");
+
+    let exec_echo = "You are executing Lokiro workflow task `t1` (Run `r1`, Agent `a1`, Workspace `w1`).\n\
+                     Working directory: `/repo`\n\
+                     ## Task\n\
+                     Title: Do something";
+    assert_eq!(sanitize_context_summary(exec_echo, 256), "");
+
+    let mixed = "Lokiro Workspace `ws-1` | MCP Server URL: `http://127.0.0.1:7420/mcp`\n\
+                 Split optimization work into core, runtime, and server crates.";
+    assert_eq!(
+        sanitize_context_summary(mixed, 256),
+        "Split optimization work into core, runtime, and server crates."
+    );
+
+    let long_clean = "Implemented context compaction and KV-cache diagnostics. ".repeat(40);
+    let capped = sanitize_context_summary(&long_clean, 20);
+    assert!(!capped.is_empty());
+    assert!(estimate_tokens(&capped) <= 20);
+}
+
+#[test]
+fn telemetry_diagnostics_classifies_all_three_cache_drop_causes_spikes_and_recommendations() {
+    let t0 = ts(1_000);
+    let make_rec = |id: &str,
+                    step: u64,
+                    secs: i64,
+                    model: &str,
+                    uncached: u64,
+                    cache_read: u64,
+                    tools: Vec<&str>| {
+        let total_in = uncached + cache_read;
+        LlmUsageRecord {
+            id: id.to_string(),
+            workspace_id: "ws-diag".to_string(),
+            run_id: Some("run-1".to_string()),
+            task_id: Some("task-1".to_string()),
+            step_id: Some(format!("turn-{step}")),
+            agent_id: Some("agent-1".to_string()),
+            provider: AgentProvider::Antigravity,
+            transport: AgentTransport::AntigravityConversation,
+            model: model.to_string(),
+            phase: "executing".to_string(),
+            input_tokens: uncached,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: 0,
+            output_tokens: 1_000,
+            thinking_tokens: 300,
+            context_window: Some(1_000_000),
+            context_used_tokens: Some(total_in + 1_000),
+            ttft_ms: Some(400),
+            streaming_ms: Some(1_500),
+            duration_ms: 2_000,
+            tool_calls_count: tools.len() as u64,
+            tool_exec_ms: 100,
+            cost_usd: None,
+            cache_savings_usd: None,
+            estimated: false,
+            metadata: json!({
+                "conversation_id": "conv-diag-1",
+                "step_index": step,
+                "tool_names": tools,
+            }),
+            created_at: t0 + chrono::Duration::seconds(secs),
+        }
+    };
+
+    // Turn 1: cold start (20k uncached, 0 cached) -> total_in = 20k
+    // Turn 2 (+10s, same model): warm hit + bulk read spike (+15k delta -> total_in = 35k, cache_read = 20k, uncached = 15k)
+    // Turn 3 (+20s, model switch -> gemini-4-hydrogen-high): cache wiped! (cache_read = 0, uncached = 37k -> wasted = 35k, steady = 2k)
+    // Turn 4 (+320s -> gap 300s > 240s, same model): idle TTL gap! (cache_read = 0, uncached = 39k -> wasted = 37k, steady = 2k)
+    // Turn 5 (+335s -> gap 15s, same model): prefix invalidation! (cache_read = 5k, uncached = 36k -> total_in = 41k, delta = 2k, wasted = 34k, steady = 2k)
+    // Turn 6 (+350s, same model): huge context growth to 150k (cache_read = 41k, uncached = 109k -> delta = 109k -> spike #2, NOT cache drop)
+    let records = vec![
+        make_rec("r1", 1, 0, "gemini-4-neon-high", 20_000, 0, vec!["read_file"]),
+        make_rec("r2", 2, 10, "gemini-4-neon-high", 15_000, 20_000, vec!["read_file"]),
+        make_rec("r3", 3, 20, "gemini-4-hydrogen-high", 37_000, 0, vec![]),
+        make_rec("r4", 4, 320, "gemini-4-hydrogen-high", 39_000, 0, vec![]),
+        make_rec("r5", 5, 335, "gemini-4-hydrogen-high", 36_000, 5_000, vec![]),
+        make_rec("r6", 6, 350, "gemini-4-hydrogen-high", 109_000, 41_000, vec!["read_file"]),
+    ];
+
+    // Empty docs triggers EMPTY_MASTER_CONTEXT recommendation as well
+    let diag = analyze_context_cache_diagnostics(&records, &[]);
+    assert_eq!(diag.analyzed_sessions, 1);
+    assert_eq!(diag.analyzed_turns, 6);
+    assert_eq!(diag.cold_start_uncached_tokens, 20_000);
+    assert_eq!(diag.cache_drops.model_switch_drops, 1);
+    assert_eq!(diag.cache_drops.model_switch_wasted_tokens, 35_000);
+    assert_eq!(diag.cache_drops.idle_ttl_gap_drops, 1);
+    assert_eq!(diag.cache_drops.idle_ttl_gap_wasted_tokens, 37_000);
+    assert_eq!(diag.cache_drops.prefix_invalidation_drops, 1);
+    assert_eq!(diag.cache_drops.prefix_invalidation_wasted_tokens, 34_000);
+    assert_eq!(diag.cache_drops.total_drops, 3);
+    assert_eq!(diag.cache_drops.total_wasted_tokens, 106_000);
+    assert_eq!(diag.mid_session_drop_uncached_tokens, 106_000);
+    assert_eq!(
+        diag.cold_start_uncached_tokens
+            + diag.mid_session_drop_uncached_tokens
+            + diag.steady_delta_uncached_tokens,
+        diag.total_uncached_input_tokens
+    );
+    assert_eq!(diag.single_turn_spike_count, 2); // turn 2 (+15k) and turn 6 (+109k)
+    assert_eq!(diag.max_single_turn_delta, 109_000);
+    assert_eq!(diag.peak_context_tokens, 151_000);
+
+    let codes: Vec<&str> = diag.recommendations.iter().map(|r| r.code.as_str()).collect();
+    assert!(codes.contains(&"EMPTY_MASTER_CONTEXT"), "codes={codes:?}");
+    assert!(codes.contains(&"DYNAMIC_MODEL_SWITCH_DROPS"), "codes={codes:?}");
+    assert!(codes.contains(&"IDLE_TTL_CACHE_EXPIRY"), "codes={codes:?}");
+    assert!(codes.contains(&"PREFIX_INVALIDATION_DROPS"), "codes={codes:?}");
+    assert!(codes.contains(&"LONG_SESSION_COMPACTION"), "codes={codes:?}");
+    assert!(codes.contains(&"CONTEXT_SPIKE_BURSTS"), "codes={codes:?}");
+
+    // Verify build_dashboard_snapshot populates context_diagnostics automatically
+    let snap = build_dashboard_snapshot(
+        "ws-diag",
+        &records,
+        &[],
+        &[],
+        &[],
+        &[],
+        &DashboardQueryOptions {
+            range: "all".to_string(),
+            now: Some(t0 + chrono::Duration::seconds(400)),
+            ..Default::default()
+        },
+    );
+    let snap_diag = snap
+        .context_diagnostics
+        .expect("dashboard snapshot must include context_diagnostics");
+    assert_eq!(snap_diag.cache_drops.total_drops, 3);
+    assert_eq!(snap_diag.peak_context_tokens, 151_000);
 }
