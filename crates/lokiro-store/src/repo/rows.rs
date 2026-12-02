@@ -141,6 +141,13 @@ pub(super) async fn unlock_ready_downstream_tx(
 pub(super) async fn cleanup_terminated_run_tx(
     conn: &mut SqliteConnection, run: &WorkflowRun, terminal_status: RunStatus, actor: &str, now_str: &str, events: &mut Vec<AuditEvent>,
 ) -> LokiroResult<()> {
+    let empty_preserved = HashSet::new();
+    cleanup_terminated_run_with_preserved_tx(conn, run, terminal_status, actor, now_str, &empty_preserved, events).await
+}
+
+pub(super) async fn cleanup_terminated_run_with_preserved_tx(
+    conn: &mut SqliteConnection, run: &WorkflowRun, terminal_status: RunStatus, actor: &str, now_str: &str, preserved_task_ids: &HashSet<String>, events: &mut Vec<AuditEvent>,
+) -> LokiroResult<()> {
     let run_id = run.id.as_str();
     let reason = if terminal_status == RunStatus::Failed { "workflow run failed" } else { "workflow run cancelled" };
 
@@ -154,6 +161,7 @@ pub(super) async fn cleanup_terminated_run_tx(
         "SELECT * FROM run_steps WHERE run_id = ? AND status NOT IN ('done', 'failed', 'cancelled')",
     ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?;
 
+    // Retain `worktree_path` and `error_message` on `run_steps` for resume diagnostics.
     sqlx::query(
         "UPDATE run_steps SET status = 'cancelled', finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND status NOT IN ('done', 'failed', 'cancelled')",
     ).bind(now_str).bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
@@ -164,6 +172,9 @@ pub(super) async fn cleanup_terminated_run_tx(
 
     for srow in &step_rows {
         let step = row_to_run_step(srow)?;
+        if preserved_task_ids.contains(&step.task_id) {
+            continue;
+        }
         sqlx::query("UPDATE file_leases SET released_at = ? WHERE task_id = ? AND released_at IS NULL").bind(now_str).bind(&step.task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
 
         sqlx::query(

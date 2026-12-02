@@ -132,6 +132,28 @@ pub struct CreateSubtaskInput {
 #[derive(Debug, Clone)]
 pub struct CreateSubtaskResult { pub task: TaskNode, pub edge: TaskEdge, pub remaining_child_slots: usize }
 
+/// Options controlling checkpoint preservation and overlapping active-run superseding in [`Store::start_run_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartRunOptions {
+    pub resume_from_checkpoint: bool,
+    pub supersede_active_runs: bool,
+}
+
+impl Default for StartRunOptions {
+    fn default() -> Self {
+        Self { resume_from_checkpoint: true, supersede_active_runs: true }
+    }
+}
+
+/// Result returned by [`Store::start_run_with_options`], including any superseded active run IDs.
+#[derive(Debug, Clone)]
+pub struct StartRunResult {
+    pub run: lokiro_core::WorkflowRun,
+    pub steps: Vec<RunStep>,
+    pub channels: Vec<lokiro_core::DiscussionChannel>,
+    pub superseded_run_ids: Vec<String>,
+}
+
 /// Persisted dispatch mode for an orchestrated [`lokiro_core::WorkflowRun`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunDispatchMode { None, Mock, Live }

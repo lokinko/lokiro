@@ -762,6 +762,13 @@ impl Store {
         Ok(())
     }
 
+    pub async fn reset_run_recovery_attempts(&self, run_id: &str) -> LokiroResult<()> {
+        sqlx::query(
+            "UPDATE run_runtime_state SET recovery_attempts = 0, last_error = NULL, updated_at = ? WHERE run_id = ?",
+        ).bind(fmt_dt(Utc::now())).bind(run_id).execute(&self.pool).await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
     pub async fn list_active_runs_all_workspaces(&self) -> LokiroResult<Vec<lokiro_core::WorkflowRun>> {
         let rows = sqlx::query(
             "SELECT * FROM workflow_runs WHERE status IN ('running', 'waiting_approval') ORDER BY created_at ASC",
@@ -798,6 +805,34 @@ impl Store {
             "UPDATE runtime_jobs SET status = 'cancelled', last_error = COALESCE(last_error, ?), updated_at = ?, finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND status IN ('pending', 'running')",
         ).bind(reason).bind(&now_str).bind(&now_str).bind(run_id).execute(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(res.rows_affected() as usize)
+    }
+
+    pub async fn cancel_active_runtime_jobs_for_tasks(&self, task_ids: &[String], reason: &str) -> LokiroResult<usize> {
+        if task_ids.is_empty() { return Ok(0); }
+        let now_str = fmt_dt(Utc::now());
+        in_tx!(self, conn, {
+            let mut total = 0usize;
+            for tid in task_ids {
+                let res = sqlx::query(
+                    "UPDATE runtime_jobs SET status = 'cancelled', last_error = COALESCE(last_error, ?), updated_at = ?, finished_at = COALESCE(finished_at, ?) WHERE task_id = ? AND status IN ('pending', 'running')",
+                ).bind(reason).bind(&now_str).bind(&now_str).bind(tid).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                total += res.rows_affected() as usize;
+            }
+            Ok(total)
+        })
+    }
+
+    pub async fn find_latest_runtime_job_for_task(&self, workspace_id: &str, task_id: &str, kind: Option<RuntimeJobKind>) -> LokiroResult<Option<RuntimeJob>> {
+        let row = if let Some(k) = kind {
+            sqlx::query(
+                "SELECT * FROM runtime_jobs WHERE workspace_id = ? AND task_id = ? AND job_kind = ? ORDER BY updated_at DESC, started_at DESC LIMIT 1",
+            ).bind(workspace_id).bind(task_id).bind(k.as_str()).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?
+        } else {
+            sqlx::query(
+                "SELECT * FROM runtime_jobs WHERE workspace_id = ? AND task_id = ? ORDER BY updated_at DESC, started_at DESC LIMIT 1",
+            ).bind(workspace_id).bind(task_id).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?
+        };
+        row.as_ref().map(row_to_runtime_job).transpose()
     }
 
     pub async fn list_active_runtime_jobs(&self, run_id: Option<&str>) -> LokiroResult<Vec<RuntimeJob>> {
@@ -856,6 +891,47 @@ impl Store {
             let parsed: Vec<PendingWorktreeMergeRecord> = rows.iter().map(row_to_pending_worktree_merge).collect::<LokiroResult<_>>()?;
             if !parsed.is_empty() {
                 sqlx::query("DELETE FROM pending_worktree_merges WHERE run_id = ?").bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+            }
+            Ok(parsed)
+        })
+    }
+
+    pub async fn get_pending_worktree_merge(&self, run_id: &str, task_id: &str) -> LokiroResult<Option<PendingWorktreeMergeRecord>> {
+        let row = sqlx::query("SELECT * FROM pending_worktree_merges WHERE run_id = ? AND task_id = ?").bind(run_id).bind(task_id).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_pending_worktree_merge).transpose()
+    }
+
+    pub async fn list_pending_worktree_merges_for_run(&self, run_id: &str) -> LokiroResult<Vec<PendingWorktreeMergeRecord>> {
+        let rows = sqlx::query("SELECT * FROM pending_worktree_merges WHERE run_id = ? ORDER BY created_at DESC").bind(run_id).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_pending_worktree_merge).collect()
+    }
+
+    pub async fn find_latest_pending_worktree_for_task(&self, task_id: &str) -> LokiroResult<Option<PendingWorktreeMergeRecord>> {
+        let row = sqlx::query("SELECT * FROM pending_worktree_merges WHERE task_id = ? ORDER BY created_at DESC LIMIT 1").bind(task_id).fetch_optional(&self.pool).await.map_err(map_sqlx_err)?;
+        row.as_ref().map(row_to_pending_worktree_merge).transpose()
+    }
+
+    pub async fn rebind_pending_worktree_merge(&self, old_run_id: &str, new_run_id: &str, task_id: &str) -> LokiroResult<Option<PendingWorktreeMergeRecord>> {
+        in_tx!(self, conn, {
+            let row = sqlx::query("SELECT * FROM pending_worktree_merges WHERE run_id = ? AND task_id = ?").bind(old_run_id).bind(task_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?;
+            let Some(mut rec) = row.as_ref().map(row_to_pending_worktree_merge).transpose()? else { return Ok(None); };
+            if old_run_id == new_run_id { return Ok(Some(rec)); }
+            rec.run_id = new_run_id.to_string();
+            rec.created_at = Utc::now();
+            sqlx::query(
+                "INSERT INTO pending_worktree_merges (run_id, task_id, repo_root, worktree_path, branch, target_branch, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, task_id) DO UPDATE SET repo_root = excluded.repo_root, worktree_path = excluded.worktree_path, branch = excluded.branch, target_branch = excluded.target_branch, created_at = excluded.created_at",
+            ).bind(&rec.run_id).bind(&rec.task_id).bind(&rec.repo_root).bind(&rec.worktree_path).bind(&rec.branch).bind(&rec.target_branch).bind(fmt_dt(rec.created_at)).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+            sqlx::query("DELETE FROM pending_worktree_merges WHERE run_id = ? AND task_id = ?").bind(old_run_id).bind(task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+            Ok(Some(rec))
+        })
+    }
+
+    pub async fn take_pending_worktree_merges_for_task(&self, task_id: &str) -> LokiroResult<Vec<PendingWorktreeMergeRecord>> {
+        in_tx!(self, conn, {
+            let rows = sqlx::query("SELECT * FROM pending_worktree_merges WHERE task_id = ?").bind(task_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?;
+            let parsed: Vec<PendingWorktreeMergeRecord> = rows.iter().map(row_to_pending_worktree_merge).collect::<LokiroResult<_>>()?;
+            if !parsed.is_empty() {
+                sqlx::query("DELETE FROM pending_worktree_merges WHERE task_id = ?").bind(task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
             }
             Ok(parsed)
         })
@@ -957,6 +1033,10 @@ impl Store {
     }
 
     pub async fn reset_interrupted_step_to_ready(&self, workspace_id: &str, run_id: &str, task_id: &str, reason: &str) -> LokiroResult<bool> {
+        self.reset_step_to_ready_for_recovery(workspace_id, run_id, task_id, reason, false).await
+    }
+
+    pub async fn reset_step_to_ready_for_recovery(&self, workspace_id: &str, run_id: &str, task_id: &str, reason: &str, include_failed: bool) -> LokiroResult<bool> {
         let now_str = fmt_dt(Utc::now());
         in_tx!(self, conn, events, {
             sqlx::query("UPDATE file_leases SET released_at = ? WHERE task_id = ? AND released_at IS NULL").bind(&now_str).bind(task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
@@ -965,17 +1045,23 @@ impl Store {
                 "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ? WHERE current_task_id = ?",
             ).bind(&now_str).bind(task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
 
-            let step_upd = sqlx::query(
-                "UPDATE run_steps SET status = 'ready', agent_id = NULL, started_at = NULL, finished_at = NULL, error_message = ? WHERE run_id = ? AND task_id = ? AND status IN ('claimed', 'running')",
-            ).bind(reason).bind(run_id).bind(task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+            let step_sql = if include_failed {
+                "UPDATE run_steps SET status = 'ready', agent_id = NULL, started_at = NULL, finished_at = NULL, error_message = ? WHERE run_id = ? AND task_id = ? AND status IN ('claimed', 'running', 'failed', 'cancelled')"
+            } else {
+                "UPDATE run_steps SET status = 'ready', agent_id = NULL, started_at = NULL, finished_at = NULL, error_message = ? WHERE run_id = ? AND task_id = ? AND status IN ('claimed', 'running')"
+            };
+            let task_sql = if include_failed {
+                "UPDATE tasks SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ? AND status IN ('claimed', 'running', 'failed', 'cancelled', 'blocked')"
+            } else {
+                "UPDATE tasks SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ? AND status IN ('claimed', 'running')"
+            };
 
-            let task_upd = sqlx::query(
-                "UPDATE tasks SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ? AND status IN ('claimed', 'running')",
-            ).bind(&now_str).bind(task_id).bind(workspace_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+            let step_upd = sqlx::query(step_sql).bind(reason).bind(run_id).bind(task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+            let task_upd = sqlx::query(task_sql).bind(&now_str).bind(task_id).bind(workspace_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
 
             let changed = step_upd.rows_affected() > 0 || task_upd.rows_affected() > 0;
             if changed {
-                events.push(insert_audit_tx(&mut conn, workspace_id, Some(run_id), Some(task_id), None, "run.step_recovered", "system:recovery", json!({ "status": TaskStatus::Ready, "reason": reason })).await?);
+                events.push(insert_audit_tx(&mut conn, workspace_id, Some(run_id), Some(task_id), None, "run.step_recovered", "system:recovery", json!({ "status": TaskStatus::Ready, "reason": reason, "include_failed": include_failed })).await?);
             }
             Ok(changed)
         })

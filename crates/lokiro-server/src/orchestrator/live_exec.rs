@@ -154,8 +154,9 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         steps_and_tasks.push((first_binding.step, first_binding.task));
         for item in claimed_items { steps_and_tasks.push((item.step, item.task)); }
         let keys: Vec<(String, String)> = steps_and_tasks.iter().map(|(s, _)| (run_id_c.clone(), s.task_id.clone())).collect();
+        let keys_for_register = keys.clone();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let res = execute_live_shared_group(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &parent_id_c, &steps_and_tasks, binding).await;
 
             state_c.finish_in_flight_steps(&keys).await;
@@ -172,6 +173,9 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                 }
             }
         });
+        for (rid, tid) in &keys_for_register {
+            state.register_in_flight_step_handle(rid, tid, handle.abort_handle()).await;
+        }
     }
 
     // 2. Dispatch multi-turn resumable sibling groups sequentially per parent (parallel across parents)
@@ -190,8 +194,9 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         let run_id_c = run_id.to_string();
         let parent_id_c = gkey.parent_id;
         let step_items: Vec<(lokiro_core::RunStep, TaskNode)> = claimed_items.into_iter().map(|c| (c.step, c.task)).collect();
+        let register_keys: Vec<(String, String)> = step_items.iter().map(|(s, _)| (run_id_c.clone(), s.task_id.clone())).collect();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let lock = state_c.workspace_parent_session_lock(&workspace_c.id, Some(&run_id_c), &parent_id_c).await;
             let _guard = lock.lock().await;
 
@@ -212,6 +217,9 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                 }
             }
         });
+        for (rid, tid) in &register_keys {
+            state.register_in_flight_step_handle(rid, tid, handle.abort_handle()).await;
+        }
     }
 
     // 3. Dispatch remaining individual steps (singletons, parent roll-ups, MCP pull tasks)
@@ -224,8 +232,9 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         let plan_cloned = run.compiled_plan.clone();
         let run_id_owned = run_id.to_string();
         let step = item.step;
+        let task_id_for_register = step.task_id.clone();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let res = execute_live_step_with_session(&state_cloned, &workspace_cloned.id, Path::new(&workspace_cloned.root_path), &run_id_owned, &plan_cloned, &step.id, &step.task_id, None).await;
 
             state_cloned.finish_in_flight_steps(std::slice::from_ref(&key)).await;
@@ -240,6 +249,7 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                 handle_worker_step_error(&state_cloned, &workspace_cloned.id, &run_id_owned, &step.task_id, &fallback_agent, &err).await;
             }
         });
+        state.register_in_flight_step_handle(run_id, &task_id_for_register, handle.abort_handle()).await;
     }
 
     Ok(())
@@ -335,18 +345,70 @@ pub(super) async fn resolve_live_binding(
     ResolvedLiveBinding { provider, transport, model: telemetry.effective_model.clone(), effort: telemetry.effort, telemetry, adapter, fallback_reason }
 }
 
-async fn relay_conversation_state_updates(store: &lokiro_store::Store, ctx: &TelemetryRelayContext, agent_ids: &[&str], conversation_id: &str, model: Option<&str>) -> ModelTelemetrySpec {
-    let (snapshot, sync_payload) = {
+async fn persist_live_conversation_checkpoint(
+    store: &lokiro_store::Store, workspace_id: &str, run_id: Option<&str>, task_ids: &[&str], conversation_id: &str, provider: AgentProvider, transport: AgentTransport, model: Option<&str>,
+) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() { return; }
+    for &tid in task_ids {
+        let task_session_key = format!("task:{tid}");
+        let existing = load_workspace_shared_session(store, workspace_id, run_id, &task_session_key).await;
+        let session = match existing {
+            Some(mut prev) if prev.conversation_id == cid => {
+                prev.provider = provider;
+                prev.transport = transport;
+                if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) { prev.model = Some(m.to_string()); }
+                prev
+            }
+            Some(mut prev) => {
+                prev.conversation_id = cid.to_string();
+                prev.provider = provider;
+                prev.transport = transport;
+                prev.model = model.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).or(prev.model);
+                prev
+            }
+            None => SharedConversationSession {
+                conversation_id: cid.to_string(), provider, transport, model: model.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+                turns: Vec::new(), frozen_system_prompt: None, prefix_sha256: None, seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(),
+                seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: vec![tid.to_string()],
+            },
+        };
+        save_workspace_shared_session(store, workspace_id, run_id, &task_session_key, &session).await;
+
+        if let Ok(task) = store.get_task(tid).await {
+            let already_same = task.metadata.get("shared_conversation_id").and_then(Value::as_str) == Some(cid)
+                && task.metadata.get("shared_conversation_provider").and_then(Value::as_str) == Some(provider.as_str())
+                && task.metadata.get("shared_conversation_transport").and_then(Value::as_str) == Some(transport.as_str());
+            if !already_same {
+                let mut map = match task.metadata { Value::Object(m) => m, _ => serde_json::Map::new() };
+                map.insert("shared_conversation_id".to_string(), json!(cid));
+                map.insert("shared_conversation_provider".to_string(), json!(provider.as_str()));
+                map.insert("shared_conversation_transport".to_string(), json!(transport.as_str()));
+                let _ = store.update_task(tid, TaskUpdatePatch { metadata: Some(Value::Object(map)), expected_version: Some(task.version), ..Default::default() }).await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_conversation_state_updates(
+    store: &lokiro_store::Store, workspace_id: &str, run_id: Option<&str>, task_ids: &[&str], ctx: &TelemetryRelayContext, agent_ids: &[&str], conversation_id: &str, provider: AgentProvider, model: Option<&str>,
+) -> ModelTelemetrySpec {
+    let (snapshot, sync_payload, cid_changed) = {
         let mut guard = ctx.shared.lock().await;
+        let changed = guard.conversation_id.as_deref() != Some(conversation_id);
         guard.conversation_id = Some(conversation_id.to_string());
         guard.telemetry.apply_conversation_state(model);
         let sync = ctx.sync_agent_metadata.then(|| guard.mark_sync_needed()).flatten();
-        (guard.telemetry.clone(), sync)
+        (guard.telemetry.clone(), sync, changed)
     };
     if let Some((sync_tel, sync_cid)) = sync_payload {
         for aid in agent_ids { sync_agent_model_telemetry(store, aid, &sync_tel, sync_cid.as_deref()).await; }
     }
     for jid in &ctx.job_ids { let _ = store.update_runtime_job_conversation(jid, conversation_id, snapshot.effective_model.as_deref()).await; }
+    if cid_changed && !task_ids.is_empty() {
+        persist_live_conversation_checkpoint(store, workspace_id, run_id, task_ids, conversation_id, provider, ctx.transport, snapshot.effective_model.as_deref()).await;
+    }
     snapshot
 }
 
@@ -370,18 +432,34 @@ async fn relay_completed_updates(store: &lokiro_store::Store, ctx: &TelemetryRel
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_adapter_event_relay(
-    store: lokiro_store::Store, workspace_id: String, run_id: Option<String>, task_id: String, agent_id: String, phase: &'static str, telemetry_ctx: TelemetryRelayContext, inherited_from_parent: bool, mut events_rx: mpsc::Receiver<AdapterEvent>,
+    store: lokiro_store::Store, workspace_id: String, run_id: Option<String>, task_id: String, agent_id: String, phase: &'static str, telemetry_ctx: TelemetryRelayContext, inherited_from_parent: bool, events_rx: mpsc::Receiver<AdapterEvent>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_adapter_event_relay_with_state(None, store, workspace_id, run_id, task_id, agent_id, phase, telemetry_ctx, inherited_from_parent, events_rx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_adapter_event_relay_with_state(
+    state: Option<AppState>, store: lokiro_store::Store, workspace_id: String, run_id: Option<String>, task_id: String, agent_id: String, phase: &'static str, telemetry_ctx: TelemetryRelayContext, inherited_from_parent: bool, mut events_rx: mpsc::Receiver<AdapterEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let actor = format!("agent:{agent_id}");
         let sync_title = matches!(phase, "decomposing" | "executing");
         while let Some(evt) = events_rx.recv().await {
+            if let (Some(st), Some(rid)) = (state.as_ref(), run_id.as_deref()) {
+                match &evt {
+                    AdapterEvent::Progress { .. } | AdapterEvent::ConversationState { .. } | AdapterEvent::ToolCall { .. } | AdapterEvent::OutputDelta { .. } => {
+                        st.touch_in_flight_step(rid, &task_id).await;
+                    }
+                    _ => {}
+                }
+            }
             match evt {
                 AdapterEvent::Progress { percent, message, .. } => {
                     let _ = store.report_task_progress(&workspace_id, run_id.as_deref(), &task_id, &agent_id, percent, &message).await;
                 }
                 AdapterEvent::ConversationState { conversation_id, provider, model, run_state, summary, .. } => {
-                    let snapshot = relay_conversation_state_updates(&store, &telemetry_ctx, &[agent_id.as_str()], &conversation_id, model.as_deref()).await;
+                    let checkpoint_tasks: &[&str] = if phase == "decomposing" { &[] } else { &[task_id.as_str()] };
+                    let snapshot = relay_conversation_state_updates(&store, &workspace_id, run_id.as_deref(), checkpoint_tasks, &telemetry_ctx, &[agent_id.as_str()], &conversation_id, provider, model.as_deref()).await;
                     let mut payload = json!({ "phase": phase, "conversation_id": conversation_id, "provider": provider, "transport": telemetry_ctx.transport, "run_state": run_state, "summary": summary });
                     if let Some(obj) = payload.as_object_mut() { snapshot.write_to_json_object(obj, None); }
                     if inherited_from_parent { payload["inherited_from_parent"] = json!(true); }
@@ -403,14 +481,30 @@ pub(super) fn spawn_adapter_event_relay(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_shared_group_event_relay(
-    store: lokiro_store::Store, workspace_id: String, run_id: String, parent_task_id: String, targets: Vec<(String, String)>, telemetry_ctx: TelemetryRelayContext, mut events_rx: mpsc::Receiver<AdapterEvent>,
+    store: lokiro_store::Store, workspace_id: String, run_id: String, parent_task_id: String, targets: Vec<(String, String)>, telemetry_ctx: TelemetryRelayContext, events_rx: mpsc::Receiver<AdapterEvent>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_shared_group_event_relay_with_state(None, store, workspace_id, run_id, parent_task_id, targets, telemetry_ctx, events_rx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_shared_group_event_relay_with_state(
+    state: Option<AppState>, store: lokiro_store::Store, workspace_id: String, run_id: String, parent_task_id: String, targets: Vec<(String, String)>, telemetry_ctx: TelemetryRelayContext, mut events_rx: mpsc::Receiver<AdapterEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let sibling_count = targets.len();
         let agent_ids: Vec<&str> = targets.iter().map(|(_, aid)| aid.as_str()).collect();
         while let Some(evt) = events_rx.recv().await {
+            if let Some(st) = state.as_ref() {
+                match &evt {
+                    AdapterEvent::Progress { .. } | AdapterEvent::ConversationState { .. } | AdapterEvent::ToolCall { .. } | AdapterEvent::OutputDelta { .. } => {
+                        for (tid, _) in &targets { st.touch_in_flight_step(&run_id, tid).await; }
+                    }
+                    _ => {}
+                }
+            }
             match evt {
                 AdapterEvent::Progress { percent, message, .. } => {
                     for (tid, aid) in &targets {
@@ -420,10 +514,17 @@ pub(super) fn spawn_shared_group_event_relay(
                     }
                 }
                 AdapterEvent::ConversationState { conversation_id, provider, model, run_state, summary, .. } => {
-                    let snapshot = relay_conversation_state_updates(&store, &telemetry_ctx, &agent_ids, &conversation_id, model.as_deref()).await;
                     let check_active = run_state == "RUN_STATE_RUNNING" || run_state == "starting";
+                    let mut active_task_ids: Vec<String> = Vec::new();
+                    for (tid, _) in &targets {
+                        if !check_active || is_task_actively_running(&store, tid).await {
+                            active_task_ids.push(tid.clone());
+                        }
+                    }
+                    let task_id_refs: Vec<&str> = active_task_ids.iter().map(String::as_str).collect();
+                    let snapshot = relay_conversation_state_updates(&store, &workspace_id, Some(&run_id), &task_id_refs, &telemetry_ctx, &agent_ids, &conversation_id, provider, model.as_deref()).await;
                     for (tid, aid) in &targets {
-                        if check_active && !is_task_actively_running(&store, tid).await { continue; }
+                        if check_active && !active_task_ids.iter().any(|a| a == tid) { continue; }
                         let actor = format!("agent:{aid}");
                         let mut payload = json!({
                             "phase": "executing", "conversation_id": conversation_id, "provider": provider, "transport": telemetry_ctx.transport, "run_state": run_state, "summary": summary,
@@ -451,6 +552,59 @@ pub(super) fn spawn_shared_group_event_relay(
             }
         }
     })
+}
+
+pub(super) async fn checkpoint_or_cleanup_worktree(
+    state: &AppState, item: &PendingWorktreeMerge, task_title: &str, reason: &str,
+) -> bool {
+    let wt_exists = item.worktree.worktree_path.exists() && item.worktree.worktree_path.join(".git").exists();
+    let has_progress = if wt_exists {
+        let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(
+            state,
+            &item.worktree,
+            &item.target_branch,
+            &item.task_id,
+            &format!("checkpoint: {task_title} ({reason})"),
+        ).await;
+        if has_commits {
+            true
+        } else {
+            state.worktree_mgr.capture_diff_summary(&item.worktree.worktree_path).await.map(|d| !d.changed_files.is_empty()).unwrap_or(false)
+        }
+    } else {
+        state.worktree_mgr.has_commits_ahead(&item.worktree.repo_root, &item.worktree.branch, &item.target_branch).await
+    };
+
+    if has_progress {
+        let _ = persist_pending_worktree_merge(&state.store, item).await;
+        if let Ok(run) = state.store.get_run(&item.run_id).await {
+            let _ = state.store.append_audit_event(
+                &run.workspace_id,
+                Some(&item.run_id),
+                Some(&item.task_id),
+                None,
+                "worktree.checkpoint_preserved",
+                "system",
+                json!({ "branch": item.worktree.branch, "worktree_path": item.worktree.worktree_path.to_string_lossy(), "reason": reason }),
+            ).await;
+        }
+        true
+    } else {
+        let _ = take_pending_worktree_merge_item(&state.store, &item.run_id, &item.task_id).await;
+        let _ = cleanup_worktree_only(state, item).await;
+        false
+    }
+}
+
+pub(crate) async fn cleanup_worktree_checkpoints_for_tasks(state: &AppState, task_ids: &[String]) {
+    for tid in task_ids {
+        if let Ok(records) = state.store.take_pending_worktree_merges_for_task(tid).await {
+            for rec in records {
+                let item = record_to_pending_merge(rec);
+                let _ = cleanup_worktree_only(state, &item).await;
+            }
+        }
+    }
 }
 
 pub(super) async fn provision_step_worktree(
@@ -481,6 +635,58 @@ pub(super) async fn provision_step_worktree(
             let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
             let _ = persist_pending_worktree_merge(&state.store, &pending).await;
             return Ok((existing_wt_path, Some((wt_info, target_branch))));
+        }
+
+        // Cross-run checkpoint adoption: if a prior stalled/interrupted run left a worktree or branch
+        // with commits or edits for this task, checkpoint its uncommitted edits and branch Run #2 from it.
+        if let Ok(Some(prior)) = state.store.find_latest_pending_worktree_for_task(&task.id).await {
+            let prior_wt_path = PathBuf::from(&prior.worktree_path);
+            if prior_wt_path.exists() && prior_wt_path.join(".git").exists() {
+                let _ = state.worktree_mgr.commit_worktree_changes(
+                    &prior_wt_path,
+                    &format!("lokiro(checkpoint): preserve prior edits for {}", short_id(&task.id)),
+                ).await;
+            }
+            if resolve_git_branch_head_sha(workspace_root, &prior.branch).await.is_some() {
+                let created_res = if prior.run_id == run_id {
+                    // Same run resumed after directory was removed while its branch still exists.
+                    let _ = Command::new(resolve_git_binary()).args(["worktree", "prune"]).current_dir(workspace_root).output().await;
+                    if let Some(parent) = existing_wt_path.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    let wt_str = existing_wt_path.to_string_lossy().replace('\\', "/");
+                    let out = Command::new(resolve_git_binary()).args(["worktree", "add", &wt_str, &prior.branch]).current_dir(workspace_root).output().await;
+                    match out {
+                        Ok(o) if o.status.success() => Ok(WorktreeInfo {
+                            repo_root: workspace_root.to_path_buf(),
+                            worktree_path: existing_wt_path.clone(),
+                            branch: prior.branch.clone(),
+                            base_ref: target_branch.clone(),
+                        }),
+                        _ => state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, Some(&prior.branch)).await,
+                    }
+                } else {
+                    state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, Some(&prior.branch)).await
+                };
+
+                if let Ok(wt_info) = created_res {
+                    let _ = state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await;
+                    let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
+                    let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+                    if prior.run_id != run_id {
+                        let _ = state.store.take_pending_worktree_merge(&prior.run_id, &task.id).await;
+                        if prior_wt_path != wt_info.worktree_path {
+                            let _ = state.worktree_mgr.cleanup_worktree(workspace_root, &prior_wt_path, Some(&prior.branch)).await;
+                        }
+                    }
+                    let _ = state.store.append_audit_event(
+                        workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"),
+                        json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy(), "resumed_from_prior": true, "prior_run_id": prior.run_id, "prior_branch": prior.branch }),
+                    ).await;
+                    let dir = wt_info.worktree_path.clone();
+                    return Ok((dir, Some((wt_info, target_branch))));
+                }
+            }
         }
 
         let wt_info = state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, None).await?;
@@ -683,7 +889,7 @@ pub(super) async fn reconcile_task_outcome(
         | TaskStatus::Cancelled => {
             if let Some((wt_info, target_branch)) = worktree_pair {
                 let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
-                let _ = cleanup_worktree_only(state, &pending).await;
+                let _ = checkpoint_or_cleanup_worktree(state, &pending, &task.title, "step_interrupted").await;
             }
         }
     }
@@ -739,17 +945,47 @@ pub(super) async fn execute_live_step_with_session(
         })
     };
 
+    let load_latest_job_session = || async {
+        let job = state.store.find_latest_runtime_job_for_task(workspace_id, &task.id, Some(RuntimeJobKind::Step)).await.ok().flatten()?;
+        let cid = job.conversation_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let provider_ok = job.provider.is_none_or(|p| p == binding.provider);
+        let transport_ok = job.transport.is_none_or(|t| t == binding.transport);
+        if !(provider_ok && transport_ok) { return None; }
+        Some(SharedConversationSession {
+            conversation_id: cid.to_string(), provider: binding.provider, transport: binding.transport, model: job.model.or_else(|| binding.model.clone()), turns: Vec::new(),
+            frozen_system_prompt: None, prefix_sha256: None, seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(), seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: vec![task.id.clone()],
+        })
+    };
+
     let mut compatible_session: Option<SharedConversationSession> = None;
     let mut session_continuation: Option<SessionContinuation> = None;
     let mut session_strategy = "fresh_shared_prefix";
     let mut lock_key: Option<String> = None;
     let mut session_key: Option<String> = None;
 
-    if is_resumable_transport(binding.transport) && shared_conversation_enabled(&task) {
-        // Priority 1: Own task revision resume (task:<task_id>).
-        if let Some(own_sess) =
-            load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key).await.filter(is_compatible_session)
-        {
+    if binding.transport == AgentTransport::AntigravityConversation && shared_conversation_enabled(&task) {
+        let prior_ag_session = load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key)
+            .await
+            .filter(|s| s.provider == AgentProvider::Antigravity && s.transport == AgentTransport::AntigravityConversation);
+        let prior_ag_session = match prior_ag_session {
+            Some(s) => Some(s),
+            None => load_latest_job_session().await,
+        };
+        if let Some(s) = prior_ag_session {
+            session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
+            session_strategy = "task_resume";
+            session_key = Some(task_session_key.clone());
+        }
+    } else if is_resumable_transport(binding.transport) && shared_conversation_enabled(&task) {
+        // Priority 1: Own task revision/checkpoint resume (task:<task_id>).
+        let own_sess = load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key)
+            .await
+            .filter(is_compatible_session);
+        let own_sess = match own_sess {
+            Some(s) => Some(s),
+            None => load_latest_job_session().await.filter(is_compatible_session),
+        };
+        if let Some(own_sess) = own_sess {
             session_continuation = Some(SessionContinuation::Resume { session_id: own_sess.conversation_id.clone() });
             compatible_session = Some(own_sess);
             session_strategy = "task_resume";
@@ -874,10 +1110,21 @@ pub(super) async fn execute_live_step_with_session(
 
     let (events_tx, events_rx) = mpsc::channel(64);
     let runtime_telemetry = Arc::new(tokio::sync::Mutex::new(RuntimeTelemetryState::new(binding.telemetry.clone())));
-    let events_handle = spawn_adapter_event_relay(
-        state.store.clone(), workspace_id.to_string(), Some(run_id.to_string()), task_id.to_string(), agent_id.clone(), step_phase,
+    let events_handle = spawn_adapter_event_relay_with_state(
+        Some(state.clone()), state.store.clone(), workspace_id.to_string(), Some(run_id.to_string()), task_id.to_string(), agent_id.clone(), step_phase,
         TelemetryRelayContext { transport: binding.transport, shared: runtime_telemetry.clone(), sync_agent_metadata: true, job_ids: vec![step_job.id.clone()] }, inherited_from_parent, events_rx,
     );
+
+    let reattach_ag_conv = if binding.transport == AgentTransport::AntigravityConversation
+        && let Some(SessionContinuation::Resume { ref session_id }) = session_continuation
+        && let Some(ag) = resolve_antigravity_adapter_for_recovery(state).await
+        && let Ok(conv) = ag.get_conversation(session_id).await
+        && extract_conversation_state_and_summary(&conv).0 == "RUN_STATE_RUNNING"
+    {
+        Some((ag, session_id.clone()))
+    } else {
+        None
+    };
 
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), step_id: step_id.to_string(), agent_id: agent_id.clone(), task: task.clone(),
@@ -886,14 +1133,21 @@ pub(super) async fn execute_live_step_with_session(
         model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: approval_callback, metadata: exec_metadata,
     };
 
-    let outcome = match adapter.execute(ctx, events_tx).await {
+    let exec_result = if let Some((ag, prior_cid)) = reattach_ag_conv {
+        let _ = state.store.report_task_progress(workspace_id, Some(run_id), task_id, &agent_id, Some(20), &format!("Re-attaching to running Antigravity conversation {prior_cid}")).await;
+        ag.attach_and_wait(step_id.to_string(), task_id.to_string(), prior_cid, binding.telemetry.effective_model.clone(), events_tx).await
+    } else {
+        adapter.execute(ctx, events_tx).await
+    };
+
+    let outcome = match exec_result {
         Ok(outcome) => { let _ = events_handle.await; outcome }
         Err(err) => {
             let _ = events_handle.await;
             let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Failed, Some(&err.to_string())).await;
             if let Some((wt_info, target_branch)) = worktree_pair {
                 let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
-                let _ = cleanup_worktree_only(state, &pending).await;
+                let _ = checkpoint_or_cleanup_worktree(state, &pending, &task.title, "step_failed").await;
             }
             return Err(err);
         }
@@ -986,7 +1240,7 @@ pub(super) async fn execute_live_shared_group(
                 let _ = state.store.finish_runtime_job(&p.job_id, RuntimeJobStatus::Failed, Some(&err_msg)).await;
                 if let Some((wt_info, target_branch)) = p.worktree_pair {
                     let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.clone(), task_id: p.task.id.clone() };
-                    let _ = cleanup_worktree_only(&state, &pending).await;
+                    let _ = checkpoint_or_cleanup_worktree(&state, &pending, &p.task.title, "shared_group_failed").await;
                 }
                 handle_worker_step_error(&state, &workspace_id, &run_id, &p.task.id, &p.agent_id, &fail_err).await;
             }
@@ -1064,8 +1318,8 @@ pub(super) async fn execute_live_shared_group(
 
     let (events_tx, events_rx) = mpsc::channel(64);
     let runtime_telemetry = Arc::new(tokio::sync::Mutex::new(RuntimeTelemetryState::new(binding.telemetry.clone())));
-    let events_handle = spawn_shared_group_event_relay(
-        state.store.clone(), workspace_id.to_string(), run_id.to_string(), parent_task_id.to_string(), targets, TelemetryRelayContext { transport: binding.transport, shared: runtime_telemetry.clone(), sync_agent_metadata: true, job_ids }, events_rx,
+    let events_handle = spawn_shared_group_event_relay_with_state(
+        Some(state.clone()), state.store.clone(), workspace_id.to_string(), run_id.to_string(), parent_task_id.to_string(), targets, TelemetryRelayContext { transport: binding.transport, shared: runtime_telemetry.clone(), sync_agent_metadata: true, job_ids }, events_rx,
     );
 
     let full_group_prompt = format!("{static_system_prefix}\n\n{dynamic_batch_body}");
