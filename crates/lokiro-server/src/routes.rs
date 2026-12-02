@@ -44,10 +44,16 @@ use crate::workspace_path::{
     resolve_or_create_workspace_in_store, workspace_path_key,
 };
 
+pub mod fs;
+use fs::*;
+
 /// Registers all `/health` and `/api/v1/*` routes.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
+        // Local Filesystem Directory Browser & Native Folder Picker
+        .route("/api/v1/fs/directories", get(list_directories))
+        .route("/api/v1/fs/pick-directory", post(pick_directory))
         // Workspaces & Antigravity Project Bindings
         .route("/api/v1/workspaces", get(list_workspaces).post(create_workspace))
         .route("/api/v1/workspaces/resolve", post(resolve_workspace))
