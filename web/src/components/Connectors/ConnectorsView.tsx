@@ -6,7 +6,7 @@ import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider, AgentTransport, ConnectorProfile, ProviderModelPreset, ReasoningEffort } from "../../types";
 import { DEFAULT_PROVIDER_PRESETS, findProviderPreset, mergeProviderPresets, normalizeModelOptions } from "../../utils/modelPresets";
-import { deriveWorkspaceAntigravityBinding } from "../../utils/workspacePath";
+import { deriveWorkspaceAntigravityBinding, isCodexProjectId } from "../../utils/workspacePath";
 import { formatRelativeTime } from "../../utils/diff";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
 import { ProviderBadge } from "../shared/StatusBadges";
@@ -592,7 +592,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                         ) : (
                           <Link2 className="h-3.5 w-3.5 text-emerald-500" />
                         )}
-                        <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">{t( "Antigravity 会话与工作空间项目对应", "Antigravity Session & Workspace Binding" )}</span>
+                        <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">{t( "对话项目与工作空间绑定（Antigravity / Codex）", "Conversation Project & Workspace Binding (Antigravity / Codex)" )}</span>
                       </div>
                       <div className="flex items-center gap-1.5">
                         <button
@@ -625,7 +625,11 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                         <span title={activeWorkspaceBinding.normalizedRootPath} className="max-w-[240px] truncate font-mono text-[10px] text-zinc-900 dark:text-zinc-100">{store.activeWorkspace.name} ({activeWorkspaceBinding.normalizedRootPath})</span>
                       </div>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-500 dark:text-zinc-400">{t("绑定 Project ID", "Bound Project ID")}</span>
+                        <span className="text-zinc-500 dark:text-zinc-400">
+                          {activeWorkspaceBinding.boundProjectId && isCodexProjectId(activeWorkspaceBinding.boundProjectId)
+                            ? t("绑定 Codex 项目", "Bound Codex Project")
+                            : t("绑定 Project ID", "Bound Project ID")}
+                        </span>
                         <span
                           className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium ${
                             activeWorkspaceBinding.status === "bound" ||

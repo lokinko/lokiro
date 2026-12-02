@@ -2995,3 +2995,205 @@ async fn antigravity_conversation_resume_reattaches_running_continues_idle_and_f
         assert!(prompt_str.contains("conv-unimpl-prev"), "prompt={prompt_str}");
     }
 }
+
+#[tokio::test]
+async fn local_project_discovery_parses_antigravity_and_codex_sources_and_codex_binding_runs_standalone() {
+    use lokiro_runtime::{
+        LocalProjectDiscoveryPaths, discover_local_antigravity_projects,
+        discover_local_codex_projects, discover_local_projects, parse_codex_config_toml_projects,
+    };
+
+    let tmp = TempDirGuard::new("lokiro-local-discovery");
+    let ag_projects_dir = tmp.path.join(".gemini").join("config").join("projects");
+    let ag_data_dir = tmp.path.join(".gemini").join("antigravity");
+    let codex_home = tmp.path.join(".codex");
+    std::fs::create_dir_all(&ag_projects_dir).unwrap();
+    std::fs::create_dir_all(&ag_data_dir).unwrap();
+    std::fs::create_dir_all(&codex_home).unwrap();
+
+    // Antigravity config/projects/*.json
+    std::fs::write(
+        ag_projects_dir.join("proj-beluga.json"),
+        json!({
+            "id": "proj-beluga",
+            "name": "beluga-claw",
+            "projectResources": {
+                "resources": [{
+                    "gitFolder": {
+                        "folderUri": "file:///d%3A/Users/Desktop/home/code/coding_space/beluga-claw",
+                        "defaultBranch": "main"
+                    }
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        ag_projects_dir.join("proj-xinliqiu.json"),
+        json!({
+            "id": "proj-xinliqiu",
+            "name": "心力球",
+            "projectResources": {
+                "resources": [{
+                    "folderUri": "file:///d%3A/Users/Desktop/home/code/coding_space/%E5%BF%83%E5%8A%9B%E7%90%83"
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        ag_projects_dir.join("sidecar.json"),
+        json!({
+            "id": "proj-sidecar",
+            "name": "swarm/swarm_board",
+            "projectResources": {},
+            "sidecar": { "sidecarId": "swarm/swarm_board" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Antigravity conversation_summaries.db
+    let ag_db_path = ag_data_dir.join("conversation_summaries.db");
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&ag_db_path)
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                workspace_uris TEXT NOT NULL,
+                last_modified_time TEXT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO conversation_summaries VALUES ('c1', 'proj-db-only', '[\"file:///d%3A/Users/Desktop/home/code/coding_space/db-repo\"]', '2026-12-01')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO conversation_summaries VALUES ('c2', 'proj-beluga', '[\"file:///D:/Users/80379121/.gemini/antigravity/worktrees/abc/swarm-1\"]', '2026-12-01')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO conversation_summaries VALUES ('c3', 'outside-of-project', '', '2026-12-01')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    // Codex state_5.sqlite
+    let codex_db_path = codex_home.join("state_5.sqlite");
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&codex_db_path)
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        sqlx::query("CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL)").execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL)").execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE project_idempotency_keys (key TEXT PRIMARY KEY, project_id TEXT NOT NULL)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO projects VALUES ('codex-mario-canonical', 'mario', 0)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO project_roots VALUES ('codex-mario-canonical', 0, 'D:\\Users\\Desktop\\home\\code\\coding_space\\mario')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO project_idempotency_keys VALUES ('legacy-mario-id', 'codex-mario-canonical')").execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    // Codex .codex-global-state.json
+    std::fs::write(
+        codex_home.join(".codex-global-state.json"),
+        json!({
+            "local-projects": {
+                "legacy-mario-id": {
+                    "id": "legacy-mario-id",
+                    "name": "mario",
+                    "rootPaths": ["D:\\Users\\Desktop\\home\\code\\coding_space\\mario"]
+                },
+                "codex-dsh-id": {
+                    "id": "codex-dsh-id",
+                    "name": "dsh-knowledge-base",
+                    "rootPaths": ["D:\\Users\\Desktop\\home\\code\\coding_space\\dsh-knowledge-base"]
+                }
+            },
+            "electron-owner-value:electron-saved-workspace-roots:user1": [
+                "D:\\Users\\Desktop\\home\\code\\ColorOSMobileAgent",
+                "D:\\Users\\80379121\\Documents\\Codex\\2026-08-24\\new-chat"
+            ],
+            "remote-projects": [
+                {
+                    "id": "remote-1",
+                    "hostId": "remote-ssh-discovered:starcli-lokinko",
+                    "label": "starcli-research",
+                    "remotePath": "/home/notebook/code/group/topo/80379121/research"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Codex config.toml
+    let toml_text = r#"
+[projects.'d:\users\desktop\home\code\coding_space\photo-agents']
+trust_level = "trusted"
+
+[projects."D:\\Users\\Desktop\\home\\code\\coding_space\\mario"]
+trust_level = "trusted"
+
+[projects.'d:\users\80379121\documents\codex\2026-08-24\new-chat']
+trust_level = "trusted"
+"#;
+    std::fs::write(codex_home.join("config.toml"), toml_text).unwrap();
+
+    let parsed_toml = parse_codex_config_toml_projects(toml_text);
+    assert_eq!(parsed_toml.len(), 2);
+    assert!(parsed_toml.iter().any(|p| p.ends_with("/photo-agents")));
+    assert!(parsed_toml.iter().any(|p| p.ends_with("/mario")));
+
+    let paths = LocalProjectDiscoveryPaths {
+        antigravity_projects_dirs: vec![ag_projects_dir],
+        antigravity_summaries_dbs: vec![ag_db_path],
+        codex_homes: vec![codex_home],
+    };
+
+    let ag = discover_local_antigravity_projects(&paths).await;
+    assert_eq!(ag.len(), 3, "expected beluga, xinliqiu, db-only (skipping sidecar & outside-of-project): {ag:?}");
+    let beluga = ag.iter().find(|p| p.id == "proj-beluga").unwrap();
+    assert_eq!(beluga.workspace_paths, vec!["D:/Users/Desktop/home/code/coding_space/beluga-claw"]);
+    let xinliqiu = ag.iter().find(|p| p.id == "proj-xinliqiu").unwrap();
+    assert_eq!(xinliqiu.workspace_paths, vec!["D:/Users/Desktop/home/code/coding_space/心力球"]);
+
+    let codex = discover_local_codex_projects(&paths).await;
+    // Expected: mario (deduped across sqlite/global-state/config.toml), dsh-knowledge-base, ColorOSMobileAgent, remote-1, photo-agents
+    assert_eq!(codex.len(), 5, "codex={codex:?}");
+    assert_eq!(codex.iter().filter(|p| p.name.eq_ignore_ascii_case("mario")).count(), 1);
+    assert!(codex.iter().any(|p| p.id == "codex:codex-mario-canonical"));
+    assert!(codex.iter().any(|p| p.id == "codex:codex-dsh-id"));
+    assert!(codex.iter().any(|p| p.name == "ColorOSMobileAgent"));
+    assert!(codex.iter().any(|p| p.name == "photo-agents"));
+    let remote = codex.iter().find(|p| p.id == "codex:remote:remote-1").unwrap();
+    assert_eq!(remote.remote_host.as_deref(), Some("starcli-lokinko"));
+
+    let combined = discover_local_projects(&paths).await;
+    assert_eq!(combined.len(), 8);
+
+    // AntigravityConversationAdapter must never forward a codex:... ID to Antigravity LS
+    let adapter = AntigravityConversationAdapter::with_endpoint("http://127.0.0.1:1", "csrf", Some("proj-host".into()))
+        .with_host_workspace_root(r"D:\Users\Desktop\home\code\coding_space\lokiro")
+        .with_auto_resolve_project(false);
+    let res = adapter
+        .resolve_project_for_workspace(
+            std::path::Path::new(r"D:\Users\Desktop\home\code\coding_space\dsh-knowledge-base"),
+            Some("dsh-knowledge-base"),
+            &json!({ "antigravity_project_id": "codex:codex-dsh-id" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.source, "codex_binding_standalone");
+    assert!(res.project_id.is_none());
+}

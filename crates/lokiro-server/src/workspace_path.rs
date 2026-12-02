@@ -112,12 +112,26 @@ pub fn evaluate_workspace_antigravity_binding(
     let matched_project = if ws_key.is_empty() {
         None
     } else {
-        projects.iter().find(|proj| {
-            proj.workspace_paths.iter().any(|candidate| {
-                let ckey = workspace_path_key(&normalize_antigravity_project_path(candidate));
-                !ckey.is_empty() && ckey == ws_key
+        projects
+            .iter()
+            .find(|proj| {
+                !lokiro_runtime::is_codex_project_id(&proj.id)
+                    && proj.workspace_paths.iter().any(|candidate| {
+                        let ckey = workspace_path_key(&normalize_antigravity_project_path(candidate));
+                        !ckey.is_empty() && ckey == ws_key
+                    })
             })
-        })
+            .or_else(|| {
+                projects.iter().find(|proj| {
+                    lokiro_runtime::is_codex_project_id(&proj.id)
+                        && proj.remote_host.is_none()
+                        && proj.workspace_paths.iter().any(|candidate| {
+                            let ckey =
+                                workspace_path_key(&normalize_antigravity_project_path(candidate));
+                            !ckey.is_empty() && ckey == ws_key
+                        })
+                })
+            })
     };
 
     let is_host_same = host_key
@@ -130,6 +144,31 @@ pub fn evaluate_workspace_antigravity_binding(
     let (status, warning) = if let Some(ref pid) = bound_pid {
         if lokiro_runtime::is_standalone_antigravity_project_id(pid) {
             (WorkspaceProjectBindingStatus::Bound, None)
+        } else if lokiro_runtime::is_codex_project_id(pid) {
+            let bound_project_obj = projects.iter().find(|p| p.id == *pid);
+            let bound_path_conflicts = bound_project_obj.is_some_and(|p| {
+                p.remote_host.is_none()
+                    && !p.workspace_paths.is_empty()
+                    && !p.workspace_paths.iter().any(|candidate| {
+                        let ckey =
+                            workspace_path_key(&normalize_antigravity_project_path(candidate));
+                        !ckey.is_empty() && ckey == ws_key
+                    })
+            });
+            if bound_path_conflicts {
+                let suggestion = matched_project
+                    .map(|m| format!(" Discovered matching project '{}' ({}).", m.name, m.id))
+                    .unwrap_or_default();
+                (
+                    WorkspaceProjectBindingStatus::Mismatch,
+                    Some(format!(
+                        "Workspace '{}' ({normalized_root_path}) is bound to Codex project '{pid}', which belongs to a different path.{suggestion}",
+                        ws.name
+                    )),
+                )
+            } else {
+                (WorkspaceProjectBindingStatus::Bound, None)
+            }
         } else {
             let bound_project_obj = projects.iter().find(|p| p.id == *pid);
             let bound_path_conflicts = bound_project_obj.is_some_and(|p| {

@@ -1,16 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, ListTodo, MessageSquare, MessagesSquare, Moon, Pause, Play, Plug, Plus, RefreshCw, Sparkles, Square, Sun,
+  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, Link2, ListTodo, MessageSquare, MessagesSquare, Moon, Pause, Play, Plug, Plus, RefreshCw, Settings2, Square, Sun,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { ModalShell } from "../shared/ModalShell";
-import { WorkspacePathPicker } from "../shared/WorkspacePathPicker";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { formatWorkspacePathSummary, getWorkspaceAccent } from "../../state/workspaceSync";
-import type { ConsoleTab, IsolationMode } from "../../types";
-import {
-  ANTIGRAVITY_STANDALONE_PROJECT_ID, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding, deriveWorkspaceNameFromPath, findWorkspaceByWorkingPath, isStandaloneAntigravityProjectId, normalizeWorkingPath,
-} from "../../utils/workspacePath";
+import type { ConsoleTab, Workspace } from "../../types";
+import { deriveWorkspaceAntigravityBinding, normalizeWorkingPath, type DerivedWorkspaceAntigravityBinding } from "../../utils/workspacePath";
+import { WorkspaceCreateModal, WorkspaceSettingsModal } from "../shared/WorkspaceModals";
 
 interface HeaderProps { store: LokiroStore; }
 
@@ -19,18 +16,31 @@ export function Header({ store }: HeaderProps) {
   const [wsMenuOpen, setWsMenuOpen] = useState(false);
   const wsMenuRef = useRef<HTMLDivElement | null>(null);
   const [showNewWs, setShowNewWs] = useState(false);
-  const [showAdvancedWs, setShowAdvancedWs] = useState(false);
-  const [wsName, setWsName] = useState("");
-  const [wsPath, setWsPath] = useState("");
-  const [wsDesc, setWsDesc] = useState("");
-  const [wsIso, setWsIso] = useState<IsolationMode>("git_worktree");
-  const [wsProjectId, setWsProjectId] = useState("");
-  const [creating, setCreating] = useState(false);
+  const [editingWsId, setEditingWsId] = useState<string | null>(null);
 
   const activeAccent = getWorkspaceAccent(store.activeWorkspace?.id ?? store.activeWorkspaceId);
   const activePathSummary = formatWorkspacePathSummary(store.activeWorkspace?.root_path, 2);
 
   const lastSeq = store.auditEvents.length > 0 ? store.auditEvents[store.auditEvents.length - 1].seq : 0;
+
+  const bindingByWsId = useMemo(() => {
+    const map: Record<string, DerivedWorkspaceAntigravityBinding> = {};
+    for (const ws of store.workspaces) {
+      map[ws.id] = deriveWorkspaceAntigravityBinding(
+        ws,
+        store.antigravityProjects,
+        store.hostAntigravityProjectId,
+        store.hostWorkspaceRoot
+      );
+    }
+    return map;
+  }, [store.workspaces, store.antigravityProjects, store.hostAntigravityProjectId, store.hostWorkspaceRoot]);
+
+  const activeBinding = store.activeWorkspace ? bindingByWsId[store.activeWorkspace.id] : undefined;
+  const editingWorkspace: Workspace | null = useMemo(
+    () => (editingWsId ? store.workspaces.find((w) => w.id === editingWsId) ?? null : null),
+    [editingWsId, store.workspaces]
+  );
 
   const navItems: Array<{
     id: ConsoleTab;
@@ -56,67 +66,24 @@ export function Header({ store }: HeaderProps) {
     return () => { window.removeEventListener("mousedown", onPointerDown); window.removeEventListener("keydown", onKeyDown); };
   }, [wsMenuOpen]);
 
-  useEffect(() => {
-    if (!showNewWs) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); setShowNewWs(false); }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showNewWs]);
-
-  const normalizedWsPath = useMemo(() => normalizeWorkingPath(wsPath), [wsPath]);
-  const existingSamePathWs = useMemo(
-    () => findWorkspaceByWorkingPath(store.workspaces, wsPath),
-    [store.workspaces, wsPath]
-  );
-  const derivedWsName = useMemo(
-    () => deriveWorkspaceNameFromPath(normalizedWsPath),
-    [normalizedWsPath]
-  );
-  const createDraftBinding = useMemo(() => {
-    if (!normalizedWsPath) return null;
-    return deriveWorkspaceAntigravityBinding(
-      {
-        name: wsName.trim() || derivedWsName || "workspace",
-        root_path: normalizedWsPath,
-        antigravity_project_id: wsProjectId.trim() || existingSamePathWs?.antigravity_project_id || null,
-      },
-      store.antigravityProjects,
-      store.hostAntigravityProjectId,
-      store.hostWorkspaceRoot
-    );
-  }, [normalizedWsPath, wsName, derivedWsName, wsProjectId, existingSamePathWs, store.antigravityProjects, store.hostAntigravityProjectId, store.hostWorkspaceRoot]);
-
   const openNewWsModal = () => {
     setShowNewWs(true);
     void store.refreshAntigravityProjects({ silent: true });
   };
 
-  const handleCreateWorkspace = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!normalizedWsPath) return;
-    setCreating(true);
-    try {
-      await store.resolveOrCreateWorkspaceByPath({
-        root_path: normalizedWsPath,
-        name: wsName.trim() || undefined,
-        description: wsDesc.trim() || undefined,
-        default_isolation: wsIso,
-        antigravity_project_id: wsProjectId.trim() || null,
-      });
-      setShowNewWs(false);
-      setShowAdvancedWs(false);
-      setWsName("");
-      setWsPath("");
-      setWsDesc("");
-      setWsProjectId("");
-    } catch (err) {
-      store.notify(
-        "error",
-        err instanceof Error ? err.message : t("创建工作区失败", "Failed to create workspace")
-      );
-    } finally { setCreating(false); }
+  const handleToggleWsMenu = () => {
+    setWsMenuOpen((open) => {
+      const next = !open;
+      if (next && store.antigravityProjects.length === 0) {
+        void store.refreshAntigravityProjects({ silent: true });
+      }
+      return next;
+    });
+  };
+
+  const handleRefreshWorkspaces = () => {
+    void store.refreshWorkspaceSummaries({ includeWorkspaceList: store.backendMode === "live" });
+    void store.refreshAntigravityProjects({ silent: true });
   };
 
   const isControllableStatus = (status: string) =>
@@ -160,7 +127,7 @@ export function Header({ store }: HeaderProps) {
                 title={
                   store.activeWorkspace ? `${store.activeWorkspace.name} · ${normalizeWorkingPath(store.activeWorkspace.root_path)} (${isolationLabel(store.activeWorkspace.default_isolation)})` : t("选择工作区", "Select workspace")
                 }
-                onClick={() => setWsMenuOpen((open) => !open)}
+                onClick={handleToggleWsMenu}
                 className={`inline-flex max-w-[180px] items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-medium text-zinc-800 outline-none transition sm:max-w-[230px] 2xl:max-w-[320px] dark:text-zinc-100 ${
                   wsMenuOpen
                     ? `${activeAccent.activeCardClass} shadow-2xs`
@@ -169,18 +136,33 @@ export function Header({ store }: HeaderProps) {
               >
                 <span className={`h-2 w-2 shrink-0 rounded-full ${activeAccent.dotClass}`} />
                 <span className="truncate">{store.activeWorkspace?.name ?? t("选择工作区", "Select workspace")}</span>
+                {activeBinding?.status === "mismatch" && (
+                  <AlertTriangle className="h-3 w-3 shrink-0 text-amber-500" aria-label={t("项目绑定不匹配", "Project binding mismatch")} />
+                )}
                 {store.activeWorkspace && ( <span className="hidden max-w-[110px] shrink-0 truncate font-mono text-[10px] font-normal text-zinc-400 2xl:inline dark:text-zinc-500">{activePathSummary}</span> )}
                 <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform ${ wsMenuOpen ? "rotate-180" : "" }`} />
               </button>
 
               {wsMenuOpen && (
-                <div role="listbox" aria-label={t("项目空间列表", "Project Spaces")} className="absolute left-0 top-full z-40 mt-1.5 w-72 max-w-[calc(100vw-6rem)] overflow-hidden rounded-xl border border-zinc-200/90 bg-white/98 shadow-xl backdrop-blur-md sm:w-76 dark:border-zinc-800 dark:bg-zinc-900/98">
+                <div role="listbox" aria-label={t("项目空间列表", "Project Spaces")} className="absolute left-0 top-full z-40 mt-1.5 w-76 max-w-[calc(100vw-4rem)] overflow-hidden rounded-xl border border-zinc-200/90 bg-white/98 shadow-xl backdrop-blur-md sm:w-84 dark:border-zinc-800 dark:bg-zinc-900/98">
                   <div className="flex items-center justify-between border-b border-zinc-200/70 px-3 py-2 text-[11px] font-medium text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
-                    <span className="inline-flex items-center gap-1.5"><FolderKanban className="h-3.5 w-3.5" /> {t("切换项目空间", "Switch Project Space")}</span>
-                    <span className="font-mono text-[10px]">{store.workspaces.length}</span>
+                    <span className="inline-flex items-center gap-1.5"><FolderKanban className="h-3.5 w-3.5" /> {t("切换工作区", "Switch Workspace")}</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[10px]">{store.workspaces.length}</span>
+                      <button
+                        type="button"
+                        disabled={store.summariesRefreshing}
+                        onClick={handleRefreshWorkspaces}
+                        title={t("刷新工作区与项目发现", "Refresh workspaces & discovered projects")}
+                        aria-label={t("刷新工作区与项目发现", "Refresh workspaces & discovered projects")}
+                        className="inline-flex h-5 w-5 items-center justify-center rounded text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 disabled:opacity-50 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${store.summariesRefreshing ? "animate-spin" : ""}`} />
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="max-h-72 space-y-1 overflow-y-auto p-1.5">
+                  <div className="max-h-80 space-y-1 overflow-y-auto p-1.5">
                     {store.workspaces.map((ws) => {
                       const isActive = ws.id === store.activeWorkspaceId;
                       const accent = getWorkspaceAccent(ws.id);
@@ -190,34 +172,66 @@ export function Header({ store }: HeaderProps) {
                         summary && (summary.activeRuns > 0 || summary.runningTasks > 0)
                       );
                       const pendingCount = summary?.pendingApprovals ?? 0;
+                      const binding = bindingByWsId[ws.id];
 
                       return (
-                        <button
+                        <div
                           key={ws.id}
-                          type="button"
                           role="option"
+                          tabIndex={0}
                           aria-selected={isActive}
-                          title={`${ws.name}\n${normalizeWorkingPath(ws.root_path)}\n${isolationLabel(ws.default_isolation)}`}
+                          title={`${ws.name}\n${normalizeWorkingPath(ws.root_path)}\n${isolationLabel(ws.default_isolation)}${binding ? `\n${t(binding.labelZh, binding.labelEn)}` : ""}`}
                           onClick={() => {
                             setWsMenuOpen(false);
                             void store.selectWorkspace(ws.id);
                           }}
-                          className={`group relative flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition ${
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setWsMenuOpen(false);
+                              void store.selectWorkspace(ws.id);
+                            }
+                          }}
+                          className={`group relative flex w-full cursor-pointer flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition ${
                             isActive
                               ? accent.activeCardClass
                               : "border-transparent hover:bg-zinc-100/80 dark:hover:bg-zinc-800/70"
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-1.5"><span className={`h-2 w-2 shrink-0 rounded-full ${accent.dotClass}`} /> <span className={`truncate text-xs ${ isActive ? "font-semibold text-zinc-900 dark:text-zinc-50" : "font-medium text-zinc-700 dark:text-zinc-200" }`}>{ws.name}</span></div>
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className={`h-2 w-2 shrink-0 rounded-full ${accent.dotClass}`} />
+                              <span className={`truncate text-xs ${isActive ? "font-semibold text-zinc-900 dark:text-zinc-50" : "font-medium text-zinc-700 dark:text-zinc-200"}`}>{ws.name}</span>
+                            </div>
 
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {hasActivity && ( <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" title={t("运行中", "Active")} /> )}
+                            <div className="flex shrink-0 items-center gap-1">
+                              {hasActivity && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" title={t("运行中", "Active")} />}
                               {summary && (
-                                <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-zinc-500 dark:text-zinc-400"><ListTodo className="h-2.5 w-2.5 opacity-70" /> {summary.totalTasks}</span>
+                                <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                                  <ListTodo className="h-2.5 w-2.5 opacity-70" /> {summary.totalTasks}
+                                </span>
                               )}
-                              {pendingCount > 0 && ( <span className="inline-flex items-center rounded-full bg-violet-500/15 px-1.5 py-0.25 font-mono text-[10px] font-semibold text-violet-700 dark:bg-violet-500/25 dark:text-violet-300">{pendingCount}</span> )}
-                              {isActive && ( <Check className={`h-3.5 w-3.5 ${accent.textClass}`} /> )}
+                              {pendingCount > 0 && (
+                                <span className="inline-flex items-center rounded-full bg-violet-500/15 px-1.5 py-0.25 font-mono text-[10px] font-semibold text-violet-700 dark:bg-violet-500/25 dark:text-violet-300">{pendingCount}</span>
+                              )}
+                              {isActive && <Check className={`h-3.5 w-3.5 ${accent.textClass}`} />}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setWsMenuOpen(false);
+                                  setEditingWsId(ws.id);
+                                }}
+                                title={t("工作区设置与项目绑定", "Workspace settings & project binding")}
+                                aria-label={t(`设置 ${ws.name}`, `Configure ${ws.name}`)}
+                                className={`inline-flex h-5 w-5 items-center justify-center rounded-md transition ${
+                                  binding?.status === "mismatch"
+                                    ? "bg-amber-500/15 text-amber-600 hover:bg-amber-500/25 dark:text-amber-300"
+                                    : "text-zinc-400 opacity-75 hover:bg-zinc-200/70 hover:text-zinc-800 hover:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 dark:hover:bg-zinc-700 dark:hover:text-zinc-100"
+                                }`}
+                              >
+                                <Settings2 className="h-3 w-3" />
+                              </button>
                             </div>
                           </div>
 
@@ -227,7 +241,28 @@ export function Header({ store }: HeaderProps) {
                             </span>
                             <span className="shrink-0 text-[10px] opacity-80">{isolationLabel(ws.default_isolation)}</span>
                           </div>
-                        </button>
+
+                          {binding && (
+                            <div className="flex items-center gap-1.5 pl-3.5 text-[10px]">
+                              <span
+                                className={`inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.25 font-medium ${
+                                  binding.status === "bound" || binding.status === "host_matched"
+                                    ? "bg-emerald-500/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                                    : binding.status === "mismatch"
+                                    ? "bg-amber-500/15 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300"
+                                    : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400"
+                                }`}
+                              >
+                                {binding.status === "mismatch" ? (
+                                  <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                                ) : (
+                                  <Link2 className="h-2.5 w-2.5 shrink-0" />
+                                )}
+                                <span className="truncate">{t(binding.labelZh, binding.labelEn)}</span>
+                              </span>
+                            </div>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
@@ -235,7 +270,7 @@ export function Header({ store }: HeaderProps) {
                   <div className="border-t border-zinc-200/70 p-1.5 dark:border-zinc-800">
                     <button type="button" onClick={() => { setWsMenuOpen(false); openNewWsModal(); }} className="flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-indigo-600 transition hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-500/10">
                       <Plus className="h-3.5 w-3.5" />
-                      {t("新建项目空间", "New Project Space")}
+                      {t("新建工作区", "New Workspace")}
                     </button>
                   </div>
                 </div>
@@ -249,6 +284,21 @@ export function Header({ store }: HeaderProps) {
               >
                 <Plus className="h-3.5 w-3.5" />
               </button>
+              {store.activeWorkspace && (
+                <button
+                  type="button"
+                  onClick={() => setEditingWsId(store.activeWorkspace!.id)}
+                  title={t("当前工作区设置与项目绑定", "Active workspace settings & project binding")}
+                  aria-label={t("当前工作区设置与项目绑定", "Active workspace settings & project binding")}
+                  className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition ${
+                    activeBinding?.status === "mismatch"
+                      ? "bg-amber-500/15 text-amber-600 hover:bg-amber-500/25 dark:text-amber-300"
+                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
 
@@ -386,161 +436,8 @@ export function Header({ store }: HeaderProps) {
         </div>
       </header>
 
-      {/* Create Workspace Modal */}
-      {showNewWs && (
-        <ModalShell
-          onClose={() => setShowNewWs(false)}
-          maxWidthClass="max-w-lg"
-          icon={<FolderKanban className="h-4 w-4" />}
-          title={t("新建工作区", "New Workspace")}
-          onSubmit={handleCreateWorkspace}
-          footer={
-            <>
-              <button type="button" onClick={() => setShowNewWs(false)} className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800">
-                {t("取消", "Cancel")}
-              </button>
-              <button type="submit" disabled={creating || !normalizedWsPath} className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50">
-                {creating ? t("处理中...", "Working...") : existingSamePathWs ? t("切换到工作区", "Switch to Workspace") : t("创建", "Create")}
-              </button>
-            </>
-          }
-        >
-          <div className="space-y-3.5 text-xs">
-            <div>
-              <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("仓库根目录 / 工作路径", "Repository Path / Working Directory")}</label>
-              <WorkspacePathPicker
-                required
-                autoFocus
-                value={wsPath}
-                onChange={setWsPath}
-                backendMode={store.backendMode}
-                placeholder="e.g. D:/workspace/lokiro"
-                dialogTitle={t("选择工作区根目录", "Select Workspace Directory")}
-                notify={store.notify}
-              />
-              {normalizedWsPath && (
-                <div
-                  className={`mt-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] ${
-                    existingSamePathWs
-                      ? "border-indigo-200 bg-indigo-50/70 text-indigo-800 dark:border-indigo-500/35 dark:bg-indigo-950/30 dark:text-indigo-200"
-                      : "border-zinc-200/80 bg-zinc-50 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-300"
-                  }`}
-                >
-                  {existingSamePathWs ? (
-                    <>
-                      <span className="font-semibold">{t(`已存在同路径工作区 "${existingSamePathWs.name}"，提交将直接复用并切换`, `Existing workspace "${existingSamePathWs.name}" matches this path — submitting will reuse & switch to it`)}</span>
-                      <div className="mt-0.5 font-mono text-[10px] opacity-80">{normalizedWsPath}</div>
-                    </>
-                  ) : (
-                    <div className="font-mono text-[10px]">{t("规范化路径: ", "Normalized: ")} {normalizedWsPath}</div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div>
-              <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("名称（可选，默认取目录名）", "Name (optional, defaults to folder name)")}</label>
-              <input
-                value={wsName}
-                onChange={(e) => setWsName(e.target.value)}
-                placeholder={derivedWsName || "e.g. lokiro-backend"}
-                disabled={Boolean(existingSamePathWs)}
-                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none transition focus:border-indigo-500 disabled:opacity-55 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
-              />
-            </div>
-
-            {/* Antigravity Project binding */}
-            <div className="space-y-1.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="font-medium text-zinc-700 dark:text-zinc-300">{t("Antigravity 对话项目（可选）", "Antigravity Project (optional)")}</label>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {createDraftBinding?.matchedProject &&
-                    wsProjectId.trim() !== createDraftBinding.matchedProject.id && (
-                      <button
-                        type="button"
-                        onClick={() => setWsProjectId(createDraftBinding.matchedProject?.id ?? "")}
-                        className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
-                      >
-                        <Sparkles className="h-2.5 w-2.5" />
-                        {t(`填充匹配项: ${createDraftBinding.matchedProject.name}`, `Use match: ${createDraftBinding.matchedProject.name}`)}
-                      </button>
-                    )}
-                  {!isStandaloneAntigravityProjectId(wsProjectId) && (
-                    <button
-                      type="button"
-                      onClick={() => setWsProjectId(ANTIGRAVITY_STANDALONE_PROJECT_ID)}
-                      className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                    >
-                      {t("独立工作区会话 (outside-of-project)", "Standalone (outside-of-project)")}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {store.antigravityProjects.length > 0 && (
-                <select
-                  value={store.antigravityProjects.some((p) => p.id === wsProjectId) ? wsProjectId : ""}
-                  onChange={(e) => setWsProjectId(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
-                >
-                  <option value="">{t("— 选择已发现的 Antigravity 项目 —", "— Select discovered Antigravity project —")}</option>
-                  {store.antigravityProjects.map((proj) => {
-                    const exact = normalizedWsPath &&
-                      proj.workspace_paths.some((p) => antigravityProjectPathMatches(normalizedWsPath, p));
-                    return (
-                      <option key={proj.id} value={proj.id}>
-                        {exact ? "★ " : ""}{proj.name} ({proj.id}){proj.workspace_paths[0] ? ` · ${proj.workspace_paths[0]}` : ""}
-                      </option>
-                    );
-                  })}
-                </select>
-              )}
-
-              <input
-                value={wsProjectId}
-                onChange={(e) => setWsProjectId(e.target.value)}
-                placeholder={t("或手动输入 antigravity_project_id...", "Or enter antigravity_project_id manually...")}
-                className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
-              />
-
-              {createDraftBinding?.status === "mismatch" && (
-                <p className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span>{t(createDraftBinding.warningZh ?? "", createDraftBinding.warningEn ?? "")}</span>
-                </p>
-              )}
-            </div>
-
-            <button type="button" onClick={() => setShowAdvancedWs((v) => !v)} className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200">
-              <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showAdvancedWs ? "rotate-180" : ""}`} />
-              {t("更多选项", "More options")}
-            </button>
-
-            {showAdvancedWs && (
-              <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
-                <div>
-                  <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("默认隔离模式", "Default Isolation")}</label>
-                  <select value={wsIso} onChange={(e) => setWsIso(e.target.value as IsolationMode)} className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100">
-                    <option value="git_worktree">{t("Git 工作树（分支隔离）", "Git Worktree (isolated branches)")}</option>
-                    <option value="shared_lock">{t("共享文件锁（Glob 租约）", "Shared Lock (file globs)")}</option>
-                    <option value="read_only">{t("只读", "Read Only")}</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("简介", "Description")}</label>
-                  <textarea
-                    rows={2}
-                    value={wsDesc}
-                    onChange={(e) => setWsDesc(e.target.value)}
-                    placeholder={t("可选描述", "Optional summary")}
-                    className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-        </ModalShell>
-      )}
+      <WorkspaceCreateModal open={showNewWs} onClose={() => setShowNewWs(false)} store={store} />
+      <WorkspaceSettingsModal workspace={editingWorkspace} onClose={() => setEditingWsId(null)} store={store} />
     </>
   );
 }

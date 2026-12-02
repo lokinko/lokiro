@@ -4449,7 +4449,7 @@ async fn workspace_antigravity_project_binding_discovery_resolve_and_orchestrato
     let (listener, addr) = bind_mock().await;
     let (state, _cmd_rx) = AppState::with_port(store, addr.port());
     *state.antigravity_session_override.write().await = Some(AntigravitySessionOverride {
-        ls_base_url: Some(format!("http://{ls_addr}")), csrf_token: Some("csrf-e2e-test".to_string()), host_project_id: Some("proj-lokiro-host".to_string()), host_workspace_root: Some(r"D:\Users\Desktop\home\code\coding_space\lokiro".to_string()),
+        ls_base_url: Some(format!("http://{ls_addr}")), csrf_token: Some("csrf-e2e-test".to_string()), host_project_id: Some("proj-lokiro-host".to_string()), host_workspace_root: Some(r"D:\Users\Desktop\home\code\coding_space\lokiro".to_string()), local_discovery_paths: None,
     });
     *state.antigravity_conversation_override.write().await = Some(AntigravityConversationAdapter::with_endpoint( format!("http://{ls_addr}"), "csrf-e2e-test", Some("proj-lokiro-host".to_string()), ).with_poll_interval(Duration::from_millis(10)));
 
@@ -4587,7 +4587,7 @@ async fn antigravity_list_conversations_discovery_and_standalone_outside_project
     let (state, _cmd_rx) = AppState::with_port(store, addr.port());
     *state.antigravity_session_override.write().await = Some(AntigravitySessionOverride {
         ls_base_url: Some(format!("http://{ls_addr}")), csrf_token: Some("csrf-real-shape".to_string()),
-        host_project_id: Some("7be74ab0-a61d-4d82-b490-2a81a69dbbe8".to_string()), host_workspace_root: Some(r"D:\Users\Desktop\home\code\coding_space\lokiro".to_string()),
+        host_project_id: Some("7be74ab0-a61d-4d82-b490-2a81a69dbbe8".to_string()), host_workspace_root: Some(r"D:\Users\Desktop\home\code\coding_space\lokiro".to_string()), local_discovery_paths: None,
     });
     *state.antigravity_conversation_override.write().await = Some(
         AntigravityConversationAdapter::with_endpoint(
@@ -5018,6 +5018,7 @@ async fn workspace_path_change_clears_stale_binding_normalizes_standalone_and_ev
         csrf_token: Some("csrf-binding-sync".to_string()),
         host_project_id: Some("proj-host-ls".to_string()),
         host_workspace_root: Some(r"D:\repos\host-repo".to_string()),
+        local_discovery_paths: None,
     });
 
     let app = build_app(state.clone(), None, None);
@@ -5327,4 +5328,128 @@ async fn e2e_dag_independent_branches_and_shared_lock_lease_serialization() {
     // Now approve leaf_b -> branch_b and root complete!
     resolve_approval(addr, leaf_b_app["id"].as_str().unwrap(), "approved", "Approve branch B leaf").await;
     wait_run_status(addr, &br_run_id, Duration::from_secs(10), "completed").await;
+}
+
+#[tokio::test]
+async fn local_antigravity_and_codex_project_discovery_and_binding() {
+    use lokiro_runtime::LocalProjectDiscoveryPaths;
+    use lokiro_server::state::AntigravitySessionOverride;
+
+    let tmp = TempDirGuard::new("lokiro-e2e-multi-project-discovery");
+    let ag_projects_dir = tmp.path.join(".gemini").join("config").join("projects");
+    let ag_data_dir = tmp.path.join(".gemini").join("antigravity");
+    let codex_home = tmp.path.join(".codex");
+    std::fs::create_dir_all(&ag_projects_dir).unwrap();
+    std::fs::create_dir_all(&ag_data_dir).unwrap();
+    std::fs::create_dir_all(&codex_home).unwrap();
+
+    // Antigravity projects: beluga-claw & 心力球 + sidecar
+    std::fs::write(
+        ag_projects_dir.join("proj-beluga-cfg.json"),
+        json!({
+            "id": "proj-beluga-cfg",
+            "name": "beluga-claw",
+            "projectResources": {
+                "resources": [{
+                    "gitFolder": { "folderUri": "file:///d%3A/Users/Desktop/home/code/coding_space/beluga-claw" }
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        ag_projects_dir.join("proj-xinliqiu.json"),
+        json!({
+            "id": "proj-xinliqiu",
+            "name": "心力球",
+            "projectResources": {
+                "resources": [{
+                    "folderUri": "file:///d%3A/Users/Desktop/home/code/coding_space/%E5%BF%83%E5%8A%9B%E7%90%83"
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Codex config.toml + .codex-global-state.json
+    std::fs::write(
+        codex_home.join(".codex-global-state.json"),
+        json!({
+            "local-projects": {
+                "codex-mario-uuid": {
+                    "id": "codex-mario-uuid",
+                    "name": "mario",
+                    "rootPaths": ["D:\\Users\\Desktop\\home\\code\\coding_space\\mario"]
+                }
+            },
+            "remote-projects": [
+                {
+                    "id": "codex-remote-1",
+                    "hostId": "remote-ssh-discovered:pai-lokinko",
+                    "label": "research",
+                    "remotePath": "/home/notebook/code/group/topo/80379121/research"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        codex_home.join("config.toml"),
+        "[projects.'d:\\users\\desktop\\home\\code\\coding_space\\topomobile']\ntrust_level = \"trusted\"\n",
+    )
+    .unwrap();
+
+    let store = Store::in_memory().await.unwrap();
+    let (listener, addr) = bind_mock().await;
+    let (state, _cmd_rx) = AppState::with_port(store, addr.port());
+    *state.antigravity_session_override.write().await = Some(AntigravitySessionOverride {
+        ls_base_url: None,
+        csrf_token: None,
+        host_project_id: Some("proj-lokiro-host".to_string()),
+        host_workspace_root: Some(r"D:\Users\Desktop\home\code\coding_space\lokiro".to_string()),
+        local_discovery_paths: Some(LocalProjectDiscoveryPaths {
+            antigravity_projects_dirs: vec![ag_projects_dir],
+            antigravity_summaries_dbs: vec![ag_data_dir.join("conversation_summaries.db")],
+            codex_homes: vec![codex_home],
+        }),
+    });
+
+    let app = build_app(state.clone(), None, None);
+    let srv_handle = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+    let projects_res = api_get(addr, "/api/v1/antigravity/projects").await;
+    assert_eq!(projects_res["available"], true);
+    let projects = projects_res["projects"].as_array().unwrap();
+    assert!(projects.iter().any(|p| p["id"] == "proj-lokiro-host" && p["provider"] == "antigravity"));
+    assert!(projects.iter().any(|p| p["id"] == "proj-beluga-cfg" && p["provider"] == "antigravity"));
+    assert!(projects.iter().any(|p| p["id"] == "proj-xinliqiu" && p["provider"] == "antigravity"));
+    assert!(projects.iter().any(|p| p["id"] == "codex:codex-mario-uuid" && p["provider"] == "codex"));
+    assert!(projects.iter().any(|p| p["name"] == "topomobile" && p["provider"] == "codex"));
+    assert!(projects.iter().any(|p| p["id"] == "codex:remote:codex-remote-1" && p["remote_host"] == "pai-lokinko"));
+
+    // Resolve Antigravity-matched workspace
+    let ws_beluga_id = create_ws_body(addr, json!({
+        "name": "beluga-claw",
+        "root_path": r"D:\Users\Desktop\home\code\coding_space\beluga-claw"
+    })).await;
+    let res_beluga = api_post(addr, &format!("/api/v1/workspaces/{ws_beluga_id}/antigravity-project/resolve"), json!({}), 200).await;
+    assert_eq!(res_beluga["resolved"], true);
+    assert_eq!(res_beluga["source"], "antigravity_local_match");
+    assert_eq!(res_beluga["workspace"]["antigravity_project_id"], "proj-beluga-cfg");
+
+    // Resolve Codex-only workspace
+    let ws_mario_id = create_ws_body(addr, json!({
+        "name": "mario",
+        "root_path": r"D:\Users\Desktop\home\code\coding_space\mario"
+    })).await;
+    let res_mario = api_post(addr, &format!("/api/v1/workspaces/{ws_mario_id}/antigravity-project/resolve"), json!({}), 200).await;
+    assert_eq!(res_mario["resolved"], true);
+    assert_eq!(res_mario["source"], "codex_project_match");
+    assert_eq!(res_mario["workspace"]["antigravity_project_id"], "codex:codex-mario-uuid");
+    assert_eq!(res_mario["binding"]["status"], "bound");
+
+    srv_handle.abort();
 }

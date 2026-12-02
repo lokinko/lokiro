@@ -172,7 +172,12 @@ impl AntigravityCliAdapter {
     }
 
     pub fn resolve_project_env_action(ctx: &ExecutionContext, host_workspace_root_override: Option<&Path>) -> CliProjectEnvAction {
-        if let Some(explicit) = extract_explicit_project_id(&ctx.metadata) { return CliProjectEnvAction::Set(explicit); }
+        if let Some(explicit) = extract_explicit_project_id(&ctx.metadata) {
+            if is_standalone_antigravity_project_id(&explicit) || is_codex_project_id(&explicit) {
+                return CliProjectEnvAction::Remove;
+            }
+            return CliProjectEnvAction::Set(explicit);
+        }
         let host_root = read_nonempty_json_str(&ctx.metadata, "host_workspace_root").map(PathBuf::from).or_else(|| host_workspace_root_override.map(Path::to_path_buf)).or_else(default_host_workspace_root);
         let Some(host_root) = host_root else { return CliProjectEnvAction::Inherit; };
         let host_norm = resolve_workspace_root_for_comparison(&host_root.to_string_lossy(), None);
@@ -460,7 +465,18 @@ fn infer_antigravity_tier_hint(lower: &str) -> Option<AntigravityModelTier> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AntigravityProjectInfo { pub id: String, pub name: String, #[serde(default)] pub workspace_paths: Vec<String> }
+pub struct AntigravityProjectInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub workspace_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_host: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AntigravityProjectResolution {
@@ -516,11 +532,18 @@ pub fn normalize_antigravity_project_path(raw: &str) -> String {
 }
 
 pub const ANTIGRAVITY_STANDALONE_PROJECT_ID: &str = "outside-of-project";
+pub const CODEX_PROJECT_ID_PREFIX: &str = "codex:";
 
 pub fn is_standalone_antigravity_project_id(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.eq_ignore_ascii_case(ANTIGRAVITY_STANDALONE_PROJECT_ID)
         || trimmed.eq_ignore_ascii_case("standalone")
+}
+
+pub fn is_codex_project_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() > CODEX_PROJECT_ID_PREFIX.len()
+        && trimmed[..CODEX_PROJECT_ID_PREFIX.len()].eq_ignore_ascii_case(CODEX_PROJECT_ID_PREFIX)
 }
 
 pub fn antigravity_project_path_matches(workspace_root: &str, candidate_path: &str) -> bool {
@@ -585,7 +608,10 @@ pub fn collect_paths_from_value(val: &Value, out: &mut Vec<String>) {
         Value::Object(map) => {
             for key in [
                 "workspacePaths", "workspace_paths", "workspaceUris", "workspace_uris", "workspacePath", "workspace_path", "workspaceUri", "workspace_uri",
-                "rootPath", "root_path", "rootUri", "root_uri", "path", "uri", "directory", "dir", "cwd", "folders", "roots", "paths", "directories",
+                "rootPath", "root_path", "rootUri", "root_uri", "rootPaths", "root_paths", "remotePath", "remote_path",
+                "projectResources", "project_resources", "resources", "gitFolder", "git_folder", "localFolder", "local_folder",
+                "folder", "folderUri", "folder_uri", "folderPath", "folder_path",
+                "path", "uri", "directory", "dir", "cwd", "folders", "roots", "paths", "directories",
             ] {
                 if let Some(child) = map.get(key) { collect_paths_from_value(child, out); }
             }
@@ -594,13 +620,34 @@ pub fn collect_paths_from_value(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn merge_project_info(by_id: &mut HashMap<String, usize>, results: &mut Vec<AntigravityProjectInfo>, info: AntigravityProjectInfo) {
+pub(crate) fn merge_project_info(by_id: &mut HashMap<String, usize>, results: &mut Vec<AntigravityProjectInfo>, info: AntigravityProjectInfo) {
     if let Some(&idx) = by_id.get(&info.id) {
         let existing = &mut results[idx];
-        if existing.name == existing.id && info.name != info.id { existing.name = info.name; }
+        let existing_had_paths = !existing.workspace_paths.is_empty();
+        if (existing.name == existing.id || (!existing_had_paths && !info.workspace_paths.is_empty()))
+            && !info.name.is_empty()
+            && info.name != info.id
+        {
+            existing.name = info.name;
+        }
+        if existing.provider.is_none() && info.provider.is_some() {
+            existing.provider = info.provider;
+        }
+        if let Some(next_source) = info.source {
+            let prefer_next = existing.source.is_none()
+                || (existing.source.as_deref() == Some("antigravity_ls") && next_source == "antigravity_config");
+            if prefer_next {
+                existing.source = Some(next_source);
+            }
+        }
+        if existing.remote_host.is_none() && info.remote_host.is_some() {
+            existing.remote_host = info.remote_host;
+        }
         for path in info.workspace_paths {
             let key = workspace_path_key(&path);
-            if !existing.workspace_paths.iter().any(|p| workspace_path_key(p) == key) { existing.workspace_paths.push(path); }
+            if !key.is_empty() && !existing.workspace_paths.iter().any(|p| workspace_path_key(p) == key) {
+                existing.workspace_paths.push(path);
+            }
         }
     } else {
         by_id.insert(info.id.clone(), results.len());
@@ -615,7 +662,14 @@ fn parse_project_info(val: &Value) -> Option<AntigravityProjectInfo> {
     collect_paths_from_value(val, &mut workspace_paths);
     if let Some(nested) = map.get("workspace").or_else(|| map.get("metadata")) { collect_paths_from_value(nested, &mut workspace_paths); }
     let name = read_first_nonempty_json_str(val, &["name", "displayName", "display_name", "title"]).or_else(|| workspace_paths.first().map(|p| default_workspace_name_from_path(p))).unwrap_or_else(|| id.clone());
-    Some(AntigravityProjectInfo { id, name, workspace_paths })
+    Some(AntigravityProjectInfo {
+        id,
+        name,
+        workspace_paths,
+        provider: Some("antigravity".to_string()),
+        source: Some("antigravity_ls".to_string()),
+        remote_host: None,
+    })
 }
 
 pub fn parse_projects_list_response(payload: &Value) -> Vec<AntigravityProjectInfo> {
@@ -655,7 +709,18 @@ pub fn parse_projects_from_conversations_response(payload: &Value) -> Vec<Antigr
 
         let name = project_obj.and_then(|p| read_first_nonempty_json_str(p, &["name", "displayName", "display_name"])).or_else(|| read_first_nonempty_json_str(conv, &["projectName", "project_name"])).or_else(|| workspace_paths.first().map(|p| default_workspace_name_from_path(p))).or(conv_title_fallback).unwrap_or_else(|| id.clone());
 
-        merge_project_info(&mut by_id, &mut results, AntigravityProjectInfo { id, name, workspace_paths });
+        merge_project_info(
+            &mut by_id,
+            &mut results,
+            AntigravityProjectInfo {
+                id,
+                name,
+                workspace_paths,
+                provider: Some("antigravity".to_string()),
+                source: Some("antigravity_ls".to_string()),
+                remote_host: None,
+            },
+        );
     }
     results
 }
@@ -663,7 +728,9 @@ pub fn parse_projects_from_conversations_response(payload: &Value) -> Vec<Antigr
 #[derive(Debug, Clone)]
 pub struct AntigravityConversationAdapter {
     base_url: String, csrf_token: String, project_id: Option<String>, host_workspace_root: Option<PathBuf>, auto_resolve_project: bool, require_bound_project: bool,
-    poll_interval: Duration, stall_timeout: Duration, waiting_state_max_polls: u32, brain_dir: Option<PathBuf>, prefer_cache_stable_model: bool, client: reqwest::Client, cancellations: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    poll_interval: Duration, stall_timeout: Duration, waiting_state_max_polls: u32, brain_dir: Option<PathBuf>, prefer_cache_stable_model: bool,
+    local_discovery_paths: Option<crate::project_discovery::LocalProjectDiscoveryPaths>,
+    client: reqwest::Client, cancellations: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
 }
 
 impl AntigravityConversationAdapter {
@@ -677,20 +744,29 @@ impl AntigravityConversationAdapter {
             addr_trimmed.trim_end_matches('/').to_string()
         } else { format!("http://{}", addr_trimmed.trim_end_matches('/')) };
         let project_id = std::env::var("ANTIGRAVITY_PROJECT_ID").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        Some(Self { host_workspace_root: default_host_workspace_root(), auto_resolve_project: true, ..Self::with_endpoint(base_url, token_trimmed.to_string(), project_id) })
+        Some(Self {
+            host_workspace_root: default_host_workspace_root(),
+            auto_resolve_project: true,
+            local_discovery_paths: Some(crate::project_discovery::LocalProjectDiscoveryPaths::detect_from_env()),
+            ..Self::with_endpoint(base_url, token_trimmed.to_string(), project_id)
+        })
     }
 
     pub fn with_endpoint(base_url: impl Into<String>, csrf_token: impl Into<String>, project_id: Option<String>) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(), csrf_token: csrf_token.into(), project_id, host_workspace_root: None, auto_resolve_project: false,
             require_bound_project: false, poll_interval: Duration::from_secs(2), stall_timeout: default_stall_timeout_from_env(), waiting_state_max_polls: DEFAULT_WAITING_STATE_MAX_POLLS, brain_dir: None,
-            prefer_cache_stable_model: false, client: crate::local_http_client(), cancellations: Arc::new(Mutex::new(HashMap::new())),
+            prefer_cache_stable_model: false, local_discovery_paths: None, client: crate::local_http_client(), cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn with_host_workspace_root(mut self, root: impl Into<PathBuf>) -> Self { self.host_workspace_root = Some(root.into()); self }
     pub fn with_auto_resolve_project(mut self, enabled: bool) -> Self { self.auto_resolve_project = enabled; self }
     pub fn with_require_bound_project(mut self, require: bool) -> Self { self.require_bound_project = require; self }
+    pub fn with_local_discovery_paths(mut self, paths: crate::project_discovery::LocalProjectDiscoveryPaths) -> Self {
+        self.local_discovery_paths = Some(paths);
+        self
+    }
     pub fn host_workspace_root(&self) -> Option<&Path> { self.host_workspace_root.as_deref() }
     pub fn default_project_id(&self) -> Option<&str> { self.project_id.as_deref() }
     pub fn base_url(&self) -> &str { &self.base_url }
@@ -787,13 +863,43 @@ impl AntigravityConversationAdapter {
     }
 
     pub async fn list_projects(&self) -> LokiroResult<Vec<AntigravityProjectInfo>> {
-        for (service, method, parse_fn) in [
-            ("product.v1.ProjectService", "ListProjects", parse_projects_list_response as fn(&Value) -> Vec<AntigravityProjectInfo>), ("product.v1.ConversationService", "ListProjects", parse_projects_list_response),
-            ("product.v1.ConversationService", "ListConversations", parse_projects_from_conversations_response),
+        let mut results: Vec<AntigravityProjectInfo> = Vec::new();
+        let mut ls_err: Option<String> = None;
+        for (service, method, body, parse_fn) in [
+            ("product.v1.ProjectService", "ListProjects", json!({}), parse_projects_list_response as fn(&Value) -> Vec<AntigravityProjectInfo>),
+            ("product.v1.ConversationService", "ListProjects", json!({}), parse_projects_list_response),
+            ("product.v1.ConversationService", "ListConversations", json!({ "pageSize": 100 }), parse_projects_from_conversations_response),
         ] {
-            match self.call_connect_method(service, method, &json!({})).await { Ok(val) => return Ok(parse_fn(&val)), Err((status, msg)) if is_connect_unimplemented_error(status, &msg) => continue, Err((_, msg)) => return Err(LokiroError::Runtime(msg)) }
+            match self.call_connect_method(service, method, &body).await {
+                Ok(val) => {
+                    results = parse_fn(&val);
+                    ls_err = None;
+                    break;
+                }
+                Err((status, msg)) if is_connect_unimplemented_error(status, &msg) => continue,
+                Err((_, msg)) => {
+                    ls_err = Some(msg);
+                    break;
+                }
+            }
         }
-        Ok(Vec::new())
+        if let Some(ref paths) = self.local_discovery_paths {
+            let local = crate::project_discovery::discover_local_antigravity_projects(paths).await;
+            if !local.is_empty() {
+                let mut by_id = HashMap::new();
+                for (idx, p) in results.iter().enumerate() {
+                    by_id.insert(p.id.clone(), idx);
+                }
+                for item in local {
+                    merge_project_info(&mut by_id, &mut results, item);
+                }
+                return Ok(results);
+            }
+        }
+        if let Some(msg) = ls_err {
+            return Err(LokiroError::Runtime(msg));
+        }
+        Ok(results)
     }
 
     pub async fn create_project(&self, name: &str, root_path: &Path) -> LokiroResult<Option<AntigravityProjectInfo>> {
@@ -826,10 +932,17 @@ impl AntigravityConversationAdapter {
             project_id, source: source.to_string(), matched_path, workspace_root: resolved_ws_root.clone(), host_workspace_root: host_root_norm.clone(), mismatch_reason,
         };
 
+        let mut bound_to_codex = false;
         if let Some(explicit_pid) = extract_explicit_project_id(metadata) {
-            if is_standalone_antigravity_project_id(&explicit_pid) { return Ok(mk_res(None, "standalone_binding", None, None)); }
-            let matched = (!resolved_ws_root.is_empty()).then(|| resolved_ws_root.clone());
-            return Ok(mk_res(Some(explicit_pid), "workspace_binding", matched, None));
+            if is_standalone_antigravity_project_id(&explicit_pid) {
+                return Ok(mk_res(None, "standalone_binding", None, None));
+            }
+            if is_codex_project_id(&explicit_pid) {
+                bound_to_codex = true;
+            } else {
+                let matched = (!resolved_ws_root.is_empty()).then(|| resolved_ws_root.clone());
+                return Ok(mk_res(Some(explicit_pid), "workspace_binding", matched, None));
+            }
         }
 
         if is_host_matched && let Some(host_pid) = self.project_id.clone() {
@@ -839,16 +952,22 @@ impl AntigravityConversationAdapter {
         if self.auto_resolve_project && !ws_key.is_empty() {
             if let Ok(projects) = self.list_projects().await {
                 for project in projects {
-                    if is_standalone_antigravity_project_id(&project.id) { continue; }
+                    if is_standalone_antigravity_project_id(&project.id) || is_codex_project_id(&project.id) { continue; }
                     if let Some(matched_path) = project.workspace_paths.iter().find(|c| antigravity_project_path_matches(&resolved_ws_root, c))
                     { return Ok(mk_res(Some(project.id), "ls_project_match", Some(normalize_antigravity_project_path(matched_path)), None)); }
                 }
             }
 
-            let derived_name = workspace_name.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).or_else(|| read_nonempty_json_str(metadata, "workspace_name")).unwrap_or_else(|| default_workspace_name_from_path(&resolved_ws_root));
-            if let Ok(Some(created)) = self.create_project(&derived_name, Path::new(&resolved_ws_root)).await {
-                return Ok(mk_res(Some(created.id), "ls_project_created", Some(resolved_ws_root.clone()), None));
+            if !bound_to_codex {
+                let derived_name = workspace_name.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).or_else(|| read_nonempty_json_str(metadata, "workspace_name")).unwrap_or_else(|| default_workspace_name_from_path(&resolved_ws_root));
+                if let Ok(Some(created)) = self.create_project(&derived_name, Path::new(&resolved_ws_root)).await {
+                    return Ok(mk_res(Some(created.id), "ls_project_created", Some(resolved_ws_root.clone()), None));
+                }
             }
+        }
+
+        if bound_to_codex {
+            return Ok(mk_res(None, "codex_binding_standalone", None, None));
         }
 
         if is_cross_workspace && let Some(host_pid) = self.project_id.clone() {

@@ -10,9 +10,20 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")] pub enum WorkspaceProjectBindingStatus { Bound, HostMatched, Mismatch, Unbound }
 
-/// Metadata describing an Antigravity project discovered from the local Language Server.
+/// Metadata describing an Antigravity or Codex project discovered locally or from the Language Server.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct AntigravityProjectDescriptor { pub id: String, pub name: String, #[serde(default)] pub workspace_paths: Vec<String> }
+pub struct AntigravityProjectDescriptor {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub workspace_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_host: Option<String>,
+}
 
 /// Evaluated Antigravity project binding status for a Lokiro Workspace.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

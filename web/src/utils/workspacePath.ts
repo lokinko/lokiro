@@ -163,8 +163,20 @@ export function normalizeAntigravityProjectPath(raw: string): string {
 export function antigravityProjectPathMatches(workspaceRoot: string, candidatePath: string): boolean { const left = workingPathKey(normalizeAntigravityProjectPath(workspaceRoot)); const right = workingPathKey(normalizeAntigravityProjectPath(candidatePath)); return Boolean(left) && left === right; }
 
 export const ANTIGRAVITY_STANDALONE_PROJECT_ID = "outside-of-project";
+export const CODEX_PROJECT_ID_PREFIX = "codex:";
 
 export function isStandaloneAntigravityProjectId(raw?: string | null): boolean { const trimmed = (raw ?? "").trim().toLowerCase(); return trimmed === ANTIGRAVITY_STANDALONE_PROJECT_ID || trimmed === "standalone"; }
+
+export function isCodexProjectId(raw?: string | null): boolean {
+  const trimmed = (raw ?? "").trim().toLowerCase();
+  return trimmed.length > CODEX_PROJECT_ID_PREFIX.length && trimmed.startsWith(CODEX_PROJECT_ID_PREFIX);
+}
+
+export function getDiscoveredProjectProvider(proj: Pick<AntigravityProjectInfo, "id" | "provider">): "antigravity" | "codex" {
+  const p = (proj.provider ?? "").trim().toLowerCase();
+  if (p === "codex" || isCodexProjectId(proj.id)) return "codex";
+  return "antigravity";
+}
 
 export interface DerivedWorkspaceAntigravityBinding {
   status: WorkspaceProjectBindingStatus;
@@ -172,6 +184,7 @@ export interface DerivedWorkspaceAntigravityBinding {
   boundProjectId: string | null;
   boundProject: AntigravityProjectInfo | null;
   matchedProject: AntigravityProjectInfo | null;
+  matchedProjects: AntigravityProjectInfo[];
   hostProjectId: string | null;
   hostWorkspaceRoot: string | null;
   labelZh: string;
@@ -181,8 +194,8 @@ export interface DerivedWorkspaceAntigravityBinding {
 }
 
 /**
- * Purely derives a workspace's Antigravity Project binding status, matched project,
- * and bilingual guidance messages from workspace metadata + discovered LS projects + host session.
+ * Purely derives a workspace's Antigravity/Codex Project binding status, matched project(s),
+ * and bilingual guidance messages from workspace metadata + discovered projects + host session.
  */
 export function deriveWorkspaceAntigravityBinding(
   workspace: Pick<Workspace, "name" | "root_path" | "antigravity_project_id">,
@@ -199,7 +212,23 @@ export function deriveWorkspaceAntigravityBinding(
   const hostKey = cleanHostRoot ? workingPathKey(cleanHostRoot) : "";
   const boundPid = workspace.antigravity_project_id?.trim() || null;
 
-  const matchedProject = wsKey ? projects.find((proj) => proj.workspace_paths.some((candidate) => antigravityProjectPathMatches(effectiveNormRoot, candidate))) ?? null : null;
+  const matchedAntigravityProjects = wsKey
+    ? projects.filter(
+        (proj) =>
+          getDiscoveredProjectProvider(proj) === "antigravity" &&
+          proj.workspace_paths.some((candidate) => antigravityProjectPathMatches(effectiveNormRoot, candidate))
+      )
+    : [];
+  const matchedCodexProjects = wsKey
+    ? projects.filter(
+        (proj) =>
+          getDiscoveredProjectProvider(proj) === "codex" &&
+          !proj.remote_host &&
+          proj.workspace_paths.some((candidate) => antigravityProjectPathMatches(effectiveNormRoot, candidate))
+      )
+    : [];
+  const matchedProjects = [...matchedAntigravityProjects, ...matchedCodexProjects];
+  const matchedProject = matchedProjects[0] ?? null;
 
   const boundProject = boundPid ? projects.find((proj) => proj.id === boundPid) ?? null : null;
 
@@ -217,6 +246,27 @@ export function deriveWorkspaceAntigravityBinding(
       status = "bound";
       labelZh = "独立工作区会话 (outside-of-project)";
       labelEn = "Standalone (outside-of-project)";
+    } else if (isCodexProjectId(boundPid)) {
+      const boundPathConflicts = Boolean(
+        boundProject &&
+          !boundProject.remote_host &&
+          boundProject.workspace_paths.length > 0 &&
+          !boundProject.workspace_paths.some((candidate) => antigravityProjectPathMatches(effectiveNormRoot, candidate))
+      );
+      if (boundPathConflicts) {
+        status = "mismatch";
+        labelZh = "项目路径失配";
+        labelEn = "Project Mismatch";
+        const suggestZh = matchedProject ? `检测到路径匹配的对话项目「${matchedProject.name}」(${matchedProject.id})，可一键同步。` : "请重新绑定与该路径对应的对话项目 ID（或使用独立工作区会话 `outside-of-project`）。";
+        const suggestEn = matchedProject ? `Found matching project "${matchedProject.name}" (${matchedProject.id}) — click Sync to bind it.` : "Rebind to the matching project ID or switch to standalone (`outside-of-project`) mode.";
+        warningZh = `工作区「${workspace.name}」(${effectiveNormRoot}) 当前绑定的 Codex 项目 ${boundPid} 与其目录不对应。${suggestZh}`;
+        warningEn = `Workspace "${workspace.name}" (${effectiveNormRoot}) is bound to Codex project ${boundPid}, which targets a different path. ${suggestEn}`;
+      } else {
+        status = "bound";
+        const displayName = boundProject?.name ?? boundPid.slice(CODEX_PROJECT_ID_PREFIX.length);
+        labelZh = `已绑定 Codex: ${displayName}`;
+        labelEn = `Bound (Codex): ${displayName}`;
+      }
     } else {
       const boundPathConflicts = Boolean(
         boundProject &&
@@ -229,8 +279,8 @@ export function deriveWorkspaceAntigravityBinding(
         status = "mismatch";
         labelZh = "项目路径失配";
         labelEn = "Project Mismatch";
-        const suggestZh = matchedProject ? `检测到路径匹配的 Antigravity 项目「${matchedProject.name}」(${matchedProject.id})，可一键同步。` : "请重新绑定与该路径对应的 Antigravity Project ID（或使用独立工作区会话 `outside-of-project`）。";
-        const suggestEn = matchedProject ? `Found matching Antigravity project "${matchedProject.name}" (${matchedProject.id}) — click Sync to bind it.` : "Rebind to the matching Antigravity Project ID or switch to standalone (`outside-of-project`) mode.";
+        const suggestZh = matchedProject ? `检测到路径匹配的对话项目「${matchedProject.name}」(${matchedProject.id})，可一键同步。` : "请重新绑定与该路径对应的对话项目 ID（或使用独立工作区会话 `outside-of-project`）。";
+        const suggestEn = matchedProject ? `Found matching project "${matchedProject.name}" (${matchedProject.id}) — click Sync to bind it.` : "Rebind to the matching project ID or switch to standalone (`outside-of-project`) mode.";
         warningZh = `工作区「${workspace.name}」(${effectiveNormRoot}) 当前绑定的项目 ${boundPid} 与其目录不对应。${suggestZh}`;
         warningEn = `Workspace "${workspace.name}" (${effectiveNormRoot}) is bound to project ${boundPid}, which targets a different path. ${suggestEn}`;
       } else {
@@ -247,19 +297,19 @@ export function deriveWorkspaceAntigravityBinding(
       status = "mismatch";
       labelZh = "与宿主项目不匹配";
       labelEn = "Host Mismatch";
-      const suggestZh = matchedProject ? `已发现同路径 Antigravity 项目「${matchedProject.name}」(${matchedProject.id})，点击一键同步即可绑定。` : "运行任务时将自动使用独立工作区会话 (`outside-of-project`)，也可在 Antigravity 中打开该目录或点击一键同步/绑定。";
-      const suggestEn = matchedProject ? `Matched Antigravity project "${matchedProject.name}" (${matchedProject.id}) is ready — click Sync to bind it.`
-        : "Lokiro runs custom directories in standalone (`outside-of-project`) mode automatically, or click Sync/Bind to save standalone or an explicit `antigravity_project_id`.";
-      warningZh = `工作区「${workspace.name}」(${effectiveNormRoot}) 与当前宿主 Antigravity 会话 (${cleanHostRoot ?? "host"} / ${cleanHostPid}) 路径不同且尚未绑定。${suggestZh}`;
-      warningEn = `Workspace "${workspace.name}" (${effectiveNormRoot}) differs from host Antigravity session (${cleanHostRoot ?? "host"} / ${cleanHostPid}) and is unbound. ${suggestEn}`;
+      const suggestZh = matchedProject ? `已发现同路径项目「${matchedProject.name}」(${matchedProject.id})，点击一键同步即可绑定。` : "运行任务时将自动使用独立工作区会话 (`outside-of-project`)，也可在 Antigravity / Codex 中打开该目录或点击一键同步/绑定。";
+      const suggestEn = matchedProject ? `Matched project "${matchedProject.name}" (${matchedProject.id}) is ready — click Sync to bind it.`
+        : "Lokiro runs custom directories in standalone (`outside-of-project`) mode automatically, or click Sync/Bind to save standalone or an explicit project ID.";
+      warningZh = `工作区「${workspace.name}」(${effectiveNormRoot}) 与当前宿主会话 (${cleanHostRoot ?? "host"} / ${cleanHostPid}) 路径不同且尚未绑定。${suggestZh}`;
+      warningEn = `Workspace "${workspace.name}" (${effectiveNormRoot}) differs from host session (${cleanHostRoot ?? "host"} / ${cleanHostPid}) and is unbound. ${suggestEn}`;
     } else {
       status = "unbound";
       labelZh = "未绑定项目";
       labelEn = "Unbound";
-      warningZh = `工作区「${workspace.name}」(${effectiveNormRoot}) 与宿主目录不同且尚未绑定 Antigravity Project。`;
-      warningEn = `Workspace "${workspace.name}" (${effectiveNormRoot}) differs from host directory and has no bound Antigravity Project.`;
+      warningZh = `工作区「${workspace.name}」(${effectiveNormRoot}) 与宿主目录不同且尚未绑定 Antigravity / Codex 对话项目。`;
+      warningEn = `Workspace "${workspace.name}" (${effectiveNormRoot}) differs from host directory and has no bound Antigravity / Codex project.`;
     }
   } else { status = "unbound"; labelZh = "未绑定项目"; labelEn = "Unbound"; }
 
-  return { status, normalizedRootPath: effectiveNormRoot, boundProjectId: boundPid, boundProject, matchedProject, hostProjectId: cleanHostPid, hostWorkspaceRoot: cleanHostRoot, labelZh, labelEn, warningZh, warningEn };
+  return { status, normalizedRootPath: effectiveNormRoot, boundProjectId: boundPid, boundProject, matchedProject, matchedProjects, hostProjectId: cleanHostPid, hostWorkspaceRoot: cleanHostRoot, labelZh, labelEn, warningZh, warningEn };
 }

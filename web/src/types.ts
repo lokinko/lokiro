@@ -44,7 +44,14 @@ export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
 
 export type WorkspaceProjectBindingStatus = "bound" | "host_matched" | "mismatch" | "unbound";
 
-export interface AntigravityProjectInfo { id: string; name: string; workspace_paths: string[]; }
+export interface AntigravityProjectInfo {
+  id: string;
+  name: string;
+  workspace_paths: string[];
+  provider?: "antigravity" | "codex" | string | null;
+  source?: string | null;
+  remote_host?: string | null;
+}
 
 export interface WorkspaceAntigravityBinding { workspace_id: string; workspace_name: string; normalized_root_path: string; antigravity_project_id?: string | null;
   host_antigravity_project_id?: string | null; host_workspace_root?: string | null; matched_project_id?: string | null; matched_project_name?: string | null;

@@ -65,7 +65,13 @@ pub struct SharedConversationSession {
 /// Optional explicit Antigravity Language Server session settings (used in isolated tests
 /// instead of mutating process-global environment variables).
 #[derive(Debug, Clone, Default)]
-pub struct AntigravitySessionOverride { pub ls_base_url: Option<String>, pub csrf_token: Option<String>, pub host_project_id: Option<String>, pub host_workspace_root: Option<String> }
+pub struct AntigravitySessionOverride {
+    pub ls_base_url: Option<String>,
+    pub csrf_token: Option<String>,
+    pub host_project_id: Option<String>,
+    pub host_workspace_root: Option<String>,
+    pub local_discovery_paths: Option<lokiro_runtime::LocalProjectDiscoveryPaths>,
+}
 
 /// Shared control-plane state injected into Axum routers and background orchestrator tasks.
 ///

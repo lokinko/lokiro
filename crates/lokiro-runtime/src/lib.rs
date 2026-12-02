@@ -6,6 +6,7 @@ pub mod api_clients;
 pub mod codex_cli;
 pub mod leases;
 pub mod mock;
+pub mod project_discovery;
 pub mod worktree;
 
 pub use lokiro_core::{LokiroError, LokiroResult};
@@ -16,9 +17,13 @@ pub use adapter::{
 };
 pub use antigravity::{
     ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityCliAdapter, AntigravityConnector, AntigravityConversationAdapter,
-    AntigravityModelPreset, AntigravityModelResolution, AntigravityModelTier, AntigravityProjectInfo, AntigravityProjectResolution, CliProjectEnvAction,
+    AntigravityModelPreset, AntigravityModelResolution, AntigravityModelTier, AntigravityProjectInfo, AntigravityProjectResolution, CODEX_PROJECT_ID_PREFIX, CliProjectEnvAction,
     DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL, FALLBACK_ANTIGRAVITY_NEON_MODEL, antigravity_default_effort_for_model, antigravity_model_presets, antigravity_preset_model_ids,
-    antigravity_project_path_matches, antigravity_tier_for_effort, find_antigravity_model_preset, is_standalone_antigravity_project_id, normalize_antigravity_project_path,
+    antigravity_project_path_matches, antigravity_tier_for_effort, find_antigravity_model_preset, is_codex_project_id, is_standalone_antigravity_project_id, normalize_antigravity_project_path,
+};
+pub use project_discovery::{
+    LocalProjectDiscoveryPaths, discover_local_antigravity_projects, discover_local_codex_projects,
+    discover_local_projects, parse_codex_config_toml_projects,
 };
 pub use api_clients::{
     CodexApiAdapter, DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_HISTORY_TOKEN_BUDGET, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_RESPONSES_URL,

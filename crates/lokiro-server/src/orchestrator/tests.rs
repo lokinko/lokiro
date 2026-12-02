@@ -274,7 +274,7 @@ fn earlier() -> Result<(), ()> {
         let store = lokiro_store::Store::in_memory().await.unwrap();
         let (state, _rx) = AppState::new(store);
         *state.antigravity_session_override.write().await =
-            Some(crate::state::AntigravitySessionOverride { ls_base_url: None, csrf_token: None, host_project_id: Some("proj-lokiro-host".to_string()), host_workspace_root: Some(r"D:\Users\Desktop\home\code\coding_space\lokiro".to_string()) });
+            Some(crate::state::AntigravitySessionOverride { ls_base_url: None, csrf_token: None, host_project_id: Some("proj-lokiro-host".to_string()), host_workspace_root: Some(r"D:\Users\Desktop\home\code\coding_space\lokiro".to_string()), local_discovery_paths: None });
 
         let now = Utc::now();
         state.store.create_workspace(Workspace {

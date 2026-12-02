@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertOctagon, CheckSquare, ChevronDown, Columns3, Folder, HelpCircle, ListTree, Loader2, MessagesSquare, Network, Pause, Play, Plus, RotateCcw, Search, Sparkles, Square, Workflow, X } from "lucide-react";
+import { AlertOctagon, AlertTriangle, CheckSquare, ChevronDown, Columns3, Folder, HelpCircle, Link2, ListTree, Loader2, MessagesSquare, Network, Pause, Play, Plus, RotateCcw, Search, Settings2, Sparkles, Square, Unlink, Workflow, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { formatWorkspacePathSummary, getWorkspaceAccent } from "../../state/workspaceSync";
 import type { AgentProvider, IsolationMode, TaskStatus } from "../../types";
 import { isOverlyLongTaskTitle } from "../../utils/taskTitle";
+import { deriveWorkspaceAntigravityBinding } from "../../utils/workspacePath";
 import { IsolationBadge } from "../shared/StatusBadges";
 import { ModalShell } from "../shared/ModalShell";
+import { WorkspaceSettingsModal } from "../shared/WorkspaceModals";
 import { KanbanBoard } from "./KanbanBoard";
 import { TaskInspectorDrawer } from "./TaskInspectorDrawer";
 import { TaskTreeView } from "./TaskTreeView";
-import { WorkspaceSpaceRail } from "./WorkspaceSpaceRail";
+import { TaskSpaceRail } from "./TaskSpaceRail";
 
 const SPACE_RAIL_COLLAPSED_STORAGE_KEY = "lokiro-workspace-rail-collapsed";
 
@@ -30,6 +32,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const [showLegend, setShowLegend] = useState(false);
   const [treeAction, setTreeAction] = useState<{ kind: "expand" | "collapse"; seq: number } | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showWorkspaceSettings, setShowWorkspaceSettings] = useState(false);
   const [showMoreOptions, setShowMoreOptions] = useState(false);
   const [creatingTask, setCreatingTask] = useState(false);
   const [generatingTitle, setGeneratingTitle] = useState(false);
@@ -62,6 +65,15 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   }, [store.activeWorkspaceId, store.activeWorkspace?.default_isolation]);
 
   const activeWorkspace = store.activeWorkspace;
+  const activeBinding = useMemo(() => {
+    if (!activeWorkspace) return null;
+    return deriveWorkspaceAntigravityBinding(
+      activeWorkspace,
+      store.antigravityProjects,
+      store.hostAntigravityProjectId,
+      store.hostWorkspaceRoot
+    );
+  }, [activeWorkspace, store.antigravityProjects, store.hostAntigravityProjectId, store.hostWorkspaceRoot]);
   const activeAccent = getWorkspaceAccent(activeWorkspace?.id ?? store.activeWorkspaceId);
   const activeSummary = store.activeWorkspaceId ? store.workspaceSummaries[store.activeWorkspaceId] : undefined;
   const totalTasksCount = store.isWorkspaceLoading ? (activeSummary?.totalTasks ?? store.tasks.length) : store.tasks.length;
@@ -213,8 +225,13 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
 
   return (
     <div className="relative flex h-full flex-col overflow-hidden lg:flex-row">
-      {/* Workspace Project Space Rail (vertical collapsible on desktop, compact top strip on narrow screens) */}
-      <WorkspaceSpaceRail store={store} collapsed={railCollapsed} onToggleCollapse={toggleRailCollapsed} />
+      {/* Active Workspace Task Rail (vertical collapsible on desktop, compact top strip on narrow screens) */}
+      <TaskSpaceRail
+        store={store}
+        collapsed={railCollapsed}
+        onToggleCollapse={toggleRailCollapsed}
+        onCreateTask={() => openQuickCreate("ready")}
+      />
 
       {/* Active Workspace Main Workbench Column */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -233,6 +250,31 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
               </span>
 
               <IsolationBadge mode={activeWorkspace.default_isolation} />
+
+              {activeBinding && (
+                <button
+                  type="button"
+                  onClick={() => setShowWorkspaceSettings(true)}
+                  title={t(activeBinding.warningZh ?? activeBinding.labelZh, activeBinding.warningEn ?? activeBinding.labelEn)}
+                  className={`inline-flex max-w-[240px] items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium transition ${
+                    activeBinding.status === "bound" || activeBinding.status === "host_matched"
+                      ? "bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/15 dark:text-emerald-300"
+                      : activeBinding.status === "mismatch"
+                      ? "bg-amber-500/15 text-amber-700 ring-1 ring-amber-500/30 hover:bg-amber-500/25 dark:bg-amber-500/20 dark:text-amber-300"
+                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 dark:bg-zinc-800 dark:text-zinc-300"
+                  }`}
+                >
+                  {activeBinding.status === "mismatch" ? (
+                    <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                  ) : activeBinding.status === "unbound" ? (
+                    <Unlink className="h-2.5 w-2.5 shrink-0" />
+                  ) : (
+                    <Link2 className="h-2.5 w-2.5 shrink-0" />
+                  )}
+                  <span className="truncate">{t(activeBinding.labelZh, activeBinding.labelEn)}</span>
+                  <Settings2 className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                </button>
+              )}
 
               {store.isWorkspaceLoading && (
                 <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400"><Loader2 className="h-3 w-3 animate-spin" /> {t("切换空间中...", "Switching space...")}</span>
@@ -648,6 +690,12 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
             </div>
         </ModalShell>
       )}
+
+      <WorkspaceSettingsModal
+        workspace={showWorkspaceSettings ? activeWorkspace ?? null : null}
+        onClose={() => setShowWorkspaceSettings(false)}
+        store={store}
+      />
     </div>
   );
 }

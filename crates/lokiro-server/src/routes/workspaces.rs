@@ -127,6 +127,7 @@ pub(super) struct AntigravitySessionInfo {
     pub(super) csrf_token: Option<String>,
     pub(super) host_project_id: Option<String>,
     pub(super) host_workspace_root: Option<String>,
+    pub(super) local_discovery_paths: Option<lokiro_runtime::LocalProjectDiscoveryPaths>,
 }
 
 pub(super) fn normalize_ls_base_url(raw: &str) -> Option<String> {
@@ -142,12 +143,14 @@ pub(super) async fn resolve_antigravity_session_info(state: &AppState) -> Antigr
         return AntigravitySessionInfo {
             ls_base_url: ov.ls_base_url.as_deref().and_then(normalize_ls_base_url), csrf_token: ov.csrf_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
             host_project_id: ov.host_project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string), host_workspace_root: ov.host_workspace_root.as_deref().map(resolve_local_workspace_root_path).filter(|s| !s.is_empty()),
+            local_discovery_paths: ov.local_discovery_paths,
         };
     }
 
     AntigravitySessionInfo {
         ls_base_url: std::env::var("ANTIGRAVITY_LS_ADDRESS").ok().as_deref().and_then(normalize_ls_base_url),
         csrf_token: std::env::var("ANTIGRAVITY_CSRF_TOKEN").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()), host_project_id: host_antigravity_project_id(), host_workspace_root: resolve_host_workspace_root(),
+        local_discovery_paths: Some(lokiro_runtime::LocalProjectDiscoveryPaths::detect_from_env()),
     }
 }
 
@@ -162,7 +165,14 @@ pub(super) async fn call_antigravity_ls_connect(base_url: &str, csrf_token: &str
 }
 
 pub(super) fn to_project_descriptor(p: lokiro_runtime::AntigravityProjectInfo) -> AntigravityProjectDescriptor {
-    AntigravityProjectDescriptor { id: p.id, name: p.name, workspace_paths: p.workspace_paths }
+    AntigravityProjectDescriptor {
+        id: p.id,
+        name: p.name,
+        workspace_paths: p.workspace_paths,
+        provider: p.provider,
+        source: p.source,
+        remote_host: p.remote_host,
+    }
 }
 
 pub(super) fn enrich_projects_with_host_session(projects: &mut Vec<AntigravityProjectDescriptor>, session: &AntigravitySessionInfo) {
@@ -179,36 +189,142 @@ pub(super) fn enrich_projects_with_host_session(projects: &mut Vec<AntigravityPr
             { existing.workspace_paths.push(root.clone()); }
             if existing.name == existing.id || !had_paths { existing.name = default_workspace_name_from_path(root); }
         }
+        if existing.provider.is_none() {
+            existing.provider = Some("antigravity".to_string());
+        }
     } else if let Some(root) = host_root {
-        projects.push(AntigravityProjectDescriptor { id: host_pid.to_string(), name: default_workspace_name_from_path(&root), workspace_paths: vec![root] });
+        projects.push(AntigravityProjectDescriptor {
+            id: host_pid.to_string(),
+            name: default_workspace_name_from_path(&root),
+            workspace_paths: vec![root],
+            provider: Some("antigravity".to_string()),
+            source: Some("host_env".to_string()),
+            remote_host: None,
+        });
+    }
+}
+
+fn merge_descriptor(
+    by_id: &mut HashMap<String, usize>,
+    projects: &mut Vec<AntigravityProjectDescriptor>,
+    incoming: AntigravityProjectDescriptor,
+) {
+    if let Some(&idx) = by_id.get(&incoming.id) {
+        let existing = &mut projects[idx];
+        let existing_had_paths = !existing.workspace_paths.is_empty();
+        if (existing.name == existing.id || (!existing_had_paths && !incoming.workspace_paths.is_empty()))
+            && !incoming.name.is_empty()
+            && incoming.name != incoming.id
+        {
+            existing.name = incoming.name;
+        }
+        if existing.provider.is_none() && incoming.provider.is_some() {
+            existing.provider = incoming.provider;
+        }
+        if let Some(next_source) = incoming.source {
+            let prefer_next = existing.source.is_none()
+                || (existing.source.as_deref() == Some("antigravity_ls") && next_source == "antigravity_config");
+            if prefer_next {
+                existing.source = Some(next_source);
+            }
+        }
+        if existing.remote_host.is_none() && incoming.remote_host.is_some() {
+            existing.remote_host = incoming.remote_host;
+        }
+        for path in incoming.workspace_paths {
+            let key = workspace_path_key(&normalize_antigravity_project_path(&path));
+            if !key.is_empty()
+                && !existing
+                    .workspace_paths
+                    .iter()
+                    .any(|p| workspace_path_key(&normalize_antigravity_project_path(p)) == key)
+            {
+                existing.workspace_paths.push(path);
+            }
+        }
+    } else {
+        by_id.insert(incoming.id.clone(), projects.len());
+        projects.push(incoming);
     }
 }
 
 pub(super) async fn discover_antigravity_projects_from_ls(session: &AntigravitySessionInfo) -> (bool, Vec<AntigravityProjectDescriptor>) {
-    let (Some(base_url), Some(csrf)) = (session.ls_base_url.as_deref(), session.csrf_token.as_deref()) else { return (false, Vec::new()); };
+    let mut ls_available = false;
+    let mut projects: Vec<AntigravityProjectDescriptor> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
 
-    let finish = |available: bool, mut projects: Vec<AntigravityProjectDescriptor>| {
-        if available { enrich_projects_with_host_session(&mut projects, session); }
-        (available, projects)
-    };
-
-    for (svc, method, body, from_convs) in [
-        ("product.v1.ProjectService", "ListProjects", json!({}), false), ("product.v1.ConversationService", "ListProjects", json!({}), false), ("product.v1.ConversationService", "ListConversations", json!({ "pageSize": 50 }), true),
-    ] {
-        match call_antigravity_ls_connect(base_url, csrf, svc, method, &body).await {
-            Ok(val) => {
-                let parsed = if from_convs {
-                    lokiro_runtime::antigravity::parse_projects_from_conversations_response(&val).into_iter().filter(|p| !is_standalone_antigravity_project_id(&p.id)).map(to_project_descriptor).collect()
-                } else { lokiro_runtime::antigravity::parse_projects_list_response(&val).into_iter().map(to_project_descriptor).collect() };
-                return finish(true, parsed);
+    if let (Some(base_url), Some(csrf)) = (session.ls_base_url.as_deref(), session.csrf_token.as_deref()) {
+        for (svc, method, body, from_convs) in [
+            ("product.v1.ProjectService", "ListProjects", json!({}), false),
+            ("product.v1.ConversationService", "ListProjects", json!({}), false),
+            ("product.v1.ConversationService", "ListConversations", json!({ "pageSize": 100 }), true),
+        ] {
+            match call_antigravity_ls_connect(base_url, csrf, svc, method, &body).await {
+                Ok(val) => {
+                    ls_available = true;
+                    let parsed: Vec<AntigravityProjectDescriptor> = if from_convs {
+                        lokiro_runtime::antigravity::parse_projects_from_conversations_response(&val)
+                            .into_iter()
+                            .filter(|p| !is_standalone_antigravity_project_id(&p.id))
+                            .map(to_project_descriptor)
+                            .collect()
+                    } else {
+                        lokiro_runtime::antigravity::parse_projects_list_response(&val)
+                            .into_iter()
+                            .map(to_project_descriptor)
+                            .collect()
+                    };
+                    for desc in parsed {
+                        merge_descriptor(&mut by_id, &mut projects, desc);
+                    }
+                    break;
+                }
+                Err((Some(st), err_body))
+                    if lokiro_runtime::antigravity::is_connect_unimplemented_error(st, &err_body) =>
+                {
+                    if from_convs {
+                        ls_available = true;
+                    }
+                }
+                Err((None, _)) => break,
+                Err(_) => {
+                    ls_available = true;
+                    break;
+                }
             }
-            Err((Some(st), err_body))
-                if lokiro_runtime::antigravity::is_connect_unimplemented_error(st, &err_body) =>
-            { if from_convs { return finish(true, Vec::new()); } }
-            Err((None, _)) => return (false, Vec::new()), Err(_) => return finish(true, Vec::new()),
         }
     }
-    finish(true, Vec::new())
+
+    if let Some(ref paths) = session.local_discovery_paths {
+        let local = lokiro_runtime::discover_local_projects(paths).await;
+        for info in local {
+            merge_descriptor(&mut by_id, &mut projects, to_project_descriptor(info));
+        }
+    }
+
+    if ls_available || !projects.is_empty() {
+        enrich_projects_with_host_session(&mut projects, session);
+    }
+
+    let host_pid = session.host_project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    projects.sort_by(|a, b| {
+        let rank = |p: &AntigravityProjectDescriptor| -> u8 {
+            if host_pid.is_some_and(|h| h == p.id) {
+                0
+            } else if !lokiro_runtime::is_codex_project_id(&p.id) {
+                1
+            } else if p.remote_host.is_none() {
+                2
+            } else {
+                3
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    (ls_available || !projects.is_empty(), projects)
 }
 
 pub(super) async fn create_antigravity_project_in_ls(session: &AntigravitySessionInfo, name: &str, normalized_root: &str) -> Option<AntigravityProjectDescriptor> {
@@ -318,6 +434,8 @@ pub(super) async fn resolve_workspace_antigravity_project(
         let (resolved, source, message) = if let Some(ref pid) = clean {
             if is_standalone_antigravity_project_id(pid) {
                 (true, "standalone_binding".to_string(), Some(format!("Bound workspace '{}' to standalone Antigravity conversation mode ({}).", updated.name, ANTIGRAVITY_STANDALONE_PROJECT_ID)))
+            } else if lokiro_runtime::is_codex_project_id(pid) {
+                (true, "codex_explicit_binding".to_string(), Some(format!("Bound workspace '{}' to Codex project '{pid}'.", updated.name)))
             } else { (true, "explicit_binding".to_string(), Some(format!("Bound workspace '{}' to Antigravity project '{pid}'.", updated.name))) }
         } else { (false, "cleared".to_string(), Some(format!("Cleared Antigravity project binding on workspace '{}'.", updated.name))) };
         return Ok(Json(ResolveWorkspaceProjectResponse { workspace: updated, binding, resolved, created_project: false, source, message }));
@@ -327,17 +445,23 @@ pub(super) async fn resolve_workspace_antigravity_project(
     let normalized_root = resolve_local_workspace_root_path(&ws.root_path);
     let ws_key = workspace_path_key(&normalized_root);
     if let Some(matched) = projects.iter().find(|p| {
-        p.workspace_paths.iter().any(|candidate| {
-            let ckey = workspace_path_key(&normalize_antigravity_project_path(candidate));
-            !ckey.is_empty() && ckey == ws_key
-        })
+        !lokiro_runtime::is_codex_project_id(&p.id)
+            && p.workspace_paths.iter().any(|candidate| {
+                let ckey = workspace_path_key(&normalize_antigravity_project_path(candidate));
+                !ckey.is_empty() && ckey == ws_key
+            })
     }) {
         let matched_id = matched.id.clone();
         let matched_name = matched.name.clone();
+        let source = if matched.source.as_deref() == Some("antigravity_ls") {
+            "ls_project_match".to_string()
+        } else {
+            "antigravity_local_match".to_string()
+        };
         let updated = state.store.set_workspace_antigravity_project_id(&id, Some(&matched_id)).await?;
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
         return Ok(Json(ResolveWorkspaceProjectResponse {
-            workspace: updated, binding, resolved: true, created_project: false, source: "ls_project_match".to_string(), message: Some(format!("Matched and bound Antigravity project '{matched_name}' ({matched_id}) for '{normalized_root}'.")),
+            workspace: updated, binding, resolved: true, created_project: false, source, message: Some(format!("Matched and bound Antigravity project '{matched_name}' ({matched_id}) for '{normalized_root}'.")),
         }));
     }
 
@@ -364,6 +488,29 @@ pub(super) async fn resolve_workspace_antigravity_project(
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
         return Ok(Json(ResolveWorkspaceProjectResponse {
             workspace: updated, binding, resolved: true, created_project: false, source: "host_env_matched".to_string(), message: Some(format!("Workspace '{normalized_root}' matches active host Antigravity project '{host_pid}'.")),
+        }));
+    }
+
+    // 4b. Auto-match against discovered local Codex projects via strict exact canonical path key.
+    if let Some(matched) = projects.iter().find(|p| {
+        lokiro_runtime::is_codex_project_id(&p.id)
+            && p.remote_host.is_none()
+            && p.workspace_paths.iter().any(|candidate| {
+                let ckey = workspace_path_key(&normalize_antigravity_project_path(candidate));
+                !ckey.is_empty() && ckey == ws_key
+            })
+    }) {
+        let matched_id = matched.id.clone();
+        let matched_name = matched.name.clone();
+        let updated = state.store.set_workspace_antigravity_project_id(&id, Some(&matched_id)).await?;
+        let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
+        return Ok(Json(ResolveWorkspaceProjectResponse {
+            workspace: updated,
+            binding,
+            resolved: true,
+            created_project: false,
+            source: "codex_project_match".to_string(),
+            message: Some(format!("Matched and bound Codex project '{matched_name}' ({matched_id}) for '{normalized_root}' (Antigravity tasks run standalone if invoked).")),
         }));
     }
 

@@ -18,7 +18,7 @@ registerHooks({
 });
 
 const {
-  ANTIGRAVITY_STANDALONE_PROJECT_ID, isStandaloneAntigravityProjectId, normalizeAntigravityProjectPath, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding,
+  ANTIGRAVITY_STANDALONE_PROJECT_ID, isCodexProjectId, isStandaloneAntigravityProjectId, normalizeAntigravityProjectPath, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding,
 } = await import("../src/utils/workspacePath.ts");
 
 test("normalizeAntigravityProjectPath decodes file:/// URIs, percent-encoding, Windows drives, and UNC paths", () => {
@@ -130,4 +130,58 @@ test("deriveWorkspaceAntigravityBinding accurately derives bound, host_matched, 
   );
   assert.equal(nonHostConflict.status, "mismatch");
   assert.equal(nonHostConflict.matchedProject?.id, "proj-gamma");
+
+  // 7. Codex project ID detection, dual-provider priority (Antigravity preferred), Codex fallback & binding
+  assert.equal(isCodexProjectId("codex:e70dfc1e-aceb-4e73-bef7-2ea6c2c4620a"), true);
+  assert.equal(isCodexProjectId("CODEX:path:D:/repos/mario"), true);
+  assert.equal(isCodexProjectId("codex:"), false);
+  assert.equal(isCodexProjectId("proj-lokiro"), false);
+
+  const multiProjects = [
+    ...projects,
+    { id: "proj-mario-ag", name: "mario", workspace_paths: ["D:/repos/mario"], provider: "antigravity" },
+    { id: "codex:mario-1", name: "mario", workspace_paths: ["D:/repos/mario"], provider: "codex" },
+    { id: "codex:dsh-1", name: "dsh-knowledge-base", workspace_paths: ["D:/repos/dsh-knowledge-base"], provider: "codex" },
+    { id: "codex:remote:r1", name: "starcli-research", workspace_paths: ["/home/research"], provider: "codex", remote_host: "starcli-lokinko" },
+  ];
+
+  // Dual match prefers Antigravity as primary matchedProject while listing both in matchedProjects
+  const dualUnbound = deriveWorkspaceAntigravityBinding(
+    { name: "mario", root_path: "D:\\repos\\mario", antigravity_project_id: null },
+    multiProjects,
+    hostProjectId,
+    hostRoot
+  );
+  assert.equal(dualUnbound.matchedProject?.id, "proj-mario-ag");
+  assert.equal(dualUnbound.matchedProjects.length, 2);
+
+  // Codex-only match
+  const codexOnly = deriveWorkspaceAntigravityBinding(
+    { name: "dsh", root_path: "D:\\repos\\dsh-knowledge-base", antigravity_project_id: null },
+    multiProjects,
+    hostProjectId,
+    hostRoot
+  );
+  assert.equal(codexOnly.matchedProject?.id, "codex:dsh-1");
+
+  // Explicit Codex local binding
+  const codexBound = deriveWorkspaceAntigravityBinding(
+    { name: "dsh", root_path: "D:\\repos\\dsh-knowledge-base", antigravity_project_id: "codex:dsh-1" },
+    multiProjects,
+    hostProjectId,
+    hostRoot
+  );
+  assert.equal(codexBound.status, "bound");
+  assert.ok(codexBound.labelEn.includes("Codex"));
+  assert.equal(codexBound.warningEn, null);
+
+  // Explicit Codex remote binding does not false-flag path mismatch against local path
+  const codexRemoteBound = deriveWorkspaceAntigravityBinding(
+    { name: "research", root_path: "D:\\repos\\research", antigravity_project_id: "codex:remote:r1" },
+    multiProjects,
+    hostProjectId,
+    hostRoot
+  );
+  assert.equal(codexRemoteBound.status, "bound");
+  assert.equal(codexRemoteBound.warningEn, null);
 });

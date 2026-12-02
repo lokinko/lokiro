@@ -7,7 +7,7 @@ import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider, AuditEvent, DiscussionMessage, IsolationMode, TaskNode, TaskSessionDetail, TaskSessionSummary, TaskStatus } from "../../types";
 import { filterWorkspaceSessionGroups, summaryToLiveActivity } from "../../utils/sessionWorkbench";
 import {
-  ANTIGRAVITY_STANDALONE_PROJECT_ID, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding, deriveWorkspaceNameFromPath, findWorkspaceByWorkingPath, isStandaloneAntigravityProjectId, normalizeWorkingPath,
+  ANTIGRAVITY_STANDALONE_PROJECT_ID, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding, deriveWorkspaceNameFromPath, findWorkspaceByWorkingPath, getDiscoveredProjectProvider, isStandaloneAntigravityProjectId, normalizeWorkingPath,
 } from "../../utils/workspacePath";
 import { isOverlyLongTaskTitle, resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { TaskInspectorDrawer } from "../BoardAndDag/TaskInspectorDrawer";
@@ -704,14 +704,40 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                             onChange={(e) => setManualBindProjectId(e.target.value)}
                             className="rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] text-zinc-900 outline-none dark:border-amber-500/40 dark:bg-zinc-950 dark:text-zinc-100"
                           >
-                            <option value="">{t("选择已发现项目...", "Select discovered project...")}</option>
-                            {store.antigravityProjects.map((p) => (<option key={p.id} value={p.id}>{p.name} ({p.id})</option>))}
+                            <option value="">{t("选择已发现项目 (Antigravity / Codex)...", "Select discovered project (Antigravity / Codex)...")}</option>
+                            <optgroup label={t("Antigravity 项目", "Antigravity Projects")}>
+                              {store.antigravityProjects
+                                .filter((p) => getDiscoveredProjectProvider(p) === "antigravity")
+                                .map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    [Antigravity] {p.name} ({p.id})
+                                  </option>
+                                ))}
+                            </optgroup>
+                            <optgroup label={t("Codex 本地项目", "Codex Local Projects")}>
+                              {store.antigravityProjects
+                                .filter((p) => getDiscoveredProjectProvider(p) === "codex" && !p.remote_host)
+                                .map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    [Codex] {p.name}{p.workspace_paths[0] ? ` · ${p.workspace_paths[0]}` : ""}
+                                  </option>
+                                ))}
+                            </optgroup>
+                            <optgroup label={t("Codex 远程项目", "Codex Remote Projects")}>
+                              {store.antigravityProjects
+                                .filter((p) => getDiscoveredProjectProvider(p) === "codex" && Boolean(p.remote_host))
+                                .map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    [Codex SSH:{p.remote_host}] {p.name}{p.workspace_paths[0] ? ` · ${p.workspace_paths[0]}` : ""}
+                                  </option>
+                                ))}
+                            </optgroup>
                           </select>
                         )}
                         <input
                           value={manualBindProjectId}
                           onChange={(e) => setManualBindProjectId(e.target.value)}
-                          placeholder="antigravity_project_id"
+                          placeholder={t("project_id (Antigravity ID 或 codex:...)", "project_id (Antigravity ID or codex:...)")}
                           className="min-w-[180px] flex-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 font-mono text-[11px] text-zinc-900 outline-none dark:border-amber-500/40 dark:bg-zinc-950 dark:text-zinc-100"
                         />
                         <button
@@ -1080,17 +1106,46 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                         onChange={(e) => setWorkspaceProjectIdInput(e.target.value)}
                         className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
                       >
-                        <option value="">{t("— 选择已发现的 Antigravity 项目 —", "— Select discovered project —")}</option>
-                        {store.antigravityProjects.map((proj) => {
-                          const exact = proj.workspace_paths.some((p) => antigravityProjectPathMatches(normalizedPathPreview, p));
-                          return (<option key={proj.id} value={proj.id}>{exact ? "★ " : ""}{proj.name} ({proj.id})</option>);
-                        })}
+                        <option value="">{t("— 选择已发现的 Antigravity / Codex 项目 —", "— Select discovered Antigravity / Codex project —")}</option>
+                        <optgroup label={t("Antigravity 项目", "Antigravity Projects")}>
+                          {store.antigravityProjects
+                            .filter((proj) => getDiscoveredProjectProvider(proj) === "antigravity")
+                            .map((proj) => {
+                              const exact = proj.workspace_paths.some((p) => antigravityProjectPathMatches(normalizedPathPreview, p));
+                              return (
+                                <option key={proj.id} value={proj.id}>
+                                  {exact ? "★ " : ""}[Antigravity] {proj.name} ({proj.id}){proj.workspace_paths[0] ? ` · ${proj.workspace_paths[0]}` : ""}
+                                </option>
+                              );
+                            })}
+                        </optgroup>
+                        <optgroup label={t("Codex 本地项目", "Codex Local Projects")}>
+                          {store.antigravityProjects
+                            .filter((proj) => getDiscoveredProjectProvider(proj) === "codex" && !proj.remote_host)
+                            .map((proj) => {
+                              const exact = proj.workspace_paths.some((p) => antigravityProjectPathMatches(normalizedPathPreview, p));
+                              return (
+                                <option key={proj.id} value={proj.id}>
+                                  {exact ? "★ " : ""}[Codex] {proj.name}{proj.workspace_paths[0] ? ` · ${proj.workspace_paths[0]}` : ""}
+                                </option>
+                              );
+                            })}
+                        </optgroup>
+                        <optgroup label={t("Codex 远程项目", "Codex Remote Projects")}>
+                          {store.antigravityProjects
+                            .filter((proj) => getDiscoveredProjectProvider(proj) === "codex" && Boolean(proj.remote_host))
+                            .map((proj) => (
+                              <option key={proj.id} value={proj.id}>
+                                [Codex SSH:{proj.remote_host}] {proj.name}{proj.workspace_paths[0] ? ` · ${proj.workspace_paths[0]}` : ""}
+                              </option>
+                            ))}
+                        </optgroup>
                       </select>
                     )}
                     <input
                       value={workspaceProjectIdInput}
                       onChange={(e) => setWorkspaceProjectIdInput(e.target.value)}
-                      placeholder={t("或手动输入 antigravity_project_id 绑定对应对话空间...", "Or enter antigravity_project_id to bind conversation project...")}
+                      placeholder={t("或手动输入 project_id（Antigravity ID / codex:...）绑定对应对话空间...", "Or enter project_id (Antigravity ID / codex:...) to bind conversation project...")}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
                     />
                     {createByPathDraftBinding?.status === "mismatch" && (

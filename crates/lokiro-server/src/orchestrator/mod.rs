@@ -274,7 +274,7 @@ pub(super) async fn record_antigravity_project_outcome(
         ).await;
 
     if !project_mismatch
-        && matches!(resolution_source.as_deref(), Some("ls_project_match" | "ls_project_created"))
+        && matches!(resolution_source.as_deref(), Some("ls_project_match" | "ls_project_created" | "antigravity_local_match"))
         && let Some(ref resolved_pid) = project_id
         && let Ok(ws) = state.store.get_workspace(workspace_id).await
         && ws.antigravity_project_id.is_none()
