@@ -113,10 +113,21 @@ impl TestEnv {
     }
 
     async fn api_get(&self, path: &str, query: &[(&str, &str)]) -> (u16, Value) {
+        let mut full_url = self.url(path);
+        if !query.is_empty() {
+            full_url.push('?');
+            for (idx, (k, v)) in query.iter().enumerate() {
+                if idx > 0 {
+                    full_url.push('&');
+                }
+                full_url.push_str(&percent_encode_query(k));
+                full_url.push('=');
+                full_url.push_str(&percent_encode_query(v));
+            }
+        }
         let resp = self
             .client
-            .get(self.url(path))
-            .query(query)
+            .get(full_url)
             .send()
             .await
             .expect("send GET request");
@@ -142,6 +153,21 @@ impl Drop for TestEnv {
     fn drop(&mut self) {
         self.srv_handle.abort();
     }
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    out
 }
 
 fn create_fixture_tree(root: &Path) {
