@@ -39,7 +39,8 @@ export function WavesView({ store }: WavesViewProps) {
 
   const [notesByApproval, setNotesByApproval] = useState<Record<string, string>>({});
   const [resolvingId, setResolvingId] = useState<string | null>(null);
-  const [recovering, setRecovering] = useState(false);
+  const [recoverMode, setRecoverMode] = useState<null | "normal" | "force">(null);
+  const recovering = recoverMode !== null;
   const [retryingConflictId, setRetryingConflictId] = useState<string | null>(null);
   const [layoutMode, setLayoutMode] = useState<WavesLayoutMode>("stack");
   const [stackDirection, setStackDirection] = useState<ExecutionStackDirection>("pop_order");
@@ -190,17 +191,17 @@ export function WavesView({ store }: WavesViewProps) {
     } catch (err) { store.notify( "error", err instanceof Error ? err.message : t("控制运行失败", "Failed to update run state") ); }
   };
 
-  const handleRecoverRun = async () => {
+  const handleRecoverRun = async (force = false) => {
     if (recovering) return;
-    setRecovering(true);
+    setRecoverMode(force ? "force" : "normal");
     try {
-      await store.recoverRun(run.id);
+      await store.recoverRun(run.id, force ? { force: true } : undefined);
     } catch (err) {
       store.notify(
         "error",
-        err instanceof Error ? err.message : t("故障恢复失败", "Failed to recover run")
+        err instanceof Error ? err.message : t(force ? "强制中断续跑失败" : "故障恢复失败", force ? "Failed to force-recover run" : "Failed to recover run")
       );
-    } finally { setRecovering(false); }
+    } finally { setRecoverMode(null); }
   };
 
   const roleLabel = (role: StackFrameRole): string => {
@@ -586,10 +587,19 @@ export function WavesView({ store }: WavesViewProps) {
                   {t("暂停", "Pause")}
                 </button>
               )}
-              {run.status === "paused" && (
-                <button type="button" onClick={() => void handleControlRun("resume")} className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-emerald-500">
+              {(run.status === "paused" || run.status === "failed" || run.status === "cancelled") && (
+                <button
+                  type="button"
+                  onClick={() => void handleControlRun("resume")}
+                  title={
+                    run.status === "paused"
+                      ? t("恢复已暂停的运行", "Resume paused run")
+                      : t("保留已完成步骤与工作树断点并重新续跑", "Reopen run preserving completed steps and worktree checkpoints")
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-emerald-500"
+                >
                   <Play className="h-3.5 w-3.5" />
-                  {t("恢复", "Resume")}
+                  {run.status === "paused" ? t("恢复", "Resume") : t("续跑", "Resume")}
                 </button>
               )}
               {(run.status === "running" ||
@@ -599,13 +609,25 @@ export function WavesView({ store }: WavesViewProps) {
                   <button
                     type="button"
                     disabled={recovering}
-                    onClick={() => void handleRecoverRun()}
+                    onClick={() => void handleRecoverRun(false)}
                     title={t("检查并恢复卡住或中断的任务", "Recover stuck or interrupted tasks")}
                     className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
                   >
-                    <RotateCcw className={`h-3.5 w-3.5 ${recovering ? "animate-spin" : ""}`} />
+                    <RotateCcw className={`h-3.5 w-3.5 ${recoverMode === "normal" ? "animate-spin" : ""}`} />
                     {t("故障恢复", "Recover")}
                   </button>
+                  {(globalStats.running > 0 || isDecomposing) && (
+                    <button
+                      type="button"
+                      disabled={recovering}
+                      onClick={() => void handleRecoverRun(true)}
+                      title={t("强制中止当前卡死的执行句柄，保存工作树断点后立即续跑", "Force-abort hung in-flight step handles, checkpoint worktrees, and re-dispatch")}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 transition hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+                    >
+                      <AlertOctagon className={`h-3.5 w-3.5 ${recoverMode === "force" ? "animate-pulse" : ""}`} />
+                      {t("强制中断续跑", "Force Recover")}
+                    </button>
+                  )}
                   <button type="button" onClick={() => void handleControlRun("cancel")} className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400">
                     <Square className="h-3 w-3" />
                     {t("停止", "Stop")}

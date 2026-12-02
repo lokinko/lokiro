@@ -154,6 +154,7 @@ export function CompiledPlanModal({
       const parsedMax = maxParallel.trim() ? Number(maxParallel) : null;
       await store.startWorkflowRun({
         entry_task_ids: entryTaskIds, max_parallel_per_wave: parsedMax && !Number.isNaN(parsedMax) && parsedMax > 0 ? parsedMax : null, include_pinned_context: includePinned, triggered_by: "human_director", dispatch_mock_agents: mode === "mock", dispatch_live_agents: mode === "live", reset_done_tasks: resetDoneTasks,
+        resume_from_checkpoint: !resetDoneTasks, supersede_active_runs: true,
         ...(mode === "live" ? { default_provider: defaultProvider || null, default_model: defaultModel.trim() || null, default_effort: defaultEffort || null } : {}),
       });
     } catch (err) {
@@ -167,6 +168,7 @@ export function CompiledPlanModal({
   const actionMeta = (action: LaneExecutionAction) => {
     switch (action) {
       case "skip_done": return { label: t("已完成跳过", "Skip Done"), cls: "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400", Icon: SkipForward };
+      case "resume_checkpoint": return { label: t("续跑断点", "Resume"), cls: "bg-sky-500/15 text-sky-800 dark:bg-sky-500/20 dark:text-sky-300", Icon: RotateCcw };
       case "reset_rerun": return { label: t("重置重跑", "Reset & Rerun"), cls: "bg-amber-500/15 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300", Icon: RotateCcw };
       case "auto_decompose": return { label: t("自动拆解", "Auto Split"), cls: "bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300", Icon: Sparkles };
       default: return { label: t("将执行", "Run"), cls: "bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300", Icon: Play };
@@ -383,7 +385,21 @@ export function CompiledPlanModal({
   };
 
   const resettableTasksCount = preview?.resettableTasksCount ?? 0;
+  const resumeCheckpointCount = preview?.kpis.resumeCheckpointCount ?? 0;
   const unexpandedHumanLeavesCount = preview?.unexpandedHumanLeafIds.length ?? 0;
+  const overlappingActiveRuns = useMemo(() => {
+    const scopeIds = new Set(plan ? plan.included_task_ids : entryTaskIds);
+    if (scopeIds.size === 0) return [];
+    return store.runs.filter((r) => {
+      if (r.status !== "running" && r.status !== "waiting_approval" && r.status !== "paused") {
+        return false;
+      }
+      const runTaskIds = r.compiled_plan.included_task_ids?.length
+        ? r.compiled_plan.included_task_ids
+        : r.compiled_plan.entry_task_ids ?? [];
+      return runTaskIds.some((tid) => scopeIds.has(tid));
+    });
+  }, [entryTaskIds, plan, store.runs]);
   const blockingErrors = preview?.groupedDiagnostics.blockingErrors ?? [];
   const actionableWarnings = preview?.groupedDiagnostics.actionableWarnings ?? [];
   const backgroundInfos = preview?.groupedDiagnostics.backgroundInfos ?? [];
@@ -420,6 +436,10 @@ export function CompiledPlanModal({
 
                     {preview.kpis.skipDoneCount > 0 && (
                       <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">{t( `跳过已完成 ${preview.kpis.skipDoneCount}`, `${preview.kpis.skipDoneCount} skipped` )}</span>
+                    )}
+
+                    {preview.kpis.resumeCheckpointCount > 0 && (
+                      <span className="rounded-md bg-sky-500/15 px-1.5 py-0.5 font-medium text-sky-800 dark:bg-sky-500/20 dark:text-sky-300">{t( `续跑断点 ${preview.kpis.resumeCheckpointCount}`, `${preview.kpis.resumeCheckpointCount} resume` )}</span>
                     )}
 
                     {preview.kpis.resetRerunCount > 0 && (
@@ -466,17 +486,46 @@ export function CompiledPlanModal({
                 </div>
               )}
 
-              {/* Reset Completed/Failed Tasks Prompt (Only when applicable) */}
-              {resettableTasksCount > 0 && (
+              {/* Overlapping Active/Stalled Run Supersede Notice */}
+              {overlappingActiveRuns.length > 0 && (
+                <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200">
+                  <RotateCcw className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                  <div className="min-w-0 flex-1 leading-relaxed">
+                    <strong className="font-medium">
+                      {t(
+                        `检测到 ${overlappingActiveRuns.length} 个重叠的进行中/卡死运行`,
+                        `${overlappingActiveRuns.length} overlapping active/stalled run(s) detected`
+                      )}
+                    </strong>
+                    {" — "}
+                    {t(
+                      `启动本次运行将自动中断并接管旧运行（${overlappingActiveRuns.map((r) => `#${r.id.slice(0, 8)}`).join("、")}），保留工作树断点改动与已完成任务进度后继续执行。`,
+                      `Launching will automatically supersede and interrupt prior run(s) (${overlappingActiveRuns.map((r) => `#${r.id.slice(0, 8)}`).join(", ")}), preserving worktree checkpoints and completed progress.`
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Resume Checkpoint vs Reset Completed/Failed Tasks Prompt */}
+              {(resettableTasksCount > 0 || resumeCheckpointCount > 0) && (
                 <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
                   <input type="checkbox" checked={resetDoneTasks} onChange={(e) => { setResetTouched(true); setResetDoneTasks(e.target.checked); }} className="mt-0.5 accent-indigo-600" />
                   <span>
-                    <strong className="font-medium">{t("重置已完成/异常任务并重新运行", "Reset completed/failed tasks & rerun")}</strong>
+                    <strong className="font-medium">
+                      {resetDoneTasks
+                        ? t("重置重跑（放弃断点从头执行）", "Reset & Rerun (discard checkpoints and start fresh)")
+                        : t("默认续跑断点 · 勾选可重置重跑", "Resume from checkpoint by default · Check to reset & rerun")}
+                    </strong>
                     {" — "}
-                    {t(
-                      `包含 ${resettableTasksCount} 个已完成、失败或阻塞的任务；勾选后将全部重置并重新执行，否则自动跳过已完成项。`,
-                      `${resettableTasksCount} task(s) are already done, failed, or blocked. Check to reset and rerun them instead of skipping.`
-                    )}
+                    {resetDoneTasks
+                      ? t(
+                          `已勾选重置：将清空 ${resettableTasksCount} 个已完成、失败、卡住或阻塞任务的状态与断点并从头重新执行。`,
+                          `Reset enabled: ${resettableTasksCount} done, failed, stalled, or blocked task(s) will discard checkpoints and rerun from scratch.`
+                        )
+                      : t(
+                          `包含 ${resettableTasksCount} 个已有进度/异常任务（其中 ${resumeCheckpointCount} 项将续跑断点）：默认自动接管卡死运行并保留已完成进度与工作树改动；勾选后将放弃断点全部从头执行。`,
+                          `${resettableTasksCount} task(s) have prior state (${resumeCheckpointCount} resumable): by default, stalled runs are superseded while keeping completed progress and worktree edits; check to discard checkpoints and rerun from scratch.`
+                        )}
                   </span>
                 </label>
               )}

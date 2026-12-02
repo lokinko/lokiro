@@ -17,7 +17,7 @@ registerHooks({
   },
 });
 
-const { applyAuditEventToRunSteps, applyAuditEventToTasks, deriveTaskActivities, reconcileTaskActivity } = await import("../src/state/taskActivity.ts");
+const { applyAuditEventToRunSteps, applyAuditEventToTasks, applyOfflineResumeRunState, deriveTaskActivities, reconcileTaskActivity, sumRecoveryReportActions } = await import("../src/state/taskActivity.ts");
 const { createInitialReplaySnapshot, applyAuditEventToSnapshot } = await import("../src/state/auditReducer.ts");
 const {
   ACTIVE_WORKSPACE_STORAGE_KEY, WORKSPACE_ACCENTS, WorkspaceSwitchCoordinator, buildWorkspaceUrl, computeWorkspaceSummary, createWorkspaceSwitchResetState, formatWorkspacePathSummary,
@@ -482,4 +482,86 @@ test("createWorkspaceSwitchResetState: clears all workspace-local UI and data st
   assert.ok(body.includes("setWorktreeConflicts(reset.worktreeConflicts)"));
   assert.ok(body.includes("setSummarizingApprovalIds(reset.summarizingApprovalIds)"));
   assert.ok(body.includes("setSummarizingAllApprovals(reset.summarizingAllApprovals)"));
+});
+
+test("run.step_stalled syncs task, run step, and live activity immediately without stale running badges", () => {
+  const tasks = [
+    {
+      id: "t-stalled", workspace_id: "ws-1", title: "Hung Worker", description: "", status: "running", priority: 10, isolation_mode: "git_worktree", approval_policy: "on_complete",
+      write_scope: ["src/**"], read_scope: [], context_doc_ids: [], assigned_agent_id: "ag-hung", parent_task_id: null, kanban_column: "running", position_x: 0, position_y: 0, version: 1, metadata: {}, created_at: "2026-12-02T10:00:00Z", updated_at: "2026-12-02T10:00:00Z",
+    },
+  ];
+  const steps = [{ id: "s-1", run_id: "run-1", task_id: "t-stalled", wave_index: 0, lane_index: 0, status: "running", agent_id: "ag-hung" }];
+  const stallEv = makeEvent(20, "run.step_stalled", {
+    run_id: "run-1", task_id: "t-stalled", payload: { reason: "No activity for 1200s; aborted and checkpointed" },
+  });
+
+  const nextTasks = applyAuditEventToTasks(tasks, stallEv);
+  const nextSteps = applyAuditEventToRunSteps(steps, stallEv, "run-1");
+  assert.equal(nextTasks[0].status, "ready");
+  assert.equal(nextTasks[0].kanban_column, "ready");
+  assert.equal(nextTasks[0].assigned_agent_id, null);
+  assert.equal(nextSteps[0].status, "ready");
+  assert.equal(nextSteps[0].agent_id, null);
+  assert.equal(nextSteps[0].error_message, "No activity for 1200s; aborted and checkpointed");
+
+  const events = [
+    makeEvent(10, "orchestrator.step_dispatched", { run_id: "run-1", task_id: "t-stalled", payload: { provider: "antigravity" } }),
+    stallEv,
+  ];
+  const { taskActivityById } = deriveTaskActivities(events, {}, nextTasks, [{ id: "run-1", status: "running" }]);
+  assert.equal(taskActivityById["t-stalled"].active, false);
+  assert.equal(taskActivityById["t-stalled"].conversationState, "RUN_STATE_IDLE");
+  assert.equal(taskActivityById["t-stalled"].message, "No activity for 1200s; aborted and checkpointed");
+});
+
+test("sumRecoveryReportActions counts aborted_stalled_steps alongside standard recovery fields", () => {
+  assert.equal(sumRecoveryReportActions(null), 0);
+  assert.equal(
+    sumRecoveryReportActions({
+      aborted_stalled_steps: 2,
+      reset_steps: 2,
+      reattached_steps: 1,
+      finalized_decomposes: 0,
+      reattached_decomposes: 0,
+      retried_decomposes: 0,
+      completed_empty_runs: 0,
+      expired_approvals: 1,
+    }),
+    6
+  );
+});
+
+test("applyOfflineResumeRunState reopens failed and cancelled runs while preserving done steps and tasks", () => {
+  const runs = [
+    { id: "run-fail", workspace_id: "ws-1", plan_hash: "h1", compiled_plan: { waves: [] }, status: "failed", current_wave: 0, triggered_by: "human_director", started_at: "2026-12-02T10:00:00Z", finished_at: "2026-12-02T10:05:00Z", created_at: "2026-12-02T10:00:00Z" },
+    { id: "run-cancel", workspace_id: "ws-1", plan_hash: "h2", compiled_plan: { waves: [] }, status: "cancelled", current_wave: 1, triggered_by: "human_director", started_at: "2026-12-02T10:00:00Z", finished_at: "2026-12-02T10:06:00Z", created_at: "2026-12-02T10:00:00Z" },
+  ];
+  const steps = [
+    { id: "s1", run_id: "run-fail", task_id: "t-done", wave_index: 0, lane_index: 0, status: "done", agent_id: "ag-1", finished_at: "2026-12-02T10:01:00Z" },
+    { id: "s2", run_id: "run-fail", task_id: "t-failed", wave_index: 0, lane_index: 1, status: "failed", agent_id: "ag-2", error_message: "timeout", finished_at: "2026-12-02T10:05:00Z" },
+    { id: "s3", run_id: "run-fail", task_id: "t-parent", wave_index: 1, lane_index: 0, status: "cancelled", agent_id: null, finished_at: "2026-12-02T10:05:00Z" },
+  ];
+  const tasks = [
+    { id: "t-done", status: "done", kanban_column: "done", assigned_agent_id: "ag-1" },
+    { id: "t-failed", status: "failed", kanban_column: "failed", assigned_agent_id: "ag-2" },
+    { id: "t-parent", status: "blocked", kanban_column: "blocked", assigned_agent_id: null },
+  ];
+
+  const resumed = applyOfflineResumeRunState("run-fail", runs, steps, tasks);
+  const targetRun = resumed.runs.find((r) => r.id === "run-fail");
+  assert.equal(targetRun.status, "running");
+  assert.equal(targetRun.current_wave, 0);
+  assert.equal(targetRun.finished_at, undefined);
+  assert.equal(resumed.runs.find((r) => r.id === "run-cancel").status, "cancelled");
+
+  assert.equal(resumed.runSteps.find((s) => s.task_id === "t-done").status, "done");
+  assert.equal(resumed.runSteps.find((s) => s.task_id === "t-failed").status, "ready");
+  assert.equal(resumed.runSteps.find((s) => s.task_id === "t-failed").error_message, null);
+  assert.equal(resumed.runSteps.find((s) => s.task_id === "t-parent").status, "blocked");
+
+  assert.equal(resumed.tasks.find((t) => t.id === "t-done").status, "done");
+  assert.equal(resumed.tasks.find((t) => t.id === "t-failed").status, "ready");
+  assert.equal(resumed.tasks.find((t) => t.id === "t-failed").assigned_agent_id, null);
+  assert.equal(resumed.tasks.find((t) => t.id === "t-parent").status, "blocked");
 });

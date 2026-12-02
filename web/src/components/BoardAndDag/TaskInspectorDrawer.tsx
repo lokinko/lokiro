@@ -225,9 +225,24 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
         <div className="flex min-w-0 items-center gap-2"><TaskStatusPill status={task.status} /> <AuthorBadge authorType={task.created_by_type} /> <span title={`${task.id} · v${task.version}`} className="truncate font-mono text-[10px] text-zinc-400">v{task.version}</span></div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <button type="button" title={t("从此任务开始运行", "Run from this task")} onClick={() => store.setCompileModalEntryIds([task.id])} className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-indigo-500">
+          <button
+            type="button"
+            title={
+              task.status === "failed" || task.status === "running" || task.status === "claimed"
+                ? t("从此任务续跑（保留已完成进度与断点）", "Resume from this task (preserving checkpoints)")
+                : t("从此任务开始运行", "Run from this task")
+            }
+            onClick={() => store.setCompileModalEntryIds([task.id])}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-white transition ${
+              task.status === "failed" || task.status === "running" || task.status === "claimed"
+                ? "bg-sky-600 hover:bg-sky-500"
+                : "bg-indigo-600 hover:bg-indigo-500"
+            }`}
+          >
             <Play className="h-3 w-3 fill-current" />
-            {t("运行", "Run")}
+            {task.status === "failed" || task.status === "running" || task.status === "claimed"
+              ? t("续跑", "Resume")
+              : t("运行", "Run")}
           </button>
           <button type="button" onClick={onClose} aria-label="Close inspector" className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"><X className="h-4 w-4" /></button>
         </div>

@@ -226,8 +226,10 @@ export interface GenerateTaskTitleResponse { title: string; description: string;
 export interface CreateEdgeRequest { from_task_id: string; to_task_id: string; kind: EdgeKind; condition?: string | null; }
 
 export interface StartRunRequest { entry_task_ids: string[]; max_parallel_per_wave?: number | null; include_pinned_context?: boolean; triggered_by?: string;
-  dispatch_mock_agents?: boolean; dispatch_live_agents?: boolean; reset_done_tasks?: boolean; default_provider?: AgentProvider | null; default_model?: string | null;
-  default_effort?: ReasoningEffort | null; }
+  dispatch_mock_agents?: boolean; dispatch_live_agents?: boolean; reset_done_tasks?: boolean; resume_from_checkpoint?: boolean; supersede_active_runs?: boolean;
+  default_provider?: AgentProvider | null; default_model?: string | null; default_effort?: ReasoningEffort | null; }
+
+export interface RecoverRunOptions { force?: boolean; }
 
 export interface WorkflowRunDetail { run: WorkflowRun; steps: RunStep[]; }
 

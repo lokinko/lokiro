@@ -138,7 +138,8 @@ test("buildCompiledPlanPreview: aggregates workspace metadata, KPIs, lane roles/
 
   const w1Shared = previewNoReset.waves[1].lanes[0];
   assert.equal(w1Shared.isSharedLockEmptyScopeRisk, true);
-  assert.equal(w1Shared.action, "execute");
+  assert.equal(w1Shared.action, "resume_checkpoint");
+  assert.equal(previewNoReset.kpis.resumeCheckpointCount, 1);
 
   const w2Root = previewNoReset.waves[2].lanes[0];
   assert.equal(w2Root.role, "rollup");
@@ -461,4 +462,49 @@ test("buildCompiledPlanPreview: integrates resolveReadableTaskTitle for legacy l
   assert.equal(preview.channels[0].displayName, "交接：精简运行前弹窗 → 精简任务标题与原生同步");
   assert.match(preview.groupedDiagnostics.actionableWarnings[0].friendlyMessage, /精简运行前弹窗/);
   assert.ok(!preview.groupedDiagnostics.actionableWarnings[0].friendlyMessage.includes("[lokiro] Lokiro:"));
+});
+
+test("resolveLaneExecutionAction & buildCompiledPlanPreview: classifies stalled/running/claimed/failed/session tasks as resume_checkpoint unless resetDoneTasks is true", () => {
+  const runningLeaf = makeTask("t-run", { status: "running", created_by_type: "agent" });
+  const claimedLeaf = makeTask("t-claim", { status: "claimed", created_by_type: "agent" });
+  const failedLeaf = makeTask("t-fail", { status: "failed", created_by_type: "agent" });
+  const priorSessionLeaf = makeTask("t-sess", { status: "ready", created_by_type: "agent", metadata: { shared_conversation_id: "conv-prev-1" } });
+  const humanRunningLeaf = makeTask("t-human-run", { status: "running", created_by_type: "human" });
+  const freshReadyLeaf = makeTask("t-fresh", { status: "ready", created_by_type: "agent" });
+
+  assert.deepEqual(resolveLaneExecutionAction(runningLeaf, true, "agent", false), { action: "resume_checkpoint", willReset: false, willAutoDecompose: false });
+  assert.deepEqual(resolveLaneExecutionAction(claimedLeaf, true, "agent", false), { action: "resume_checkpoint", willReset: false, willAutoDecompose: false });
+  assert.deepEqual(resolveLaneExecutionAction(failedLeaf, true, "agent", false), { action: "resume_checkpoint", willReset: false, willAutoDecompose: false });
+  assert.deepEqual(resolveLaneExecutionAction(priorSessionLeaf, true, "agent", false), { action: "resume_checkpoint", willReset: false, willAutoDecompose: false });
+  assert.deepEqual(resolveLaneExecutionAction(humanRunningLeaf, true, "human", false), { action: "resume_checkpoint", willReset: false, willAutoDecompose: true });
+  assert.deepEqual(resolveLaneExecutionAction(freshReadyLeaf, true, "agent", false), { action: "execute", willReset: false, willAutoDecompose: false });
+
+  // When resetDoneTasks = true, running/claimed/failed all flip to reset_rerun
+  assert.deepEqual(resolveLaneExecutionAction(runningLeaf, true, "agent", true), { action: "reset_rerun", willReset: true, willAutoDecompose: false });
+  assert.deepEqual(resolveLaneExecutionAction(claimedLeaf, true, "agent", true), { action: "reset_rerun", willReset: true, willAutoDecompose: false });
+  assert.deepEqual(resolveLaneExecutionAction(failedLeaf, true, "agent", true), { action: "reset_rerun", willReset: true, willAutoDecompose: false });
+
+  const plan = {
+    plan_hash: "sha256:resume-kpis", workspace_id: "ws-alpha", entry_task_ids: ["t-run", "t-claim", "t-fail", "t-sess", "t-fresh"],
+    included_task_ids: ["t-run", "t-claim", "t-fail", "t-sess", "t-fresh"], leaf_task_ids: ["t-run", "t-claim", "t-fail", "t-sess", "t-fresh"], human_confirm_task_ids: [],
+    waves: [{
+      wave_index: 0, is_serial_barrier: false, barrier_reason: null,
+      lanes: ["t-run", "t-claim", "t-fail", "t-sess", "t-fresh"].map((tid, idx) => ({
+        lane_index: idx, task_id: tid, isolation_mode: "git_worktree", write_scope: [`src/${tid}/**`], worktree_branch: `lokiro/w0/${tid}`, is_leaf: true, requires_human_confirmation: false, created_by_type: "agent",
+      })),
+    }],
+    channels: [], visibility_matrix: [], context_plan: [], diagnostics: [], has_errors: false, compiled_at: "2026-12-02T00:00:00Z",
+  };
+  const tasks = [runningLeaf, claimedLeaf, failedLeaf, priorSessionLeaf, freshReadyLeaf];
+
+  const resumePreview = buildCompiledPlanPreview({ plan, tasks, docs: [], resetDoneTasks: false, locale: "zh" });
+  assert.equal(resumePreview.kpis.resumeCheckpointCount, 4);
+  assert.equal(resumePreview.kpis.directExecuteCount, 1);
+  assert.equal(resumePreview.kpis.resetRerunCount, 0);
+  assert.equal(resumePreview.resettableTasksCount, 3);
+
+  const resetPreview = buildCompiledPlanPreview({ plan, tasks, docs: [], resetDoneTasks: true, locale: "en" });
+  assert.equal(resetPreview.kpis.resumeCheckpointCount, 0);
+  assert.equal(resetPreview.kpis.resetRerunCount, 3);
+  assert.equal(resetPreview.kpis.directExecuteCount, 2);
 });

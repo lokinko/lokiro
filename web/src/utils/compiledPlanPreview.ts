@@ -8,7 +8,7 @@ export type PreviewLocale = "zh" | "en";
 
 export type DiagnosticVisibilityBucket = "blocking_error" | "actionable_warning" | "background_info";
 
-export type LaneExecutionAction = "execute" | "skip_done" | "reset_rerun" | "auto_decompose";
+export type LaneExecutionAction = "execute" | "resume_checkpoint" | "skip_done" | "reset_rerun" | "auto_decompose";
 
 export type LaneRole = "leaf" | "rollup";
 
@@ -75,6 +75,7 @@ export interface PlanKpiSummary {
   totalTasks: number;
   executeCount: number;
   directExecuteCount: number;
+  resumeCheckpointCount: number;
   skipDoneCount: number;
   resetRerunCount: number;
   autoDecomposeCount: number;
@@ -109,7 +110,7 @@ export interface CompiledPlanPreviewModel {
 
 const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 
-const RESETTABLE_STATUSES = new Set<TaskStatus>(["done", "failed", "in_review", "blocked"]);
+const RESETTABLE_STATUSES = new Set<TaskStatus>(["done", "failed", "in_review", "blocked", "claimed", "running"]);
 
 export function shortTaskId(id: string): string { return id.slice(0, 8); }
 
@@ -244,6 +245,18 @@ export function resolveLaneExecutionAction(
   if (status === "done" && !resetDoneTasks) { return { action: "skip_done", willReset: false, willAutoDecompose: false }; }
 
   if (resetDoneTasks && isResettableTaskStatus(status)) { return { action: "reset_rerun", willReset: true, willAutoDecompose: isUnexpandedHumanLeaf }; }
+
+  const hasPriorSession =
+    typeof task?.metadata?.shared_conversation_id === "string" &&
+    task.metadata.shared_conversation_id.trim().length > 0;
+  const isResumableCheckpoint =
+    !resetDoneTasks &&
+    (status === "failed" ||
+      status === "running" ||
+      status === "claimed" ||
+      (hasPriorSession && status !== "done" && status !== "cancelled"));
+
+  if (isResumableCheckpoint) { return { action: "resume_checkpoint", willReset: false, willAutoDecompose: isUnexpandedHumanLeaf }; }
 
   if (isUnexpandedHumanLeaf) { return { action: "auto_decompose", willReset: false, willAutoDecompose: true }; }
 
@@ -489,6 +502,7 @@ export function buildCompiledPlanPreview(input: CompiledPlanPreviewInput): Compi
   const defaultModelSummary = summarizeDefaultModelConfig({ profiles, presets, orchestratorOverride, locale });
 
   let directExecuteCount = 0;
+  let resumeCheckpointCount = 0;
   let skipDoneCount = 0;
   let resetRerunCount = 0;
   let autoDecomposeCount = 0;
@@ -508,6 +522,7 @@ export function buildCompiledPlanPreview(input: CompiledPlanPreviewInput): Compi
       const { action, willReset, willAutoDecompose } = resolveLaneExecutionAction(task, isLeaf, authorType, resetDoneTasks);
 
       if (action === "execute") directExecuteCount += 1;
+      if (action === "resume_checkpoint") resumeCheckpointCount += 1;
       if (action === "skip_done") skipDoneCount += 1;
       if (action === "reset_rerun") resetRerunCount += 1;
       if (willAutoDecompose) autoDecomposeCount += 1;
@@ -571,7 +586,7 @@ export function buildCompiledPlanPreview(input: CompiledPlanPreviewInput): Compi
   return {
     workspace, entryTasks: plan.entry_task_ids.map(toTaskRef),
     kpis: {
-      waveCount: waves.length, totalTasks: plan.included_task_ids.length, executeCount, directExecuteCount, skipDoneCount, resetRerunCount, autoDecomposeCount, leafCount, rollupCount, humanConfirmCount, serialBarrierCount, errorCount, warningCount, infoCount, contextDocCount: uniqueContextDocs.size, pinnedDocCount: uniquePinnedDocs.size,
+      waveCount: waves.length, totalTasks: plan.included_task_ids.length, executeCount, directExecuteCount, resumeCheckpointCount, skipDoneCount, resetRerunCount, autoDecomposeCount, leafCount, rollupCount, humanConfirmCount, serialBarrierCount, errorCount, warningCount, infoCount, contextDocCount: uniqueContextDocs.size, pinnedDocCount: uniquePinnedDocs.size,
       channelCount: channels.length,
     },
     resettableTasksCount, unexpandedHumanLeafIds, diagnostics, groupedDiagnostics, defaultModelSummary, waves, contextPlanRows, channels, visibilityRows,
