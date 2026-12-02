@@ -53,7 +53,7 @@ import { compilePlanLocally, createDemoSnapshot, makeUsageRecord, type DemoWorks
 import { aggregateDashboardLocally, estimateUsageCost, loadDashboardSettings, saveDashboardSettings } from "../utils/dashboardAggregator";
 import { buildFallbackTaskSessionDetail, buildFallbackWorkspaceSessionGroups, isSessionEndpointUnsupported } from "../utils/sessionWorkbench";
 import {
-  antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding, deriveWorkspaceNameFromPath, findWorkspaceByWorkingPath, normalizeWorkingPath, workingPathKey,
+  ANTIGRAVITY_STANDALONE_PROJECT_ID, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding, deriveWorkspaceNameFromPath, findWorkspaceByWorkingPath, isStandaloneAntigravityProjectId, normalizeWorkingPath, workingPathKey,
 } from "../utils/workspacePath";
 import { collectCascadeDeleteTaskIds } from "../utils/taskHierarchy";
 import { compactLocalTaskTitle, mergePreservedTaskDescription } from "../utils/taskTitle";
@@ -65,6 +65,12 @@ import { getCurrentLocale, tFor } from "../i18n";
 
 const tr = (zh: string, en: string) => tFor(getCurrentLocale(), zh, en);
 const MAX_CACHED_AUDIT_EVENTS = DEFAULT_MAX_CACHED_AUDIT_EVENTS;
+
+function normalizeProjectIdInput(raw?: string | null): string | null {
+  const trimmed = raw?.trim() || "";
+  if (!trimmed) return null;
+  return isStandaloneAntigravityProjectId(trimmed) ? ANTIGRAVITY_STANDALONE_PROJECT_ID : trimmed;
+}
 
 export type BackendMode = "connecting" | "live" | "offline-demo";
 export type ThemeMode = "dark" | "light";
@@ -913,24 +919,30 @@ export function useLokiroStore() {
         notify("success", tr(`已创建工作区 "${ws.name}"。`, `Workspace "${ws.name}" created.`));
         return ws;
       }
+      const normalizedProjectId = normalizeProjectIdInput(req.antigravity_project_id);
       const existing = findWorkspaceByWorkingPath(workspaces, req.root_path);
       if (existing) {
+        let resolvedExisting = existing;
+        if (!existing.antigravity_project_id && normalizedProjectId) {
+          resolvedExisting = { ...existing, antigravity_project_id: normalizedProjectId, updated_at: new Date().toISOString() };
+          setWorkspaces((prev) => prev.map((w) => (w.id === existing.id ? resolvedExisting : w)));
+        }
         snapshotActiveDemoSlice();
-        hydrateDemoSliceById(existing.id);
+        hydrateDemoSliceById(resolvedExisting.id);
         notify(
           "info",
           tr(
-            `已复用同路径工作区 "${existing.name}" (${normalizeWorkingPath(existing.root_path)})。`,
-            `Reused existing workspace "${existing.name}" (${normalizeWorkingPath(existing.root_path)}).`
+            `已复用同路径工作区 "${resolvedExisting.name}" (${normalizeWorkingPath(resolvedExisting.root_path)})。`,
+            `Reused existing workspace "${resolvedExisting.name}" (${normalizeWorkingPath(resolvedExisting.root_path)}).`
           )
         );
-        return existing;
+        return resolvedExisting;
       }
       snapshotActiveDemoSlice();
       const nowIso = new Date().toISOString();
       const ws: Workspace = {
         id: makeId("ws"), name: req.name.trim() || deriveWorkspaceNameFromPath(normalized), root_path: normalized || req.root_path.trim(), description: req.description ?? null,
-        default_isolation: req.default_isolation ?? "git_worktree", antigravity_project_id: req.antigravity_project_id?.trim() || null, created_at: nowIso, updated_at: nowIso,
+        default_isolation: req.default_isolation ?? "git_worktree", antigravity_project_id: normalizedProjectId, created_at: nowIso, updated_at: nowIso,
       };
       const nextSlices = { ...demoSlicesRef.current, [ws.id]: emptyDemoSlice() };
       demoSlicesRef.current = nextSlices;
@@ -986,9 +998,18 @@ export function useLokiroStore() {
           throw new ApiError(tr(`工作路径 "${normalizedRoot}" 已被工作区 "${conflict.name}" 占用。`, `Working path "${normalizedRoot}" is already used by "${conflict.name}".`), 409, "CONFLICT");
         }
       }
+      const rootPathChanged = normalizedRoot !== undefined && workingPathKey(normalizedRoot) !== workingPathKey(target.root_path);
+      const nextProjectId =
+        payload.antigravity_project_id !== undefined
+          ? normalizeProjectIdInput(payload.antigravity_project_id)
+          : rootPathChanged
+          ? isStandaloneAntigravityProjectId(target.antigravity_project_id)
+            ? ANTIGRAVITY_STANDALONE_PROJECT_ID
+            : null
+          : target.antigravity_project_id ?? null;
       const updated: Workspace = {
         ...target, name: payload.name !== undefined ? payload.name.trim() || target.name : target.name, root_path: normalizedRoot ?? target.root_path, description: payload.description !== undefined ? payload.description : target.description, default_isolation: payload.default_isolation ?? target.default_isolation,
-        antigravity_project_id: payload.antigravity_project_id !== undefined ? payload.antigravity_project_id?.trim() || null : target.antigravity_project_id ?? null, updated_at: new Date().toISOString(),
+        antigravity_project_id: nextProjectId, updated_at: new Date().toISOString(),
       };
       setWorkspaces((prev) => prev.map((w) => (w.id === id ? updated : w)));
       notify("success", tr(`已更新演示工作区 "${updated.name}"。`, `Demo workspace "${updated.name}" updated.`));
@@ -1026,8 +1047,12 @@ export function useLokiroStore() {
       let createdProject = false;
 
       if (payload.antigravity_project_id !== undefined) {
-        boundId = payload.antigravity_project_id?.trim() || null;
-        source = boundId ? "explicit_binding" : "cleared";
+        boundId = normalizeProjectIdInput(payload.antigravity_project_id);
+        source = !boundId
+          ? "cleared"
+          : isStandaloneAntigravityProjectId(boundId)
+          ? "standalone_binding"
+          : "explicit_binding";
       } else {
         const matched = antigravityProjects.find((p) => p.workspace_paths.some((cand) => antigravityProjectPathMatches(normRoot, cand)));
         if (matched) {
@@ -1063,25 +1088,46 @@ export function useLokiroStore() {
     async (req: ResolveWorkspaceRequest): Promise<ResolveWorkspaceResult> => {
       const normalized = normalizeWorkingPath(req.root_path);
       if (!normalized) { throw new ApiError(tr("工作路径不能为空。", "Working path must not be empty."), 400, "VALIDATION_ERROR"); }
+      const normalizedProjectId = normalizeProjectIdInput(req.antigravity_project_id);
 
       if (backendMode === "live") {
         let res: ResolveWorkspaceResult;
         try {
-          res = await lokiroApi.resolveWorkspaceByPath({ ...req, root_path: normalized });
+          res = await lokiroApi.resolveWorkspaceByPath({
+            ...req,
+            root_path: normalized,
+            ...(req.antigravity_project_id !== undefined ? { antigravity_project_id: normalizedProjectId } : {}),
+          });
         } catch (err) {
           if (!isSessionEndpointUnsupported(err)) throw err;
           // Fallback for backends predating POST /api/v1/workspaces/resolve
           const existing = findWorkspaceByWorkingPath(workspaces, normalized);
           if (existing) {
-            res = { workspace: existing, created: false, normalized_root_path: normalizeWorkingPath(existing.root_path) };
+            let resolvedExisting = existing;
+            if (!existing.antigravity_project_id && normalizedProjectId) {
+              try {
+                resolvedExisting = await lokiroApi.updateWorkspace(existing.id, { antigravity_project_id: normalizedProjectId });
+              } catch {
+                // Keep existing workspace if legacy backend lacks PATCH project binding
+              }
+            }
+            res = { workspace: resolvedExisting, created: false, normalized_root_path: normalizeWorkingPath(resolvedExisting.root_path) };
           } else {
-            const created = await lokiroApi.createWorkspace({ name: req.name?.trim() || deriveWorkspaceNameFromPath(normalized), root_path: normalized, description: req.description, default_isolation: req.default_isolation ?? "git_worktree", resolve_existing: true });
+            const created = await lokiroApi.createWorkspace({
+              name: req.name?.trim() || deriveWorkspaceNameFromPath(normalized),
+              root_path: normalized,
+              description: req.description,
+              default_isolation: req.default_isolation ?? "git_worktree",
+              antigravity_project_id: normalizedProjectId,
+              resolve_existing: true,
+            });
             res = { workspace: created, created: true, normalized_root_path: normalizeWorkingPath(created.root_path) };
           }
         }
         setWorkspaces((prev) => upsertById(prev, [res.workspace]));
         if (res.workspace.id !== activeWorkspaceId) { beginWorkspaceSwitch(res.workspace.id); await loadWorkspaceData(res.workspace.id); }
         void refreshWorkspaceSessions({ silent: true });
+        void refreshAntigravityProjects({ silent: true });
         notify(
           res.created ? "success" : "info",
           res.created ? tr(`已按路径创建工作区 "${res.workspace.name}" (${res.normalized_root_path})。`, `Created workspace "${res.workspace.name}" (${res.normalized_root_path}).`)
@@ -1092,20 +1138,34 @@ export function useLokiroStore() {
 
       const existing = findWorkspaceByWorkingPath(workspaces, normalized);
       if (existing) {
-        if (existing.id !== activeWorkspaceId) { snapshotActiveDemoSlice(); hydrateDemoSliceById(existing.id); }
+        let resolvedExisting = existing;
+        if (!existing.antigravity_project_id && normalizedProjectId) {
+          resolvedExisting = { ...existing, antigravity_project_id: normalizedProjectId, updated_at: new Date().toISOString() };
+          setWorkspaces((prev) => prev.map((w) => (w.id === existing.id ? resolvedExisting : w)));
+        }
+        if (resolvedExisting.id !== activeWorkspaceId) { snapshotActiveDemoSlice(); hydrateDemoSliceById(resolvedExisting.id); }
         notify(
           "info",
           tr(
-            `已切换到同路径工作区 "${existing.name}" (${normalizeWorkingPath(existing.root_path)})。`,
-            `Switched to existing workspace "${existing.name}" (${normalizeWorkingPath(existing.root_path)}).`
+            `已切换到同路径工作区 "${resolvedExisting.name}" (${normalizeWorkingPath(resolvedExisting.root_path)})。`,
+            `Switched to existing workspace "${resolvedExisting.name}" (${normalizeWorkingPath(resolvedExisting.root_path)}).`
           )
         );
-        return { workspace: existing, created: false, normalized_root_path: normalizeWorkingPath(existing.root_path) };
+        return { workspace: resolvedExisting, created: false, normalized_root_path: normalizeWorkingPath(resolvedExisting.root_path) };
       }
 
       snapshotActiveDemoSlice();
       const nowIso = new Date().toISOString();
-      const ws: Workspace = { id: makeId("ws"), name: req.name?.trim() || deriveWorkspaceNameFromPath(normalized), root_path: normalized, description: req.description ?? null, default_isolation: req.default_isolation ?? "git_worktree", created_at: nowIso, updated_at: nowIso };
+      const ws: Workspace = {
+        id: makeId("ws"),
+        name: req.name?.trim() || deriveWorkspaceNameFromPath(normalized),
+        root_path: normalized,
+        description: req.description ?? null,
+        default_isolation: req.default_isolation ?? "git_worktree",
+        antigravity_project_id: normalizedProjectId,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
       const nextSlices = { ...demoSlicesRef.current, [ws.id]: emptyDemoSlice() };
       demoSlicesRef.current = nextSlices;
       setDemoSlicesByWorkspace(nextSlices);
@@ -1114,23 +1174,41 @@ export function useLokiroStore() {
       notify("success", tr(`已按路径创建演示工作区 "${ws.name}" (${normalized})。`, `Created demo workspace "${ws.name}" (${normalized}).`));
       return { workspace: ws, created: true, normalized_root_path: normalized };
     },
-    [activeWorkspaceId, backendMode, beginWorkspaceSwitch, emptyDemoSlice, hydrateDemoSliceById, loadWorkspaceData, notify, refreshWorkspaceSessions, snapshotActiveDemoSlice, workspaces]
+    [activeWorkspaceId, backendMode, beginWorkspaceSwitch, emptyDemoSlice, hydrateDemoSliceById, loadWorkspaceData, notify, refreshAntigravityProjects, refreshWorkspaceSessions, snapshotActiveDemoSlice, workspaces]
   );
 
   const createTaskByWorkingPath = useCallback(
     async (req: CreateTaskByPathRequest): Promise<CreateTaskByPathResponse> => {
       const normalized = normalizeWorkingPath(req.working_path);
       if (!normalized) { throw new ApiError(tr("工作路径不能为空。", "Working path must not be empty."), 400, "VALIDATION_ERROR"); }
+      const normalizedProjectId = normalizeProjectIdInput(req.antigravity_project_id);
 
       if (backendMode === "live") {
         let res: CreateTaskByPathResponse;
         try {
-          res = await lokiroApi.createTaskByPath({ ...req, working_path: normalized });
+          res = await lokiroApi.createTaskByPath({
+            ...req,
+            working_path: normalized,
+            ...(req.antigravity_project_id !== undefined ? { antigravity_project_id: normalizedProjectId } : {}),
+          });
         } catch (err) {
           if (!isSessionEndpointUnsupported(err)) throw err;
           // Graceful fallback: resolve/create workspace then POST /api/v1/workspaces/{id}/tasks
-          const resolved = await resolveOrCreateWorkspaceByPath({ root_path: normalized, name: req.workspace_name, description: req.workspace_description, default_isolation: req.default_isolation });
-          const { working_path: _wp, workspace_name: _wn, workspace_description: _wd, default_isolation: _di, ...taskPayload } = req;
+          const resolved = await resolveOrCreateWorkspaceByPath({
+            root_path: normalized,
+            name: req.workspace_name,
+            description: req.workspace_description,
+            default_isolation: req.default_isolation,
+            antigravity_project_id: normalizedProjectId,
+          });
+          const {
+            working_path: _wp,
+            workspace_name: _wn,
+            workspace_description: _wd,
+            default_isolation: _di,
+            antigravity_project_id: _ap,
+            ...taskPayload
+          } = req;
           const task = await lokiroApi.createTask(resolved.workspace.id, taskPayload);
           res = { workspace: resolved.workspace, workspace_created: resolved.created, normalized_root_path: resolved.normalized_root_path, task };
         }
@@ -1145,6 +1223,7 @@ export function useLokiroStore() {
           await loadWorkspaceData(res.workspace.id);
         }
         void refreshWorkspaceSessions({ silent: true });
+        void refreshAntigravityProjects({ silent: true });
         notify(
           "success",
           res.workspace_created ? tr(`已创建工作区 "${res.workspace.name}" 并新建任务 "${res.task.title}"。`, `Created workspace "${res.workspace.name}" and task "${res.task.title}".`) : tr(`任务 "${res.task.title}" 已自动归入工作区 "${res.workspace.name}"。`, `Task "${res.task.title}" grouped into workspace "${res.workspace.name}".`)
@@ -1156,8 +1235,27 @@ export function useLokiroStore() {
       snapshotActiveDemoSlice();
       const existing = findWorkspaceByWorkingPath(workspaces, normalized);
       const nowIso = new Date().toISOString();
-      const targetWs: Workspace = existing ?? { id: makeId("ws"), name: req.workspace_name?.trim() || deriveWorkspaceNameFromPath(normalized), root_path: normalized, description: req.workspace_description ?? null, default_isolation: req.default_isolation ?? "git_worktree", created_at: nowIso, updated_at: nowIso };
       const workspaceCreated = !existing;
+      let targetWs: Workspace;
+      if (existing) {
+        if (!existing.antigravity_project_id && normalizedProjectId) {
+          targetWs = { ...existing, antigravity_project_id: normalizedProjectId, updated_at: nowIso };
+          setWorkspaces((prev) => prev.map((w) => (w.id === existing.id ? targetWs : w)));
+        } else {
+          targetWs = existing;
+        }
+      } else {
+        targetWs = {
+          id: makeId("ws"),
+          name: req.workspace_name?.trim() || deriveWorkspaceNameFromPath(normalized),
+          root_path: normalized,
+          description: req.workspace_description ?? null,
+          default_isolation: req.default_isolation ?? "git_worktree",
+          antigravity_project_id: normalizedProjectId,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+      }
       const baseSlice = demoSlicesRef.current[targetWs.id] ?? emptyDemoSlice();
       const createdTask = buildDemoTask(targetWs.id, { ...req, title: req.title.trim() }, nowIso, baseSlice.tasks.length, { status: "ready", isolation: targetWs.default_isolation });
       const nextSeq = (baseSlice.auditEvents[baseSlice.auditEvents.length - 1]?.seq ?? 0) + 1;
@@ -1173,7 +1271,7 @@ export function useLokiroStore() {
       );
       return { workspace: targetWs, workspace_created: workspaceCreated, normalized_root_path: normalized, task: createdTask };
     },
-    [activeWorkspaceId, backendMode, beginWorkspaceSwitch, emptyDemoSlice, hydrateDemoSliceById, loadWorkspaceData, notify, refreshWorkspaceSessions, resolveOrCreateWorkspaceByPath, snapshotActiveDemoSlice, workspaces]
+    [activeWorkspaceId, backendMode, beginWorkspaceSwitch, emptyDemoSlice, hydrateDemoSliceById, loadWorkspaceData, notify, refreshAntigravityProjects, refreshWorkspaceSessions, resolveOrCreateWorkspaceByPath, snapshotActiveDemoSlice, workspaces]
   );
 
   const loadTaskSession = useCallback(

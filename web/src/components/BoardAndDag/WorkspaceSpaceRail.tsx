@@ -4,11 +4,12 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { ModalShell } from "../shared/ModalShell";
+import { WorkspacePathPicker } from "../shared/WorkspacePathPicker";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { formatWorkspacePathSummary, getWorkspaceAccent, getWorkspaceInitials, type WorkspaceSummary } from "../../state/workspaceSync";
 import type { IsolationMode, Workspace } from "../../types";
 import {
-  ANTIGRAVITY_STANDALONE_PROJECT_ID, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding, isStandaloneAntigravityProjectId, normalizeWorkingPath, type DerivedWorkspaceAntigravityBinding,
+  ANTIGRAVITY_STANDALONE_PROJECT_ID, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding, deriveWorkspaceNameFromPath, findWorkspaceByWorkingPath, isStandaloneAntigravityProjectId, normalizeWorkingPath, type DerivedWorkspaceAntigravityBinding,
 } from "../../utils/workspacePath";
 
 interface WorkspaceSpaceRailProps { store: LokiroStore; collapsed: boolean; onToggleCollapse: () => void; }
@@ -25,6 +26,7 @@ export function WorkspaceSpaceRail({ store, collapsed, onToggleCollapse }: Works
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [wsName, setWsName] = useState("");
+  const [wsNameManuallyEdited, setWsNameManuallyEdited] = useState(false);
   const [wsPath, setWsPath] = useState("");
   const [wsDesc, setWsDesc] = useState("");
   const [wsIso, setWsIso] = useState<IsolationMode>("git_worktree");
@@ -49,13 +51,23 @@ export function WorkspaceSpaceRail({ store, collapsed, onToggleCollapse }: Works
     return map;
   }, [store.workspaces, store.antigravityProjects, store.hostAntigravityProjectId, store.hostWorkspaceRoot]);
 
+  const normalizedCreateWsPath = useMemo(() => normalizeWorkingPath(wsPath), [wsPath]);
+  const existingSamePathWs = useMemo(() => findWorkspaceByWorkingPath(store.workspaces, wsPath), [store.workspaces, wsPath]);
+  const derivedCreateWsName = useMemo(() => deriveWorkspaceNameFromPath(normalizedCreateWsPath), [normalizedCreateWsPath]);
+
   const createDraftBinding = useMemo(() => {
-    if (!wsPath.trim()) return null;
+    if (!normalizedCreateWsPath) return null;
     return deriveWorkspaceAntigravityBinding(
-      { name: wsName.trim() || "workspace", root_path: wsPath.trim(), antigravity_project_id: wsProjectId.trim() || null }, store.antigravityProjects, store.hostAntigravityProjectId,
+      {
+        name: wsName.trim() || derivedCreateWsName || "workspace",
+        root_path: normalizedCreateWsPath,
+        antigravity_project_id: wsProjectId.trim() || existingSamePathWs?.antigravity_project_id || null,
+      },
+      store.antigravityProjects,
+      store.hostAntigravityProjectId,
       store.hostWorkspaceRoot
     );
-  }, [wsName, wsPath, wsProjectId, store.antigravityProjects, store.hostAntigravityProjectId, store.hostWorkspaceRoot]);
+  }, [wsName, derivedCreateWsName, normalizedCreateWsPath, wsProjectId, existingSamePathWs, store.antigravityProjects, store.hostAntigravityProjectId, store.hostWorkspaceRoot]);
 
   const editDraftBinding = useMemo(() => {
     if (!editingWorkspace) return null;
@@ -84,7 +96,19 @@ export function WorkspaceSpaceRail({ store, collapsed, onToggleCollapse }: Works
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [showCreateModal, editingWsId]);
 
-  const openCreateModal = () => { setShowCreateModal(true); void store.refreshAntigravityProjects({ silent: true }); };
+  const openCreateModal = () => {
+    setWsNameManuallyEdited(false);
+    setShowCreateModal(true);
+    void store.refreshAntigravityProjects({ silent: true });
+  };
+
+  const handleCreatePathChange = (nextPath: string) => {
+    setWsPath(nextPath);
+    if (!wsNameManuallyEdited) {
+      const norm = normalizeWorkingPath(nextPath);
+      setWsName(norm ? deriveWorkspaceNameFromPath(norm) : "");
+    }
+  };
 
   const openEditModal = (ws: Workspace) => {
     setEditingWsId(ws.id);
@@ -98,13 +122,23 @@ export function WorkspaceSpaceRail({ store, collapsed, onToggleCollapse }: Works
 
   const handleCreateWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!wsName.trim() || !wsPath.trim() || creating) return;
+    if (!normalizedCreateWsPath || creating) return;
+    const effectiveName = wsName.trim() || existingSamePathWs?.name || derivedCreateWsName;
+    if (!effectiveName) return;
     setCreating(true);
     try {
-      await store.createWorkspace({ name: wsName.trim(), root_path: wsPath.trim(), description: wsDesc.trim() || undefined, default_isolation: wsIso, antigravity_project_id: wsProjectId.trim() || null });
+      await store.createWorkspace({
+        name: effectiveName,
+        root_path: normalizedCreateWsPath,
+        description: wsDesc.trim() || undefined,
+        default_isolation: wsIso,
+        antigravity_project_id: wsProjectId.trim() || null,
+        resolve_existing: true,
+      });
       setShowCreateModal(false);
       setShowAdvanced(false);
       setWsName("");
+      setWsNameManuallyEdited(false);
       setWsPath("");
       setWsDesc("");
       setWsIso("git_worktree");
@@ -490,36 +524,67 @@ export function WorkspaceSpaceRail({ store, collapsed, onToggleCollapse }: Works
       {showCreateModal && (
         <ModalShell
           onClose={() => setShowCreateModal(false)}
-          maxWidthClass="max-w-md"
+          maxWidthClass="max-w-lg"
           icon={<FolderKanban className="h-4 w-4" />}
           title={t("新建项目空间", "New Project Space")}
           onSubmit={handleCreateWorkspace}
           footer={<>
             <button type="button" onClick={() => setShowCreateModal(false)} className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800">{t("取消", "Cancel")}</button>
-            <button type="submit" disabled={creating || !wsName.trim() || !wsPath.trim()} className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50">{creating ? t("创建中...", "Creating...") : t("创建空间", "Create Space")}</button>
+            <button type="submit" disabled={creating || !normalizedCreateWsPath || (!wsName.trim() && !existingSamePathWs && !derivedCreateWsName)} className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50">{creating ? t("处理中...", "Working...") : existingSamePathWs ? t("复用并切换空间", "Reuse & Switch Space") : t("创建空间", "Create Space")}</button>
           </>}
         >
             <div className="space-y-3.5 text-xs">
               <div>
-                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("项目空间名称", "Space Name")}</label>
-                <input
+                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("仓库根目录", "Repository Path")}</label>
+                <WorkspacePathPicker
                   required
                   autoFocus
-                  value={wsName}
-                  onChange={(e) => setWsName(e.target.value)}
-                  placeholder="e.g. beluga-claw"
-                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                  value={wsPath}
+                  onChange={handleCreatePathChange}
+                  backendMode={store.backendMode}
+                  placeholder="e.g. D:/Users/Desktop/home/code/coding_space"
+                  dialogTitle={t("选择项目空间目录", "Select Project Space Folder")}
+                  notify={store.notify}
                 />
+                {normalizedCreateWsPath && (
+                  <div
+                    className={`mt-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                      existingSamePathWs
+                        ? "border-indigo-200 bg-indigo-50/70 text-indigo-800 dark:border-indigo-500/35 dark:bg-indigo-950/30 dark:text-indigo-200"
+                        : "border-zinc-200/80 bg-zinc-50 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-300"
+                    }`}
+                  >
+                    {existingSamePathWs ? (
+                      <>
+                        <span className="font-semibold">
+                          {t(
+                            `已存在同路径项目空间 "${existingSamePathWs.name}"，提交将自动复用并切换`,
+                            `Existing space "${existingSamePathWs.name}" already uses this path — submitting will reuse & switch`
+                          )}
+                        </span>
+                        <div className="mt-0.5 font-mono text-[10px] opacity-80">{normalizedCreateWsPath}</div>
+                      </>
+                    ) : (
+                      <div className="font-mono text-[10px]">
+                        {t("规范化路径: ", "Normalized: ")} {normalizedCreateWsPath}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>
-                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("仓库根目录", "Repository Path")}</label>
+                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("项目空间名称", "Space Name")}</label>
                 <input
-                  required
-                  value={wsPath}
-                  onChange={(e) => setWsPath(e.target.value)}
-                  placeholder="e.g. D:/Users/Desktop/home/code/coding_space"
-                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                  required={!existingSamePathWs}
+                  value={wsName}
+                  onChange={(e) => {
+                    setWsName(e.target.value);
+                    setWsNameManuallyEdited(e.target.value.trim().length > 0);
+                  }}
+                  placeholder={derivedCreateWsName || "e.g. beluga-claw"}
+                  disabled={Boolean(existingSamePathWs)}
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none transition focus:border-indigo-500 disabled:opacity-55 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 />
               </div>
 
@@ -568,6 +633,23 @@ export function WorkspaceSpaceRail({ store, collapsed, onToggleCollapse }: Works
                   placeholder={t("或手动输入 antigravity_project_id...", "Or enter antigravity_project_id manually...")}
                   className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
                 />
+
+                {createDraftBinding?.matchedProject && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-200">
+                    <span className="truncate">
+                      ★ {t(`已匹配 Antigravity 项目「${createDraftBinding.matchedProject.name}」`, `Matched Antigravity project "${createDraftBinding.matchedProject.name}"`)}
+                    </span>
+                    {wsProjectId.trim() !== createDraftBinding.matchedProject.id && (
+                      <button
+                        type="button"
+                        onClick={() => setWsProjectId(createDraftBinding.matchedProject?.id ?? "")}
+                        className="shrink-0 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-emerald-500"
+                      >
+                        {t("使用匹配项", "Use match")}
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {createDraftBinding?.status === "mismatch" && (
                   <p className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300"><AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> <span>{t(createDraftBinding.warningZh ?? "", createDraftBinding.warningEn ?? "")}</span></p>
@@ -635,7 +717,15 @@ export function WorkspaceSpaceRail({ store, collapsed, onToggleCollapse }: Works
 
               <div>
                 <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("仓库根目录", "Repository Root Path")}</label>
-                <input required value={editPath} onChange={(e) => setEditPath(e.target.value)} className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 font-mono text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100" />
+                <WorkspacePathPicker
+                  required
+                  value={editPath}
+                  onChange={setEditPath}
+                  backendMode={store.backendMode}
+                  dialogTitle={t("选择仓库根目录", "Select Repository Root Folder")}
+                  inputClassName="w-full min-w-0 flex-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 font-mono text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                  notify={store.notify}
+                />
               </div>
 
               {/* Antigravity Project binding panel */}
@@ -670,7 +760,20 @@ export function WorkspaceSpaceRail({ store, collapsed, onToggleCollapse }: Works
                         : "border-zinc-200 bg-white text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
                     }`}
                   >
-                    <div className="font-semibold">{t(editDraftBinding.labelZh, editDraftBinding.labelEn)}</div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold">{t(editDraftBinding.labelZh, editDraftBinding.labelEn)}</div>
+                      {editDraftBinding.matchedProject &&
+                        editProjectId.trim() !== editDraftBinding.matchedProject.id && (
+                          <button
+                            type="button"
+                            onClick={() => setEditProjectId(editDraftBinding.matchedProject?.id ?? "")}
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-emerald-500"
+                          >
+                            <Sparkles className="h-2.5 w-2.5" />
+                            {t(`填充匹配项: ${editDraftBinding.matchedProject.name}`, `Use match: ${editDraftBinding.matchedProject.name}`)}
+                          </button>
+                        )}
+                    </div>
                     {(editDraftBinding.warningZh || editDraftBinding.warningEn) && ( <div className="mt-0.5 text-[10px] opacity-90">{t(editDraftBinding.warningZh ?? "", editDraftBinding.warningEn ?? "")}</div> )}
                     {store.hostWorkspaceRoot && (
                       <div className="mt-1 font-mono text-[10px] opacity-75">{t("当前宿主会话", "Host session")}: {store.hostWorkspaceRoot} {store.hostAntigravityProjectId ? ` (${store.hostAntigravityProjectId})` : ""}</div>
