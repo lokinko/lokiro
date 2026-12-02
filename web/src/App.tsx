@@ -42,26 +42,16 @@ export default function App() {
                 : "border-zinc-200 bg-white/95 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-200"
             }`}
           >
-            {store.toast.kind === "error" ? (
-              <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
-            ) : store.toast.kind === "success" ? (
+            {store.toast.kind === "error" ? (<XCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />) : store.toast.kind === "success" ? (
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-            ) : (
-              <Info className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
-            )}
+            ) : (<Info className="h-3.5 w-3.5 shrink-0 text-indigo-500" />)}
             <span>{store.toast.text}</span>
           </div>
         )}
       </main>
 
       {/* Compile & Run from Here Modal */}
-      {store.compileModalEntryIds && (
-        <CompiledPlanModal
-          store={store}
-          entryTaskIds={store.compileModalEntryIds}
-          onClose={() => store.setCompileModalEntryIds(null)}
-        />
-      )}
+      {store.compileModalEntryIds && ( <CompiledPlanModal store={store} entryTaskIds={store.compileModalEntryIds} onClose={() => store.setCompileModalEntryIds(null)}/> )}
     </div>
   );
 }

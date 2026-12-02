@@ -1,30 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  CheckSquare,
-  ChevronDown,
-  Columns3,
-  Folder,
-  HelpCircle,
-  ListTree,
-  Loader2,
-  MessagesSquare,
-  Network,
-  Play,
-  Plus,
-  Search,
-  Sparkles,
-  Workflow,
-  X,
-} from "lucide-react";
+import { CheckSquare, ChevronDown, Columns3, Folder, HelpCircle, ListTree, Loader2, MessagesSquare, Network, Play, Plus, Search, Sparkles, Workflow, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import {
-  formatWorkspacePathSummary,
-  getWorkspaceAccent,
-} from "../../state/workspaceSync";
+import { formatWorkspacePathSummary, getWorkspaceAccent } from "../../state/workspaceSync";
 import type { AgentProvider, IsolationMode, TaskStatus } from "../../types";
 import { isOverlyLongTaskTitle } from "../../utils/taskTitle";
 import { IsolationBadge } from "../shared/StatusBadges";
+import { ModalShell } from "../shared/ModalShell";
 import { KanbanBoard } from "./KanbanBoard";
 import { TaskInspectorDrawer } from "./TaskInspectorDrawer";
 import { TaskTreeView } from "./TaskTreeView";
@@ -32,9 +14,7 @@ import { WorkspaceSpaceRail } from "./WorkspaceSpaceRail";
 
 const SPACE_RAIL_COLLAPSED_STORAGE_KEY = "lokiro-workspace-rail-collapsed";
 
-interface BoardAndDagWorkbenchProps {
-  store: LokiroStore;
-}
+interface BoardAndDagWorkbenchProps { store: LokiroStore; }
 
 export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const { t, locale } = useI18n();
@@ -42,15 +22,11 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SPACE_RAIL_COLLAPSED_STORAGE_KEY) === "1";
-    } catch {
-      return false;
-    }
+    } catch { return false; }
   });
   const [searchQuery, setSearchQuery] = useState("");
   const [showLegend, setShowLegend] = useState(false);
-  const [treeAction, setTreeAction] = useState<{ kind: "expand" | "collapse"; seq: number } | null>(
-    null
-  );
+  const [treeAction, setTreeAction] = useState<{ kind: "expand" | "collapse"; seq: number } | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showMoreOptions, setShowMoreOptions] = useState(false);
   const [creatingTask, setCreatingTask] = useState(false);
@@ -59,9 +35,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const [newTitle, setNewTitle] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newStatus, setNewStatus] = useState<TaskStatus>("ready");
-  const [newIso, setNewIso] = useState<IsolationMode>(
-    store.activeWorkspace?.default_isolation ?? "git_worktree"
-  );
+  const [newIso, setNewIso] = useState<IsolationMode>(store.activeWorkspace?.default_isolation ?? "git_worktree");
   const [newProvider, setNewProvider] = useState<AgentProvider | "">("antigravity");
   const [newWriteScope, setNewWriteScope] = useState("");
   const [newRoleTag, setNewRoleTag] = useState("");
@@ -87,36 +61,21 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
 
   const activeWorkspace = store.activeWorkspace;
   const activeAccent = getWorkspaceAccent(activeWorkspace?.id ?? store.activeWorkspaceId);
-  const activeSummary = store.activeWorkspaceId
-    ? store.workspaceSummaries[store.activeWorkspaceId]
-    : undefined;
-  const totalTasksCount = store.isWorkspaceLoading
-    ? (activeSummary?.totalTasks ?? store.tasks.length)
-    : store.tasks.length;
-  const runningTasksCount = store.isWorkspaceLoading
-    ? (activeSummary?.runningTasks ?? 0)
-    : store.tasks.filter((task) => task.status === "running" || task.status === "claimed").length;
-  const activeRunsCount = store.isWorkspaceLoading
-    ? (activeSummary?.activeRuns ?? 0)
-    : store.runs.filter((run) => run.status === "running" || run.status === "waiting_approval")
+  const activeSummary = store.activeWorkspaceId ? store.workspaceSummaries[store.activeWorkspaceId] : undefined;
+  const totalTasksCount = store.isWorkspaceLoading ? (activeSummary?.totalTasks ?? store.tasks.length) : store.tasks.length;
+  const runningTasksCount = store.isWorkspaceLoading ? (activeSummary?.runningTasks ?? 0) : store.tasks.filter((task) => task.status === "running" || task.status === "claimed").length;
+  const activeRunsCount = store.isWorkspaceLoading ? (activeSummary?.activeRuns ?? 0) : store.runs.filter((run) => run.status === "running" || run.status === "waiting_approval")
         .length;
-  const pendingApprovalsCount = store.isWorkspaceLoading
-    ? (activeSummary?.pendingApprovals ?? store.pendingApprovalsCount)
-    : store.pendingApprovalsCount;
+  const pendingApprovalsCount = store.isWorkspaceLoading ? (activeSummary?.pendingApprovals ?? store.pendingApprovalsCount) : store.pendingApprovalsCount;
   const activePathSummary = formatWorkspacePathSummary(activeWorkspace?.root_path, 3);
 
-  const selectedTask =
-    store.tasks.find((task) => task.id === store.selectedTaskId) ?? null;
+  const selectedTask = store.tasks.find((task) => task.id === store.selectedTaskId) ?? null;
 
   const parallelDecomposableTaskIds = useMemo(() => {
     const parentsWithChildren = new Set<string>();
-    for (const edge of store.edges) {
-      parentsWithChildren.add(edge.from_task_id);
-    }
+    for (const edge of store.edges) { parentsWithChildren.add(edge.from_task_id); }
     for (const task of store.tasks) {
-      if (task.parent_task_id) {
-        parentsWithChildren.add(task.parent_task_id);
-      }
+      if (task.parent_task_id) { parentsWithChildren.add(task.parent_task_id); }
     }
     return store.tasks
       .filter(
@@ -128,22 +87,15 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
       .map((task) => task.id);
   }, [store.edges, store.tasks]);
 
-  const anyBatchDecomposing = parallelDecomposableTaskIds.some((id) => {
-    const act = store.taskActivityById[id];
-    return Boolean(store.decomposingTaskIds[id]) || Boolean(act?.phase === "decomposing" && act.active);
-  });
+  const anyBatchDecomposing = parallelDecomposableTaskIds.some((id) => { const act = store.taskActivityById[id]; return Boolean(store.decomposingTaskIds[id]) || Boolean(act?.phase === "decomposing" && act.active); });
 
   // Prefer top-level root tasks (no parent & no incoming edges) as workflow compilation entries
   const rootEntryIds = useMemo(() => {
     const nonCancelled = store.tasks.filter((task) => task.status !== "cancelled");
     if (nonCancelled.length === 0) return [];
     const hasParent = new Set<string>();
-    for (const edge of store.edges) {
-      hasParent.add(edge.to_task_id);
-    }
-    for (const task of nonCancelled) {
-      if (task.parent_task_id) hasParent.add(task.id);
-    }
+    for (const edge of store.edges) { hasParent.add(edge.to_task_id); }
+    for (const task of nonCancelled) { if (task.parent_task_id) hasParent.add(task.id); }
     const roots = nonCancelled.filter((task) => !hasParent.has(task.id));
     if (roots.length > 0) return roots.map((task) => task.id);
     const ready = nonCancelled.filter((task) => task.status === "ready");
@@ -163,21 +115,13 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
         store.selectedTaskId &&
         !store.compileModalEntryIds &&
         !document.querySelector('[role="dialog"]')
-      ) {
-        e.preventDefault();
-        store.setSelectedTaskId(null);
-      }
+      ) { e.preventDefault(); store.setSelectedTaskId(null); }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [showCreateModal, showLegend, store]);
 
-  const openQuickCreate = (status: TaskStatus = "ready") => {
-    setNewStatus(status);
-    setNewIso(store.activeWorkspace?.default_isolation ?? "git_worktree");
-    setShowMoreOptions(false);
-    setShowCreateModal(true);
-  };
+  const openQuickCreate = (status: TaskStatus = "ready") => { setNewStatus(status); setNewIso(store.activeWorkspace?.default_isolation ?? "git_worktree"); setShowMoreOptions(false); setShowCreateModal(true); };
 
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -185,13 +129,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
     setCreatingTask(true);
     try {
       const created = await store.createTask({
-        title: newTitle.trim(),
-        description: newDesc.trim(),
-        status: newStatus,
-        kanban_column: newStatus,
-        isolation_mode: newIso,
-        preferred_provider: newProvider ? newProvider : null,
-        write_scope: newWriteScope
+        title: newTitle.trim(), description: newDesc.trim(), status: newStatus, kanban_column: newStatus, isolation_mode: newIso, preferred_provider: newProvider ? newProvider : null, write_scope: newWriteScope
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
@@ -208,60 +146,39 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
         "error",
         err instanceof Error ? err.message : t("创建任务失败", "Failed to create task")
       );
-    } finally {
-      setCreatingTask(false);
-    }
+    } finally { setCreatingTask(false); }
   };
 
   return (
     <div className="relative flex h-full flex-col overflow-hidden lg:flex-row">
       {/* Workspace Project Space Rail (vertical collapsible on desktop, compact top strip on narrow screens) */}
-      <WorkspaceSpaceRail
-        store={store}
-        collapsed={railCollapsed}
-        onToggleCollapse={toggleRailCollapsed}
-      />
+      <WorkspaceSpaceRail store={store} collapsed={railCollapsed} onToggleCollapse={toggleRailCollapsed} />
 
       {/* Active Workspace Main Workbench Column */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {/* Active Project Space Context Strip */}
         {activeWorkspace && (
           <div className="relative flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-zinc-200/80 bg-zinc-50/90 px-4 py-1.5 dark:border-zinc-800/80 dark:bg-zinc-900/65">
-            <span
-              className={`absolute bottom-0 left-0 top-0 w-1 ${activeAccent.barClass}`}
-              aria-hidden="true"
-            />
+            <span className={`absolute bottom-0 left-0 top-0 w-1 ${activeAccent.barClass}`} aria-hidden="true" />
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <div
-                className={`inline-flex max-w-[220px] items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-semibold ${activeAccent.softBgClass} ${activeAccent.borderClass} ${activeAccent.textClass}`}
-                title={activeWorkspace.name}
-              >
+              <div className={`inline-flex max-w-[220px] items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-semibold ${activeAccent.softBgClass} ${activeAccent.borderClass} ${activeAccent.textClass}`} title={activeWorkspace.name}>
                 <span className={`h-2 w-2 shrink-0 rounded-full ${activeAccent.dotClass}`} />
                 <span className="truncate">{activeWorkspace.name}</span>
               </div>
 
-              <span
-                title={activeWorkspace.root_path}
-                className="inline-flex max-w-[260px] items-center gap-1 rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] text-zinc-600 ring-1 ring-zinc-200/70 sm:max-w-[340px] dark:bg-zinc-950/70 dark:text-zinc-300 dark:ring-zinc-800"
-              >
-                <Folder className="h-3 w-3 shrink-0 text-zinc-400" />
-                <span className="truncate">{activePathSummary}</span>
+              <span title={activeWorkspace.root_path} className="inline-flex max-w-[260px] items-center gap-1 rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] text-zinc-600 ring-1 ring-zinc-200/70 sm:max-w-[340px] dark:bg-zinc-950/70 dark:text-zinc-300 dark:ring-zinc-800">
+                <Folder className="h-3 w-3 shrink-0 text-zinc-400" /> <span className="truncate">{activePathSummary}</span>
               </span>
 
               <IsolationBadge mode={activeWorkspace.default_isolation} />
 
               {store.isWorkspaceLoading && (
-                <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  {t("切换空间中...", "Switching space...")}
-                </span>
+                <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400"><Loader2 className="h-3 w-3 animate-spin" /> {t("切换空间中...", "Switching space...")}</span>
               )}
             </div>
 
             <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="rounded-md bg-white/80 px-2 py-0.5 font-medium text-zinc-600 ring-1 ring-zinc-200/70 dark:bg-zinc-950/70 dark:text-zinc-300 dark:ring-zinc-800">
-                {t(`${totalTasksCount} 个任务`, `${totalTasksCount} tasks`)}
-              </span>
+              <span className="rounded-md bg-white/80 px-2 py-0.5 font-medium text-zinc-600 ring-1 ring-zinc-200/70 dark:bg-zinc-950/70 dark:text-zinc-300 dark:ring-zinc-800">{t(`${totalTasksCount} 个任务`, `${totalTasksCount} tasks`)}</span>
 
               {runningTasksCount > 0 && (
                 <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
@@ -271,22 +188,14 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
               )}
 
               {activeRunsCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => store.setActiveTab("waves")}
-                  className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
-                >
+                <button type="button" onClick={() => store.setActiveTab("waves")} className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25">
                   <Workflow className="h-3 w-3" />
                   {t(`${activeRunsCount} 活跃运行`, `${activeRunsCount} active run`)}
                 </button>
               )}
 
               {pendingApprovalsCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => store.setActiveTab("approvals")}
-                  className="inline-flex items-center gap-1 rounded-md bg-violet-500/10 px-2 py-0.5 font-medium text-violet-700 transition hover:bg-violet-500/20 dark:bg-violet-500/15 dark:text-violet-300 dark:hover:bg-violet-500/25"
-                >
+                <button type="button" onClick={() => store.setActiveTab("approvals")} className="inline-flex items-center gap-1 rounded-md bg-violet-500/10 px-2 py-0.5 font-medium text-violet-700 transition hover:bg-violet-500/20 dark:bg-violet-500/15 dark:text-violet-300 dark:hover:bg-violet-500/25">
                   <CheckSquare className="h-3 w-3" />
                   {t(`${pendingApprovalsCount} 待审批`, `${pendingApprovalsCount} pending`)}
                 </button>
@@ -335,11 +244,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 <Columns3 className="h-3.5 w-3.5" />
                 {t("看板", "Board")}
               </button>
-              <button
-                type="button"
-                onClick={() => store.setActiveTab("sessions")}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-500/10 dark:text-indigo-300 dark:hover:bg-indigo-500/20"
-              >
+              <button type="button" onClick={() => store.setActiveTab("sessions")} className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-500/10 dark:text-indigo-300 dark:hover:bg-indigo-500/20">
                 <MessagesSquare className="h-3.5 w-3.5" />
                 {t("会话模式", "Sessions")}
               </button>
@@ -347,18 +252,10 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
 
             {viewMode !== "kanban" && (
               <div className="hidden items-center gap-0.5 sm:flex">
-                <button
-                  type="button"
-                  onClick={() => setTreeAction((prev) => ({ kind: "expand", seq: (prev?.seq ?? 0) + 1 }))}
-                  className="rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
-                >
+                <button type="button" onClick={() => setTreeAction((prev) => ({ kind: "expand", seq: (prev?.seq ?? 0) + 1 }))} className="rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100">
                   {t("展开", "Expand")}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setTreeAction((prev) => ({ kind: "collapse", seq: (prev?.seq ?? 0) + 1 }))}
-                  className="rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
-                >
+                <button type="button" onClick={() => setTreeAction((prev) => ({ kind: "collapse", seq: (prev?.seq ?? 0) + 1 }))} className="rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100">
                   {t("折叠", "Collapse")}
                 </button>
               </div>
@@ -375,12 +272,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 className="w-32 rounded-lg border border-zinc-200/80 bg-white py-1 pl-7 pr-6 text-xs text-zinc-800 outline-none transition focus:border-indigo-500 sm:w-44 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
               />
               {searchQuery && (
-                <button
-                  type="button"
-                  aria-label={t("清空筛选", "Clear filter")}
-                  onClick={() => setSearchQuery("")}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                >
+                <button type="button" aria-label={t("清空筛选", "Clear filter")} onClick={() => setSearchQuery("")} className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200">
                   <X className="h-3 w-3" />
                 </button>
               )}
@@ -411,9 +303,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                   "Pre-generate subtasks in batch to review or edit first; or click Run directly to auto-decompose on launch"
                 )}
                 onClick={() => {
-                  void store.decomposeTasksBatch(parallelDecomposableTaskIds, {
-                    use_mock: false,
-                  });
+                  void store.decomposeTasksBatch(parallelDecomposableTaskIds, { use_mock: false });
                 }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-violet-300/80 bg-violet-500/10 px-2.5 py-1.5 text-xs font-medium text-violet-700 transition hover:bg-violet-500/20 disabled:opacity-50 dark:border-violet-500/40 dark:text-violet-200 dark:hover:bg-violet-500/25"
               >
@@ -422,23 +312,11 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 ) : (
                   <Sparkles className="h-3.5 w-3.5" />
                 )}
-                <span className="hidden sm:inline">
-                  {anyBatchDecomposing
-                    ? t("并行拆解中...", "Decomposing...")
-                    : t(
-                        `并行拆解 (${parallelDecomposableTaskIds.length})`,
-                        `Parallel Decompose (${parallelDecomposableTaskIds.length})`
-                      )}
-                </span>
+                <span className="hidden sm:inline">{anyBatchDecomposing ? t("并行拆解中...", "Decomposing...") : t( `并行拆解 (${parallelDecomposableTaskIds.length})`, `Parallel Decompose (${parallelDecomposableTaskIds.length})` )}</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => openQuickCreate("ready")}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t("新建任务", "New Task")}</span>
+            <button type="button" onClick={() => openQuickCreate("ready")} className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800">
+              <Plus className="h-3.5 w-3.5" /> <span className="hidden sm:inline">{t("新建任务", "New Task")}</span>
             </button>
             <button
               type="button"
@@ -469,62 +347,36 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 onCreateRootTask={() => openQuickCreate("ready")}
               />
             ) : (
-              <KanbanBoard
-                key={store.activeWorkspaceId || "empty"}
-                store={store}
-                searchQuery={searchQuery}
-                onCreateQuickTask={openQuickCreate}
-              />
+              <KanbanBoard key={store.activeWorkspaceId || "empty"} store={store} searchQuery={searchQuery} onCreateQuickTask={openQuickCreate} />
             )}
           </div>
 
-          {selectedTask && (
-            <TaskInspectorDrawer
-              store={store}
-              task={selectedTask}
-              onClose={() => store.setSelectedTaskId(null)}
-            />
-          )}
+          {selectedTask && ( <TaskInspectorDrawer store={store} task={selectedTask} onClose={() => store.setSelectedTaskId(null)} /> )}
         </div>
       </div>
 
       {/* Frictionless Create Task Modal */}
       {showCreateModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 p-4 backdrop-blur-xs"
-          onClick={() => setShowCreateModal(false)}
+        <ModalShell
+          onClose={() => setShowCreateModal(false)}
+          maxWidthClass="max-w-md"
+          onSubmit={handleCreateTask}
+          title={
+            <span className="flex min-w-0 items-center gap-2">
+              <span>{t("新建任务", "New Task")}</span>
+              {activeWorkspace && (
+                <span className={`inline-flex max-w-[180px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${activeAccent.softBgClass} ${activeAccent.borderClass} ${activeAccent.textClass}`} title={activeWorkspace.root_path}>
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${activeAccent.dotClass}`} />
+                  <span className="truncate">{activeWorkspace.name}</span>
+                </span>
+              )}
+            </span>
+          }
+          footer={<>
+            <button type="button" onClick={() => setShowCreateModal(false)} className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800">{t("取消", "Cancel")}</button>
+            <button type="submit" disabled={creatingTask || !newTitle.trim()} className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50">{creatingTask ? t("创建中...", "Creating...") : t("创建任务", "Create Task")}</button>
+          </>}
         >
-          <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleCreateTask}
-            className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
-          >
-            <div className="mb-4 flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                  {t("新建任务", "New Task")}
-                </h3>
-                {activeWorkspace && (
-                  <span
-                    className={`inline-flex max-w-[180px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${activeAccent.softBgClass} ${activeAccent.borderClass} ${activeAccent.textClass}`}
-                    title={activeWorkspace.root_path}
-                  >
-                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${activeAccent.dotClass}`} />
-                    <span className="truncate">{activeWorkspace.name}</span>
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCreateModal(false)}
-                className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
             <div className="space-y-3.5 text-xs">
               <div className="space-y-1.5">
                 <input
@@ -549,16 +401,10 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                       onClick={async () => {
                         setGeneratingTitle(true);
                         try {
-                          const res = await store.generateTaskTitle({
-                            text: newTitle,
-                            description: newDesc,
-                            language: locale,
-                          });
+                          const res = await store.generateTaskTitle({ text: newTitle, description: newDesc, language: locale });
                           setNewTitle(res.title);
                           setNewDesc(res.description);
-                        } finally {
-                          setGeneratingTitle(false);
-                        }
+                        } finally { setGeneratingTitle(false); }
                       }}
                       className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
                     >
@@ -581,16 +427,8 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
               />
 
-              <button
-                type="button"
-                onClick={() => setShowMoreOptions((v) => !v)}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-              >
-                <ChevronDown
-                  className={`h-3.5 w-3.5 transition-transform ${
-                    showMoreOptions ? "rotate-180" : ""
-                  }`}
-                />
+              <button type="button" onClick={() => setShowMoreOptions((v) => !v)} className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200">
+                <ChevronDown className={`h-3.5 w-3.5 transition-transform ${ showMoreOptions ? "rotate-180" : "" }`} />
                 {t("更多选项（状态、提供方、写入范围）", "More options (status, provider, scope)")}
               </button>
 
@@ -598,55 +436,30 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">
-                        {t("状态", "Status")}
-                      </label>
-                      <select
-                        value={newStatus}
-                        onChange={(e) => setNewStatus(e.target.value as TaskStatus)}
-                        className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
-                      >
-                        <option value="backlog">{t("待办", "Backlog")}</option>
-                        <option value="ready">{t("就绪", "Ready")}</option>
+                      <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">{t("状态", "Status")}</label>
+                      <select value={newStatus} onChange={(e) => setNewStatus(e.target.value as TaskStatus)} className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100">
+                        <option value="backlog">{t("待办", "Backlog")}</option> <option value="ready">{t("就绪", "Ready")}</option>
                       </select>
                     </div>
                     <div>
-                      <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">
-                        {t("隔离模式", "Isolation")}
-                      </label>
-                      <select
-                        value={newIso}
-                        onChange={(e) => setNewIso(e.target.value as IsolationMode)}
-                        className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
-                      >
-                        <option value="git_worktree">{t("Git 工作树", "Git Worktree")}</option>
-                        <option value="shared_lock">{t("共享文件锁", "Shared Lock")}</option>
+                      <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">{t("隔离模式", "Isolation")}</label>
+                      <select value={newIso} onChange={(e) => setNewIso(e.target.value as IsolationMode)} className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100">
+                        <option value="git_worktree">{t("Git 工作树", "Git Worktree")}</option> <option value="shared_lock">{t("共享文件锁", "Shared Lock")}</option>
                         <option value="read_only">{t("只读", "Read Only")}</option>
                       </select>
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">
-                        {t("提供方", "Provider")}
-                      </label>
-                      <select
-                        value={newProvider}
-                        onChange={(e) => setNewProvider(e.target.value as AgentProvider | "")}
-                        className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
-                      >
-                        <option value="">{t("任意", "Any")}</option>
-                        <option value="antigravity">Antigravity</option>
-                        <option value="codex">Codex</option>
-                        <option value="gemini">Gemini</option>
-                        <option value="claude">Claude</option>
-                        <option value="mock">Mock</option>
+                      <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">{t("提供方", "Provider")}</label>
+                      <select value={newProvider} onChange={(e) => setNewProvider(e.target.value as AgentProvider | "")} className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100">
+                        <option value="">{t("任意", "Any")}</option> <option value="antigravity">Antigravity</option>
+                        <option value="codex">Codex</option> <option value="gemini">Gemini</option>
+                        <option value="claude">Claude</option> <option value="mock">Mock</option>
                       </select>
                     </div>
                     <div>
-                      <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">
-                        {t("角色标签", "Role Tag")}
-                      </label>
+                      <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">{t("角色标签", "Role Tag")}</label>
                       <input
                         value={newRoleTag}
                         onChange={(e) => setNewRoleTag(e.target.value)}
@@ -656,9 +469,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                     </div>
                   </div>
                   <div>
-                    <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">
-                      {t("写入范围（留空不限）", "Write Scope (empty = unrestricted)")}
-                    </label>
+                    <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">{t("写入范围（留空不限）", "Write Scope (empty = unrestricted)")}</label>
                     <input
                       value={newWriteScope}
                       onChange={(e) => setNewWriteScope(e.target.value)}
@@ -669,25 +480,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 </div>
               )}
             </div>
-
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowCreateModal(false)}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
-              >
-                {t("取消", "Cancel")}
-              </button>
-              <button
-                type="submit"
-                disabled={creatingTask || !newTitle.trim()}
-                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
-              >
-                {creatingTask ? t("创建中...", "Creating...") : t("创建任务", "Create Task")}
-              </button>
-            </div>
-          </form>
-        </div>
+        </ModalShell>
       )}
     </div>
   );

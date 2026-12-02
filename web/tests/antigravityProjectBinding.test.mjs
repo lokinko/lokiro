@@ -8,39 +8,28 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // Allow Node's native TS loader to resolve extensionless relative imports used by Vite/TS bundler.
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !path.extname(specifier) &&
-      context.parentURL
-    ) {
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && !path.extname(specifier) && context.parentURL) {
       const parentDir = path.dirname(fileURLToPath(context.parentURL));
       const candidate = path.resolve(parentDir, `${specifier}.ts`);
-      if (fs.existsSync(candidate)) {
-        return { url: pathToFileURL(candidate).href, shortCircuit: true };
-      }
+      if (fs.existsSync(candidate)) { return { url: pathToFileURL(candidate).href, shortCircuit: true }; }
     }
     return nextResolve(specifier, context);
   },
 });
 
 const {
-  normalizeAntigravityProjectPath,
-  antigravityProjectPathMatches,
-  deriveWorkspaceAntigravityBinding,
+  ANTIGRAVITY_STANDALONE_PROJECT_ID, isStandaloneAntigravityProjectId, normalizeAntigravityProjectPath, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding,
 } = await import("../src/utils/workspacePath.ts");
 
 test("normalizeAntigravityProjectPath decodes file:/// URIs, percent-encoding, Windows drives, and UNC paths", () => {
   assert.equal(
-    normalizeAntigravityProjectPath("file:///D:/Users/Desktop/home/code/coding_space/"),
-    "D:/Users/Desktop/home/code/coding_space"
+    normalizeAntigravityProjectPath("file:///D:/Users/Desktop/home/code/coding_space/"), "D:/Users/Desktop/home/code/coding_space"
   );
   assert.equal(
-    normalizeAntigravityProjectPath("file:///d%3A/Users/Desktop/home/code/coding_space"),
-    "D:/Users/Desktop/home/code/coding_space"
+    normalizeAntigravityProjectPath("file:///d%3A/Users/Desktop/home/code/coding_space"), "D:/Users/Desktop/home/code/coding_space"
   );
   assert.equal(
-    normalizeAntigravityProjectPath("file://localhost/D:/Users/My%20Project/"),
-    "D:/Users/My Project"
+    normalizeAntigravityProjectPath("file://localhost/D:/Users/My%20Project/"), "D:/Users/My Project"
   );
   assert.equal(
     normalizeAntigravityProjectPath("file:///home/dev/beluga-claw/"),
@@ -50,10 +39,7 @@ test("normalizeAntigravityProjectPath decodes file:/// URIs, percent-encoding, W
     normalizeAntigravityProjectPath("file://fileserver/share/repo/"),
     "//fileserver/share/repo"
   );
-  assert.equal(
-    normalizeAntigravityProjectPath("\\\\?\\d:\\Users\\Desktop\\home\\code\\coding_space\\"),
-    "D:/Users/Desktop/home/code/coding_space"
-  );
+  assert.equal(normalizeAntigravityProjectPath("\\\\?\\d:\\Users\\Desktop\\home\\code\\coding_space\\"), "D:/Users/Desktop/home/code/coding_space");
 });
 
 test("antigravityProjectPathMatches enforces strict parent/child path isolation", () => {
@@ -63,8 +49,7 @@ test("antigravityProjectPathMatches enforces strict parent/child path isolation"
   // Same directory under different encodings/casing matches
   assert.equal(
     antigravityProjectPathMatches(
-      belugaRoot,
-      "file:///d%3A/Users/Desktop/home/code/coding_space/"
+      belugaRoot, "file:///d%3A/Users/Desktop/home/code/coding_space/"
     ),
     true
   );
@@ -72,8 +57,7 @@ test("antigravityProjectPathMatches enforces strict parent/child path isolation"
   // Parent directory (beluga-claw) vs child directory (lokiro) MUST NOT match!
   assert.equal(antigravityProjectPathMatches(belugaRoot, lokiroRoot), false);
   assert.equal(
-    antigravityProjectPathMatches(lokiroRoot, "file:///D:/Users/Desktop/home/code/coding_space"),
-    false
+    antigravityProjectPathMatches(lokiroRoot, "file:///D:/Users/Desktop/home/code/coding_space"), false
   );
 });
 
@@ -81,101 +65,50 @@ test("deriveWorkspaceAntigravityBinding accurately derives bound, host_matched, 
   const hostRoot = "D:\\Users\\Desktop\\home\\code\\coding_space\\lokiro";
   const hostProjectId = "proj-lokiro";
   const projects = [
+    { id: "proj-lokiro", name: "lokiro", workspace_paths: ["D:/Users/Desktop/home/code/coding_space/lokiro"] },
     {
-      id: "proj-lokiro",
-      name: "lokiro",
-      workspace_paths: ["D:/Users/Desktop/home/code/coding_space/lokiro"],
-    },
-    {
-      id: "proj-beluga",
-      name: "beluga-claw",
-      workspace_paths: ["file:///d%3A/Users/Desktop/home/code/coding_space/"],
+      id: "proj-beluga", name: "beluga-claw", workspace_paths: ["file:///d%3A/Users/Desktop/home/code/coding_space/"],
     },
   ];
 
   // 1. host_matched: lokiro workspace (including legacy "." relative root) matches host session
-  const hostMatched = deriveWorkspaceAntigravityBinding(
-    {
-      name: "lokiro",
-      root_path: "d:/users/desktop/home/code/coding_space/lokiro/",
-      antigravity_project_id: null,
-    },
-    projects,
-    hostProjectId,
-    hostRoot
-  );
+  const hostMatched = deriveWorkspaceAntigravityBinding({ name: "lokiro", root_path: "d:/users/desktop/home/code/coding_space/lokiro/", antigravity_project_id: null }, projects, hostProjectId, hostRoot);
   assert.equal(hostMatched.status, "host_matched");
   assert.equal(hostMatched.matchedProject?.id, "proj-lokiro");
   assert.equal(hostMatched.warningEn, null);
 
-  const dotHostMatched = deriveWorkspaceAntigravityBinding(
-    {
-      name: "lokiro-workspace",
-      root_path: ".",
-      antigravity_project_id: null,
-    },
-    projects,
-    hostProjectId,
-    hostRoot
-  );
+  const dotHostMatched = deriveWorkspaceAntigravityBinding({ name: "lokiro-workspace", root_path: ".", antigravity_project_id: null }, projects, hostProjectId, hostRoot);
   assert.equal(dotHostMatched.status, "host_matched");
 
   // 2. mismatch: beluga-claw (parent dir) differs from host lokiro (child dir) and is unbound!
-  const mismatch = deriveWorkspaceAntigravityBinding(
-    {
-      name: "beluga-claw",
-      root_path: "D:\\Users\\Desktop\\home\\code\\coding_space",
-      antigravity_project_id: null,
-    },
-    projects,
-    hostProjectId,
-    hostRoot
-  );
+  const mismatch = deriveWorkspaceAntigravityBinding({ name: "beluga-claw", root_path: "D:\\Users\\Desktop\\home\\code\\coding_space", antigravity_project_id: null }, projects, hostProjectId, hostRoot);
   assert.equal(mismatch.status, "mismatch");
   assert.equal(mismatch.matchedProject?.id, "proj-beluga");
   assert.ok(mismatch.warningZh && mismatch.warningZh.includes("beluga-claw"));
   assert.ok(mismatch.warningEn && mismatch.warningEn.includes("beluga-claw"));
 
   // 3. bound: beluga-claw explicitly bound to proj-beluga
-  const bound = deriveWorkspaceAntigravityBinding(
-    {
-      name: "beluga-claw",
-      root_path: "D:\\Users\\Desktop\\home\\code\\coding_space",
-      antigravity_project_id: "proj-beluga",
-    },
-    projects,
-    hostProjectId,
-    hostRoot
-  );
+  const bound = deriveWorkspaceAntigravityBinding({ name: "beluga-claw", root_path: "D:\\Users\\Desktop\\home\\code\\coding_space", antigravity_project_id: "proj-beluga" }, projects, hostProjectId, hostRoot);
   assert.equal(bound.status, "bound");
   assert.equal(bound.boundProjectId, "proj-beluga");
   assert.equal(bound.warningEn, null);
 
   // 3b. mismatch when explicitly bound to wrong project (e.g., accidentally bound to host lokiro project)
-  const wrongBound = deriveWorkspaceAntigravityBinding(
-    {
-      name: "beluga-claw",
-      root_path: "D:\\Users\\Desktop\\home\\code\\coding_space",
-      antigravity_project_id: "proj-lokiro",
-    },
-    projects,
-    hostProjectId,
-    hostRoot
-  );
+  const wrongBound = deriveWorkspaceAntigravityBinding({ name: "beluga-claw", root_path: "D:\\Users\\Desktop\\home\\code\\coding_space", antigravity_project_id: "proj-lokiro" }, projects, hostProjectId, hostRoot);
   assert.equal(wrongBound.status, "mismatch");
   assert.equal(wrongBound.matchedProject?.id, "proj-beluga");
 
   // 4. unbound: no bound project and no host Antigravity project active
-  const unbound = deriveWorkspaceAntigravityBinding(
-    {
-      name: "beluga-claw",
-      root_path: "D:\\Users\\Desktop\\home\\code\\coding_space",
-      antigravity_project_id: null,
-    },
-    [],
-    null,
-    null
-  );
+  const unbound = deriveWorkspaceAntigravityBinding({ name: "beluga-claw", root_path: "D:\\Users\\Desktop\\home\\code\\coding_space", antigravity_project_id: null }, [], null, null);
   assert.equal(unbound.status, "unbound");
   assert.equal(unbound.matchedProject, null);
+
+  // 5. standalone outside-of-project binding treats custom workspace as cleanly bound
+  assert.equal(isStandaloneAntigravityProjectId("outside-of-project"), true);
+  assert.equal(isStandaloneAntigravityProjectId("standalone"), true);
+  assert.equal(isStandaloneAntigravityProjectId("proj-beluga"), false);
+  const standaloneBound = deriveWorkspaceAntigravityBinding({ name: "beluga-claw", root_path: "D:\\Users\\Desktop\\home\\code\\coding_space\\beluga-claw", antigravity_project_id: ANTIGRAVITY_STANDALONE_PROJECT_ID }, projects, hostProjectId, hostRoot);
+  assert.equal(standaloneBound.status, "bound");
+  assert.equal(standaloneBound.warningEn, null);
+  assert.equal(standaloneBound.warningZh, null);
 });

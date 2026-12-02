@@ -1,61 +1,22 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  ArrowRight,
-  ChevronDown,
-  Loader2,
-  Lock,
-  Play,
-  Plus,
-  Save,
-  Sparkles,
-  Trash2,
-  X,
-} from "lucide-react";
+import { ArrowRight, ChevronDown, Loader2, Lock, Play, Plus, Save, Sparkles, Trash2, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import {
-  MAX_CHILDREN_PER_PARENT,
-  type AgentProvider,
-  type ApprovalPolicy,
-  type DiscoveryMode,
-  type IsolationMode,
-  type ReasoningEffort,
-  type TaskNode,
-  type TaskStatus,
+  MAX_CHILDREN_PER_PARENT, type AgentProvider, type ApprovalPolicy, type DiscoveryMode, type IsolationMode, type ReasoningEffort, type TaskNode, type TaskStatus,
 } from "../../types";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
 import { countCascadeDescendants } from "../../utils/taskHierarchy";
-import {
-  isOverlyLongTaskTitle,
-  resolveReadableTaskTitle,
-} from "../../utils/taskTitle";
+import { isOverlyLongTaskTitle, resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
-import {
-  AuthorBadge,
-  TaskPhasePill,
-  TaskStatusPill,
-  type TaskPhasePillKind,
-} from "../shared/StatusBadges";
-import {
-  TaskConversationBadge,
-  type LiveActivityView,
-} from "../shared/TaskConversationBadge";
+import { AuthorBadge, TaskPhasePill, TaskStatusPill, type TaskPhasePillKind } from "../shared/StatusBadges";
+import { TaskConversationBadge, type LiveActivityView } from "../shared/TaskConversationBadge";
 
-interface TaskInspectorDrawerProps {
-  store: LokiroStore;
-  task: TaskNode;
-  onClose: () => void;
-}
+interface TaskInspectorDrawerProps { store: LokiroStore; task: TaskNode; onClose: () => void; }
 
 export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawerProps) {
   const {
-    t,
-    locale,
-    edgeKindLabel,
-    taskStatusLabel,
-    isolationLabel,
-    approvalPolicyLabel,
-    discoveryModeLabel,
+    t, locale, edgeKindLabel, taskStatusLabel, isolationLabel, approvalPolicyLabel, discoveryModeLabel,
   } = useI18n();
   const [drawerTab, setDrawerTab] = useState<"overview" | "settings">("overview");
 
@@ -77,9 +38,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const [priority, setPriority] = useState<number>(task.priority);
   const [isolationMode, setIsolationMode] = useState<IsolationMode>(task.isolation_mode);
   const [approvalPolicy, setApprovalPolicy] = useState<ApprovalPolicy>(task.approval_policy);
-  const [preferredProvider, setPreferredProvider] = useState<AgentProvider | "">(
-    task.preferred_provider ?? ""
-  );
+  const [preferredProvider, setPreferredProvider] = useState<AgentProvider | "">(task.preferred_provider ?? "");
 
   const [writeScope, setWriteScope] = useState<string[]>(task.write_scope);
   const [newWriteGlob, setNewWriteGlob] = useState("");
@@ -91,14 +50,10 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const [groupId, setGroupId] = useState(String(task.metadata?.group_id ?? ""));
   const [maxMessages, setMaxMessages] = useState(task.discovery_policy.max_messages_per_run);
   const [allowedRoles, setAllowedRoles] = useState<string[]>(
-    Array.isArray(task.metadata?.allowed_roles)
-      ? (task.metadata.allowed_roles as string[])
-      : []
+    Array.isArray(task.metadata?.allowed_roles) ? (task.metadata.allowed_roles as string[]) : []
   );
   const [newAllowedRole, setNewAllowedRole] = useState("");
-  const [allowDirectPeer, setAllowDirectPeer] = useState(
-    task.discovery_policy.allow_direct_peer_messaging
-  );
+  const [allowDirectPeer, setAllowDirectPeer] = useState(task.discovery_policy.allow_direct_peer_messaging);
 
   const [showDiscovery, setShowDiscovery] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -112,8 +67,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const [generatingTitle, setGeneratingTitle] = useState(false);
   const [generatingSubTitle, setGeneratingSubTitle] = useState(false);
   const activity = store.taskActivityById[task.id] as LiveActivityView | undefined;
-  const decomposing =
-    Boolean(store.decomposingTaskIds[task.id]) ||
+  const decomposing = Boolean(store.decomposingTaskIds[task.id]) ||
     Boolean(activity?.phase === "decomposing" && activity.active);
   const [decomposeNote, setDecomposeNote] = useState("");
 
@@ -144,9 +98,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     setGroupId(String(task.metadata?.group_id ?? ""));
     setMaxMessages(task.discovery_policy.max_messages_per_run);
     setAllowedRoles(
-      Array.isArray(task.metadata?.allowed_roles)
-        ? (task.metadata.allowed_roles as string[])
-        : []
+      Array.isArray(task.metadata?.allowed_roles) ? (task.metadata.allowed_roles as string[]) : []
     );
     setAllowDirectPeer(task.discovery_policy.allow_direct_peer_messaging);
     // Sync form fields only when the task identity or server version/timestamp actually changes,
@@ -163,17 +115,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     [store.connectors?.provider_presets]
   );
   const childTaskIds = Array.from(
-    new Set([
-      ...store.tasks
-        .filter((item) => item.parent_task_id === task.id && item.status !== "cancelled")
-        .map((item) => item.id),
-      ...outgoingEdges
-        .map((e) => e.to_task_id)
-        .filter((tid) => {
-          const ct = taskMap.get(tid);
-          return ct && ct.status !== "cancelled";
-        }),
-    ])
+    new Set([...store.tasks .filter((item) => item.parent_task_id === task.id && item.status !== "cancelled") .map((item) => item.id), ...outgoingEdges .map((e) => e.to_task_id) .filter((tid) => { const ct = taskMap.get(tid); return ct && ct.status !== "cancelled"; })])
   );
   const childrenCount = childTaskIds.length;
   const childTasks = childTaskIds
@@ -189,49 +131,30 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     if (
       (activity?.phase === "optimizing" && activity.active) ||
       (childrenCount > 0 && (task.status === "running" || task.status === "claimed"))
-    ) {
-      return "optimizing";
-    }
+    ) { return "optimizing"; }
     if (
       childConflicts.some((c) => c.status === "resolving") ||
       (activity?.phase === "merging" && activity.mergeStatus === "conflict_resolving")
-    ) {
-      return "conflict_resolving";
-    }
+    ) { return "conflict_resolving"; }
     if (
       childConflicts.some((c) => c.status === "escalated") ||
       (activity?.phase === "merging" && activity.mergeStatus === "escalated")
-    ) {
-      return "merge_escalated";
-    }
+    ) { return "merge_escalated"; }
     if (
       childConflicts.some((c) => c.status === "failed") ||
       (activity?.phase === "merging" && activity.mergeStatus === "failed")
-    ) {
-      return "merge_failed";
-    }
-    if (activity?.phase === "merging" && (activity.active || activity.mergeStatus === "merging")) {
-      return "merging";
-    }
-    if (activity?.phase === "optimizing" && task.status === "done") {
-      return "optimized";
-    }
-    if (activity?.phase === "merging" && activity.mergeStatus === "merged" && task.status !== "done") {
-      return "merged";
-    }
+    ) { return "merge_failed"; }
+    if (activity?.phase === "merging" && (activity.active || activity.mergeStatus === "merging")) { return "merging"; }
+    if (activity?.phase === "optimizing" && task.status === "done") { return "optimized"; }
+    if (activity?.phase === "merging" && activity.mergeStatus === "merged" && task.status !== "done") { return "merged"; }
     return null;
   })();
-  const drawerMergeProgress =
-    typeof activity?.mergedChildCount === "number" &&
+  const drawerMergeProgress = typeof activity?.mergedChildCount === "number" &&
     typeof activity?.totalChildCount === "number" &&
-    activity.totalChildCount > 0
-      ? { done: activity.mergedChildCount, total: activity.totalChildCount }
-      : childrenCount > 0 &&
+    activity.totalChildCount > 0 ? { done: activity.mergedChildCount, total: activity.totalChildCount } : childrenCount > 0 &&
         (parentPhaseKind === "merging" ||
           parentPhaseKind === "conflict_resolving" ||
-          parentPhaseKind === "merged")
-      ? { done: doneChildrenCount, total: childrenCount }
-      : null;
+          parentPhaseKind === "merged") ? { done: doneChildrenCount, total: childrenCount } : null;
   const remainingSlots = Math.max(0, MAX_CHILDREN_PER_PARENT - childrenCount);
   const cascadeDescendantCount = useMemo(
     () => countCascadeDescendants(task.id, store.tasks, store.edges),
@@ -241,16 +164,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const parentTask = task.parent_task_id ? taskMap.get(task.parent_task_id) : undefined;
 
   const addGlob = (
-    val: string,
-    list: string[],
-    setter: (next: string[]) => void,
-    clearInput: () => void
-  ) => {
-    const trimmed = val.trim();
-    if (!trimmed || list.includes(trimmed)) return;
-    setter([...list, trimmed]);
-    clearInput();
-  };
+    val: string, list: string[], setter: (next: string[]) => void, clearInput: () => void
+  ) => { const trimmed = val.trim(); if (!trimmed || list.includes(trimmed)) return; setter([...list, trimmed]); clearInput(); };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -265,44 +180,18 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
       const nextTitle = title.trim() || task.title;
       const titleWasEdited = nextTitle !== task.title;
       await store.updateTask(task.id, {
-        title: nextTitle,
-        description,
-        status,
-        kanban_column: status,
-        priority: Number(priority) || 0,
-        isolation_mode: isolationMode,
-        approval_policy: approvalPolicy,
-        preferred_provider: preferredProvider ? preferredProvider : null,
-        write_scope: writeScope,
-        read_scope: readScope,
-        context_doc_ids: contextDocIds,
-        discovery_policy: {
-          ...task.discovery_policy,
-          mode: discMode,
-          allowed_channels: allowedChannels,
-          max_messages_per_run: Number(maxMessages) || 20,
-          allow_direct_peer_messaging: allowDirectPeer,
-        },
+        title: nextTitle, description, status, kanban_column: status, priority: Number(priority) || 0, isolation_mode: isolationMode, approval_policy: approvalPolicy, preferred_provider: preferredProvider ? preferredProvider : null, write_scope: writeScope, read_scope: readScope, context_doc_ids: contextDocIds,
+        discovery_policy: { ...task.discovery_policy, mode: discMode, allowed_channels: allowedChannels, max_messages_per_run: Number(maxMessages) || 20, allow_direct_peer_messaging: allowDirectPeer },
         metadata: {
-          ...task.metadata,
-          acceptance_criteria: acceptanceCriteria,
-          role_tag: roleTag.trim() || undefined,
-          runtime_hint: runtimeHint.trim() || undefined,
-          connector_profile_id: connectorProfileId || undefined,
-          model: modelOverride.trim() || undefined,
-          effort: effortOverride || undefined,
-          group_id: groupId.trim() || undefined,
-          allowed_roles: allowedRoles,
-          ...(titleWasEdited ? { title_manually_edited: true } : {}),
+          ...task.metadata, acceptance_criteria: acceptanceCriteria, role_tag: roleTag.trim() || undefined, runtime_hint: runtimeHint.trim() || undefined, connector_profile_id: connectorProfileId || undefined, model: modelOverride.trim() || undefined, effort: effortOverride || undefined, group_id: groupId.trim() || undefined,
+          allowed_roles: allowedRoles, ...(titleWasEdited ? { title_manually_edited: true } : {}),
         },
         expected_version: task.version,
       });
       store.notify("success", t(`已保存「${title}」`, `Saved "${title}"`));
     } catch {
       // updateTask already displays error toast on 409 conflict or API failure
-    } finally {
-      setSaving(false);
-    }
+    } finally { setSaving(false); }
   };
 
   const handleDelete = async () => {
@@ -314,21 +203,13 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
         "error",
         err instanceof Error ? err.message : t("删除任务失败", "Failed to delete task")
       );
-    } finally {
-      setDeleting(false);
-      setConfirmDelete(false);
-    }
+    } finally { setDeleting(false); setConfirmDelete(false); }
   };
 
   const handleDeleteEdge = async (edgeId: string) => {
     try {
       await store.deleteEdge(edgeId);
-    } catch (err) {
-      store.notify(
-        "error",
-        err instanceof Error ? err.message : t("断开连线失败", "Failed to remove edge")
-      );
-    }
+    } catch (err) { store.notify( "error", err instanceof Error ? err.message : t("断开连线失败", "Failed to remove edge") ); }
   };
 
   const fieldCls =
@@ -337,69 +218,28 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   return (
     <>
       {/* Mobile backdrop for overlay sheet */}
-      <div
-        aria-hidden="true"
-        onClick={onClose}
-        className="fixed inset-0 z-30 bg-zinc-950/40 backdrop-blur-[1px] md:hidden"
-      />
+      <div aria-hidden="true" onClick={onClose} className="fixed inset-0 z-30 bg-zinc-950/40 backdrop-blur-[1px] md:hidden" />
       <aside className="fixed inset-y-0 right-0 z-40 flex h-full w-full max-w-[420px] flex-col border-l border-zinc-200/80 bg-white shadow-2xl md:static md:z-auto md:w-[400px] md:shrink-0 md:shadow-none dark:border-zinc-800/80 dark:bg-zinc-900">
       {/* Clean Header */}
       <div className="flex items-center justify-between gap-2 border-b border-zinc-200/80 px-4 py-3 dark:border-zinc-800/80">
-        <div className="flex min-w-0 items-center gap-2">
-          <TaskStatusPill status={task.status} />
-          <AuthorBadge authorType={task.created_by_type} />
-          <span
-            title={`${task.id} · v${task.version}`}
-            className="truncate font-mono text-[10px] text-zinc-400"
-          >
-            v{task.version}
-          </span>
-        </div>
+        <div className="flex min-w-0 items-center gap-2"><TaskStatusPill status={task.status} /> <AuthorBadge authorType={task.created_by_type} /> <span title={`${task.id} · v${task.version}`} className="truncate font-mono text-[10px] text-zinc-400">v{task.version}</span></div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            title={t("从此任务开始运行", "Run from this task")}
-            onClick={() => store.setCompileModalEntryIds([task.id])}
-            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-indigo-500"
-          >
+          <button type="button" title={t("从此任务开始运行", "Run from this task")} onClick={() => store.setCompileModalEntryIds([task.id])} className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-indigo-500">
             <Play className="h-3 w-3 fill-current" />
             {t("运行", "Run")}
           </button>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close inspector"
-            className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <button type="button" onClick={onClose} aria-label="Close inspector" className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"><X className="h-4 w-4" /></button>
         </div>
       </div>
 
       {/* Two-tab switcher */}
       <div className="border-b border-zinc-200/80 px-4 py-2 dark:border-zinc-800/80">
         <div className="grid grid-cols-2 rounded-lg bg-zinc-100 p-0.5 text-xs dark:bg-zinc-950">
-          <button
-            type="button"
-            onClick={() => setDrawerTab("overview")}
-            className={`rounded-md py-1 font-medium transition ${
-              drawerTab === "overview"
-                ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
-                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-            }`}
-          >
+          <button type="button" onClick={() => setDrawerTab("overview")} className={`rounded-md py-1 font-medium transition ${ drawerTab === "overview" ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100" : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200" }`}>
             {t("概览", "Overview")}
           </button>
-          <button
-            type="button"
-            onClick={() => setDrawerTab("settings")}
-            className={`rounded-md py-1 font-medium transition ${
-              drawerTab === "settings"
-                ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
-                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-            }`}
-          >
+          <button type="button" onClick={() => setDrawerTab("settings")} className={`rounded-md py-1 font-medium transition ${ drawerTab === "settings" ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100" : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200" }`}>
             {t("智能体与范围", "Agent & Scope")}
           </button>
         </div>
@@ -412,39 +252,14 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
             <>
               {(activity || parentPhaseKind) && (
                 <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                      {t("实时阶段与关联对话", "Live Phase & Linked Conversation")}
-                    </label>
-                    {parentPhaseKind && (
-                      <TaskPhasePill
-                        kind={parentPhaseKind}
-                        progress={drawerMergeProgress}
-                        compact
-                      />
-                    )}
-                  </div>
-                  {activity && (
-                    <TaskConversationBadge
-                      activity={activity}
-                      taskStatus={task.status}
-                      variant="detailed"
-                      onCopied={(convId) =>
-                        store.notify(
-                          "info",
-                          t(`已复制对话 ID ${convId.slice(0, 8)}`, `Copied conversation ID ${convId.slice(0, 8)}`)
-                        )
-                      }
-                    />
-                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2"><label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("实时阶段与关联对话", "Live Phase & Linked Conversation")}</label> {parentPhaseKind && ( <TaskPhasePill kind={parentPhaseKind} progress={drawerMergeProgress} compact /> )}</div>
+                  {activity && ( <TaskConversationBadge activity={activity} taskStatus={task.status} variant="detailed" onCopied={(convId) => store.notify( "info", t(`已复制对话 ID ${convId.slice(0, 8)}`, `Copied conversation ID ${convId.slice(0, 8)}`) ) } /> )}
                 </div>
               )}
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                    {t("标题", "Title")}
-                  </label>
+                  <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("标题", "Title")}</label>
                   {isOverlyLongTaskTitle(title) && (
                     <button
                       type="button"
@@ -452,16 +267,10 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                       onClick={async () => {
                         setGeneratingTitle(true);
                         try {
-                          const res = await store.generateTaskTitle({
-                            text: title,
-                            description,
-                            language: locale,
-                          });
+                          const res = await store.generateTaskTitle({ text: title, description, language: locale });
                           setTitle(res.title);
                           setDescription(res.description);
-                        } finally {
-                          setGeneratingTitle(false);
-                        }
+                        } finally { setGeneratingTitle(false); }
                       }}
                       className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
                     >
@@ -474,93 +283,44 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                     </button>
                   )}
                 </div>
-                <input
-                  required
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
-                />
+                <input required value={title} onChange={(e) => setTitle(e.target.value)} className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100" />
                 {typeof task.metadata?.original_title === "string" &&
                   task.metadata.original_title.trim() &&
                   task.metadata.original_title.trim() !== title.trim() && (
-                    <p
-                      title={task.metadata.original_title}
-                      className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 px-2.5 py-1.5 text-[11px] leading-relaxed text-zinc-500 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400"
-                    >
-                      <span className="font-medium text-zinc-600 dark:text-zinc-300">
-                        {t("原始需求：", "Original: ")}
-                      </span>
+                    <p title={task.metadata.original_title} className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 px-2.5 py-1.5 text-[11px] leading-relaxed text-zinc-500 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400">
+                      <span className="font-medium text-zinc-600 dark:text-zinc-300">{t("原始需求：", "Original: ")}</span>
                       {task.metadata.original_title}
                     </p>
                   )}
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                  {t("描述", "Description")}
-                </label>
-                <textarea
-                  rows={3}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  placeholder={t("补充任务目标与背景...", "Describe the goal and context...")}
-                  className={fieldCls}
-                />
+                <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("描述", "Description")}</label>
+                <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("补充任务目标与背景...", "Describe the goal and context...")} className={fieldCls} />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                    {t("状态", "Status")}
-                  </label>
-                  <select
-                    value={status}
-                    onChange={(e) => setStatus(e.target.value as TaskStatus)}
-                    className={fieldCls}
-                  >
+                  <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("状态", "Status")}</label>
+                  <select value={status} onChange={(e) => setStatus(e.target.value as TaskStatus)} className={fieldCls}>
                     {(
                       [
-                        "backlog",
-                        "ready",
-                        "claimed",
-                        "running",
-                        "in_review",
-                        "done",
-                        "blocked",
-                        "failed",
-                        "cancelled",
+                        "backlog", "ready", "claimed", "running", "in_review", "done", "blocked", "failed", "cancelled",
                       ] as TaskStatus[]
                     ).map((s) => (
-                      <option key={s} value={s}>
-                        {taskStatusLabel(s, true)}
-                      </option>
+                      <option key={s} value={s}>{taskStatusLabel(s, true)}</option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                    {t("优先级", "Priority")}
-                  </label>
-                  <input
-                    type="number"
-                    value={priority}
-                    onChange={(e) => setPriority(Number(e.target.value))}
-                    className={fieldCls}
-                  />
+                  <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("优先级", "Priority")}</label>
+                  <input type="number" value={priority} onChange={(e) => setPriority(Number(e.target.value))} className={fieldCls} />
                 </div>
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                  {t("验收标准", "Acceptance Criteria")}
-                </label>
-                <textarea
-                  rows={2}
-                  value={acceptanceCriteria}
-                  onChange={(e) => setAcceptanceCriteria(e.target.value)}
-                  placeholder={t("可选：测试要求或交付标准...", "Optional tests or verification criteria...")}
-                  className={fieldCls}
-                />
+                <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("验收标准", "Acceptance Criteria")}</label>
+                <textarea rows={2} value={acceptanceCriteria} onChange={(e) => setAcceptanceCriteria(e.target.value)} placeholder={t("可选：测试要求或交付标准...", "Optional tests or verification criteria...")} className={fieldCls} />
               </div>
 
               {/* Subtasks & Top-Down Decomposition */}
@@ -569,30 +329,15 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-medium text-zinc-800 dark:text-zinc-200">
                       {t("子任务", "Subtasks")}{" "}
-                      <span className="font-mono text-[11px] text-zinc-400">
-                        {childrenCount}/{MAX_CHILDREN_PER_PARENT}
-                      </span>
+                      <span className="font-mono text-[11px] text-zinc-400">{childrenCount}/{MAX_CHILDREN_PER_PARENT}</span>
                     </span>
-                    {childrenCount > 0 && (
-                      <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                        {t(`已完成 ${doneChildrenCount}/${childrenCount}`, `Done ${doneChildrenCount}/${childrenCount}`)}
-                      </span>
-                    )}
-                    {inReviewChildrenCount > 0 && (
-                      <span className="rounded bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
-                        {t(`待验收 ${inReviewChildrenCount}`, `Review ${inReviewChildrenCount}`)}
-                      </span>
-                    )}
+                    {childrenCount > 0 && ( <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">{t(`已完成 ${doneChildrenCount}/${childrenCount}`, `Done ${doneChildrenCount}/${childrenCount}`)}</span> )}
+                    {inReviewChildrenCount > 0 && ( <span className="rounded bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">{t(`待验收 ${inReviewChildrenCount}`, `Review ${inReviewChildrenCount}`)}</span> )}
                   </div>
                   {parentTask && (() => {
                     const parentResolved = resolveReadableTaskTitle(parentTask);
                     return (
-                      <button
-                        type="button"
-                        title={parentResolved.fullTitle}
-                        onClick={() => store.setSelectedTaskId(parentTask.id)}
-                        className="truncate text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                      >
+                      <button type="button" title={parentResolved.fullTitle} onClick={() => store.setSelectedTaskId(parentTask.id)} className="truncate text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">
                         ↑ {parentResolved.displayTitle}
                       </button>
                     );
@@ -615,26 +360,10 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                           className="flex w-full items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/10"
                         >
                           <div className="min-w-0 flex-1">
-                            <div
-                              title={ctResolved.fullTitle}
-                              className="truncate text-[11px] font-medium text-zinc-800 dark:text-zinc-100"
-                            >
-                              {ctResolved.displayTitle}
-                            </div>
-                            {ctConflict && (
-                              <div className="truncate text-[10px] text-amber-600 dark:text-amber-300">
-                                {ctConflict.status === "resolving"
-                                  ? t("合并冲突协同中", "Resolving merge conflict")
-                                  : t("合并冲突待介入", "Conflict needs review")}
-                              </div>
-                            )}
+                            <div title={ctResolved.fullTitle} className="truncate text-[11px] font-medium text-zinc-800 dark:text-zinc-100">{ctResolved.displayTitle}</div>
+                            {ctConflict && ( <div className="truncate text-[10px] text-amber-600 dark:text-amber-300">{ctConflict.status === "resolving" ? t("合并冲突协同中", "Resolving merge conflict") : t("合并冲突待介入", "Conflict needs review")}</div> )}
                           </div>
-                          <div className="flex shrink-0 items-center gap-1">
-                            {ctAct?.phase === "merging" && ctAct.active && (
-                              <TaskPhasePill kind="merging" compact />
-                            )}
-                            <TaskStatusPill status={ct.status} />
-                          </div>
+                          <div className="flex shrink-0 items-center gap-1">{ctAct?.phase === "merging" && ctAct.active && ( <TaskPhasePill kind="merging" compact /> )} <TaskStatusPill status={ct.status} /></div>
                         </button>
                       );
                     })}
@@ -645,35 +374,21 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                   Boolean(task.metadata?.shared_conversation_id)) && (
                   <div className="space-y-1 rounded-lg border border-emerald-200/70 bg-emerald-500/5 px-2.5 py-2 text-[11px] dark:border-emerald-500/30 dark:bg-emerald-500/10">
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="font-medium text-emerald-700 dark:text-emerald-300">
-                        {t("继承父上下文", "Inherited Context")}
-                      </span>
+                      <span className="font-medium text-emerald-700 dark:text-emerald-300">{t("继承父上下文", "Inherited Context")}</span>
                       {typeof task.metadata?.shared_conversation_id === "string" &&
                         task.metadata.shared_conversation_id && (
-                          <span
-                            title={task.metadata.shared_conversation_id}
-                            className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:bg-zinc-900/70 dark:text-emerald-200"
-                          >
-                            #{task.metadata.shared_conversation_id.slice(0, 8)}
-                          </span>
+                          <span title={task.metadata.shared_conversation_id} className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:bg-zinc-900/70 dark:text-emerald-200">#{task.metadata.shared_conversation_id.slice(0, 8)}</span>
                         )}
                     </div>
                     {typeof task.metadata?.decomposition_summary === "string" &&
                       task.metadata.decomposition_summary && (
-                        <p className="whitespace-pre-wrap break-words text-[10px] leading-relaxed text-zinc-600 dark:text-zinc-300">
-                          {task.metadata.decomposition_summary}
-                        </p>
+                        <p className="whitespace-pre-wrap break-words text-[10px] leading-relaxed text-zinc-600 dark:text-zinc-300">{task.metadata.decomposition_summary}</p>
                       )}
                   </div>
                 )}
 
                 {!isHumanCreated ? (
-                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                    {t(
-                      "智能体生成的叶子节点（仅可在人工节点下扩 1 层）。",
-                      "Agent leaf node (max 1 layer below human tasks)."
-                    )}
-                  </p>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t( "智能体生成的叶子节点（仅可在人工节点下扩 1 层）。", "Agent leaf node (max 1 layer below human tasks)." )}</p>
                 ) : (
                   <>
                     <div className="flex flex-wrap gap-1.5">
@@ -683,17 +398,9 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                         onClick={async () => {
                           setDecomposeNote("");
                           try {
-                            const res = await store.decomposeTask(task.id, {
-                              max_subtasks: remainingSlots,
-                              use_mock: false,
-                            });
+                            const res = await store.decomposeTask(task.id, { max_subtasks: remainingSlots, use_mock: false });
                             setDecomposeNote(res.summary);
-                          } catch (err) {
-                            store.notify(
-                              "error",
-                              err instanceof Error ? err.message : t("AI 拆解失败", "AI Decompose failed")
-                            );
-                          }
+                          } catch (err) { store.notify( "error", err instanceof Error ? err.message : t("AI 拆解失败", "AI Decompose failed") ); }
                         }}
                         className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-40"
                       >
@@ -711,21 +418,12 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                       </button>
                     </div>
 
-                    {decomposeNote && (
-                      <p className="rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
-                        {decomposeNote}
-                      </p>
-                    )}
+                    {decomposeNote && ( <p className="rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">{decomposeNote}</p> )}
 
                     {showAddSubtask && remainingSlots > 0 && (
                       <div className="space-y-2 rounded-xl border border-zinc-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-900">
                         <div className="space-y-1">
-                          <input
-                            value={subTitle}
-                            onChange={(e) => setSubTitle(e.target.value)}
-                            placeholder={t("子任务标题...", "Subtask title...")}
-                            className={fieldCls}
-                          />
+                          <input value={subTitle} onChange={(e) => setSubTitle(e.target.value)} placeholder={t("子任务标题...", "Subtask title...")} className={fieldCls} />
                           {isOverlyLongTaskTitle(subTitle) && (
                             <div className="flex items-center justify-between gap-2 rounded-md bg-indigo-50/80 px-2 py-1 text-[10px] text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-200">
                               <span>
@@ -737,16 +435,10 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                                 onClick={async () => {
                                   setGeneratingSubTitle(true);
                                   try {
-                                    const res = await store.generateTaskTitle({
-                                      text: subTitle,
-                                      description: subDesc,
-                                      language: locale,
-                                    });
+                                    const res = await store.generateTaskTitle({ text: subTitle, description: subDesc, language: locale });
                                     setSubTitle(res.title);
                                     setSubDesc(res.description);
-                                  } finally {
-                                    setGeneratingSubTitle(false);
-                                  }
+                                  } finally { setGeneratingSubTitle(false); }
                                 }}
                                 className="inline-flex shrink-0 items-center gap-1 rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
                               >
@@ -760,25 +452,10 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                             </div>
                           )}
                         </div>
-                        <textarea
-                          rows={2}
-                          value={subDesc}
-                          onChange={(e) => setSubDesc(e.target.value)}
-                          placeholder={t("目标说明（可选）...", "Goal / criteria (optional)...")}
-                          className={fieldCls}
-                        />
-                        <input
-                          value={subScope}
-                          onChange={(e) => setSubScope(e.target.value)}
-                          placeholder={t("写入范围（可选）", "Write scope globs (optional)")}
-                          className={`${fieldCls} font-mono text-[11px]`}
-                        />
+                        <textarea rows={2} value={subDesc} onChange={(e) => setSubDesc(e.target.value)} placeholder={t("目标说明（可选）...", "Goal / criteria (optional)...")} className={fieldCls} />
+                        <input value={subScope} onChange={(e) => setSubScope(e.target.value)} placeholder={t("写入范围（可选）", "Write scope globs (optional)")} className={`${fieldCls} font-mono text-[11px]`} />
                         <div className="flex justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setShowAddSubtask(false)}
-                            className="rounded-md px-2 py-1 text-[11px] text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                          >
+                          <button type="button" onClick={() => setShowAddSubtask(false)} className="rounded-md px-2 py-1 text-[11px] text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800">
                             {t("取消", "Cancel")}
                           </button>
                           <button
@@ -787,17 +464,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                             onClick={async () => {
                               setSubCreating(true);
                               try {
-                                await store.createSubtask(task.id, {
-                                  title: subTitle.trim(),
-                                  description: subDesc.trim(),
-                                  created_by_type: "human",
-                                  created_by_id: "human_director",
-                                  approval_policy: "on_complete",
-                                  write_scope: subScope
-                                    .split(",")
-                                    .map((s) => s.trim())
-                                    .filter(Boolean),
-                                });
+                                await store.createSubtask(task.id, { title: subTitle.trim(), description: subDesc.trim(), created_by_type: "human", created_by_id: "human_director", approval_policy: "on_complete", write_scope: subScope .split(",") .map((s) => s.trim()) .filter(Boolean) });
                                 setSubTitle("");
                                 setSubDesc("");
                                 setSubScope("");
@@ -805,13 +472,9 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                               } catch (err) {
                                 store.notify(
                                   "error",
-                                  err instanceof Error
-                                    ? err.message
-                                    : t("添加子任务失败", "Failed to add subtask")
+                                  err instanceof Error ? err.message : t("添加子任务失败", "Failed to add subtask")
                                 );
-                              } finally {
-                                setSubCreating(false);
-                              }
+                              } finally { setSubCreating(false); }
                             }}
                             className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
                           >
@@ -829,16 +492,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                       const c = taskMap.get(cid);
                       if (!c) return null;
                       return (
-                        <button
-                          key={cid}
-                          type="button"
-                          onClick={() => store.setSelectedTaskId(cid)}
-                          className="flex w-full items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-left text-[11px] transition hover:border-indigo-400 dark:border-zinc-800 dark:bg-zinc-900"
-                        >
-                          <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">
-                            {c.title}
-                          </span>
-                          <TaskStatusPill status={c.status} />
+                        <button key={cid} type="button" onClick={() => store.setSelectedTaskId(cid)} className="flex w-full items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-left text-[11px] transition hover:border-indigo-400 dark:border-zinc-800 dark:bg-zinc-900">
+                          <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">{c.title}</span> <TaskStatusPill status={c.status} />
                         </button>
                       );
                     })}
@@ -851,71 +506,35 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                 <div className="space-y-2.5 rounded-xl border border-zinc-200/80 p-3 dark:border-zinc-800">
                   {taskLeases.length > 0 && (
                     <div>
-                      <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                        <Lock className="h-3 w-3" /> {t("活跃文件租约", "Active File Leases")}
-                      </div>
+                      <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400"><Lock className="h-3 w-3" /> {t("活跃文件租约", "Active File Leases")}</div>
                       {taskLeases.map((l) => (
-                        <div
-                          key={l.id}
-                          className="flex items-center justify-between font-mono text-[11px] text-zinc-600 dark:text-zinc-300"
-                        >
-                          <span className="truncate">{l.glob_pattern}</span>
-                          <span className="text-[10px] text-zinc-400">
-                            {l.exclusive ? t("独占", "Exclusive") : t("共享", "Shared")}
-                          </span>
-                        </div>
+                        <div key={l.id} className="flex items-center justify-between font-mono text-[11px] text-zinc-600 dark:text-zinc-300"><span className="truncate">{l.glob_pattern}</span> <span className="text-[10px] text-zinc-400">{l.exclusive ? t("独占", "Exclusive") : t("共享", "Shared")}</span></div>
                       ))}
                     </div>
                   )}
 
                   {(incomingEdges.length > 0 || outgoingEdges.length > 0) && (
                     <div>
-                      <div className="mb-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                        {t("依赖关系", "Dependencies")}
-                      </div>
+                      <div className="mb-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("依赖关系", "Dependencies")}</div>
                       <div className="space-y-1">
                         {incomingEdges.map((edge) => (
-                          <div
-                            key={edge.id}
-                            className="flex items-center justify-between gap-2 rounded-lg bg-zinc-50 px-2.5 py-1 text-[11px] dark:bg-zinc-950"
-                          >
+                          <div key={edge.id} className="flex items-center justify-between gap-2 rounded-lg bg-zinc-50 px-2.5 py-1 text-[11px] dark:bg-zinc-950">
                             <span className="flex min-w-0 items-center gap-1.5 truncate">
-                              <span className="truncate font-medium text-zinc-700 dark:text-zinc-200">
-                                {taskMap.get(edge.from_task_id)?.title ?? edge.from_task_id}
-                              </span>
-                              <ArrowRight className="h-3 w-3 shrink-0 text-zinc-400" />
-                              <span className="shrink-0 font-mono text-[10px] text-zinc-400">
-                                {edgeKindLabel(edge.kind)}
-                              </span>
+                              <span className="truncate font-medium text-zinc-700 dark:text-zinc-200">{taskMap.get(edge.from_task_id)?.title ?? edge.from_task_id}</span> <ArrowRight className="h-3 w-3 shrink-0 text-zinc-400" />
+                              <span className="shrink-0 font-mono text-[10px] text-zinc-400">{edgeKindLabel(edge.kind)}</span>
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteEdge(edge.id)}
-                              className="text-zinc-400 transition hover:text-rose-500"
-                            >
+                            <button type="button" onClick={() => void handleDeleteEdge(edge.id)} className="text-zinc-400 transition hover:text-rose-500">
                               <Trash2 className="h-3 w-3" />
                             </button>
                           </div>
                         ))}
                         {outgoingEdges.map((edge) => (
-                          <div
-                            key={edge.id}
-                            className="flex items-center justify-between gap-2 rounded-lg bg-zinc-50 px-2.5 py-1 text-[11px] dark:bg-zinc-950"
-                          >
+                          <div key={edge.id} className="flex items-center justify-between gap-2 rounded-lg bg-zinc-50 px-2.5 py-1 text-[11px] dark:bg-zinc-950">
                             <span className="flex min-w-0 items-center gap-1.5 truncate">
-                              <span className="shrink-0 font-mono text-[10px] text-teal-600 dark:text-teal-400">
-                                {edgeKindLabel(edge.kind)}
-                              </span>
-                              <ArrowRight className="h-3 w-3 shrink-0 text-zinc-400" />
-                              <span className="truncate font-medium text-zinc-700 dark:text-zinc-200">
-                                {taskMap.get(edge.to_task_id)?.title ?? edge.to_task_id}
-                              </span>
+                              <span className="shrink-0 font-mono text-[10px] text-teal-600 dark:text-teal-400">{edgeKindLabel(edge.kind)}</span> <ArrowRight className="h-3 w-3 shrink-0 text-zinc-400" />
+                              <span className="truncate font-medium text-zinc-700 dark:text-zinc-200">{taskMap.get(edge.to_task_id)?.title ?? edge.to_task_id}</span>
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteEdge(edge.id)}
-                              className="text-zinc-400 transition hover:text-rose-500"
-                            >
+                            <button type="button" onClick={() => void handleDeleteEdge(edge.id)} className="text-zinc-400 transition hover:text-rose-500">
                               <Trash2 className="h-3 w-3" />
                             </button>
                           </div>
@@ -930,41 +549,24 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
             <>
               {/* Agent & Model Profile */}
               <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
-                <div className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">
-                  {t("智能体与模型", "Agent & Model")}
-                </div>
+                <div className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">{t("智能体与模型", "Agent & Model")}</div>
 
                 {(store.connectors?.profiles?.length ?? 0) > 0 && (
                   <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">
-                      {t("连接器配置", "Connector Profile")}
-                    </label>
+                    <label className="mb-1 block text-[11px] text-zinc-500">{t("连接器配置", "Connector Profile")}</label>
                     <select
                       value={connectorProfileId}
                       onChange={(e) => {
                         const pid = e.target.value;
                         setConnectorProfileId(pid);
                         const prof = store.connectors?.profiles?.find((p) => p.id === pid);
-                        if (prof) {
-                          setPreferredProvider(prof.provider);
-                          setRuntimeHint(prof.transport);
-                          setModelOverride(
-                            prof.model ??
-                              findProviderPreset(presets, prof.provider)?.default_model ??
-                              ""
-                          );
-                          setEffortOverride(prof.effort ?? "");
-                        }
+                        if (prof) { setPreferredProvider(prof.provider); setRuntimeHint(prof.transport); setModelOverride( prof.model ?? findProviderPreset(presets, prof.provider)?.default_model ?? "" ); setEffortOverride(prof.effort ?? ""); }
                       }}
                       className={fieldCls}
                     >
                       <option value="">{t("手动 / 默认", "Manual / Default")}</option>
                       {store.connectors?.profiles?.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({p.provider}
-                          {p.model ? ` · ${p.model}` : ""}
-                          {p.effort ? ` · ${p.effort}` : ""})
-                        </option>
+                        <option key={p.id} value={p.id}>{p.name} ({p.provider} {p.model ? ` · ${p.model}` : ""} {p.effort ? ` · ${p.effort}` : ""})</option>
                       ))}
                     </select>
                   </div>
@@ -972,9 +574,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
 
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">
-                      {t("提供方", "Provider")}
-                    </label>
+                    <label className="mb-1 block text-[11px] text-zinc-500">{t("提供方", "Provider")}</label>
                     <select
                       value={preferredProvider}
                       onChange={(e) => {
@@ -984,48 +584,32 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                           const linked = store.connectors?.profiles?.find(
                             (p) => p.id === connectorProfileId
                           );
-                          if (linked && linked.provider !== nextProv) {
-                            setConnectorProfileId("");
-                          }
+                          if (linked && linked.provider !== nextProv) { setConnectorProfileId(""); }
                         }
                         const preset = findProviderPreset(presets, nextProv);
                         setModelOverride(preset?.default_model ?? "");
                       }}
                       className={fieldCls}
                     >
-                      <option value="">{t("任意", "Any")}</option>
-                      <option value="antigravity">Antigravity</option>
-                      <option value="codex">Codex</option>
-                      <option value="gemini">Gemini</option>
-                      <option value="claude">Claude</option>
-                      <option value="mock">Mock</option>
+                      <option value="">{t("任意", "Any")}</option> <option value="antigravity">Antigravity</option>
+                      <option value="codex">Codex</option> <option value="gemini">Gemini</option>
+                      <option value="claude">Claude</option> <option value="mock">Mock</option>
                       <option value="custom">Custom</option>
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">
-                      {t("推理强度", "Reasoning Effort")}
-                    </label>
-                    <select
-                      value={effortOverride}
-                      onChange={(e) => setEffortOverride(e.target.value as ReasoningEffort | "")}
-                      className={fieldCls}
-                    >
-                      <option value="">{t("默认", "Default")}</option>
-                      <option value="minimal">Minimal</option>
-                      <option value="low">Low</option>
-                      <option value="medium">Medium</option>
-                      <option value="high">High</option>
-                      <option value="xhigh">XHigh</option>
+                    <label className="mb-1 block text-[11px] text-zinc-500">{t("推理强度", "Reasoning Effort")}</label>
+                    <select value={effortOverride} onChange={(e) => setEffortOverride(e.target.value as ReasoningEffort | "")} className={fieldCls}>
+                      <option value="">{t("默认", "Default")}</option> <option value="minimal">Minimal</option>
+                      <option value="low">Low</option> <option value="medium">Medium</option>
+                      <option value="high">High</option> <option value="xhigh">XHigh</option>
                       <option value="max">Max</option>
                     </select>
                   </div>
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-[11px] text-zinc-500">
-                    {t("模型", "Model")}
-                  </label>
+                  <label className="block text-[11px] text-zinc-500">{t("模型", "Model")}</label>
                   <ModelSelector
                     ariaLabel={t("模型", "Model")}
                     value={modelOverride}
@@ -1038,108 +622,56 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                     placeholder={t("选择预设或输入模型 ID...", "Select preset or custom model...")}
                     dropdownClassName="w-full"
                   />
-                  <ModelTierCorrespondenceHint
-                    provider={preferredProvider}
-                    selectedModel={modelOverride}
-                    onSelectModel={setModelOverride}
-                    compact
-                  />
+                  <ModelTierCorrespondenceHint provider={preferredProvider} selectedModel={modelOverride} onSelectModel={setModelOverride} compact />
                 </div>
 
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">
-                      {t("角色标签", "Role Tag")}
-                    </label>
-                    <input
-                      value={roleTag}
-                      onChange={(e) => setRoleTag(e.target.value)}
-                      placeholder="e.g. rust-dev"
-                      className={`${fieldCls} font-mono text-[11px]`}
-                    />
+                    <label className="mb-1 block text-[11px] text-zinc-500">{t("角色标签", "Role Tag")}</label>
+                    <input value={roleTag} onChange={(e) => setRoleTag(e.target.value)} placeholder="e.g. rust-dev" className={`${fieldCls} font-mono text-[11px]`} />
                   </div>
                   <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">
-                      {t("运行时提示", "Runtime Hint")}
-                    </label>
-                    <input
-                      value={runtimeHint}
-                      onChange={(e) => setRuntimeHint(e.target.value)}
-                      placeholder="e.g. codex_app_server"
-                      className={`${fieldCls} font-mono text-[11px]`}
-                    />
+                    <label className="mb-1 block text-[11px] text-zinc-500">{t("运行时提示", "Runtime Hint")}</label>
+                    <input value={runtimeHint} onChange={(e) => setRuntimeHint(e.target.value)} placeholder="e.g. codex_app_server" className={`${fieldCls} font-mono text-[11px]`} />
                   </div>
                 </div>
               </div>
 
               {/* Isolation & File Scopes */}
               <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
-                <div className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">
-                  {t("隔离与文件范围", "Isolation & File Scopes")}
-                </div>
+                <div className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">{t("隔离与文件范围", "Isolation & File Scopes")}</div>
 
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">
-                      {t("隔离模式", "Isolation")}
-                    </label>
-                    <select
-                      value={isolationMode}
-                      onChange={(e) => setIsolationMode(e.target.value as IsolationMode)}
-                      className={fieldCls}
-                    >
+                    <label className="mb-1 block text-[11px] text-zinc-500">{t("隔离模式", "Isolation")}</label>
+                    <select value={isolationMode} onChange={(e) => setIsolationMode(e.target.value as IsolationMode)} className={fieldCls}>
                       {(["git_worktree", "shared_lock", "read_only"] as IsolationMode[]).map(
-                        (m) => (
-                          <option key={m} value={m}>
-                            {isolationLabel(m)}
-                          </option>
-                        )
+                        (m) => (<option key={m} value={m}>{isolationLabel(m)}</option>)
                       )}
                     </select>
                   </div>
                   <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">
-                      {t("审批策略", "Approval Gate")}
-                    </label>
-                    <select
-                      value={approvalPolicy}
-                      onChange={(e) => setApprovalPolicy(e.target.value as ApprovalPolicy)}
-                      className={fieldCls}
-                    >
+                    <label className="mb-1 block text-[11px] text-zinc-500">{t("审批策略", "Approval Gate")}</label>
+                    <select value={approvalPolicy} onChange={(e) => setApprovalPolicy(e.target.value as ApprovalPolicy)} className={fieldCls}>
                       {(
                         [
-                          "none",
-                          "before_execute",
-                          "on_context_write",
-                          "on_complete",
-                          "always",
+                          "none", "before_execute", "on_context_write", "on_complete", "always",
                         ] as ApprovalPolicy[]
                       ).map((p) => (
-                        <option key={p} value={p}>
-                          {approvalPolicyLabel(p)}
-                        </option>
+                        <option key={p} value={p}>{approvalPolicyLabel(p)}</option>
                       ))}
                     </select>
                   </div>
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-500">
-                    {t("写入范围", "Write Scope")}
-                  </label>
+                  <label className="mb-1 block text-[11px] text-zinc-500">{t("写入范围", "Write Scope")}</label>
                   {writeScope.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap gap-1">
                       {writeScope.map((g) => (
-                        <span
-                          key={g}
-                          className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-800 dark:text-amber-300"
-                        >
+                        <span key={g} className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] text-amber-800 dark:text-amber-300">
                           {g}
-                          <button
-                            type="button"
-                            onClick={() => setWriteScope(writeScope.filter((x) => x !== g))}
-                            className="hover:text-rose-500"
-                          >
+                          <button type="button" onClick={() => setWriteScope(writeScope.filter((x) => x !== g))} className="hover:text-rose-500">
                             <X className="h-3 w-3" />
                           </button>
                         </span>
@@ -1151,48 +683,23 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                       value={newWriteGlob}
                       onChange={(e) => setNewWriteGlob(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          addGlob(newWriteGlob, writeScope, setWriteScope, () =>
-                            setNewWriteGlob("")
-                          );
-                        }
+                        if (e.key === "Enter") { e.preventDefault(); addGlob(newWriteGlob, writeScope, setWriteScope, () => setNewWriteGlob("") ); }
                       }}
                       placeholder="e.g. crates/lokiro-core/**"
                       className={`${fieldCls} font-mono text-[11px]`}
                     />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        addGlob(newWriteGlob, writeScope, setWriteScope, () => setNewWriteGlob(""))
-                      }
-                      className="rounded-lg border border-zinc-200 bg-white px-2 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
-                    >
+                    <button type="button" onClick={() => addGlob(newWriteGlob, writeScope, setWriteScope, () => setNewWriteGlob("")) } className="rounded-lg border border-zinc-200 bg-white px-2 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
                       <Plus className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-[11px] text-zinc-500">
-                    {t("读取范围", "Read Scope")}
-                  </label>
+                  <label className="mb-1 block text-[11px] text-zinc-500">{t("读取范围", "Read Scope")}</label>
                   {readScope.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap gap-1">
                       {readScope.map((g) => (
-                        <span
-                          key={g}
-                          className="inline-flex items-center gap-1 rounded-md bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-700 dark:text-sky-300"
-                        >
-                          {g}
-                          <button
-                            type="button"
-                            onClick={() => setReadScope(readScope.filter((x) => x !== g))}
-                            className="hover:text-rose-500"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        </span>
+                        <span key={g} className="inline-flex items-center gap-1 rounded-md bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-700 dark:text-sky-300">{g} <button type="button" onClick={() => setReadScope(readScope.filter((x) => x !== g))} className="hover:text-rose-500"> <X className="h-3 w-3" /> </button></span>
                       ))}
                     </div>
                   )}
@@ -1201,21 +708,12 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                       value={newReadGlob}
                       onChange={(e) => setNewReadGlob(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          addGlob(newReadGlob, readScope, setReadScope, () => setNewReadGlob(""));
-                        }
+                        if (e.key === "Enter") { e.preventDefault(); addGlob(newReadGlob, readScope, setReadScope, () => setNewReadGlob("")); }
                       }}
                       placeholder="e.g. docs/specs/**"
                       className={`${fieldCls} font-mono text-[11px]`}
                     />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        addGlob(newReadGlob, readScope, setReadScope, () => setNewReadGlob(""))
-                      }
-                      className="rounded-lg border border-zinc-200 bg-white px-2 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
-                    >
+                    <button type="button" onClick={() => addGlob(newReadGlob, readScope, setReadScope, () => setNewReadGlob("")) } className="rounded-lg border border-zinc-200 bg-white px-2 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
                       <Plus className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -1224,94 +722,42 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
 
               {/* Collapsible Advanced Discovery & Context Docs */}
               <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800">
-                <button
-                  type="button"
-                  onClick={() => setShowDiscovery((v) => !v)}
-                  className="flex w-full items-center justify-between px-3 py-2.5 text-left text-[11px] font-semibold text-zinc-700 dark:text-zinc-300"
-                >
-                  <span>{t("协同边界与上下文文档", "Discovery & Context Docs")}</span>
-                  <ChevronDown
-                    className={`h-3.5 w-3.5 text-zinc-400 transition-transform ${
-                      showDiscovery ? "rotate-180" : ""
-                    }`}
-                  />
+                <button type="button" onClick={() => setShowDiscovery((v) => !v)} className="flex w-full items-center justify-between px-3 py-2.5 text-left text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
+                  <span>{t("协同边界与上下文文档", "Discovery & Context Docs")}</span> <ChevronDown className={`h-3.5 w-3.5 text-zinc-400 transition-transform ${ showDiscovery ? "rotate-180" : "" }`} />
                 </button>
 
                 {showDiscovery && (
                   <div className="space-y-3 border-t border-zinc-200/80 p-3 dark:border-zinc-800">
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
-                        <label className="mb-1 block text-[11px] text-zinc-500">
-                          {t("发现范围", "Discovery Mode")}
-                        </label>
-                        <select
-                          value={discMode}
-                          onChange={(e) => setDiscMode(e.target.value as DiscoveryMode)}
-                          className={fieldCls}
-                        >
+                        <label className="mb-1 block text-[11px] text-zinc-500">{t("发现范围", "Discovery Mode")}</label>
+                        <select value={discMode} onChange={(e) => setDiscMode(e.target.value as DiscoveryMode)} className={fieldCls}>
                           {(
                             [
-                              "isolated",
-                              "up_down_only",
-                              "same_wave",
-                              "channel_scoped",
-                              "workspace_wide",
+                              "isolated", "up_down_only", "same_wave", "channel_scoped", "workspace_wide",
                             ] as DiscoveryMode[]
                           ).map((m) => (
-                            <option key={m} value={m}>
-                              {discoveryModeLabel(m)}
-                            </option>
+                            <option key={m} value={m}>{discoveryModeLabel(m)}</option>
                           ))}
                         </select>
                       </div>
                       <div>
-                        <label className="mb-1 block text-[11px] text-zinc-500">
-                          {t("消息上限", "Max Messages")}
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={200}
-                          value={maxMessages}
-                          onChange={(e) => setMaxMessages(Number(e.target.value))}
-                          className={fieldCls}
-                        />
+                        <label className="mb-1 block text-[11px] text-zinc-500">{t("消息上限", "Max Messages")}</label>
+                        <input type="number" min={0} max={200} value={maxMessages} onChange={(e) => setMaxMessages(Number(e.target.value))} className={fieldCls} />
                       </div>
                     </div>
 
                     <div>
-                      <label className="mb-1 block text-[11px] text-zinc-500">
-                        {t("频道 / 分组 ID", "Channel / Group ID")}
-                      </label>
-                      <input
-                        value={groupId}
-                        onChange={(e) => setGroupId(e.target.value)}
-                        placeholder="e.g. backend-api"
-                        className={`${fieldCls} font-mono text-[11px]`}
-                      />
+                      <label className="mb-1 block text-[11px] text-zinc-500">{t("频道 / 分组 ID", "Channel / Group ID")}</label>
+                      <input value={groupId} onChange={(e) => setGroupId(e.target.value)} placeholder="e.g. backend-api" className={`${fieldCls} font-mono text-[11px]`} />
                     </div>
 
                     <div>
-                      <label className="mb-1 block text-[11px] text-zinc-500">
-                        {t("允许通信的角色", "Allowed Roles")}
-                      </label>
+                      <label className="mb-1 block text-[11px] text-zinc-500">{t("允许通信的角色", "Allowed Roles")}</label>
                       {allowedRoles.length > 0 && (
                         <div className="mb-1.5 flex flex-wrap gap-1">
                           {allowedRoles.map((r) => (
-                            <span
-                              key={r}
-                              className="inline-flex items-center gap-1 rounded-md bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
-                            >
-                              {r}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setAllowedRoles(allowedRoles.filter((x) => x !== r))
-                                }
-                              >
-                                <X className="h-2.5 w-2.5" />
-                              </button>
-                            </span>
+                            <span key={r} className="inline-flex items-center gap-1 rounded-md bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300">{r} <button type="button" onClick={() => setAllowedRoles(allowedRoles.filter((x) => x !== r)) }> <X className="h-2.5 w-2.5" /> </button></span>
                           ))}
                         </div>
                       )}
@@ -1320,77 +766,31 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                           value={newAllowedRole}
                           onChange={(e) => setNewAllowedRole(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              addGlob(newAllowedRole, allowedRoles, setAllowedRoles, () =>
-                                setNewAllowedRole("")
-                              );
-                            }
+                            if (e.key === "Enter") { e.preventDefault(); addGlob(newAllowedRole, allowedRoles, setAllowedRoles, () => setNewAllowedRole("") ); }
                           }}
                           placeholder="e.g. security-reviewer"
                           className={`${fieldCls} font-mono text-[11px]`}
                         />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            addGlob(newAllowedRole, allowedRoles, setAllowedRoles, () =>
-                              setNewAllowedRole("")
-                            )
-                          }
-                          className="rounded-lg border border-zinc-200 bg-white px-2 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900"
-                        >
+                        <button type="button" onClick={() => addGlob(newAllowedRole, allowedRoles, setAllowedRoles, () => setNewAllowedRole("") ) } className="rounded-lg border border-zinc-200 bg-white px-2 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900">
                           <Plus className="h-3 w-3" />
                         </button>
                       </div>
                     </div>
 
-                    <label className="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-300">
-                      <input
-                        type="checkbox"
-                        checked={allowDirectPeer}
-                        onChange={(e) => setAllowDirectPeer(e.target.checked)}
-                        className="rounded accent-indigo-600"
-                      />
-                      {t("允许边界内直接私信协作", "Allow direct peer messaging")}
-                    </label>
+                    <label className="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-300"><input type="checkbox" checked={allowDirectPeer} onChange={(e) => setAllowDirectPeer(e.target.checked)} className="rounded accent-indigo-600" /> {t("允许边界内直接私信协作", "Allow direct peer messaging")}</label>
 
                     {store.docs.length > 0 && (
                       <div className="space-y-1 pt-1">
-                        <div className="text-[11px] text-zinc-500">
-                          {t("关联上下文文档", "Scoped Context Docs")}
-                        </div>
+                        <div className="text-[11px] text-zinc-500">{t("关联上下文文档", "Scoped Context Docs")}</div>
                         {store.docs.map((doc) => {
                           const checked = contextDocIds.includes(doc.id) || doc.pinned;
                           return (
-                            <label
-                              key={doc.id}
-                              className="flex items-center justify-between rounded-lg border border-zinc-200/70 px-2.5 py-1.5 dark:border-zinc-800"
-                            >
+                            <label key={doc.id} className="flex items-center justify-between rounded-lg border border-zinc-200/70 px-2.5 py-1.5 dark:border-zinc-800">
                               <span className="flex items-center gap-2">
-                                <input
-                                  type="checkbox"
-                                  disabled={doc.pinned}
-                                  checked={checked}
-                                  onChange={(e) => {
-                                    if (e.target.checked) {
-                                      setContextDocIds([...contextDocIds, doc.id]);
-                                    } else {
-                                      setContextDocIds(
-                                        contextDocIds.filter((id) => id !== doc.id)
-                                      );
-                                    }
-                                  }}
-                                  className="accent-indigo-600"
-                                />
-                                <span className="text-zinc-800 dark:text-zinc-200">
-                                  {doc.title}
-                                </span>
+                                <input type="checkbox" disabled={doc.pinned} checked={checked} onChange={(e) => { if (e.target.checked) { setContextDocIds([...contextDocIds, doc.id]); } else { setContextDocIds( contextDocIds.filter((id) => id !== doc.id) ); } }} className="accent-indigo-600" />
+                                <span className="text-zinc-800 dark:text-zinc-200">{doc.title}</span>
                               </span>
-                              {doc.pinned && (
-                                <span className="text-[10px] text-indigo-500">
-                                  {t("置顶", "Pinned")}
-                                </span>
-                              )}
+                              {doc.pinned && ( <span className="text-[10px] text-indigo-500">{t("置顶", "Pinned")}</span> )}
                             </label>
                           );
                         })}
@@ -1406,55 +806,28 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
         {/* Sticky Minimal Footer */}
         <div className="border-t border-zinc-200/80 px-4 py-3 dark:border-zinc-800/80">
           {confirmDelete && cascadeDescendantCount > 0 && (
-            <div className="mb-2.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
-              {t(
-                `将同步删除 ${cascadeDescendantCount} 个子节点`,
-                `Will also delete ${cascadeDescendantCount} child node(s)`
-              )}
-            </div>
+            <div className="mb-2.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">{t( `将同步删除 ${cascadeDescendantCount} 个子节点`, `Will also delete ${cascadeDescendantCount} child node(s)` )}</div>
           )}
           <div className="flex items-center justify-between gap-2">
             {confirmDelete ? (
               <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={deleting}
-                  onClick={() => void handleDelete()}
-                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-rose-500 disabled:opacity-50"
-                >
-                  {deleting
-                    ? t("删除中...", "Deleting...")
-                    : cascadeDescendantCount > 0
-                    ? t(
+                <button type="button" disabled={deleting} onClick={() => void handleDelete()} className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-rose-500 disabled:opacity-50">
+                  {deleting ? t("删除中...", "Deleting...") : cascadeDescendantCount > 0 ? t(
                         `全部删除 (${cascadeDescendantCount + 1})`,
                         `Delete All (${cascadeDescendantCount + 1})`
-                      )
-                    : t("确认删除", "Confirm")}
+                      ) : t("确认删除", "Confirm")}
                 </button>
-                <button
-                  type="button"
-                  disabled={deleting}
-                  onClick={() => setConfirmDelete(false)}
-                  className="rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
-                >
+                <button type="button" disabled={deleting} onClick={() => setConfirmDelete(false)} className="rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800">
                   {t("取消", "Cancel")}
                 </button>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(true)}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 transition hover:bg-rose-500/10 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400"
-              >
+              <button type="button" onClick={() => setConfirmDelete(true)} className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-500 transition hover:bg-rose-500/10 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400">
                 <Trash2 className="h-3.5 w-3.5" />
                 {t("删除", "Delete")}
               </button>
             )}
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
-            >
+            <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white">
               <Save className="h-3.5 w-3.5" />
               {saving ? t("保存中...", "Saving...") : t("保存修改", "Save Changes")}
             </button>

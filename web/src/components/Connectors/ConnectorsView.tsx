@@ -1,58 +1,20 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle,
-  Bot,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  Copy,
-  KeyRound,
-  Link2,
-  Loader2,
-  Lock,
-  Plug,
-  Plus,
-  RefreshCw,
-  Save,
-  ShieldCheck,
-  SlidersHorizontal,
-  Sparkles,
-  Trash2,
-  Unlink,
-  XCircle,
+  AlertTriangle, Bot, Check, CheckCircle2, ChevronDown, Copy, KeyRound, Link2, Loader2, Lock, Plug, Plus, RefreshCw, Save, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Unlink, XCircle,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import type {
-  AgentProvider,
-  AgentTransport,
-  ConnectorProfile,
-  ProviderModelPreset,
-  ReasoningEffort,
-} from "../../types";
-import {
-  DEFAULT_PROVIDER_PRESETS,
-  findProviderPreset,
-  mergeProviderPresets,
-  normalizeModelOptions,
-} from "../../utils/modelPresets";
+import type { AgentProvider, AgentTransport, ConnectorProfile, ProviderModelPreset, ReasoningEffort } from "../../types";
+import { DEFAULT_PROVIDER_PRESETS, findProviderPreset, mergeProviderPresets, normalizeModelOptions } from "../../utils/modelPresets";
 import { deriveWorkspaceAntigravityBinding } from "../../utils/workspacePath";
 import { formatRelativeTime } from "../../utils/diff";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
 import { ProviderBadge } from "../shared/StatusBadges";
 
-interface ConnectorsViewProps {
-  store: LokiroStore;
-}
+interface ConnectorsViewProps { store: LokiroStore; }
 
 const EFFORT_LABELS: { value: ReasoningEffort | ""; zh: string; en: string }[] = [
-  { value: "", zh: "默认", en: "Default" },
-  { value: "minimal", zh: "极简", en: "Minimal" },
-  { value: "low", zh: "低", en: "Low" },
-  { value: "medium", zh: "中", en: "Medium" },
-  { value: "high", zh: "高", en: "High" },
-  { value: "xhigh", zh: "超高", en: "XHigh" },
-  { value: "max", zh: "最大", en: "Max" },
+  { value: "", zh: "默认", en: "Default" }, { value: "minimal", zh: "极简", en: "Minimal" }, { value: "low", zh: "低", en: "Low" }, { value: "medium", zh: "中", en: "Medium" }, { value: "high", zh: "高", en: "High" }, { value: "xhigh", zh: "超高", en: "XHigh" }, { value: "max", zh: "最大", en: "Max" },
 ];
 
 const FALLBACK_PRESETS: ProviderModelPreset[] = DEFAULT_PROVIDER_PRESETS;
@@ -66,50 +28,29 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
   const [syncingProject, setSyncingProject] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
-  const activeHostProjectId =
-    store.connectors?.host_antigravity_project_id ?? store.hostAntigravityProjectId;
-  const activeHostWorkspaceRoot =
-    store.connectors?.host_workspace_root ?? store.hostWorkspaceRoot;
+  const activeHostProjectId = store.connectors?.host_antigravity_project_id ?? store.hostAntigravityProjectId;
+  const activeHostWorkspaceRoot = store.connectors?.host_workspace_root ?? store.hostWorkspaceRoot;
 
   const activeWorkspaceBinding = useMemo(() => {
     if (!store.activeWorkspace) return null;
-    return deriveWorkspaceAntigravityBinding(
-      store.activeWorkspace,
-      store.antigravityProjects,
-      activeHostProjectId,
-      activeHostWorkspaceRoot
-    );
-  }, [
-    store.activeWorkspace,
-    store.antigravityProjects,
-    activeHostProjectId,
-    activeHostWorkspaceRoot,
-  ]);
+    return deriveWorkspaceAntigravityBinding(store.activeWorkspace, store.antigravityProjects, activeHostProjectId, activeHostWorkspaceRoot);
+  }, [store.activeWorkspace, store.antigravityProjects, activeHostProjectId, activeHostWorkspaceRoot]);
 
   const handleSyncActiveWorkspaceProject = async () => {
     if (!store.activeWorkspace || syncingProject) return;
     setSyncingProject(true);
     try {
-      await store.resolveWorkspaceAntigravityProject(store.activeWorkspace.id, {
-        create_if_missing: true,
-      });
+      await store.resolveWorkspaceAntigravityProject(store.activeWorkspace.id, { create_if_missing: true });
     } catch (err) {
       store.notify(
         "error",
-        err instanceof Error
-          ? err.message
-          : t("同步 Antigravity 项目失败", "Failed to sync Antigravity project")
+        err instanceof Error ? err.message : t("同步 Antigravity 项目失败", "Failed to sync Antigravity project")
       );
-    } finally {
-      setSyncingProject(false);
-    }
+    } finally { setSyncingProject(false); }
   };
 
   const presets = useMemo(() => {
-    const base =
-      store.connectors?.provider_presets && store.connectors.provider_presets.length > 0
-        ? store.connectors.provider_presets
-        : FALLBACK_PRESETS;
+    const base = store.connectors?.provider_presets && store.connectors.provider_presets.length > 0 ? store.connectors.provider_presets : FALLBACK_PRESETS;
     return mergeProviderPresets(base);
   }, [store.connectors?.provider_presets]);
 
@@ -136,14 +77,11 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
   useEffect(() => {
     if (editingProfileId) return;
     if (!activePreset) return;
-    if (!activePreset.supported_transports.includes(transport)) {
-      setTransport(activePreset.default_transport);
-    }
+    if (!activePreset.supported_transports.includes(transport)) { setTransport(activePreset.default_transport); }
   }, [activePreset, editingProfileId, transport]);
 
   const taskMap = new Map(store.tasks.map((item) => [item.id, item]));
-  const mcpUrl =
-    customMcpUrl.trim() || store.connectors?.mcp_http_url || "http://127.0.0.1:7420/mcp";
+  const mcpUrl = customMcpUrl.trim() || store.connectors?.mcp_http_url || "http://127.0.0.1:7420/mcp";
   const alias = mcpAlias.trim() || "lokiro";
   const parsedRoles = useMemo(
     () =>
@@ -156,17 +94,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
 
   const antigravityJson = useMemo(
     () =>
-      JSON.stringify(
-        {
-          mcpServers: {
-            [alias]: {
-              serverUrl: mcpUrl,
-            },
-          },
-        },
-        null,
-        2
-      ),
+      JSON.stringify({ mcpServers: { [alias]: { serverUrl: mcpUrl, }, }, }, null, 2),
     [alias, mcpUrl]
   );
 
@@ -192,37 +120,14 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
       `3. Use \`peer_discover\` & \`discussion_post\` inside your compiled boundary, then \`task_submit_handoff\`.`,
     ].filter(Boolean);
     return lines.join("\n");
-  }, [
-    mcpUrl,
-    store.activeWorkspaceId,
-    model,
-    effort,
-    profileName,
-    alias,
-    provider,
-    transport,
-    parsedRoles,
-  ]);
+  }, [mcpUrl, store.activeWorkspaceId, model, effort, profileName, alias, provider, transport, parsedRoles]);
 
   const copyText = async (key: string, text: string) => {
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
-      }
+      if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); } else { const ta = document.createElement("textarea"); ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta); }
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
-      store.notify("error", t("复制失败，请手动复制", "Copy failed, please copy manually"));
-    }
+    } catch { store.notify("error", t("复制失败，请手动复制", "Copy failed, please copy manually")); }
   };
 
   const handleProviderChange = (nextProvider: AgentProvider) => {
@@ -233,10 +138,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
       setTransport(preset.default_transport);
       setModel(preset.default_model ?? "");
       setEffort(preset.default_effort ?? "");
-    } else {
-      setModel("");
-      setEffort("");
-    }
+    } else { setModel(""); setEffort(""); }
     if (nextProvider === "antigravity") {
       setProfileName("Antigravity Session");
       setSnippetTab("antigravity");
@@ -259,19 +161,10 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
     setMcpAlias(profile.mcp_server_name || "lokiro");
     setCustomMcpUrl(profile.custom_mcp_url ?? "");
     setRolesInput(profile.roles.join(", "));
-    setSnippetTab(
-      profile.provider === "antigravity"
-        ? "antigravity"
-        : profile.provider === "codex"
-        ? "codex"
-        : "prompt"
-    );
+    setSnippetTab(profile.provider === "antigravity" ? "antigravity" : profile.provider === "codex" ? "codex" : "prompt");
   };
 
-  const resetEditor = () => {
-    setEditingProfileId(null);
-    handleProviderChange(provider);
-  };
+  const resetEditor = () => { setEditingProfileId(null); handleProviderChange(provider); };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -279,77 +172,40 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
     try {
       const payload = {
         name: profileName.trim() || `${provider} ${model.trim() || "connector"}`,
-        provider,
-        transport,
-        model: model.trim() || null,
-        effort: effort || null,
-        roles: parsedRoles,
-        mcp_server_name: alias,
-        custom_mcp_url: customMcpUrl.trim() || null,
+        provider, transport, model: model.trim() || null, effort: effort || null, roles: parsedRoles, mcp_server_name: alias, custom_mcp_url: customMcpUrl.trim() || null,
       };
-      if (editingProfileId) {
-        await store.updateConnectorProfile(editingProfileId, payload);
-      } else {
-        const created = await store.createConnectorProfile(payload);
-        setEditingProfileId(created.id);
-      }
+      if (editingProfileId) { await store.updateConnectorProfile(editingProfileId, payload); } else { const created = await store.createConnectorProfile(payload); setEditingProfileId(created.id); }
     } catch (err) {
       store.notify(
         "error",
         err instanceof Error ? err.message : t("保存连接器配置失败", "Failed to save profile")
       );
-    } finally {
-      setSavingProfile(false);
-    }
+    } finally { setSavingProfile(false); }
   };
 
   const handleDeleteProfile = async (profileId: string) => {
     try {
       await store.deleteConnectorProfile(profileId);
-      if (editingProfileId === profileId) {
-        setEditingProfileId(null);
-      }
-    } catch (err) {
-      store.notify(
-        "error",
-        err instanceof Error ? err.message : t("删除配置失败", "Failed to delete profile")
-      );
-    }
+      if (editingProfileId === profileId) { setEditingProfileId(null); }
+    } catch (err) { store.notify( "error", err instanceof Error ? err.message : t("删除配置失败", "Failed to delete profile") ); }
   };
 
   const handleReleaseLease = async (leaseId: string) => {
     try {
       await store.releaseLease(leaseId);
-    } catch (err) {
-      store.notify(
-        "error",
-        err instanceof Error ? err.message : t("释放租约失败", "Failed to release lease")
-      );
-    }
+    } catch (err) { store.notify( "error", err instanceof Error ? err.message : t("释放租约失败", "Failed to release lease") ); }
   };
 
   const handleInit = async () => {
     setInitializing(true);
     try {
-      await store.initConnectors({
-        mcp_url: customMcpUrl.trim() || undefined,
-        mcp_server_name: alias,
-        provider,
-        transport,
-        model: model.trim() || null,
-        effort: effort || null,
-        roles: parsedRoles,
-        agent_name: profileName.trim() || alias,
-        write: true,
-      });
+      await store.initConnectors({ mcp_url: customMcpUrl.trim() || undefined, mcp_server_name: alias, provider, transport, model: model.trim() || null, effort: effort || null, roles: parsedRoles, agent_name: profileName.trim() || alias, write: true });
     } catch (err) {
       store.notify(
         "error",
         err instanceof Error ? err.message : t("写入配置失败", "Failed to write MCP config")
       );
-    } finally {
-      setInitializing(false);
-    }
+    } finally { setInitializing(false); }
   };
 
   const savedProfiles = store.connectors?.profiles ?? [];
@@ -361,15 +217,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
       {/* Slim Sub-header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200/80 bg-white/70 px-5 py-2.5 backdrop-blur-xs dark:border-zinc-800/80 dark:bg-zinc-950/70">
         <div className="inline-flex rounded-lg bg-zinc-100 p-0.5 text-xs dark:bg-zinc-900">
-          <button
-            type="button"
-            onClick={() => setSectionTab("setup")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition ${
-              sectionTab === "setup"
-                ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
-                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400"
-            }`}
-          >
+          <button type="button" onClick={() => setSectionTab("setup")} className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition ${ sectionTab === "setup" ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100" : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400" }`}>
             <SlidersHorizontal className="h-3.5 w-3.5" />
             {t("配置与接入", "Profiles & Setup")}
           </button>
@@ -387,16 +235,9 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
           </button>
         </div>
 
-        <button
-          type="button"
-          disabled={initializing}
-          onClick={() => void handleInit()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-50"
-        >
+        <button type="button" disabled={initializing} onClick={() => void handleInit()} className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-50">
           <Plug className="h-3.5 w-3.5" />
-          {initializing
-            ? t("写入中...", "Writing...")
-            : t("写入 .agents/mcp_config.json", "Write .agents/mcp_config.json")}
+          {initializing ? t("写入中...", "Writing...") : t("写入 .agents/mcp_config.json", "Write .agents/mcp_config.json")}
         </button>
       </div>
 
@@ -408,18 +249,8 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
             {savedProfiles.length > 0 && (
               <div>
                 <div className="mb-2.5 flex items-center justify-between">
-                  <h3 className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    {t(`已保存配置 (${savedProfiles.length})`, `Saved Profiles (${savedProfiles.length})`)}
-                  </h3>
-                  {editingProfileId && (
-                    <button
-                      type="button"
-                      onClick={resetEditor}
-                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-indigo-600 hover:bg-indigo-500/10 dark:text-indigo-400"
-                    >
-                      <Plus className="h-3 w-3" /> {t("新建配置", "New Profile")}
-                    </button>
-                  )}
+                  <h3 className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">{t(`已保存配置 (${savedProfiles.length})`, `Saved Profiles (${savedProfiles.length})`)}</h3>
+                  {editingProfileId && ( <button type="button" onClick={resetEditor} className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-indigo-600 hover:bg-indigo-500/10 dark:text-indigo-400"><Plus className="h-3 w-3" /> {t("新建配置", "New Profile")}</button> )}
                 </div>
 
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
@@ -436,9 +267,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <span className="truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                            {prof.name}
-                          </span>
+                          <span className="truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">{prof.name}</span>
                           <div className="flex shrink-0 items-center gap-1">
                             <ProviderBadge provider={prof.provider} />
                             <button
@@ -455,11 +284,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                             </button>
                           </div>
                         </div>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
-                          {prof.model && <span>{prof.model}</span>}
-                          {prof.model && prof.effort && <span>·</span>}
-                          {prof.effort && <span>{prof.effort}</span>}
-                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">{prof.model && <span>{prof.model}</span>} {prof.model && prof.effort && <span>·</span>} {prof.effort && <span>{prof.effort}</span>}</div>
                       </div>
                     );
                   })}
@@ -474,49 +299,23 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                 <form onSubmit={handleSaveProfile} className="space-y-4 text-xs lg:col-span-6">
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                        {t("提供方", "Provider")}
-                      </label>
-                      <select
-                        value={provider}
-                        onChange={(e) => handleProviderChange(e.target.value as AgentProvider)}
-                        className={fieldCls}
-                      >
+                      <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("提供方", "Provider")}</label>
+                      <select value={provider} onChange={(e) => handleProviderChange(e.target.value as AgentProvider)} className={fieldCls}>
                         {presets.map((p) => (
-                          <option key={p.provider} value={p.provider}>
-                            {p.label}
-                          </option>
+                          <option key={p.provider} value={p.provider}>{p.label}</option>
                         ))}
                       </select>
                     </div>
                     <div>
-                      <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                        {t("配置名称", "Profile Name")}
-                      </label>
-                      <input
-                        required
-                        value={profileName}
-                        onChange={(e) => setProfileName(e.target.value)}
-                        className={fieldCls}
-                      />
+                      <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("配置名称", "Profile Name")}</label>
+                      <input required value={profileName} onChange={(e) => setProfileName(e.target.value)} className={fieldCls} />
                     </div>
                   </div>
 
                   {/* Unified Model Selector + Full Presets */}
                   <div className="space-y-1.5">
-                    <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                      {t("模型", "Model")}
-                    </label>
-                    <ModelSelector
-                      ariaLabel={t("模型", "Model")}
-                      value={model}
-                      onChange={setModel}
-                      presets={presets}
-                      provider={provider}
-                      allowEmpty
-                      emptyLabel={t("默认（跟随提供方/推理强度）", "Default (follow provider / effort)")}
-                      placeholder={t("选择预设或输入任意模型 ID...", "Choose preset or type any model ID...")}
-                    />
+                    <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("模型", "Model")}</label>
+                    <ModelSelector ariaLabel={t("模型", "Model")} value={model} onChange={setModel} presets={presets} provider={provider} allowEmpty emptyLabel={t("默认（跟随提供方/推理强度）", "Default (follow provider / effort)")} placeholder={t("选择预设或输入任意模型 ID...", "Choose preset or type any model ID...")} />
                     {activeModelOptions.length > 0 && (
                       <div className="flex flex-wrap gap-1">
                         {activeModelOptions.map((opt) => (
@@ -536,31 +335,20 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                             }`}
                           >
                             <span>{opt.id}</span>
-                            {opt.kind === "tier" && (
-                              <span className="font-sans text-[9px] opacity-70">
-                                {t("档位", "tier")}
-                              </span>
-                            )}
+                            {opt.kind === "tier" && ( <span className="font-sans text-[9px] opacity-70">{t("档位", "tier")}</span> )}
                           </button>
                         ))}
                       </div>
                     )}
-                    <ModelTierCorrespondenceHint
-                      provider={provider}
-                      selectedModel={model}
-                      onSelectModel={setModel}
-                    />
+                    <ModelTierCorrespondenceHint provider={provider} selectedModel={model} onSelectModel={setModel} />
                   </div>
 
                   {/* Reasoning Effort */}
                   <div>
-                    <label className="mb-1.5 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                      {t("推理强度", "Reasoning Effort")}
-                    </label>
+                    <label className="mb-1.5 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("推理强度", "Reasoning Effort")}</label>
                     <div className="flex flex-wrap gap-1">
                       {EFFORT_LABELS.map((item) => {
-                        const supported =
-                          item.value === "" ||
+                        const supported = item.value === "" ||
                           !activePreset ||
                           activePreset.efforts.includes(item.value);
                         const active = effort === item.value;
@@ -586,66 +374,33 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
 
                   {/* Collapsible Connection Details */}
                   <div>
-                    <button
-                      type="button"
-                      onClick={() => setShowAdvanced((v) => !v)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-                    >
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 transition-transform ${
-                          showAdvanced ? "rotate-180" : ""
-                        }`}
-                      />
+                    <button type="button" onClick={() => setShowAdvanced((v) => !v)} className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200">
+                      <ChevronDown className={`h-3.5 w-3.5 transition-transform ${ showAdvanced ? "rotate-180" : "" }`} />
                       {t("连接详情（传输模式、别名、角色）", "Connection details (transport, alias, roles)")}
                     </button>
 
                     {showAdvanced && (
                       <div className="mt-2.5 grid grid-cols-2 gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
                         <div>
-                          <label className="mb-1 block text-[11px] text-zinc-500">
-                            {t("传输模式", "Transport")}
-                          </label>
-                          <select
-                            value={transport}
-                            onChange={(e) => setTransport(e.target.value as AgentTransport)}
-                            className={`${fieldCls} font-mono text-[11px]`}
-                          >
+                          <label className="mb-1 block text-[11px] text-zinc-500">{t("传输模式", "Transport")}</label>
+                          <select value={transport} onChange={(e) => setTransport(e.target.value as AgentTransport)} className={`${fieldCls} font-mono text-[11px]`}>
                             {(activePreset?.supported_transports ?? [
-                              "mcp_streamable_http",
-                              "mcp_stdio",
+                              "mcp_streamable_http", "mcp_stdio",
                             ]).map((tr) => (
-                              <option key={tr} value={tr}>
-                                {tr}
-                              </option>
+                              <option key={tr} value={tr}>{tr}</option>
                             ))}
                           </select>
                         </div>
                         <div>
-                          <label className="mb-1 block text-[11px] text-zinc-500">
-                            {t("MCP 别名", "MCP Alias")}
-                          </label>
-                          <input
-                            value={mcpAlias}
-                            onChange={(e) => setMcpAlias(e.target.value)}
-                            placeholder="lokiro"
-                            className={`${fieldCls} font-mono text-[11px]`}
-                          />
+                          <label className="mb-1 block text-[11px] text-zinc-500">{t("MCP 别名", "MCP Alias")}</label>
+                          <input value={mcpAlias} onChange={(e) => setMcpAlias(e.target.value)} placeholder="lokiro" className={`${fieldCls} font-mono text-[11px]`} />
                         </div>
                         <div>
-                          <label className="mb-1 block text-[11px] text-zinc-500">
-                            {t("角色标签", "Roles (comma-sep)")}
-                          </label>
-                          <input
-                            value={rolesInput}
-                            onChange={(e) => setRolesInput(e.target.value)}
-                            placeholder="architect, reviewer"
-                            className={`${fieldCls} font-mono text-[11px]`}
-                          />
+                          <label className="mb-1 block text-[11px] text-zinc-500">{t("角色标签", "Roles (comma-sep)")}</label>
+                          <input value={rolesInput} onChange={(e) => setRolesInput(e.target.value)} placeholder="architect, reviewer" className={`${fieldCls} font-mono text-[11px]`} />
                         </div>
                         <div>
-                          <label className="mb-1 block text-[11px] text-zinc-500">
-                            {t("自定义 MCP URL", "Custom MCP URL")}
-                          </label>
+                          <label className="mb-1 block text-[11px] text-zinc-500">{t("自定义 MCP URL", "Custom MCP URL")}</label>
                           <input
                             value={customMcpUrl}
                             onChange={(e) => setCustomMcpUrl(e.target.value)}
@@ -660,26 +415,10 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                   </div>
 
                   <div className="flex items-center justify-end gap-2 pt-1">
-                    {editingProfileId && (
-                      <button
-                        type="button"
-                        onClick={resetEditor}
-                        className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                      >
-                        {t("重置", "Reset")}
-                      </button>
-                    )}
-                    <button
-                      type="submit"
-                      disabled={savingProfile}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
-                    >
+                    {editingProfileId && ( <button type="button" onClick={resetEditor} className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800">{t("重置", "Reset")}</button> )}
+                    <button type="submit" disabled={savingProfile} className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white">
                       <Save className="h-3.5 w-3.5" />
-                      {savingProfile
-                        ? t("保存中...", "Saving...")
-                        : editingProfileId
-                        ? t("更新配置", "Update Profile")
-                        : t("保存配置", "Save Profile")}
+                      {savingProfile ? t("保存中...", "Saving...") : editingProfileId ? t("更新配置", "Update Profile") : t("保存配置", "Save Profile")}
                     </button>
                   </div>
                 </form>
@@ -688,37 +427,13 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                 <div className="flex flex-col space-y-2.5 lg:col-span-6">
                   <div className="flex items-center justify-between gap-2">
                     <div className="inline-flex rounded-lg bg-zinc-100 p-0.5 text-[11px] font-medium dark:bg-zinc-950">
-                      <button
-                        type="button"
-                        onClick={() => setSnippetTab("antigravity")}
-                        className={`rounded-md px-2.5 py-1 transition ${
-                          snippetTab === "antigravity"
-                            ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
-                            : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400"
-                        }`}
-                      >
+                      <button type="button" onClick={() => setSnippetTab("antigravity")} className={`rounded-md px-2.5 py-1 transition ${ snippetTab === "antigravity" ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100" : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400" }`}>
                         MCP JSON
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setSnippetTab("codex")}
-                        className={`rounded-md px-2.5 py-1 transition ${
-                          snippetTab === "codex"
-                            ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
-                            : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400"
-                        }`}
-                      >
+                      <button type="button" onClick={() => setSnippetTab("codex")} className={`rounded-md px-2.5 py-1 transition ${ snippetTab === "codex" ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100" : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400" }`}>
                         Codex CLI
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setSnippetTab("prompt")}
-                        className={`rounded-md px-2.5 py-1 transition ${
-                          snippetTab === "prompt"
-                            ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
-                            : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400"
-                        }`}
-                      >
+                      <button type="button" onClick={() => setSnippetTab("prompt")} className={`rounded-md px-2.5 py-1 transition ${ snippetTab === "prompt" ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100" : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400" }`}>
                         {t("引导词", "Prompt")}
                       </button>
                     </div>
@@ -726,14 +441,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                     <button
                       type="button"
                       onClick={() =>
-                        void copyText(
-                          `snippet-${snippetTab}`,
-                          snippetTab === "antigravity"
-                            ? antigravityJson
-                            : snippetTab === "codex"
-                            ? `${codexCmd}\n${codexLaunchCmd}`
-                            : bootstrapPrompt
-                        )
+                        void copyText(`snippet-${snippetTab}`, snippetTab === "antigravity" ? antigravityJson : snippetTab === "codex" ? `${codexCmd}\n${codexLaunchCmd}` : bootstrapPrompt)
                       }
                       className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1 text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800"
                     >
@@ -758,17 +466,13 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                   {snippetTab === "codex" && (
                     <div className="space-y-2.5">
                       <div>
-                        <div className="mb-1 text-[11px] text-zinc-500">
-                          {t("1. 注册 MCP 服务", "1. Register MCP")}
-                        </div>
+                        <div className="mb-1 text-[11px] text-zinc-500">{t("1. 注册 MCP 服务", "1. Register MCP")}</div>
                         <pre className="overflow-x-auto rounded-xl border border-zinc-200/80 bg-zinc-950 p-3 font-mono text-[11px] text-emerald-300 dark:border-zinc-800">
                           {codexCmd}
                         </pre>
                       </div>
                       <div>
-                        <div className="mb-1 text-[11px] text-zinc-500">
-                          {t("2. 指定模型与推理强度启动", "2. Launch with Model & Effort")}
-                        </div>
+                        <div className="mb-1 text-[11px] text-zinc-500">{t("2. 指定模型与推理强度启动", "2. Launch with Model & Effort")}</div>
                         <pre className="overflow-x-auto rounded-xl border border-zinc-200/80 bg-zinc-950 p-3 font-mono text-[11px] text-sky-300 dark:border-zinc-800">
                           {codexLaunchCmd}
                         </pre>
@@ -790,9 +494,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
             {/* Registered Agents */}
             <section className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 px-4 py-3 dark:border-zinc-800">
-                <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                  {t(`已注册智能体 (${store.agents.length})`, `Registered Agents (${store.agents.length})`)}
-                </h3>
+                <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{t(`已注册智能体 (${store.agents.length})`, `Registered Agents (${store.agents.length})`)}</h3>
                 <span className="font-mono text-[11px] text-zinc-400">{mcpUrl}</span>
               </div>
 
@@ -800,48 +502,25 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                 <table className="w-full text-left text-xs">
                   <thead className="bg-zinc-50 text-[11px] text-zinc-500 dark:bg-zinc-950 dark:text-zinc-400">
                     <tr>
-                      <th className="px-4 py-2.5 font-medium">{t("智能体", "Agent")}</th>
-                      <th className="px-4 py-2.5 font-medium">{t("提供方", "Provider")}</th>
-                      <th className="px-4 py-2.5 font-medium">{t("模型", "Model")}</th>
-                      <th className="px-4 py-2.5 font-medium">{t("状态", "Status")}</th>
-                      <th className="px-4 py-2.5 font-medium">{t("当前任务", "Current Task")}</th>
-                      <th className="px-4 py-2.5 font-medium">{t("最近心跳", "Heartbeat")}</th>
+                      <th className="px-4 py-2.5 font-medium">{t("智能体", "Agent")}</th> <th className="px-4 py-2.5 font-medium">{t("提供方", "Provider")}</th>
+                      <th className="px-4 py-2.5 font-medium">{t("模型", "Model")}</th> <th className="px-4 py-2.5 font-medium">{t("状态", "Status")}</th>
+                      <th className="px-4 py-2.5 font-medium">{t("当前任务", "Current Task")}</th> <th className="px-4 py-2.5 font-medium">{t("最近心跳", "Heartbeat")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-200/70 dark:divide-zinc-800">
                     {store.agents.length === 0 && (
                       <tr>
-                        <td colSpan={6} className="px-4 py-8 text-center text-zinc-400">
-                          {t("暂无已连接的智能体。", "No agents connected yet.")}
-                        </td>
+                        <td colSpan={6} className="px-4 py-8 text-center text-zinc-400">{t("暂无已连接的智能体。", "No agents connected yet.")}</td>
                       </tr>
                     )}
                     {store.agents.map((agent) => {
-                      const agentModel =
-                        typeof agent.metadata?.model === "string" ? agent.metadata.model : null;
-                      const agentEffort =
-                        typeof agent.metadata?.effort === "string" ? agent.metadata.effort : null;
+                      const agentModel = typeof agent.metadata?.model === "string" ? agent.metadata.model : null;
+                      const agentEffort = typeof agent.metadata?.effort === "string" ? agent.metadata.effort : null;
                       return (
-                        <tr
-                          key={agent.id}
-                          className="hover:bg-zinc-50/70 dark:hover:bg-zinc-950/40"
-                        >
-                          <td className="px-4 py-2.5">
-                            <div className="font-medium text-zinc-900 dark:text-zinc-100">
-                              {agent.name}
-                            </div>
-                            <div className="font-mono text-[10px] text-zinc-400">
-                              {agent.transport}
-                            </div>
-                          </td>
-                          <td className="px-4 py-2.5">
-                            <ProviderBadge provider={agent.provider} />
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
-                            {agentModel || agentEffort
-                              ? [agentModel, agentEffort].filter(Boolean).join(" · ")
-                              : t("默认", "default")}
-                          </td>
+                        <tr key={agent.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-950/40">
+                          <td className="px-4 py-2.5"><div className="font-medium text-zinc-900 dark:text-zinc-100">{agent.name}</div> <div className="font-mono text-[10px] text-zinc-400">{agent.transport}</div></td>
+                          <td className="px-4 py-2.5"><ProviderBadge provider={agent.provider} /></td>
+                          <td className="px-4 py-2.5 font-mono text-[11px] text-zinc-600 dark:text-zinc-300">{agentModel || agentEffort ? [agentModel, agentEffort].filter(Boolean).join(" · ") : t("默认", "default")}</td>
                           <td className="px-4 py-2.5">
                             <span
                               className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium capitalize ${
@@ -852,34 +531,11 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                                   : "bg-rose-500/10 text-rose-700 dark:text-rose-300"
                               }`}
                             >
-                              <span
-                                className={`h-1.5 w-1.5 rounded-full ${
-                                  agent.status === "busy"
-                                    ? "bg-amber-400 animate-pulse"
-                                    : agent.status === "idle"
-                                    ? "bg-emerald-400"
-                                    : "bg-rose-500"
-                                }`}
-                              />
-                              {agent.status === "busy"
-                                ? t("忙碌", "busy")
-                                : agent.status === "idle"
-                                ? t("空闲", "idle")
-                                : agent.status === "offline"
-                                ? t("离线", "offline")
-                                : agent.status === "error"
-                                ? t("异常", "error")
-                                : agent.status}
+                              <span className={`h-1.5 w-1.5 rounded-full ${ agent.status === "busy" ? "bg-amber-400 animate-pulse" : agent.status === "idle" ? "bg-emerald-400" : "bg-rose-500" }`} />
+                              {agent.status === "busy" ? t("忙碌", "busy") : agent.status === "idle" ? t("空闲", "idle") : agent.status === "offline" ? t("离线", "offline") : agent.status === "error" ? t("异常", "error") : agent.status}
                             </span>
                           </td>
-                          <td className="px-4 py-2.5 text-[11px] text-zinc-600 dark:text-zinc-300">
-                            {agent.current_task_id
-                              ? taskMap.get(agent.current_task_id)?.title ?? agent.current_task_id
-                              : "—"}
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-[11px] text-zinc-400">
-                            {formatRelativeTime(agent.last_heartbeat_at)}
-                          </td>
+                          <td className="px-4 py-2.5 text-[11px] text-zinc-600 dark:text-zinc-300">{agent.current_task_id ? taskMap.get(agent.current_task_id)?.title ?? agent.current_task_id : "—"}</td> <td className="px-4 py-2.5 font-mono text-[11px] text-zinc-400">{formatRelativeTime(agent.last_heartbeat_at)}</td>
                         </tr>
                       );
                     })}
@@ -892,67 +548,33 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
               <section className="rounded-2xl border border-zinc-200/80 bg-white p-4 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
                 <div className="mb-3 flex items-center justify-between">
-                  <div className="flex items-center gap-1.5">
-                    <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                    <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                      {t("本地运行时环境", "Local Runtimes")}
-                    </h3>
-                  </div>
-                  <span className="text-[10px] text-zinc-400">
-                    {t("零 Token 抓取", "Zero token extraction")}
-                  </span>
+                  <div className="flex items-center gap-1.5"><ShieldCheck className="h-4 w-4 text-emerald-500" /> <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{t("本地运行时环境", "Local Runtimes")}</h3></div>
+                  <span className="text-[10px] text-zinc-400">{t("零 Token 抓取", "Zero token extraction")}</span>
                 </div>
 
                 <div className="space-y-1.5">
                   {(store.connectors?.runtimes ?? []).map((rt) => (
-                    <div
-                      key={rt.name}
-                      className="flex items-center justify-between rounded-xl bg-zinc-50 px-3 py-2 text-xs dark:bg-zinc-950"
-                    >
+                    <div key={rt.name} className="flex items-center justify-between rounded-xl bg-zinc-50 px-3 py-2 text-xs dark:bg-zinc-950">
                       <div className="flex items-center gap-2">
                         {rt.available ? (
                           <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
                         ) : (
                           <XCircle className="h-3.5 w-3.5 text-zinc-400" />
                         )}
-                        <span className="font-mono font-medium text-zinc-900 dark:text-zinc-100">
-                          {rt.name}
-                        </span>
-                        {rt.version && (
-                          <span className="font-mono text-[10px] text-zinc-400">{rt.version}</span>
-                        )}
+                        <span className="font-mono font-medium text-zinc-900 dark:text-zinc-100">{rt.name}</span>
+                        {rt.version && ( <span className="font-mono text-[10px] text-zinc-400">{rt.version}</span> )}
                       </div>
-                      <span
-                        className={`text-[11px] ${
-                          rt.available
-                            ? "text-emerald-600 dark:text-emerald-400"
-                            : "text-zinc-400"
-                        }`}
-                      >
-                        {rt.available ? t("就绪", "Ready") : t("未检测到", "Missing")}
-                      </span>
+                      <span className={`text-[11px] ${ rt.available ? "text-emerald-600 dark:text-emerald-400" : "text-zinc-400" }`}>{rt.available ? t("就绪", "Ready") : t("未检测到", "Missing")}</span>
                     </div>
                   ))}
                 </div>
 
                 {store.connectors?.env_keys && (
                   <div className="mt-4">
-                    <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
-                      <KeyRound className="h-3 w-3" />
-                      {t("环境变量密钥（仅检测是否存在）", "API Keys (presence only)")}
-                    </div>
+                    <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-zinc-500"><KeyRound className="h-3 w-3" /> {t("环境变量密钥（仅检测是否存在）", "API Keys (presence only)")}</div>
                     <div className="flex flex-wrap gap-1.5">
                       {Object.entries(store.connectors.env_keys).map(([k, present]) => (
-                        <span
-                          key={k}
-                          className={`rounded-md px-2 py-0.5 font-mono text-[10px] ${
-                            present
-                              ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                              : "bg-zinc-100 text-zinc-400 dark:bg-zinc-950"
-                          }`}
-                        >
-                          {k}: {present ? "SET" : "UNSET"}
-                        </span>
+                        <span key={k} className={`rounded-md px-2 py-0.5 font-mono text-[10px] ${ present ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-zinc-100 text-zinc-400 dark:bg-zinc-950" }`}>{k}: {present ? "SET" : "UNSET"}</span>
                       ))}
                     </div>
                   </div>
@@ -970,12 +592,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                         ) : (
                           <Link2 className="h-3.5 w-3.5 text-emerald-500" />
                         )}
-                        <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">
-                          {t(
-                            "Antigravity 会话与工作空间项目对应",
-                            "Antigravity Session & Workspace Binding"
-                          )}
-                        </span>
+                        <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">{t( "Antigravity 会话与工作空间项目对应", "Antigravity Session & Workspace Binding" )}</span>
                       </div>
                       <div className="flex items-center gap-1.5">
                         <button
@@ -984,19 +601,10 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                           onClick={() => void store.refreshAntigravityProjects()}
                           className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
                         >
-                          <RefreshCw
-                            className={`h-2.5 w-2.5 ${
-                              store.antigravityProjectsLoading ? "animate-spin" : ""
-                            }`}
-                          />
+                          <RefreshCw className={`h-2.5 w-2.5 ${ store.antigravityProjectsLoading ? "animate-spin" : "" }`} />
                           {t("刷新", "Refresh")}
                         </button>
-                        <button
-                          type="button"
-                          disabled={syncingProject}
-                          onClick={() => void handleSyncActiveWorkspaceProject()}
-                          className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
-                        >
+                        <button type="button" disabled={syncingProject} onClick={() => void handleSyncActiveWorkspaceProject()} className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50">
                           {syncingProject ? (
                             <Loader2 className="h-2.5 w-2.5 animate-spin" />
                           ) : (
@@ -1009,39 +617,15 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
 
                     <div className="mt-2.5 space-y-1.5 text-[11px]">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-500 dark:text-zinc-400">
-                          {t("宿主会话目录", "Host Workspace")}
-                        </span>
-                        <span
-                          title={activeHostWorkspaceRoot ?? undefined}
-                          className="max-w-[240px] truncate font-mono text-[10px] text-zinc-700 dark:text-zinc-300"
-                        >
-                          {activeHostWorkspaceRoot ?? t("未检测到", "Unknown")}
-                        </span>
+                        <span className="text-zinc-500 dark:text-zinc-400">{t("宿主会话目录", "Host Workspace")}</span> <span title={activeHostWorkspaceRoot ?? undefined} className="max-w-[240px] truncate font-mono text-[10px] text-zinc-700 dark:text-zinc-300">{activeHostWorkspaceRoot ?? t("未检测到", "Unknown")}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2"><span className="text-zinc-500 dark:text-zinc-400">{t("宿主 Project ID", "Host Project ID")}</span> <span className="max-w-[240px] truncate font-mono text-[10px] text-zinc-700 dark:text-zinc-300">{activeHostProjectId ?? "—"}</span></div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 dark:text-zinc-400">{t("当前工作空间", "Active Workspace")}</span>
+                        <span title={activeWorkspaceBinding.normalizedRootPath} className="max-w-[240px] truncate font-mono text-[10px] text-zinc-900 dark:text-zinc-100">{store.activeWorkspace.name} ({activeWorkspaceBinding.normalizedRootPath})</span>
                       </div>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-500 dark:text-zinc-400">
-                          {t("宿主 Project ID", "Host Project ID")}
-                        </span>
-                        <span className="max-w-[240px] truncate font-mono text-[10px] text-zinc-700 dark:text-zinc-300">
-                          {activeHostProjectId ?? "—"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-500 dark:text-zinc-400">
-                          {t("当前工作空间", "Active Workspace")}
-                        </span>
-                        <span
-                          title={activeWorkspaceBinding.normalizedRootPath}
-                          className="max-w-[240px] truncate font-mono text-[10px] text-zinc-900 dark:text-zinc-100"
-                        >
-                          {store.activeWorkspace.name} ({activeWorkspaceBinding.normalizedRootPath})
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-500 dark:text-zinc-400">
-                          {t("绑定 Project ID", "Bound Project ID")}
-                        </span>
+                        <span className="text-zinc-500 dark:text-zinc-400">{t("绑定 Project ID", "Bound Project ID")}</span>
                         <span
                           className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium ${
                             activeWorkspaceBinding.status === "bound" ||
@@ -1052,55 +636,29 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                               : "bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
                           }`}
                         >
-                          {activeWorkspaceBinding.boundProjectId ??
-                            t(activeWorkspaceBinding.labelZh, activeWorkspaceBinding.labelEn)}
+                          {activeWorkspaceBinding.boundProjectId ?? t(activeWorkspaceBinding.labelZh, activeWorkspaceBinding.labelEn)}
                         </span>
                       </div>
                     </div>
 
                     {(activeWorkspaceBinding.warningZh || activeWorkspaceBinding.warningEn) && (
-                      <p className="mt-2 rounded-lg border border-amber-300/70 bg-amber-50/80 px-2.5 py-1.5 text-[10px] text-amber-800 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200">
-                        {t(
-                          activeWorkspaceBinding.warningZh ?? "",
-                          activeWorkspaceBinding.warningEn ?? ""
-                        )}
-                      </p>
+                      <p className="mt-2 rounded-lg border border-amber-300/70 bg-amber-50/80 px-2.5 py-1.5 text-[10px] text-amber-800 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200">{t( activeWorkspaceBinding.warningZh ?? "", activeWorkspaceBinding.warningEn ?? "" )}</p>
                     )}
                   </div>
                 )}
               </section>
 
               <section className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
-                <div className="flex items-center gap-1.5 border-b border-zinc-200/80 px-4 py-3 dark:border-zinc-800">
-                  <Lock className="h-3.5 w-3.5 text-amber-500" />
-                  <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                    {t(`活跃文件租约 (${store.leases.length})`, `Active File Leases (${store.leases.length})`)}
-                  </h3>
-                </div>
+                <div className="flex items-center gap-1.5 border-b border-zinc-200/80 px-4 py-3 dark:border-zinc-800"><Lock className="h-3.5 w-3.5 text-amber-500" /> <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{t(`活跃文件租约 (${store.leases.length})`, `Active File Leases (${store.leases.length})`)}</h3></div>
                 <div className="divide-y divide-zinc-200/70 dark:divide-zinc-800">
-                  {store.leases.length === 0 && (
-                    <div className="px-4 py-8 text-center text-xs text-zinc-400">
-                      {t("当前无活跃文件租约。", "No active file leases.")}
-                    </div>
-                  )}
+                  {store.leases.length === 0 && ( <div className="px-4 py-8 text-center text-xs text-zinc-400">{t("当前无活跃文件租约。", "No active file leases.")}</div> )}
                   {store.leases.map((lease) => (
-                    <div
-                      key={lease.id}
-                      className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs"
-                    >
+                    <div key={lease.id} className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs">
                       <div className="min-w-0">
-                        <div className="truncate font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                          {lease.glob_pattern}
-                        </div>
-                        <div className="truncate text-[11px] text-zinc-500">
-                          {taskMap.get(lease.task_id)?.title ?? lease.task_id} · {lease.agent_id}
-                        </div>
+                        <div className="truncate font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">{lease.glob_pattern}</div>
+                        <div className="truncate text-[11px] text-zinc-500">{taskMap.get(lease.task_id)?.title ?? lease.task_id} · {lease.agent_id}</div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleReleaseLease(lease.id)}
-                        className="shrink-0 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400"
-                      >
+                      <button type="button" onClick={() => void handleReleaseLease(lease.id)} className="shrink-0 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400">
                         {t("释放", "Release")}
                       </button>
                     </div>

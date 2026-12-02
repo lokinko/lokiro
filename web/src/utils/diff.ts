@@ -1,11 +1,6 @@
 import { getCurrentLocale } from "../i18n";
 
-export interface DiffLine {
-  kind: "context" | "added" | "removed";
-  oldLine?: number;
-  newLine?: number;
-  text: string;
-}
+export interface DiffLine { kind: "context" | "added" | "removed"; oldLine?: number; newLine?: number; text: string; }
 
 /**
  * Computes a clean Myers/LCS-based line diff between two text snapshots.
@@ -20,27 +15,15 @@ export function computeLineDiff(before: string, after: string): DiffLine[] {
   // Guard against huge documents in browser UI
   if (m * n > 250_000) {
     const fallback: DiffLine[] = [];
-    for (let i = 0; i < m; i++) {
-      fallback.push({ kind: "removed", oldLine: i + 1, text: a[i] });
-    }
-    for (let j = 0; j < n; j++) {
-      fallback.push({ kind: "added", newLine: j + 1, text: b[j] });
-    }
+    for (let i = 0; i < m; i++) { fallback.push({ kind: "removed", oldLine: i + 1, text: a[i] }); }
+    for (let j = 0; j < n; j++) { fallback.push({ kind: "added", newLine: j + 1, text: b[j] }); }
     return fallback;
   }
 
-  const dp: number[][] = Array.from({ length: m + 1 }, () =>
-    new Array<number>(n + 1).fill(0)
-  );
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
 
   for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      if (a[i] === b[j]) {
-        dp[i][j] = 1 + dp[i + 1][j + 1];
-      } else {
-        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
-      }
-    }
+    for (let j = n - 1; j >= 0; j--) { if (a[i] === b[j]) { dp[i][j] = 1 + dp[i + 1][j + 1]; } else { dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]); } }
   }
 
   const result: DiffLine[] = [];
@@ -61,14 +44,8 @@ export function computeLineDiff(before: string, after: string): DiffLine[] {
     }
   }
 
-  while (i < m) {
-    result.push({ kind: "removed", oldLine: i + 1, text: a[i] });
-    i++;
-  }
-  while (j < n) {
-    result.push({ kind: "added", newLine: j + 1, text: b[j] });
-    j++;
-  }
+  while (i < m) { result.push({ kind: "removed", oldLine: i + 1, text: a[i] }); i++; }
+  while (j < n) { result.push({ kind: "added", newLine: j + 1, text: b[j] }); j++; }
 
   return result;
 }
