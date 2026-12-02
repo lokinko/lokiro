@@ -28,17 +28,19 @@ pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntim
 pub(super) use crate::orchestrator;
 pub(super) use crate::state::{AppState, OrchestratorCommand, OrchestratorModelOverride};
 pub(super) use crate::workspace_path::{
-    default_workspace_name_from_path, evaluate_workspace_antigravity_binding, find_workspace_by_path_key, host_antigravity_project_id, normalize_antigravity_project_path,
+    default_workspace_name_from_path, evaluate_workspace_antigravity_binding, find_workspace_by_path_key, host_antigravity_project_id, normalize_antigravity_project_id, normalize_antigravity_project_path,
     resolve_host_workspace_root, resolve_local_workspace_root_path, resolve_or_create_workspace_in_store, workspace_path_key,
 };
 
 mod collab_context;
 mod connectors;
+pub mod fs;
 mod tasks_runs;
 mod workspaces;
 
 use collab_context::*;
 use connectors::*;
+use fs::*;
 use tasks_runs::*;
 use workspaces::*;
 
@@ -59,6 +61,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}", get(get_workspace).patch(update_workspace))
         .route("/api/v1/workspaces/{id}/antigravity-project/resolve", post(resolve_workspace_antigravity_project))
         .route("/api/v1/antigravity/projects", get(list_antigravity_projects))
+        .route("/api/v1/fs/directories", get(list_directories))
+        .route("/api/v1/fs/pick-directory", post(pick_directory))
         .route("/api/v1/workspaces/{id}/context", get(get_workspace_context))
         .route("/api/v1/workspaces/{id}/context/docs", post(create_context_doc))
         .route("/api/v1/context/docs/{doc_id}", get(get_context_doc).put(update_context_doc))

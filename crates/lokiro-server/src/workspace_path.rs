@@ -76,6 +76,19 @@ pub fn host_antigravity_project_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Normalizes an optional Antigravity project ID by trimming whitespace, dropping empty values,
+/// and canonicalizing standalone aliases (`standalone`, case variants of `outside-of-project`)
+/// to [`lokiro_runtime::ANTIGRAVITY_STANDALONE_PROJECT_ID`].
+pub fn normalize_antigravity_project_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        if lokiro_runtime::is_standalone_antigravity_project_id(s) {
+            lokiro_runtime::ANTIGRAVITY_STANDALONE_PROJECT_ID.to_string()
+        } else {
+            s.to_string()
+        }
+    })
+}
+
 /// Evaluates how a Lokiro [`Workspace`] corresponds to the active host Antigravity session
 /// and any discovered Antigravity projects, using strict canonical `workspace_path_key` equality.
 pub fn evaluate_workspace_antigravity_binding(
@@ -94,12 +107,7 @@ pub fn evaluate_workspace_antigravity_binding(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let bound_pid = ws
-        .antigravity_project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let bound_pid = normalize_antigravity_project_id(ws.antigravity_project_id.as_deref());
 
     let matched_project = if ws_key.is_empty() {
         None
@@ -232,10 +240,7 @@ pub async fn resolve_or_create_workspace_in_store(
             "workspace root_path must not be empty".to_string(),
         ));
     }
-    let clean_pid = antigravity_project_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let clean_pid = normalize_antigravity_project_id(antigravity_project_id);
     let target_key = workspace_path_key(&normalized);
 
     if let Some(existing) = find_workspace_by_path_key(store, &target_key).await? {
