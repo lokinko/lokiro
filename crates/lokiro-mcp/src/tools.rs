@@ -240,7 +240,7 @@ pub struct TaskCreateSubtaskResponse { pub task: TaskNode, pub edge: TaskEdge, p
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DiscussionPostRequest {
     pub workspace_id: String,
-    /// Channel UUID (`id`) or visible channel name (e.g. `task:<uuid>`, `wave:0`, `handoff:<a>-><b>`).
+    /// Channel UUID (`id`) or visible channel name (e.g. `task:<uuid>`, `workspace:run`, `handoff:<a>-><b>`).
     pub channel_id: String,
     pub agent_id: String,
     #[serde(default)] pub run_id: Option<String>,
@@ -255,7 +255,7 @@ pub struct DiscussionPostResponse { pub message: DiscussionMessage, pub remainin
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DiscussionReadRequest {
     pub workspace_id: String,
-    /// Channel UUID (`id`) or visible channel name (e.g. `task:<uuid>`, `wave:0`, `handoff:<a>-><b>`).
+    /// Channel UUID (`id`) or visible channel name (e.g. `task:<uuid>`, `workspace:run`, `handoff:<a>-><b>`).
     pub channel_id: String,
     pub agent_id: String,
     #[serde(default)] pub run_id: Option<String>,
@@ -489,10 +489,10 @@ impl LokiroMcpServer {
         ok_json(&TaskReportProgressResponse { recorded: true, audit_seq: ev.seq })
     }
 
-    /// Submit task handoff, capture git worktree diff if present, enforce approval policy, and advance waves.
+    /// Submit task handoff, capture git worktree diff if present, enforce approval policy, and advance workflow DAG progression.
     #[tool(
         name = "task_submit_handoff",
-        description = "Submit task completion handoff, capture Git worktree diff if present, enforce approval_policy, and advance workflow waves"
+        description = "Submit task completion handoff, capture Git worktree diff if present, enforce approval_policy, and advance workflow DAG progression"
     )]
     pub async fn task_submit_handoff(&self, Parameters(req): Parameters<TaskSubmitHandoffRequest>) -> Result<CallToolResult, McpError> {
         let mut resolved_diff_summary = req.diff_summary.clone();

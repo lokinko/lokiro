@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) async fn dispatch_mock_wave(state: &AppState, run_id: &str) -> LokiroResult<()> {
+pub(super) async fn dispatch_mock_run(state: &AppState, run_id: &str) -> LokiroResult<()> {
     let run = state.store.get_run(run_id).await?;
     if run.status != lokiro_core::RunStatus::Running { return Ok(()); }
 
@@ -10,7 +10,7 @@ pub(super) async fn dispatch_mock_wave(state: &AppState, run_id: &str) -> Lokiro
 
     let decomposing_tasks_for_run = state.store.get_active_decomposing_task_ids(run_id).await.unwrap_or_default();
 
-    let ready_steps: Vec<_> = steps.into_iter().filter(|s| { s.wave_index == run.current_wave && s.status == TaskStatus::Ready && !decomposing_tasks_for_run.contains(&s.task_id) }).collect();
+    let ready_steps: Vec<_> = steps.into_iter().filter(|s| { s.status == TaskStatus::Ready && !decomposing_tasks_for_run.contains(&s.task_id) }).collect();
 
     for step in ready_steps {
         let key = (run_id.to_string(), step.task_id.clone());
@@ -23,12 +23,16 @@ pub(super) async fn dispatch_mock_wave(state: &AppState, run_id: &str) -> Lokiro
         let run_id_owned = run_id.to_string();
 
         tokio::spawn(async move {
-            let res = execute_mock_step(&state_cloned, &workspace_cloned.id, Path::new(&workspace_cloned.root_path), &run_id_owned, &plan_cloned, &channels_cloned, &step.id, &step.task_id, step.lane_index).await;
+            let res = execute_mock_step(&state_cloned, &workspace_cloned.id, Path::new(&workspace_cloned.root_path), &run_id_owned, &plan_cloned, &channels_cloned, &step.id, &step.task_id).await;
 
             state_cloned.finish_in_flight_steps(std::slice::from_ref(&key)).await;
 
             if let Err(err) = res {
-                tracing::warn!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "mock worker step execution failed");
+                if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
+                    tracing::debug!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "mock worker deferred by transient lease/claim contention");
+                } else {
+                    tracing::warn!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "mock worker step execution failed");
+                }
                 let agent_id = format!("mock-{}-{}", short_id(&run_id_owned), short_id(&step.task_id));
                 handle_worker_step_error(&state_cloned, &workspace_cloned.id, &run_id_owned, &step.task_id, &agent_id, &err).await;
             }
@@ -40,7 +44,7 @@ pub(super) async fn dispatch_mock_wave(state: &AppState, run_id: &str) -> Lokiro
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_mock_step(
-    state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, compiled_plan: &CompiledPlan, channels: &[DiscussionChannel], step_id: &str, task_id: &str, lane_index: usize,
+    state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, compiled_plan: &CompiledPlan, channels: &[DiscussionChannel], step_id: &str, task_id: &str,
 ) -> LokiroResult<()> {
     let task = state.store.get_task(task_id).await?;
     let all_tasks = state.store.list_tasks(workspace_id, None).await.unwrap_or_default();
@@ -50,7 +54,7 @@ pub(super) async fn execute_mock_step(
     let child_task_ids = if is_parent_rollup { collect_rollup_child_task_ids(compiled_plan, &task, &all_tasks) } else { Vec::new() };
 
     let agent_id = format!("mock-{}-{}", short_id(run_id), short_id(task_id));
-    let agent_name = format!("Mock Worker ({} / lane {})", task.title, lane_index);
+    let agent_name = format!("Mock Worker ({})", task.title);
 
     let (working_dir, worktree_pair) = provision_step_worktree(state, workspace_id, workspace_root, run_id, &task, &agent_id).await?;
 
@@ -238,7 +242,7 @@ impl MockRuntimeCallbacks for StoreMockCallbacks {
                     && let Some(merge_item) =
                         take_pending_worktree_merge_item(&state.store, &run_id, &task_id).await.or(pre_registered_merge)
                 { let _ = cleanup_worktree_only(&state, &merge_item).await; }
-                advance_run_waves_for_in_review_task(&state, &workspace_id, &run_id, &task_id).await;
+                advance_run_for_in_review_task(&state, &workspace_id, &run_id, &task_id).await;
             } else if handoff.task_status == TaskStatus::Done {
                 if let Some(merge_item) =
                     take_pending_worktree_merge_item(&state.store, &run_id, &task_id).await.or(pre_registered_merge)
@@ -248,7 +252,7 @@ impl MockRuntimeCallbacks for StoreMockCallbacks {
                         {
                             Ok(MergeFinalization::Merged { .. }) => { advance_and_dispatch_run(&state, &workspace_id, &run_id).await; }
                             Ok(MergeFinalization::Escalated { .. }) => {
-                                // Hold wave advancement until FileConflictOverride resolves.
+                                // Hold downstream unlocking until FileConflictOverride resolves.
                             }
                             Err(err) => {
                                 if !is_merge_already_in_flight_err(&err) {

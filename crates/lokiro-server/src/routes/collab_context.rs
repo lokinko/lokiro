@@ -222,7 +222,7 @@ pub(super) async fn resolve_approval(State(state): State<AppState>, AxumPath(app
         }
         ApprovalResolutionKind::Approved | ApprovalResolutionKind::Rejected => {
             let approve = matches!(resolution, ApprovalResolutionKind::Approved);
-            // Guard against concurrent wave advancement between marking a TaskCompletion task
+            // Guard against concurrent DAG advancement between marking a TaskCompletion task
             // `Done` and finishing its deferred Git worktree merge / conflict resolution.
             let pending_merge_key = if approve {
                 state.store.get_approval(&approval_id).await.ok().and_then(|a| { if a.kind == lokiro_core::ApprovalKind::TaskCompletion { a.run_id.zip(a.task_id) } else { None } })
@@ -239,7 +239,7 @@ pub(super) async fn resolve_approval(State(state): State<AppState>, AxumPath(app
             state.reconcile_workspace_leases(&updated.workspace_id).await;
 
             // Immediately wake any waiting runtime adapter oneshot channel and notify orchestrator
-            // so any deferred Git worktree merge finishes BEFORE unlocking the next wave.
+            // so any deferred Git worktree merge finishes BEFORE unlocking downstream tasks.
             state.relay_runtime_approval(&approval_id, approve).await;
             let _ = state.orchestrator_tx.send(OrchestratorCommand::ApprovalResolved { approval_id, approved: approve, continue_with_supplement: false, auto_redispatch: false }).await;
 

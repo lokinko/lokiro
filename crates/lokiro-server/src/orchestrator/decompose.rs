@@ -152,7 +152,7 @@ pub(super) async fn run_top_down_decompose_phase_inner(
 
     // Immediately block decomposing nodes (and their ancestors) while dispatching any already-ready leaves at t=0.
     let _ = state.store.replan_run_preserving_progress(run_id, run.compiled_plan.clone(), &still_decomposing).await;
-    if use_mock { let _ = dispatch_mock_wave(state, run_id).await; } else { let _ = dispatch_live_wave(state, run_id).await; }
+    if use_mock { let _ = dispatch_mock_run(state, run_id).await; } else { let _ = dispatch_live_run(state, run_id).await; }
 
     let sem = Arc::new(Semaphore::new(MAX_PARALLEL_DECOMPOSES));
     let mut join_set: JoinSet<(String, LokiroResult<DecomposeTaskOutcome>)> = JoinSet::new();
@@ -191,10 +191,10 @@ pub(super) async fn run_top_down_decompose_phase_inner(
                 let edges = state.store.list_edges(ws_id).await?;
                 let docs = state.store.list_context_docs(ws_id).await?;
                 let new_plan = compile_workflow_with_docs(
-                    &tasks, &edges, &docs, &run.compiled_plan.entry_task_ids, &CompileOptions { entry_task_ids: run.compiled_plan.entry_task_ids.clone(), max_parallel_per_wave: None, include_pinned_context: true },
+                    &tasks, &edges, &docs, &run.compiled_plan.entry_task_ids, &CompileOptions { entry_task_ids: run.compiled_plan.entry_task_ids.clone(), include_pinned_context: true },
                 )?;
                 let _ = state.store.replan_run_preserving_progress(run_id, new_plan, &still_decomposing).await;
-                if use_mock { let _ = dispatch_mock_wave(state, run_id).await; } else { let _ = dispatch_live_wave(state, run_id).await; }
+                if use_mock { let _ = dispatch_mock_run(state, run_id).await; } else { let _ = dispatch_live_run(state, run_id).await; }
             }
             Err(join_err) => { tracing::warn!(run_id = %run_id, error = %join_err, "decompose task join error"); }
         }
@@ -202,10 +202,10 @@ pub(super) async fn run_top_down_decompose_phase_inner(
 
     let _ = state.store.set_run_decomposing(run_id, false).await;
 
-    let _ = state.store.advance_run_waves(run_id).await;
+    let _ = state.store.advance_run(run_id).await;
     let _ = state.store.append_audit_event(ws_id, Some(run_id), None, None, "run.decomposing_completed", "system", json!({ "created_subtasks": total_created })).await;
 
-    if use_mock { let _ = dispatch_mock_wave(state, run_id).await; } else { let _ = dispatch_live_wave(state, run_id).await; }
+    if use_mock { let _ = dispatch_mock_run(state, run_id).await; } else { let _ = dispatch_live_run(state, run_id).await; }
 
     Ok(total_created)
 }
@@ -438,7 +438,7 @@ pub(super) async fn decompose_task_top_down_inner(
          \nRules:\n\
          1. Do NOT implement code edits yet — only decompose into concrete bottom-level optimization cases that can later run Bottom-Up.\n\
          2. Maximum {MAX_CHILDREN_PER_PARENT} total children per layer; create at most {target_count} child case(s), strictly one layer under `{parent_task_id}`.\n\
-         3. All implementation subtasks MUST use `isolation_mode=\"git_worktree\"` (each subtask runs inside its own isolated Git worktree; any merge conflicts on integration will be resolved jointly by both conflicting agents). Assign disjoint `write_scope` globs across siblings when possible so they schedule in the same wave and share a single conversation context.\n\
+         3. All implementation subtasks MUST use `isolation_mode=\"git_worktree\"` (each subtask runs inside its own isolated Git worktree; any merge conflicts on integration will be resolved jointly by both conflicting agents). Assign disjoint `write_scope` globs across siblings when possible so they execute concurrently without merge overlap and share a single conversation context.\n\
          4. Use the Workspace Architecture & Hot-File Map above to name the exact target file paths, key functions/structs, and `write_scope`/`read_scope` globs inside each subtask's description so downstream workers jump straight to target code instead of re-scanning the repository.\n\
          5. Keep every subtask `title` short and scannable (Chinese <= 18 chars or English <= 48 chars): use a crisp verb-object phrase describing the core action. Do NOT copy the parent title, do NOT append crate/module parenthetical suffixes or long comma-separated lists — put all paths, symbols, and acceptance criteria inside `description`.\n\
          6. Either call MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` for each case, OR return JSON strictly matching: {{\"subtasks\": [{{\"title\": \"...\", \"description\": \"...\", \"write_scope\": [\"...\"]}}]}}.{antigravity_mcp_note}",

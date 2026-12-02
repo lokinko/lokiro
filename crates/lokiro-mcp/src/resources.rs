@@ -119,7 +119,7 @@ struct MasterContextResourcePayload<'a> {
 
 #[derive(Serialize)]
 struct RunPlanResourcePayload {
-    run_id: String, workspace_id: String, workspace_name: String, workspace_root_path: String, status: RunStatus, current_wave: usize, plan_hash: String, compiled_plan: lokiro_core::CompiledPlan, steps: Vec<lokiro_core::RunStep>,
+    run_id: String, workspace_id: String, workspace_name: String, workspace_root_path: String, status: RunStatus, plan_hash: String, compiled_plan: lokiro_core::CompiledPlan, steps: Vec<lokiro_core::RunStep>,
 }
 
 /// Reads and serializes one of the 3 Lokiro MCP resources as `application/json`.
@@ -140,7 +140,7 @@ pub async fn read_resource(store: &Store, uri: &str) -> Result<ReadResourceResul
             let ws = store.get_workspace(&run.workspace_id).await.map_err(map_err)?;
             let steps = store.list_run_steps(run_id).await.map_err(map_err)?;
             let payload = RunPlanResourcePayload {
-                run_id: run.id, workspace_id: run.workspace_id, workspace_name: ws.name, workspace_root_path: ws.root_path, status: run.status, current_wave: run.current_wave, plan_hash: run.plan_hash, compiled_plan: run.compiled_plan, steps,
+                run_id: run.id, workspace_id: run.workspace_id, workspace_name: ws.name, workspace_root_path: ws.root_path, status: run.status, plan_hash: run.plan_hash, compiled_plan: run.compiled_plan, steps,
             };
             serde_json::to_string_pretty(&payload).map_err(ser_err)?
         }
