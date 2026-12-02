@@ -15,7 +15,7 @@ use lokiro_runtime::{
     ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_SUPPORTED_EFFORTS, AdapterEvent, AntigravityCliAdapter, AntigravityConnector, AntigravityConversationAdapter, AntigravityModelTier, ApprovalBridge,
     ApprovalDecision, BoxFuture, CliProjectEnvAction, CodexApiAdapter, CodexAppServerAdapter, CodexExecAdapter, ConversationTurn, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
     ExecutionContext, GeminiApiAdapter, JsonRpcFrame, LeaseAcquireRequest, LeaseEvaluator, LeaseManager, MAX_CODEX_API_CONCURRENCY, MAX_PROMPT_CACHE_KEY_LEN, MockAgentAdapter,
-    MockAgentConfig, MockFileWrite, MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation, WorktreeManager, antigravity_default_effort_for_model, antigravity_preset_model_ids, antigravity_project_path_matches, antigravity_tier_for_effort,
+    MockAgentConfig, MockFileWrite, MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation, WorktreeManager, WorktreeResumeState, antigravity_default_effort_for_model, antigravity_preset_model_ids, antigravity_project_path_matches, antigravity_tier_for_effort,
     compact_gemini_conversation_history, detect_local_runtimes, find_antigravity_model_preset, format_codex_approval_response, normalize_antigravity_project_path, normalize_prompt_cache_key,
     parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame, resolve_git_binary,
 };
@@ -510,7 +510,7 @@ async fn antigravity_conversation_adapter_create_and_poll_lifecycle() {
                 conv_json("conv-abc", "RUN_STATE_RUNNING", "")
             } else if poll_ref.fetch_add(1, Ordering::SeqCst) == 0 {
                 conv_json("conv-abc", "RUN_STATE_RUNNING", "Working...")
-            } else { conv_json("conv-abc", "RUN_STATE_IDLE", "Implemented Wave 0 task via Antigravity") };
+            } else { conv_json("conv-abc", "RUN_STATE_IDLE", "Implemented leaf task via Antigravity") };
             ("200 OK", body)
         }
     }).await;
@@ -531,7 +531,7 @@ async fn antigravity_conversation_adapter_create_and_poll_lifecycle() {
 
     let (tx, mut rx) = mpsc::channel(16);
     let outcome = adapter.execute(ctx, tx).await.expect("execute conversation");
-    assert_eq!(outcome.summary, "Implemented Wave 0 task via Antigravity");
+    assert_eq!(outcome.summary, "Implemented leaf task via Antigravity");
     assert_eq!(poll_count.load(Ordering::SeqCst), 2);
 
     let mut saw_completed = false;
@@ -2795,5 +2795,249 @@ async fn antigravity_conversation_cross_workspace_guard_and_response_mismatch_de
         }
         assert!(saw_warning, "expected mismatch warning Progress event");
         srv.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn worktree_checkpoint_adopt_and_describe_resume_state_preserve_prior_progress() {
+    let temp = TempDirGuard::new("lokiro-wt-resume");
+    let repo = &temp.path;
+
+    run_git_cmd(repo, &["init", "-b", "main"]).await;
+    run_git_cmd(repo, &["config", "user.name", "Lokiro Test"]).await;
+    run_git_cmd(repo, &["config", "user.email", "lokiro-test@example.com"]).await;
+    std::fs::write(repo.join("base.txt"), "v1\n").unwrap();
+    run_git_cmd(repo, &["add", "base.txt"]).await;
+    run_git_cmd(repo, &["commit", "-m", "initial"]).await;
+
+    let mgr = WorktreeManager::new();
+
+    // Run 1 creates a worktree, makes one committed change and one uncommitted+untracked change.
+    let wt1 = mgr.create_worktree(repo, "run-1111aaaa", "task-deadbeef", Some("main")).await.expect("wt1");
+    std::fs::write(wt1.worktree_path.join("step1.txt"), "committed progress\n").unwrap();
+    let c1 = mgr.checkpoint_worktree_changes(&wt1.worktree_path, "lokiro(checkpoint): step1 committed").await.expect("checkpoint 1");
+    assert!(c1.is_some());
+    // Clean tree returns None
+    let c_clean = mgr.checkpoint_worktree_changes(&wt1.worktree_path, "noop").await.expect("clean checkpoint");
+    assert!(c_clean.is_none());
+
+    // Simulate stalled run leaving uncommitted tracked + untracked edits.
+    std::fs::write(wt1.worktree_path.join("base.txt"), "v1\npartial edit from run 1\n").unwrap();
+    std::fs::write(wt1.worktree_path.join("untracked_wip.txt"), "wip buffer\n").unwrap();
+
+    // Run 2 adopts Run 1's worktree/branch: uncommitted edits are checkpointed and carried into Run 2's branch.
+    let (wt2, resumed) = mgr
+        .adopt_or_create_worktree(repo, "run-2222bbbb", "task-deadbeef", Some(&wt1.worktree_path), Some(&wt1.branch), Some("main"))
+        .await
+        .expect("adopt_or_create_worktree");
+    assert!(resumed, "expected resumed_from_prior = true");
+    assert_eq!(wt2.branch, "lokiro/run-2222/task-dea");
+    assert_eq!(std::fs::read_to_string(wt2.worktree_path.join("step1.txt")).unwrap(), "committed progress\n");
+    assert_eq!(std::fs::read_to_string(wt2.worktree_path.join("base.txt")).unwrap(), "v1\npartial edit from run 1\n");
+    assert_eq!(std::fs::read_to_string(wt2.worktree_path.join("untracked_wip.txt")).unwrap(), "wip buffer\n");
+
+    // Verify describe_resume_state captures commits ahead, commit subjects, changed files, and diff stat.
+    std::fs::write(wt2.worktree_path.join("run2_extra.txt"), "fresh run 2 file\n").unwrap();
+    let resume_state: WorktreeResumeState = mgr.describe_resume_state(&wt2.worktree_path, "main").await.expect("describe_resume_state");
+    assert_eq!(resume_state.branch.as_deref(), Some("lokiro/run-2222/task-dea"));
+    assert!(resume_state.head_sha.is_some());
+    assert_eq!(resume_state.target_branch, "main");
+    assert_eq!(resume_state.commits_ahead, 2);
+    assert!(resume_state.recent_commit_subjects.iter().any(|s| s.contains("step1 committed")));
+    assert!(resume_state.recent_commit_subjects.iter().any(|s| s.contains("lokiro(checkpoint)")));
+    assert!(resume_state.changed_files.contains(&"step1.txt".to_string()));
+    assert!(resume_state.changed_files.contains(&"base.txt".to_string()));
+    assert!(resume_state.changed_files.contains(&"untracked_wip.txt".to_string()));
+    assert!(resume_state.changed_files.contains(&"run2_extra.txt".to_string()));
+    assert!(resume_state.diff_stat.contains("base.txt"));
+    assert!(resume_state.diff_stat.contains("run2_extra.txt"));
+    assert!(resume_state.has_uncommitted_changes);
+
+    // Fallback cleanly to base_ref when no prior worktree/branch exists.
+    let (wt3, resumed_missing) = mgr
+        .adopt_or_create_worktree(repo, "run-3333cccc", "task-new00001", None, Some("lokiro/missing/branch"), Some("main"))
+        .await
+        .expect("fallback create");
+    assert!(!resumed_missing);
+    assert_eq!(std::fs::read_to_string(wt3.worktree_path.join("base.txt")).unwrap(), "v1\n");
+
+    // Recreating a worktree after stale directory deletion & existing branch succeeds cleanly.
+    std::fs::remove_dir_all(&wt3.worktree_path).unwrap();
+    let wt3_recreated = mgr.create_worktree(repo, "run-3333cccc", "task-new00001", Some("main")).await.expect("recreate after stale dir");
+    assert_eq!(wt3_recreated.branch, wt3.branch);
+    assert!(wt3_recreated.worktree_path.exists());
+
+    let _ = mgr.cleanup_run_worktrees(repo, "run-1111aaaa").await;
+    let _ = mgr.cleanup_run_worktrees(repo, "run-2222bbbb").await;
+    let _ = mgr.cleanup_run_worktrees(repo, "run-3333cccc").await;
+}
+
+#[tokio::test]
+async fn antigravity_conversation_stall_timeout_breaks_frozen_running_polls() {
+    let (addr, _srv) = spawn_http_json_mock(None, |i, _req| async move {
+        if i == 0 {
+            ("200 OK", json!({ "conversation": { "id": "conv-stall-1", "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-01T00:00:00Z", "summary": "Working..." } } }))
+        } else {
+            // Frozen identical RUN_STATE_RUNNING response forever.
+            ("200 OK", json!({ "conversation": { "id": "conv-stall-1", "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-01T00:00:00Z", "summary": "Working..." } } }))
+        }
+    }).await;
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-stall", None)
+        .with_poll_interval(Duration::from_millis(15))
+        .with_stall_timeout(Duration::from_millis(75));
+
+    let task = sample_task("t-stall", vec!["src/**"], IsolationMode::ReadOnly);
+    let ctx = sample_ctx(PathBuf::from("."), task);
+    let (tx, _rx) = mpsc::channel(32);
+
+    let err = adapter.execute(ctx, tx).await.expect_err("frozen RUN_STATE_RUNNING must hit stall timeout");
+    let msg = err.to_string();
+    assert!(msg.contains("conv-stall-1"), "expected conversation_id in stall error, got: {msg}");
+    assert!(msg.contains("stalled"), "expected stall reason in error, got: {msg}");
+}
+
+#[tokio::test]
+async fn antigravity_conversation_resume_reattaches_running_continues_idle_and_falls_back_with_transcript() {
+    // 1. SessionContinuation::Resume on RUN_STATE_RUNNING re-attaches without calling CreateConversation.
+    {
+        let (listener, addr) = bind_mock().await;
+        let srv = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, _body) = read_http_request(&mut sock).await;
+                paths.push(path);
+                if i == 0 {
+                    write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-running-prev", "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-01T00:00:01Z", "summary": "Still working" } } })).await;
+                } else {
+                    write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-running-prev", "state": { "runState": "RUN_STATE_IDLE", "updateTime": "2026-12-01T00:00:05Z", "summary": "Finished reattached run" } } })).await;
+                }
+            }
+            paths
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-resume-1", None)
+            .with_poll_interval(Duration::from_millis(10));
+        let task = sample_task("t-resume-running", vec!["src/**"], IsolationMode::GitWorktree);
+        let mut ctx = sample_ctx(PathBuf::from("."), task);
+        ctx.session_continuation = Some(SessionContinuation::Resume { session_id: "conv-running-prev".to_string() });
+        let (tx, _rx) = mpsc::channel(32);
+
+        let outcome = adapter.execute(ctx, tx).await.expect("reattach running conversation");
+        assert_eq!(outcome.summary, "Finished reattached run");
+        assert_eq!(outcome.raw_output.as_ref().unwrap()["conversation_id"], "conv-running-prev");
+
+        let paths = srv.await.unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|p| p.ends_with("/GetConversation")), "must only call GetConversation, got: {paths:?}");
+    }
+
+    // 2. SessionContinuation::Resume on RUN_STATE_IDLE sends follow-up turn when SendMessage is supported.
+    {
+        let (listener, addr) = bind_mock().await;
+        let srv = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            let mut send_body = None;
+            for i in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, body) = read_http_request(&mut sock).await;
+                paths.push(path);
+                match i {
+                    0 => {
+                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-idle-prev", "state": { "runState": "RUN_STATE_IDLE", "updateTime": "2026-12-01T00:00:01Z", "summary": "Turn 1 done" } } })).await;
+                    }
+                    1 => {
+                        send_body = serde_json::from_str::<serde_json::Value>(&body).ok();
+                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-idle-prev", "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-01T00:00:02Z", "summary": "Turn 2 running" } } })).await;
+                    }
+                    _ => {
+                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-idle-prev", "state": { "runState": "RUN_STATE_IDLE", "updateTime": "2026-12-01T00:00:03Z", "summary": "Turn 2 completed" } } })).await;
+                    }
+                }
+            }
+            (paths, send_body)
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-resume-2", None)
+            .with_poll_interval(Duration::from_millis(10));
+        let task = sample_task("t-resume-idle", vec!["src/**"], IsolationMode::GitWorktree);
+        let mut ctx = sample_ctx(PathBuf::from("."), task);
+        ctx.prompt = "Continue from checkpoint and run tests".to_string();
+        ctx.session_continuation = Some(SessionContinuation::Resume { session_id: "conv-idle-prev".to_string() });
+        let (tx, _rx) = mpsc::channel(32);
+
+        let outcome = adapter.execute(ctx, tx).await.expect("followup turn on idle conversation");
+        assert_eq!(outcome.summary, "Turn 2 completed");
+        assert_eq!(outcome.raw_output.as_ref().unwrap()["conversation_id"], "conv-idle-prev");
+
+        let (paths, send_body) = srv.await.unwrap();
+        assert!(paths[0].ends_with("/GetConversation"));
+        assert!(paths[1].ends_with("/SendMessage"));
+        assert!(paths[2].ends_with("/GetConversation"));
+        let sent = send_body.expect("SendMessage body");
+        assert_eq!(sent["conversationId"], "conv-idle-prev");
+        assert_eq!(sent["prompt"][0]["text"], "Continue from checkpoint and run tests");
+    }
+
+    // 3. SessionContinuation::Resume falls back to CreateConversation enriched with fallback_full_prompt + prior transcript excerpt on UNIMPLEMENTED.
+    {
+        let brain = TempDirGuard::new("lokiro-brain-resume");
+        let log_dir = brain.path.join("conv-unimpl-prev").join(".system_generated").join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("transcript.jsonl"),
+            "{\"type\":\"PLANNER_RESPONSE\",\"role\":\"assistant\",\"text\":\"Implemented step A and verified module X; remaining: step B.\"}\n",
+        ).unwrap();
+
+        let (listener, addr) = bind_mock().await;
+        let srv = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            let mut create_prompt = None;
+            // GetConversation -> SendMessage (404) -> SendUserMessage (404) -> ContinueConversation (404) -> CreateConversation -> GetConversation
+            for i in 0..6 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, body) = read_http_request(&mut sock).await;
+                paths.push(path);
+                match i {
+                    0 => {
+                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-unimpl-prev", "state": { "runState": "RUN_STATE_IDLE", "summary": "idle" } } })).await;
+                    }
+                    1..=3 => {
+                        write_http_json(&mut sock, "404 Not Found", &json!({ "code": "unimplemented", "message": "method not implemented" })).await;
+                    }
+                    4 => {
+                        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        create_prompt = parsed["prompt"][0]["text"].as_str().map(ToString::to_string);
+                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-fallback-new", "state": { "runState": "RUN_STATE_RUNNING", "summary": "" } } })).await;
+                    }
+                    _ => {
+                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-fallback-new", "state": { "runState": "RUN_STATE_IDLE", "summary": "Fallback succeeded" } } })).await;
+                    }
+                }
+            }
+            (paths, create_prompt)
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-resume-3", None)
+            .with_brain_dir(&brain.path)
+            .with_poll_interval(Duration::from_millis(10));
+        let task = sample_task("t-resume-fallback", vec!["src/**"], IsolationMode::GitWorktree);
+        let mut ctx = sample_ctx(PathBuf::from("."), task);
+        ctx.prompt = "Short follow-up prompt".to_string();
+        ctx.metadata = json!({ "fallback_full_prompt": "Full task specification for fallback execution" });
+        ctx.session_continuation = Some(SessionContinuation::Resume { session_id: "conv-unimpl-prev".to_string() });
+        let (tx, _rx) = mpsc::channel(32);
+
+        let outcome = adapter.execute(ctx, tx).await.expect("fallback CreateConversation");
+        assert_eq!(outcome.summary, "Fallback succeeded");
+        assert_eq!(outcome.raw_output.as_ref().unwrap()["conversation_id"], "conv-fallback-new");
+
+        let (paths, create_prompt) = srv.await.unwrap();
+        assert!(paths[4].ends_with("/CreateConversation"));
+        let prompt_str = create_prompt.expect("CreateConversation prompt");
+        assert!(prompt_str.contains("Full task specification for fallback execution"), "prompt={prompt_str}");
+        assert!(prompt_str.contains("Implemented step A and verified module X; remaining: step B."), "prompt={prompt_str}");
+        assert!(prompt_str.contains("conv-unimpl-prev"), "prompt={prompt_str}");
     }
 }

@@ -32,7 +32,7 @@ fn diamond_dag_compiles_deterministically() {
     ];
     let edges = vec![make_edge("b", "d", EdgeKind::HardDependency), make_edge("a", "b", EdgeKind::HardDependency), make_edge("c", "d", EdgeKind::ArtifactHandoff), make_edge("a", "c", EdgeKind::HardDependency)];
 
-    let opts = CompileOptions { entry_task_ids: vec!["a".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
+    let opts = CompileOptions { entry_task_ids: vec!["a".to_string()], include_pinned_context: true };
 
     let plan1 = compile_workflow(&tasks, &edges, &["a".to_string()], &opts).unwrap();
     assert!(!plan1.has_errors);
@@ -40,15 +40,18 @@ fn diamond_dag_compiles_deterministically() {
     assert_eq!(plan1.included_task_ids, vec!["a", "b", "c", "d"]);
     assert_eq!(plan1.leaf_task_ids, vec!["d"]);
     assert_eq!(plan1.human_confirm_task_ids, vec!["d"]);
-    // Unified Bottom-Up waves: Wave 0 = d (leaf), Wave 1 = [b, c], Wave 2 = a (root)
-    assert_eq!(plan1.waves.len(), 3);
-    assert_eq!(plan1.waves[0].lanes.len(), 1);
-    assert_eq!(plan1.waves[0].lanes[0].task_id, "d");
-    assert!(plan1.waves[0].lanes[0].requires_human_confirmation);
-    assert_eq!(plan1.waves[1].lanes.len(), 2);
-    assert!(!plan1.waves[1].is_serial_barrier);
-    assert_eq!(plan1.waves[2].lanes.len(), 1);
-    assert_eq!(plan1.waves[2].lanes[0].task_id, "a");
+    // Unified Bottom-Up DAG order: d (leaf), then [b, c], then a (root)
+    assert_eq!(plan1.tasks.len(), 4);
+    assert_eq!(plan1.tasks[0].task_id, "d");
+    assert!(plan1.tasks[0].is_leaf);
+    assert!(plan1.tasks[0].requires_human_confirmation);
+    assert!(plan1.tasks[0].depends_on_task_ids.is_empty());
+    assert_eq!(plan1.tasks[1].task_id, "b");
+    assert_eq!(plan1.tasks[1].depends_on_task_ids, vec!["d"]);
+    assert_eq!(plan1.tasks[2].task_id, "c");
+    assert_eq!(plan1.tasks[2].depends_on_task_ids, vec!["d"]);
+    assert_eq!(plan1.tasks[3].task_id, "a");
+    assert_eq!(plan1.tasks[3].depends_on_task_ids, vec!["b", "c"]);
 
     // Reversed input order yields the exact same deterministic plan_hash
     let mut rev_tasks = tasks;
@@ -67,7 +70,7 @@ fn cycle_detection_returns_exact_cycle_path() {
         make_task("c", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]), make_task("d", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]),
     ];
     let edges = vec![make_edge("a", "b", EdgeKind::HardDependency), make_edge("b", "c", EdgeKind::HardDependency), make_edge("c", "b", EdgeKind::HardDependency), make_edge("c", "d", EdgeKind::HardDependency)];
-    let opts = CompileOptions { entry_task_ids: vec!["a".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
+    let opts = CompileOptions { entry_task_ids: vec!["a".to_string()], include_pinned_context: true };
 
     let err = compile_workflow(&tasks, &edges, &["a".to_string()], &opts).unwrap_err();
     match err {
@@ -84,21 +87,23 @@ fn subtree_slicing_skips_cancelled_and_confirms_all_leaves() {
     ];
     let edges = vec![make_edge("a", "b", EdgeKind::HardDependency), make_edge("b", "c", EdgeKind::HardDependency), make_edge("c", "d", EdgeKind::HardDependency), make_edge("c", "e", EdgeKind::HardDependency)];
 
-    let opts = CompileOptions { entry_task_ids: vec!["c".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
+    let opts = CompileOptions { entry_task_ids: vec!["c".to_string()], include_pinned_context: true };
     let plan = compile_workflow(&tasks, &edges, &["c".to_string()], &opts).unwrap();
     assert!(!plan.has_errors);
     assert_eq!(plan.included_task_ids, vec!["c", "d"]);
     assert_eq!(plan.leaf_task_ids, vec!["d"]);
     assert_eq!(plan.human_confirm_task_ids, vec!["d"]);
-    assert_eq!(plan.waves.len(), 2);
-    assert_eq!(plan.waves[0].lanes[0].task_id, "d");
-    assert_eq!(plan.waves[1].lanes[0].task_id, "c");
+    assert_eq!(plan.tasks.len(), 2);
+    assert_eq!(plan.tasks[0].task_id, "d");
+    assert!(plan.tasks[0].depends_on_task_ids.is_empty());
+    assert_eq!(plan.tasks[1].task_id, "c");
+    assert_eq!(plan.tasks[1].depends_on_task_ids, vec!["d"]);
     assert!(plan.diagnostics.iter().any(|d| d.code == "CANCELLED_DOWNSTREAM_SKIPPED"));
     assert!(plan.diagnostics.iter().any(|d| d.code == "LEAF_HUMAN_CONFIRMATION_ENABLED"));
 }
 
 #[test]
-fn write_scope_overlap_auto_serializes_shared_lock_and_parallelizes_worktrees() {
+fn write_scope_overlap_warns_on_concurrent_worktrees_without_serial_barriers() {
     // Verify scopes_overlap predicate directly
     assert!(scopes_overlap(&["crates/lokiro-core/**".to_string()], &["crates/lokiro-core/src/compiler.rs".to_string()]));
     assert!(scopes_overlap(&["src/**".to_string()], &["src/api/*".to_string()]));
@@ -106,7 +111,7 @@ fn write_scope_overlap_auto_serializes_shared_lock_and_parallelizes_worktrees() 
     assert!(!scopes_overlap(&["crates/lokiro-core/src/a.rs".to_string()], &["crates/lokiro-core/src/b.rs".to_string()]));
     assert!(!scopes_overlap(&["crates/core/**".to_string()], &["crates/core-extra/**".to_string()]));
 
-    // SharedLock overlap splits into parallel wave + serial barrier
+    // Overlapping SharedLock tasks remain directly in the DAG plan (guarded at runtime by file leases)
     let mut root = make_task("root", TaskStatus::Ready, IsolationMode::ReadOnly, &[]);
     root.priority = 100;
     let mut t1 = make_task("t1", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/core/**"]);
@@ -118,31 +123,22 @@ fn write_scope_overlap_auto_serializes_shared_lock_and_parallelizes_worktrees() 
 
     let edges = vec![make_edge("root", "t1", EdgeKind::HardDependency), make_edge("root", "t2", EdgeKind::HardDependency), make_edge("root", "t3", EdgeKind::HardDependency)];
 
-    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
+    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], include_pinned_context: true };
 
     let plan = compile_workflow(&[root.clone(), t1, t2, t3], &edges, &["root".to_string()], &opts).unwrap();
-    assert_eq!(plan.waves.len(), 3);
-    // Wave 0: t1 (crates/core/**) and t3 (web/**) leaves run in parallel
-    assert!(!plan.waves[0].is_serial_barrier);
-    let w0_ids: Vec<&str> = plan.waves[0].lanes.iter().map(|l| l.task_id.as_str()).collect();
-    assert_eq!(w0_ids, vec!["t1", "t3"]);
-    // Wave 1: t2 leaf behind serial barrier
-    assert!(plan.waves[1].is_serial_barrier);
-    assert_eq!(plan.waves[1].lanes[0].task_id, "t2");
-    // Wave 2: root rolls up confirmed leaves
-    assert_eq!(plan.waves[2].lanes[0].task_id, "root");
-    assert!(plan.diagnostics.iter().any(|d| d.code == "SERIAL_BARRIER_INSERTED"));
+    let ordered_ids: Vec<&str> = plan.tasks.iter().map(|t| t.task_id.as_str()).collect();
+    assert_eq!(ordered_ids, vec!["t1", "t2", "t3", "root"]);
+    assert!(!plan.diagnostics.iter().any(|d| d.code == "SERIAL_BARRIER_INSERTED"));
 
-    // GitWorktree tasks with overlapping write_scope remain in the SAME Wave 0 with warning
+    // Concurrent GitWorktree tasks (same depth or independent branches) with overlapping write_scope emit WORKTREE_MERGE_OVERLAP
     let w1 = make_task("w1", TaskStatus::Backlog, IsolationMode::GitWorktree, &["crates/core/**"]);
     let w2 = make_task("w2", TaskStatus::Backlog, IsolationMode::GitWorktree, &["crates/core/src/compiler.rs"]);
     let wt_edges = vec![make_edge("root", "w1", EdgeKind::HardDependency), make_edge("root", "w2", EdgeKind::HardDependency)];
     let wt_plan = compile_workflow(&[root, w1, w2], &wt_edges, &["root".to_string()], &opts).unwrap();
-    assert_eq!(wt_plan.waves.len(), 2);
-    assert_eq!(wt_plan.waves[0].lanes.len(), 2);
-    assert!(!wt_plan.waves[0].is_serial_barrier);
-    assert_eq!(wt_plan.waves[1].lanes[0].task_id, "root");
-    assert!(wt_plan .diagnostics.iter().any(|d| d.code == "WORKTREE_MERGE_OVERLAP"));
+    assert_eq!(wt_plan.tasks.len(), 3);
+    assert_eq!(wt_plan.tasks[2].task_id, "root");
+    assert_eq!(wt_plan.tasks[2].depends_on_task_ids, vec!["w1", "w2"]);
+    assert!(wt_plan.diagnostics.iter().any(|d| d.code == "WORKTREE_MERGE_OVERLAP"));
 }
 
 #[test]
@@ -153,16 +149,16 @@ fn discovery_isolation_visibility_and_message_budgets() {
     let mut t_updown = make_task("updown", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
     t_updown.discovery_policy = DiscoveryPolicy { mode: DiscoveryMode::UpDownOnly, max_messages_per_run: 5, allow_direct_peer_messaging: true, ..Default::default() };
 
-    let mut t_wave1 = make_task("w1", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
-    t_wave1.discovery_policy = DiscoveryPolicy { mode: DiscoveryMode::SameWave, max_messages_per_run: 3, ..Default::default() };
+    let mut t_wide = make_task("w1", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
+    t_wide.discovery_policy = DiscoveryPolicy { mode: DiscoveryMode::WorkspaceWide, max_messages_per_run: 3, ..Default::default() };
 
-    let mut t_wave2 = make_task("w2", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
-    t_wave2.discovery_policy = DiscoveryPolicy { mode: DiscoveryMode::ChannelScoped, allowed_channels: vec!["backend-sync".to_string()], allowed_peer_ids: vec!["w1".to_string()], max_messages_per_run: 2, ..Default::default() };
+    let mut t_scoped = make_task("w2", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
+    t_scoped.discovery_policy = DiscoveryPolicy { mode: DiscoveryMode::ChannelScoped, allowed_channels: vec!["backend-sync".to_string()], allowed_peer_ids: vec!["w1".to_string()], max_messages_per_run: 2, ..Default::default() };
 
     let edges = vec![make_edge("iso", "updown", EdgeKind::HardDependency), make_edge("updown", "w1", EdgeKind::HardDependency), make_edge("updown", "w2", EdgeKind::HardDependency)];
-    let opts = CompileOptions { entry_task_ids: vec!["iso".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
+    let opts = CompileOptions { entry_task_ids: vec!["iso".to_string()], include_pinned_context: true };
 
-    let plan = compile_workflow(&[t_iso.clone(), t_updown.clone(), t_wave1.clone(), t_wave2.clone()], &edges, &["iso".to_string()], &opts).unwrap();
+    let plan = compile_workflow(&[t_iso.clone(), t_updown.clone(), t_wide.clone(), t_scoped.clone()], &edges, &["iso".to_string()], &opts).unwrap();
 
     // Isolated sees nobody
     assert!(allowed_peers(&plan, "iso").is_empty());
@@ -174,23 +170,31 @@ fn discovery_isolation_visibility_and_message_budgets() {
     assert!(can_discover(&plan, "updown", "w2"));
     assert!(can_direct_message(&t_updown, "w1", Some(&plan)).is_ok());
 
-    // SameWave sees wave sibling w2 and upstream updown, NOT iso
+    // WorkspaceWide sees all other included tasks and only workspace:run + task:{id} channels
     assert!(can_discover(&plan, "w1", "w2"));
     assert!(can_discover(&plan, "w1", "updown"));
-    assert!(!can_discover(&plan, "w1", "iso"));
+    assert!(can_discover(&plan, "w1", "iso"));
+    let wide_vis = plan.visibility_matrix.iter().find(|v| v.task_id == "w1").unwrap();
+    assert_eq!(wide_vis.visible_channels, vec!["task:w1", "workspace:run"]);
 
     // ChannelScoped sees explicit allowed_peer_ids w1, NOT iso
     assert!(can_discover(&plan, "w2", "w1"));
     assert!(!can_discover(&plan, "w2", "iso"));
+
+    // Legacy discovery_policy JSON compatibility maps old value onto UpDownOnly
+    let legacy_policy: DiscoveryPolicy = serde_json::from_str(
+        r#"{"mode":"same_wave","allowed_peer_ids":[],"allowed_channels":[],"max_messages_per_run":10,"allow_direct_peer_messaging":false}"#
+    ).unwrap();
+    assert_eq!(legacy_policy.mode, DiscoveryMode::UpDownOnly);
 
     // Message budget evaluation & HumanDirector bypass
     let channel = DiscussionChannel {
         id: "ch-1".to_string(), workspace_id: "ws-1".to_string(), run_id: Some("run-1".to_string()), name: "backend-sync".to_string(), topic: "Sync".to_string(), participant_task_ids: vec!["w2".to_string()], message_budget: 2, created_at: ts(1),
     };
     assert_eq!(remaining_budget(2, 1), 1);
-    assert_eq!(can_post_message(&channel, Some(&t_wave2), SenderType::Agent, 0, 0).unwrap(), 1);
-    assert_eq!(can_post_message(&channel, Some(&t_wave2), SenderType::Agent, 1, 1).unwrap(), 0);
-    let err = can_post_message(&channel, Some(&t_wave2), SenderType::Agent, 2, 2).unwrap_err();
+    assert_eq!(can_post_message(&channel, Some(&t_scoped), SenderType::Agent, 0, 0).unwrap(), 1);
+    assert_eq!(can_post_message(&channel, Some(&t_scoped), SenderType::Agent, 1, 1).unwrap(), 0);
+    let err = can_post_message(&channel, Some(&t_scoped), SenderType::Agent, 2, 2).unwrap_err();
     assert!(matches!(err, LokiroError::PolicyViolation(_)));
 
     // HumanDirector always bypasses budget
@@ -217,7 +221,7 @@ fn context_packet_slicing_respects_pinned_scoring_and_budget() {
         },
     ];
 
-    let plan = compile_workflow_with_docs(&[task.clone()], &[], &docs, &["t1".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow_with_docs(&[task.clone()], &[], &docs, &["t1".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string()], include_pinned_context: true }).unwrap();
     assert_eq!(plan.context_plan[0].pinned_doc_ids, vec!["doc-pinned"]);
     assert_eq!(plan.context_plan[0].doc_ids, vec!["doc-explicit", "doc-tagged"]);
 
@@ -250,7 +254,7 @@ fn bottom_up_compilation_runs_leaves_first_and_enforces_human_confirm_on_leaves(
 
     let edges = vec![make_edge("root", "mid", EdgeKind::HardDependency), make_edge("root", "leaf3", EdgeKind::HardDependency), make_edge("mid", "leaf1", EdgeKind::HardDependency), make_edge("mid", "leaf2", EdgeKind::HardDependency)];
 
-    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
+    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], include_pinned_context: true };
 
     let plan = compile_workflow(&[root, mid, leaf1, leaf2, leaf3], &edges, &["root".to_string()], &opts).unwrap();
 
@@ -259,14 +263,16 @@ fn bottom_up_compilation_runs_leaves_first_and_enforces_human_confirm_on_leaves(
     assert_eq!(plan.leaf_task_ids, vec!["leaf1", "leaf2", "leaf3"]);
     assert_eq!(plan.human_confirm_task_ids, vec!["leaf1", "leaf2", "leaf3"]);
 
-    // Wave 0 = bottom leaves (leaf1, leaf2, leaf3); Wave 1 = mid; Wave 2 = root
-    assert_eq!(plan.waves.len(), 3);
-    let w0: Vec<&str> = plan.waves[0].lanes.iter().map(|l| l.task_id.as_str()).collect();
-    assert_eq!(w0, vec!["leaf1", "leaf2", "leaf3"]);
-    assert!(plan.waves[0].lanes.iter().all(|l| l.is_leaf && l.requires_human_confirmation));
-    assert_eq!(plan.waves[1].lanes.iter().map(|l| l.task_id.as_str()).collect::<Vec<_>>(), vec!["mid"]);
-    assert!(!plan.waves[1].lanes[0].is_leaf);
-    assert_eq!(plan.waves[2].lanes.iter().map(|l| l.task_id.as_str()).collect::<Vec<_>>(), vec!["root"]);
+    // Bottom-Up DAG order: leaves (leaf1, leaf2, leaf3), then mid, then root
+    let ordered_ids: Vec<&str> = plan.tasks.iter().map(|t| t.task_id.as_str()).collect();
+    assert_eq!(ordered_ids, vec!["leaf1", "leaf2", "leaf3", "mid", "root"]);
+    assert!(plan.tasks[0..3].iter().all(|t| t.is_leaf && t.requires_human_confirmation && t.depends_on_task_ids.is_empty()));
+    assert_eq!(plan.tasks[3].task_id, "mid");
+    assert!(!plan.tasks[3].is_leaf);
+    assert_eq!(plan.tasks[3].depends_on_task_ids, vec!["leaf1", "leaf2"]);
+    assert_eq!(plan.tasks[4].task_id, "root");
+    assert!(!plan.tasks[4].is_leaf);
+    assert_eq!(plan.tasks[4].depends_on_task_ids, vec!["leaf3", "mid"]);
 
     // Context plan flows bottom-up: mid receives handoffs from leaf1, leaf2; root from mid, leaf3
     let mid_ctx = plan.context_plan.iter().find(|c| c.task_id == "mid").unwrap();
@@ -291,7 +297,7 @@ fn hierarchy_guardrails_flag_exceeding_max_children_and_agent_depth() {
         make_edge("root", "a4", EdgeKind::HardDependency), make_edge("a1", "grand", EdgeKind::HardDependency),
     ];
 
-    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
+    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], include_pinned_context: true };
 
     let plan = compile_workflow(&[root, a1, a2, a3, a4, grand], &edges, &["root".to_string()], &opts).unwrap();
     assert!(plan.has_errors);
@@ -642,21 +648,19 @@ fn preview_worktree_branches_and_readable_diagnostics_preserve_determinism() {
         make_edge(root_id, done_id, EdgeKind::HardDependency), make_edge(root_id, cancelled_id, EdgeKind::HardDependency),
     ];
 
-    let opts = CompileOptions { entry_task_ids: vec![root_id.to_string()], max_parallel_per_wave: None, include_pinned_context: true };
+    let opts = CompileOptions { entry_task_ids: vec![root_id.to_string()], include_pinned_context: true };
 
     let plan = compile_workflow(&tasks, &edges, &[root_id.to_string()], &opts).unwrap();
 
-    // Verify deterministic preview worktree_branch on GitWorktree lanes only
-    for wave in &plan.waves {
-        for lane in &wave.lanes {
-            if lane.isolation_mode == IsolationMode::GitWorktree {
-                let expected = format!("lokiro/w{}/{}", wave.wave_index, &lane.task_id[..8]);
-                assert_eq!(lane.worktree_branch.as_deref(), Some(expected.as_str()));
-            } else { assert_eq!(lane.worktree_branch, None); }
-        }
+    // Verify deterministic preview worktree_branch on GitWorktree tasks only
+    for task in &plan.tasks {
+        if task.isolation_mode == IsolationMode::GitWorktree {
+            let expected = format!("lokiro/task/{}", &task.task_id[..8]);
+            assert_eq!(task.worktree_branch.as_deref(), Some(expected.as_str()));
+        } else { assert_eq!(task.worktree_branch, None); }
     }
 
-    // Verify readable "Title (short_id)" labels in diagnostics & barrier_reason without raw UUIDs
+    // Verify readable "Title (short_id)" labels in diagnostics without raw UUIDs
     let cancelled_diag = plan.diagnostics.iter().find(|d| d.code == "CANCELLED_DOWNSTREAM_SKIPPED").expect("CANCELLED_DOWNSTREAM_SKIPPED diagnostic");
     assert_eq!(cancelled_diag.task_ids, vec![cancelled_id]);
     assert!(cancelled_diag.message.contains("Cancelled Draft (77777777)"));
@@ -678,15 +682,7 @@ fn preview_worktree_branches_and_readable_diagnostics_preserve_determinism() {
     assert!(wt_overlap_diag.message.contains("Worktree Alpha (22222222)"));
     assert!(wt_overlap_diag.message.contains("Worktree Beta (33333333)"));
     assert!(!wt_overlap_diag.message.contains(wt_a_id));
-
-    let barrier_wave = plan.waves.iter().find(|w| w.is_serial_barrier).expect("serial barrier wave");
-    let barrier_reason = barrier_wave.barrier_reason.as_deref().unwrap();
-    assert!(barrier_reason.contains("Shared Lock Wildcard (44444444)") || barrier_reason.contains("Shared Lock Web (55555555)"), "unexpected barrier_reason: {barrier_reason}");
-    assert!(!barrier_reason.contains(sl_empty_id));
-    assert!(!barrier_reason.contains(sl_overlap_id));
-
-    let barrier_diag = plan.diagnostics.iter().find(|d| d.code == "SERIAL_BARRIER_INSERTED").expect("SERIAL_BARRIER_INSERTED diagnostic");
-    assert_eq!(barrier_diag.message, barrier_reason);
+    assert!(!plan.diagnostics.iter().any(|d| d.code == "SERIAL_BARRIER_INSERTED"));
 
     // Hierarchy error diagnostics also format readable titles and keep full task_ids
     let hierarchy_diag = plan.diagnostics.iter().find(|d| d.code == "HIERARCHY_MAX_CHILDREN_EXCEEDED").expect("HIERARCHY_MAX_CHILDREN_EXCEEDED diagnostic");
@@ -701,12 +697,4 @@ fn preview_worktree_branches_and_readable_diagnostics_preserve_determinism() {
     rev_edges.reverse();
     let plan2 = compile_workflow(&rev_tasks, &rev_edges, &[root_id.to_string()], &opts).unwrap();
     assert_eq!(plan.plan_hash, plan2.plan_hash);
-
-    // Verify max_parallel_per_wave barrier_reason uses readable title
-    let mp_opts = CompileOptions { entry_task_ids: vec![root_id.to_string()], max_parallel_per_wave: Some(1), include_pinned_context: true };
-    let mp_plan = compile_workflow(&rev_tasks, &rev_edges, &[root_id.to_string()], &mp_opts).unwrap();
-    let deferred_wave = mp_plan.waves.iter().find(|w| { w.barrier_reason.as_deref().is_some_and(|r| r.contains("max_parallel_per_wave limit (1)")) }).expect("max_parallel_per_wave deferred wave");
-    let deferred_reason = deferred_wave.barrier_reason.as_deref().unwrap();
-    assert!(deferred_reason.contains("Worktree Beta (33333333)"));
-    assert!(!deferred_reason.contains(wt_b_id));
 }

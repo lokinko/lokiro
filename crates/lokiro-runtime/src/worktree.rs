@@ -32,6 +32,19 @@ const TRUNCATION_MARKER: &str = "\n... [truncated]";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeInfo { pub repo_root: PathBuf, pub worktree_path: PathBuf, pub branch: String, pub base_ref: String }
 
+/// Summary of preserved worktree/branch progress used to inject concrete resume context into prompts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct WorktreeResumeState {
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub target_branch: String,
+    pub commits_ahead: u64,
+    pub recent_commit_subjects: Vec<String>,
+    pub changed_files: Vec<String>,
+    pub diff_stat: String,
+    pub has_uncommitted_changes: bool,
+}
+
 /// Captured diff summary and bounded patch text from a task worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffSummary { pub changed_files: Vec<String>, pub stat: String, pub patch: String, pub truncated: bool }
@@ -69,6 +82,9 @@ impl WorktreeManager {
 
     /// Creates an isolated Git worktree at `<repo_root>/.lokiro/worktrees/<run_short>/<task_short>`
     /// checked out on a new branch `lokiro/<run_short>/<task_short>`.
+    ///
+    /// Runs `git worktree prune` and handles stale worktree directories or pre-existing branches
+    /// cleanly instead of failing when recreating a worktree for a retried step.
     pub async fn create_worktree(&self, repo_root: &Path, run_id: &str, task_id: &str, base_ref: Option<&str>) -> LokiroResult<WorktreeInfo> {
         let clean_root = strip_windows_verbatim_prefix(repo_root);
         let run_short = short_id(run_id);
@@ -76,17 +92,307 @@ impl WorktreeManager {
 
         let worktree_path = clean_root.join(".lokiro").join("worktrees").join(&run_short).join(&task_short);
         let branch = format!("lokiro/{run_short}/{task_short}");
+        let resolved_base = match base_ref { Some(r) if !r.trim().is_empty() => r.trim().to_string(), _ => "HEAD".to_string() };
+
+        let _ = exec_git(&clean_root, &["worktree", "prune"]).await;
+
+        if worktree_path.exists() {
+            if worktree_path.join(".git").exists()
+                && let Some(checked_out) = run_git_optional_stdout(&worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"]).await
+                && checked_out == branch
+            {
+                return Ok(WorktreeInfo { repo_root: clean_root, worktree_path, branch, base_ref: resolved_base });
+            }
+            let wt_str = path_for_git(&worktree_path)?;
+            let remove_res = exec_git(&clean_root, &["worktree", "remove", "--force", &wt_str]).await;
+            if remove_res.map(|o| !o.status.success()).unwrap_or(true) && worktree_path.exists() {
+                let _ = tokio::fs::remove_dir_all(&worktree_path).await;
+            }
+            let _ = exec_git(&clean_root, &["worktree", "prune"]).await;
+        }
 
         if let Some(parent) = worktree_path.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|err| { LokiroError::Runtime(format!("failed to create worktree parent directory {}: {err}", parent.display())) })?;
         }
 
-        let resolved_base = match base_ref { Some(r) if !r.trim().is_empty() => r.trim().to_string(), _ => "HEAD".to_string() };
-
         let worktree_str = path_for_git(&worktree_path)?;
-        run_git(&clean_root, &["worktree", "add", "-b", &branch, &worktree_str, &resolved_base]).await?;
+        let branch_ref = format!("refs/heads/{branch}");
+        let branch_exists = git_succeeds(&clean_root, &["show-ref", "--verify", "--quiet", &branch_ref]).await;
+
+        if branch_exists {
+            if run_git(&clean_root, &["worktree", "add", &worktree_str, &branch]).await.is_err() {
+                let _ = exec_git(&clean_root, &["worktree", "prune"]).await;
+                if run_git(&clean_root, &["worktree", "add", &worktree_str, &branch]).await.is_err() {
+                    run_git(&clean_root, &["worktree", "add", "-B", &branch, &worktree_str, &resolved_base]).await?;
+                }
+            }
+        } else {
+            run_git(&clean_root, &["worktree", "add", "-b", &branch, &worktree_str, &resolved_base]).await?;
+        }
 
         Ok(WorktreeInfo { repo_root: clean_root, worktree_path, branch, base_ref: resolved_base })
+    }
+
+    /// Safely stages and commits partial uncommitted/untracked changes in `worktree_path` as a
+    /// checkpoint commit before pausing, failing, or cancelling a stalled step.
+    ///
+    /// Returns `Ok(None)` if `worktree_path` does not exist, is not a Git worktree, has unresolved
+    /// merge conflicts, or has no uncommitted/untracked changes.
+    pub async fn checkpoint_worktree_changes(&self, worktree_path: &Path, message: &str) -> LokiroResult<Option<String>> {
+        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+        if !clean_wt.exists() || !clean_wt.join(".git").exists() {
+            return Ok(None);
+        }
+
+        if !list_unmerged_paths(&clean_wt).await.is_empty() {
+            return Ok(None);
+        }
+
+        let status_out = run_git_uncached(&clean_wt, &["status", "--porcelain", "-uall"]).await?;
+        let has_status_changes = !String::from_utf8_lossy(&status_out.stdout).trim().is_empty();
+        if !has_status_changes {
+            let has_tracked_diff = !git_succeeds(&clean_wt, &["diff", "--quiet", "HEAD"]).await;
+            let has_untracked = !has_tracked_diff
+                && run_git_uncached(&clean_wt, &["ls-files", "--others", "--exclude-standard"])
+                    .await
+                    .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                    .unwrap_or(false);
+            if !has_tracked_diff && !has_untracked {
+                return Ok(None);
+            }
+        }
+
+        run_git(&clean_wt, &["add", "-A"]).await?;
+        let has_staged = !git_succeeds(&clean_wt, &["diff", "--cached", "--quiet"]).await;
+        if !has_staged {
+            return Ok(None);
+        }
+
+        let commit_msg = {
+            let trimmed = message.trim();
+            if trimmed.is_empty() { "lokiro(checkpoint): save partial worktree progress" } else { trimmed }
+        };
+
+        let has_user_name = run_git_optional_stdout(&clean_wt, &["config", "--get", "user.name"]).await.is_some();
+        let has_user_email = run_git_optional_stdout(&clean_wt, &["config", "--get", "user.email"]).await.is_some();
+        let mut args: Vec<&str> = Vec::new();
+        if !has_user_name { args.extend(["-c", "user.name=Lokiro Checkpoint"]); }
+        if !has_user_email { args.extend(["-c", "user.email=lokiro-checkpoint@local"]); }
+        args.extend(["commit", "--no-verify", "-m", commit_msg]);
+
+        run_git(&clean_wt, &args).await?;
+        let sha = run_git_non_empty_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await?;
+        Ok(Some(sha))
+    }
+
+    /// Adopts preserved worktree/branch progress from a prior stalled/interrupted run when
+    /// available, checkpointing any uncommitted edits in `prior_worktree_path` first, and creates
+    /// the new run's worktree branch (`lokiro/<new_run>/<task>`) from that prior branch/commit.
+    ///
+    /// Falls back cleanly to creating a fresh worktree from `base_ref` (`HEAD`) when no valid
+    /// prior worktree or branch exists. Returns `(WorktreeInfo, resumed_from_prior)`.
+    pub async fn adopt_or_create_worktree(
+        &self,
+        repo_root: &Path,
+        run_id: &str,
+        task_id: &str,
+        prior_worktree_path: Option<&Path>,
+        prior_branch: Option<&str>,
+        base_ref: Option<&str>,
+    ) -> LokiroResult<(WorktreeInfo, bool)> {
+        let clean_root = strip_windows_verbatim_prefix(repo_root);
+        let run_short = short_id(run_id);
+        let task_short = short_id(task_id);
+        let target_worktree_path = clean_root.join(".lokiro").join("worktrees").join(&run_short).join(&task_short);
+        let target_branch = format!("lokiro/{run_short}/{task_short}");
+
+        let _ = exec_git(&clean_root, &["worktree", "prune"]).await;
+
+        let mut prior_head_sha: Option<String> = None;
+        let mut prior_checked_out_branch: Option<String> = None;
+
+        if let Some(raw_prior_wt) = prior_worktree_path {
+            let clean_prior_wt = strip_windows_verbatim_prefix(raw_prior_wt);
+            if clean_prior_wt.exists() && clean_prior_wt.join(".git").exists() {
+                let _ = self
+                    .checkpoint_worktree_changes(
+                        &clean_prior_wt,
+                        &format!("lokiro(checkpoint): preserve partial progress before resuming {task_short}"),
+                    )
+                    .await?;
+                prior_head_sha = run_git_optional_stdout(&clean_prior_wt, &["rev-parse", "--verify", "HEAD"]).await;
+                prior_checked_out_branch = run_git_optional_stdout(&clean_prior_wt, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .await
+                    .filter(|b| b != "HEAD");
+
+                if clean_prior_wt == target_worktree_path {
+                    let effective_branch = prior_checked_out_branch
+                        .clone()
+                        .or_else(|| prior_branch.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                        .unwrap_or_else(|| target_branch.clone());
+                    let effective_base = base_ref
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "HEAD".to_string());
+                    return Ok((
+                        WorktreeInfo {
+                            repo_root: clean_root,
+                            worktree_path: clean_prior_wt,
+                            branch: effective_branch,
+                            base_ref: effective_base,
+                        },
+                        true,
+                    ));
+                }
+            }
+        }
+
+        let mut candidate_refs: Vec<String> = Vec::new();
+        if let Some(b) = prior_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            candidate_refs.push(b.to_string());
+        }
+        if let Some(b) = prior_checked_out_branch.filter(|b| !candidate_refs.contains(b)) {
+            candidate_refs.push(b);
+        }
+        if let Some(sha) = prior_head_sha.filter(|s| !candidate_refs.contains(s)) {
+            candidate_refs.push(sha);
+        }
+
+        for candidate in candidate_refs {
+            let ref_exists = git_succeeds(&clean_root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{candidate}")]).await
+                || git_succeeds(&clean_root, &["rev-parse", "--verify", "--quiet", &format!("{candidate}^{{commit}}")]).await;
+            if ref_exists {
+                let info = self.create_worktree(&clean_root, run_id, task_id, Some(&candidate)).await?;
+                return Ok((info, true));
+            }
+        }
+
+        let info = self.create_worktree(&clean_root, run_id, task_id, base_ref).await?;
+        Ok((info, false))
+    }
+
+    /// Captures commits ahead count, recent commit subjects, changed files, and diff stat for a
+    /// resumed worktree relative to `target_branch` so orchestrators can inject concrete resume context.
+    pub async fn describe_resume_state(&self, worktree_path: &Path, target_branch: &str) -> LokiroResult<WorktreeResumeState> {
+        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+        let target = {
+            let t = target_branch.trim();
+            if t.is_empty() { "HEAD" } else { t }
+        };
+        if !clean_wt.exists() || !clean_wt.join(".git").exists() {
+            return Ok(WorktreeResumeState { target_branch: target.to_string(), ..WorktreeResumeState::default() });
+        }
+
+        let branch = run_git_optional_stdout(&clean_wt, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .filter(|b| b != "HEAD");
+        let head_sha = run_git_optional_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await;
+        let target_valid = git_succeeds(&clean_wt, &["rev-parse", "--verify", "--quiet", target]).await;
+
+        let mut commits_ahead: u64 = 0;
+        let mut recent_commit_subjects = Vec::new();
+        let mut changed_files = Vec::new();
+        let mut untracked_files = Vec::new();
+        let mut has_uncommitted_changes = false;
+
+        if let Ok(status_out) = exec_git_uncached(&clean_wt, &["status", "--porcelain", "-uall"]).await
+            && status_out.status.success()
+        {
+            for line in String::from_utf8_lossy(&status_out.stdout).lines() {
+                if line.len() < 4 { continue; }
+                has_uncommitted_changes = true;
+                let code = &line[..2];
+                let raw_path = line[3..].trim();
+                let path = raw_path
+                    .split_once(" -> ")
+                    .map(|(_, new_p)| unquote_git_path(new_p))
+                    .unwrap_or_else(|| unquote_git_path(raw_path));
+                if !path.is_empty() {
+                    if !changed_files.contains(&path) { changed_files.push(path.clone()); }
+                    if code == "??" && !untracked_files.contains(&path) { untracked_files.push(path); }
+                }
+            }
+        }
+
+        if !has_uncommitted_changes {
+            let has_tracked_diff = !git_succeeds(&clean_wt, &["diff", "--quiet", "HEAD"]).await;
+            let has_untracked = !has_tracked_diff
+                && exec_git_uncached(&clean_wt, &["ls-files", "--others", "--exclude-standard"])
+                    .await
+                    .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                    .unwrap_or(false);
+            has_uncommitted_changes = has_tracked_diff || has_untracked;
+        }
+
+        if let Ok(other_out) = exec_git_uncached(&clean_wt, &["ls-files", "--others", "--exclude-standard"]).await
+            && other_out.status.success()
+        {
+            for line in String::from_utf8_lossy(&other_out.stdout).lines() {
+                let p = unquote_git_path(line);
+                if !p.is_empty() {
+                    if !changed_files.contains(&p) { changed_files.push(p.clone()); }
+                    if !untracked_files.contains(&p) { untracked_files.push(p); }
+                }
+            }
+        }
+
+        let mut diff_stat = String::new();
+        if target_valid {
+            let rev_range = format!("{target}..HEAD");
+            if let Some(count_text) = run_git_optional_stdout(&clean_wt, &["rev-list", "--count", &rev_range]).await {
+                commits_ahead = count_text.parse::<u64>().unwrap_or(0);
+            }
+            if commits_ahead > 0
+                && let Ok(log_out) = exec_git_uncached(&clean_wt, &["log", "-n", "10", "--format=%s", &rev_range]).await
+                && log_out.status.success()
+            {
+                for line in String::from_utf8_lossy(&log_out.stdout).lines() {
+                    let s = line.trim();
+                    if !s.is_empty() { recent_commit_subjects.push(s.to_string()); }
+                }
+            }
+            if let Ok(names_out) = exec_git_uncached(&clean_wt, &["diff", "--name-only", target]).await
+                && names_out.status.success()
+            {
+                for line in String::from_utf8_lossy(&names_out.stdout).lines() {
+                    let p = unquote_git_path(line);
+                    if !p.is_empty() && !changed_files.contains(&p) { changed_files.push(p); }
+                }
+            }
+            if let Ok(stat_out) = exec_git_uncached(&clean_wt, &["diff", "--stat", target]).await
+                && stat_out.status.success()
+            {
+                diff_stat = String::from_utf8_lossy(&stat_out.stdout).trim_end().to_string();
+            }
+        } else {
+            let summary = self.capture_diff_summary(&clean_wt).await?;
+            for f in summary.changed_files {
+                if !changed_files.contains(&f) { changed_files.push(f); }
+            }
+            diff_stat = summary.stat;
+        }
+
+        if !untracked_files.is_empty() {
+            if !diff_stat.is_empty() { diff_stat.push('\n'); }
+            for uf in &untracked_files {
+                if !diff_stat.contains(uf) {
+                    diff_stat.push_str(&format!(" {uf} | (new untracked file)\n"));
+                }
+            }
+            diff_stat = diff_stat.trim_end().to_string();
+        }
+
+        Ok(WorktreeResumeState {
+            branch,
+            head_sha,
+            target_branch: target.to_string(),
+            commits_ahead,
+            recent_commit_subjects,
+            changed_files,
+            diff_stat,
+            has_uncommitted_changes,
+        })
     }
 
     /// Captures changed files, `git diff --stat`, and a bounded unified patch from `worktree_path`.

@@ -27,7 +27,7 @@ pub use api_clients::{
 pub use codex_cli::{ CodexAppServerAdapter, CodexExecAdapter, JsonRpcFrame, format_codex_approval_response, parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame };
 pub use leases::{ DEFAULT_LEASE_TTL_SECONDS, LeaseAcquireRequest, LeaseEvaluator, LeaseManager, MAX_LEASE_TTL_SECONDS };
 pub use mock::{ MockAgentAdapter, MockAgentConfig, MockFileWrite, MockRuntimeCallbacks, NoopMockCallbacks };
-pub use worktree::{ ConflictedFileInfo, DEFAULT_MAX_PATCH_BYTES, DiffSummary, MergeConflictDetails, MergeWorktreeOutcome, WorktreeInfo, WorktreeManager, resolve_git_binary, short_id };
+pub use worktree::{ ConflictedFileInfo, DEFAULT_MAX_PATCH_BYTES, DiffSummary, MergeConflictDetails, MergeWorktreeOutcome, WorktreeInfo, WorktreeManager, WorktreeResumeState, resolve_git_binary, short_id };
 
 pub(crate) fn shared_http_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();

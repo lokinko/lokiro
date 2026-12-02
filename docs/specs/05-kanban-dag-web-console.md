@@ -12,15 +12,14 @@ The Lokiro Web Console is a single-page application served statically by `lokiro
 
 - `api/client.ts` & `api/ws.ts`: Typed REST client for `/api/v1/*` and WebSocket subscriber for `/ws/events` with automatic `after_seq` reconnection.
 - `i18n/index.tsx`: Full Chinese/English (`"zh"` / `"en"`) bilingual UI provider persisted in `localStorage` (`"lokiro-locale"`, default `"zh"`), syncing `document.documentElement.lang` & `document.title` and switching live via the `Header.tsx` toggle across all views, modals, status badges, and store toast notifications.
-- `state/useLokiroStore.ts`, `state/auditReducer.ts`, `state/demoData.ts`: Reactive workspace state store hydrated from initial REST fetches (with offline demo fallback) and incrementally patched by incoming `AuditEvent` frames (`seq`-ordered deduplication).
-- `components/Layout/Header.tsx`: Top navigation bar, workspace selector, view switcher, connection status, and replay toggle.
+- `state/useLokiroStore.ts`, `state/auditReducer.ts`, `state/demoData.ts`: Reactive workspace state store hydrated from initial REST fetches (with offline demo fallback) and incrementally patched by incoming `AuditEvent` frames (`seq`-ordered deduplication; `ReplayStateSnapshot` reconstructs runs, steps, tasks, leases, channels, and approvals directly).
+- `components/Layout/Header.tsx`: Top navigation bar, workspace selector, view switcher, active run status/controls, connection status, and replay toggle.
 - `components/BoardAndDag/`:
-  - `BoardAndDagWorkbench.tsx` & `KanbanBoard.tsx`: Columnar board (`Backlog`, `Ready`, `Claimed`, `Running`, `Blocked`, `InReview`, `Done`, `Failed`) with optimistic `version` checks.
-  - `TaskTreeView.tsx`: Hierarchical branching task tree & outline view with edge style differentiation (`HardDependency` solid, `SoftContext` dashed, `ArtifactHandoff` teal), inline branch/AI-decompose controls, and **"Compile & Run from Here"**.
+  - `BoardAndDagWorkbench.tsx` & `KanbanBoard.tsx`: Columnar board (`Backlog`, `Ready`, `Claimed`, `Running`, `Blocked`, `InReview`, `Done`, `Failed`) with optimistic `version` checks plus inline run status bar and pause/resume/cancel/dispatch controls.
+  - `TaskTreeView.tsx`: Hierarchical branching task tree & outline view with edge style differentiation (`HardDependency` solid, `SoftContext` dashed, `ArtifactHandoff` teal), inline branch/AI-decompose controls, leaf human acceptance actions, and **"Compile & Run from Here"**.
   - `TaskInspectorDrawer.tsx`: Task detail drawer for editing scopes, isolation/approval/discovery policies, and triggering compilation.
-- `components/Waves/`:
-  - `CompiledPlanModal.tsx`: Unified pipeline preview (no optional strategy toggles), auto-decompose notice for unexpanded Human leaves, cycle path highlighting, conflict alerts, and `plan_hash`.
-  - `WavesView.tsx`: Horizontal Wave swimmer lanes showing parallel lanes vs serial barriers (`is_serial_barrier`).
+  - `RunConfirmModal.tsx`: Bottom-Up DAG task list preview (`CompiledPlan.tasks` with `depends_on_task_ids`, leaf confirmation badges, worktree branch previews, auto-decompose notice for unexpanded Human leaves, cycle path highlighting, conflict diagnostics, and `plan_hash`).
+- `components/Sessions/WorkspaceSessionsView.tsx`: Live run & agent session monitor displaying active `WorkflowRun` progress, `RunStep` statuses, run controls (pause/resume/cancel/dispatch), and agent session activity.
 - `components/Context/MasterContextView.tsx`: Document explorer, pinned badges, revision history, and side-by-side `ContextPatchProposal` diff editor.
 - `components/Discussion/DiscussionView.tsx`: Bounded channels list, message budget meter (`used / message_budget`), and `[HUMAN DIRECTOR]` priority composer.
 - `components/Approvals/ApprovalsView.tsx`: Unified HITL queue for `ContextPatch`, `TaskExecution`, `TaskCompletion`, `CommandExecution`, `FileConflictOverride`, and `Custom`.
@@ -33,18 +32,18 @@ The Lokiro Web Console is a single-page application served statically by `lokiro
 
 ```
 +-----------------------------------------------------------------------------------+
-| Lokiro  [Workspace: lokiro]   [Kanban | DAG | Waves]  [Context] [Approvals (2)]   |
-|         [Connectors] [Replay Mode: OFF]                       WS: Connected (#142)|
+| Lokiro  [Workspace: lokiro]   [Kanban | DAG] [Sessions] [Context] [Approvals (2)] |
+|         [Connectors] [Run: Running] [Replay: OFF]             WS: Connected (#142)|
 +-----------------------------------------------------------------------------------+
 |                                                  |                                |
-|  Hierarchical TaskTreeView (Tree / Outline)      |  Task & Wave Inspector         |
+|  Hierarchical TaskTreeView (Tree / Outline)      |  Task Inspector Drawer         |
 |                                                  |                                |
 |   [T1: Core DTOs] ─HardDependency─▶ [T2: Store]  |  Selected: T2 (SharedLock)     |
 |         │                              │         |  write_scope: crates/store/**  |
 |    SoftContext                  ArtifactHandoff  |  [▶ Compile & Run from Here]   |
 |         ▼                              ▼         |                                |
 |   [T3: Specs]               [T4: MCP Tools]      |  Active Leases: crates/store/* |
-|                                                  |  Channels: wave:0 (3/20 msgs)  |
+|                                                  |  Channels: task:T2 (3/20 msgs) |
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -58,17 +57,16 @@ The Lokiro Web Console is a single-page application served statically by `lokiro
 
 1. Humans plan root/parent nodes (`Human` badge), optionally expanding up to **3** child cases one layer deep via **AI Decompose (Top-Down)** or **Add Child Case** (or agents via `task_create_subtask`).
 2. User selects any root node and clicks **Compile & Run from Here**.
-3. **Compile Preview Modal** always uses the unified Two-Stage strategy (`Top-Down auto-decomposition -> Bottom-Up leaf implementation -> Human confirmation -> parent roll-up`), scheduling bottom leaf cases in **Wave 0**, flagging `Human Confirm` gates on every leaf lane, and showing an automatic decomposition notice if any `Human` leaf still has 0 children.
-4. In **WavesView**, every `in_review` leaf case shows an inline **Human Acceptance Gate** (`确认完成` / `打回`) blocking parent waves until explicitly confirmed.
+3. **`RunConfirmModal`** previews the unified Bottom-Up `CompiledPlan.tasks` list (`Top-Down auto-decomposition -> Bottom-Up leaf implementation -> Human confirmation -> parent roll-up`), highlighting immediately ready leaf tasks (`is_leaf`, empty `depends_on_task_ids`), `Human Confirm` gates (`requires_human_confirmation`), worktree branch previews (`lokiro/task/{short_id}`), conflict diagnostics (`WORKTREE_MERGE_OVERLAP`, `EMPTY_WRITE_SCOPE_WILDCARD`), and an automatic decomposition notice if any `Human` leaf still has 0 children.
+4. Once started, live run status and controls (pause / resume / cancel / dispatch) surface in `Header.tsx`, `BoardAndDagWorkbench.tsx`, and `Sessions` (`WorkspaceSessionsView.tsx`), while every `in_review` leaf case awaits explicit **Human Acceptance** (`确认完成` / `打回`) before unlocking its parent task's `depends_on_task_ids`.
 
 ---
 
-## 3. Wave Visualization (Parallel Lanes & Serial Barriers)
+## 3. Bottom-Up DAG Run Preview & Live Run Controls
 
-The **Waves** view renders `CompiledPlan.waves` as vertical columns/swimlanes:
-- **Parallel Lanes**: Multiple `WaveLane` cards stacked vertically inside the same `ExecutionWave` with green/blue concurrency connectors (`IsolationMode::GitWorktree` or disjoint `SharedLock`).
-- **Serial Barriers**: When the compiler splits conflicting `SharedLock` tasks, a prominent amber **Serial Barrier** divider (`is_serial_barrier: true`) appears between Wave `k` and Wave `k+1`, showing `barrier_reason` and the colliding `write_scope` glob pattern.
-- Each lane card shows live `RunStep.status` (`TaskStatus`), assigned `AgentInfo` badge (`Antigravity`, `Codex`, `Gemini`, `Claude`, `Custom`, `Mock`), active `FileLease` pills, or `.lokiro/worktrees/<run>/<task>` branch indicator (`worktree_branch`).
+Run preview and live execution monitoring are integrated directly into the Board/DAG workbench, top header, and Sessions view:
+- **`RunConfirmModal`** (`components/BoardAndDag/RunConfirmModal.tsx`): Displays the deterministically ordered `CompiledPlan.tasks` (`PlannedTask[]`) with each task's `depends_on_task_ids` prerequisites, `IsolationMode` badge (`ReadOnly`, `SharedLock`, `GitWorktree`), `worktree_branch` preview (`lokiro/task/{short_id}`), leaf human confirmation flag, and compiler diagnostics (`WORKTREE_MERGE_OVERLAP`, `EMPTY_WRITE_SCOPE_WILDCARD`, `DAG_CYCLE_DETECTED`).
+- **Live Run Status & Controls (`Header.tsx`, `BoardAndDagWorkbench.tsx`, `Sessions`)**: Shows active `WorkflowRun` status, pause/resume/cancel/dispatch controls, per-task `RunStep.status` overlays, assigned `AgentInfo` badges (`Antigravity`, `Codex`, `Gemini`, `Claude`, `Custom`, `Mock`), active `FileLease` pills (reflecting dynamic `SharedLock` protection), and `.lokiro/worktrees/<run>/<task>` indicators as independent DAG branches unlock on `prerequisites_unlocked`.
 
 ---
 
@@ -85,7 +83,7 @@ The **Waves** view renders `CompiledPlan.waves` as vertical columns/swimlanes:
 
 ## 5. Bounded Discussion & `[HUMAN DIRECTOR]` Interjection
 
-- Lists active `DiscussionChannel` entries generated by `CompiledPlan.channels` (`task:<id>`, `wave:<idx>`, `handoff:<u>-><v>`).
+- Lists active `DiscussionChannel` entries generated by `CompiledPlan.channels` (`task:<id>`, `handoff:<u>-><v>`, `workspace:run`, and configured `ChannelScoped` channels).
 - Displays each channel's participant chips (`participant_task_ids`) and budget gauge (`agent_messages_sent / message_budget`).
 - Human messages sent from the composer are tagged `sender_type: "human_director"` and rendered with a distinct **`[HUMAN DIRECTOR]`** gold badge; they bypass agent message budgets so the human can always steer or unblock agents.
 
@@ -117,4 +115,4 @@ Centralized HITL inbox aggregating all `ApprovalStatus::Pending` requests from `
 - Accessible from the bottom replay bar on any run or workspace.
 - Fetches ordered events via `GET /api/v1/workspaces/{id}/audit?run_id=<id>&after_seq=0`.
 - Controls: **Play / Pause** (1x, 2x, 4x), **Step Back (`seq - 1`)**, **Step Forward (`seq + 1`)**, **Scrub Slider**, and **Exit Replay (Return to Live)**.
-- Replays pure state reductions in the client (`reduceAuditEvents(initialState, events[0..cursor])`) so the Kanban board, DAG node colors, Wave lanes, active file leases, and discussion feed visually rewind and step through exact historical execution without mutating server state.
+- Replays pure state reductions in the client (`reduceAuditEvents(initialState, events[0..cursor])` producing `ReplayStateSnapshot`) so the Kanban board, DAG node/step statuses, active file leases, approvals, and discussion feed visually rewind and step through exact historical execution without mutating server state.

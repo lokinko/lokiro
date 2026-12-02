@@ -2,8 +2,8 @@ import type {
   AgentInfo, AntigravityProjectsResponse, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan, ConnectorProfile, ConnectorsStatusResponse, ContextPatchProposal,
   CreateConnectorProfileRequest, CreateContextDocRequest, CreateEdgeRequest, CreateSubtaskRequest, CreateSubtaskResponse, CreateTaskByPathRequest, CreateTaskByPathResponse,
   CreateTaskRequest, CreateWorkspaceRequest, DashboardRange, DashboardSnapshot, DecomposeBatchRequest, DecomposeBatchResponse, DecomposeTaskRequest, DecomposeTaskResponse,
-  DiscussionChannel, DiscussionMessage, FileLease, GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest, InitConnectorsResponse, LlmUsageRecord,
-  MasterContextDoc, MasterContextRevision, PostChannelMessageRequest, PostTaskSessionMessageRequest, PostTaskSessionMessageResponse, ResolveApprovalRequest, ResolvePatchProposalRequest,
+  DiscussionChannel, DiscussionMessage, FileLease, GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest, InitConnectorsResponse, ListDirectoriesResponse, LlmUsageRecord,
+  MasterContextDoc, MasterContextRevision, PickDirectoryRequest, PickDirectoryResponse, PostChannelMessageRequest, PostTaskSessionMessageRequest, PostTaskSessionMessageResponse, ResolveApprovalRequest, ResolvePatchProposalRequest,
   ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest, ResolveWorkspaceResult, RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse, SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskEdge, TaskNode, TaskSessionDetail, UpdateConnectorProfileRequest,
   UpdateContextDocRequest, UpdateTaskRequest, UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceContextResponse, WorkspaceSessionGroup, WorkspaceSessionsResponse, WorktreeMergeConflict,
 } from "../types";
@@ -88,6 +88,25 @@ export const lokiroApi = {
 
   resolveWorkspaceByPath: (payload: ResolveWorkspaceRequest) =>
     request<ResolveWorkspaceResult>("/api/v1/workspaces/resolve", { method: "POST", body: JSON.stringify(payload) }),
+
+  listDirectories: (params: { path?: string; show_hidden?: boolean } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.path !== undefined && params.path.trim()) {
+      qs.set("path", params.path.trim());
+    }
+    if (params.show_hidden !== undefined) {
+      qs.set("show_hidden", String(params.show_hidden));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<ListDirectoriesResponse>(`/api/v1/fs/directories${suffix}`);
+  },
+
+  pickDirectory: (payload: PickDirectoryRequest = {}) =>
+    request<PickDirectoryResponse>(
+      "/api/v1/fs/pick-directory",
+      { method: "POST", body: JSON.stringify(payload) },
+      120_000
+    ),
 
   createTaskByPath: (payload: CreateTaskByPathRequest) =>
     request<CreateTaskByPathResponse>("/api/v1/tasks/by-path", { method: "POST", body: JSON.stringify(payload) }),

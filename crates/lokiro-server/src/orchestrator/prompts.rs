@@ -59,7 +59,7 @@ pub(super) fn has_pinned_architecture_doc(pinned_docs: &[&MasterContextDoc]) -> 
     })
 }
 
-/// Builds the strictly static, byte-stable KV-cache prefix shared across sibling tasks and waves.
+/// Builds the strictly static, byte-stable KV-cache prefix shared across sibling tasks and DAG stages.
 ///
 /// Includes ONLY:
 /// - Workspace header & MCP URL & execution order
@@ -365,7 +365,7 @@ pub(super) async fn build_live_task_prompt_parts(
     let visible_channels = allowed_channels(compiled_plan, &task.id);
     let confirm_note = if compiled_plan.human_confirm_task_ids.iter().any(|id| id == &task.id)
     {
-        "\n   - **Human Acceptance Gate**: This is a leaf / reviewed case. Submitting handoff places it in `in_review` until the Human Director confirms completion before parent waves unlock."
+        "\n   - **Human Acceptance Gate**: This is a leaf / reviewed case. Submitting handoff places it in `in_review` until the Human Director confirms completion before parent tasks unlock."
     } else { "" };
 
     let mut supplement_lines = Vec::new();

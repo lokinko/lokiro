@@ -511,6 +511,7 @@ fn resolve_picker_initial_dir(raw_initial: Option<&str>) -> Option<String> {
 const WINDOWS_PICK_DIR_SCRIPT: &str = r#"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $owner = New-Object System.Windows.Forms.Form
 $owner.TopMost = $true
@@ -519,7 +520,9 @@ $owner.ShowInTaskbar = $false
 $owner.Opacity = 0
 $owner.Size = New-Object System.Drawing.Size(1, 1)
 $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.UseDescriptionForTitle = $true
+if ($dialog.PSObject.Properties['UseDescriptionForTitle']) {
+    $dialog.UseDescriptionForTitle = $true
+}
 $dialog.ShowNewFolderButton = $true
 $title = $env:LOKIRO_PICK_TITLE
 if (-not [string]::IsNullOrWhiteSpace($title)) {

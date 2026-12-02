@@ -145,7 +145,7 @@ async fn advertises_all_18_tools_and_3_resources_over_mcp() {
         ).await.unwrap();
     let t1 = make_task(&ws.id, "t1", "Task One", IsolationMode::SharedLock, ApprovalPolicy::None, DiscoveryPolicy::default(), vec!["src/**"]);
     store.create_task(t1.clone()).await.unwrap();
-    let plan = compile_workflow(&[t1], &[], &["t1".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(&[t1], &[], &["t1".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string()], include_pinned_context: true }).unwrap();
     let (run, _, _) = store.start_run(&ws.id, plan, "human").await.unwrap();
 
     // Read master-context resource
@@ -201,7 +201,7 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
         &[TaskEdge {
             id: "e1".to_string(), workspace_id: ws.id.clone(), from_task_id: "task-a".to_string(), to_task_id: "task-b".to_string(), kind: EdgeKind::HardDependency, condition: None, created_at: Utc::now(),
         }],
-        &["task-a".to_string(), "task-c".to_string()], &CompileOptions { entry_task_ids: vec!["task-a".to_string(), "task-c".to_string()], max_parallel_per_wave: None, include_pinned_context: true },
+        &["task-a".to_string(), "task-c".to_string()], &CompileOptions { entry_task_ids: vec!["task-a".to_string(), "task-c".to_string()], include_pinned_context: true },
     ).unwrap();
     assert!(!plan.has_errors);
     let (run, _, channels) = store.start_run(&ws.id, plan, "human").await.unwrap();
@@ -219,8 +219,8 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
 
     reg_agent(&server, &ws.id, "agent-c", AgentProvider::Antigravity, AgentTransport::McpStdio).await;
 
-    // Wave 0 has leaves task-b and task-c (isolated).
-    // First claim Wave 0 isolated task-c, verify 0 peers and wrong-channel rejection, then complete & approve it.
+    // Leaves task-b and task-c (isolated) start ready.
+    // First claim isolated leaf task-c, verify 0 peers and wrong-channel rejection, then complete & approve it.
     claim(&server, &ws.id, "task-c", "agent-c", Some(&run.id)).await;
 
     // Isolated task-c sees 0 peers
@@ -237,12 +237,12 @@ async fn bounded_peer_discover_and_discussion_budget_enforced() {
     let c_handoff = handoff(&server, &ws.id, "task-c", "agent-c", Some(&run.id), "task-c done").await;
     store.resolve_approval(c_handoff["approval_id"].as_str().unwrap(), true, "Director", None).await.unwrap();
 
-    // Complete & approve Wave 0 leaf task-b -> now all Wave 0 leaves are done so Wave 1 task-a unlocks!
+    // Complete & approve leaf task-b -> now task-a's prerequisite is satisfied so parent task-a unlocks!
     claim(&server, &ws.id, "task-b", "agent-a", Some(&run.id)).await;
     let b_handoff = handoff(&server, &ws.id, "task-b", "agent-a", Some(&run.id), "task-b done").await;
     store.resolve_approval(b_handoff["approval_id"].as_str().unwrap(), true, "Director", None).await.unwrap();
 
-    // Claim Wave 1 task-a
+    // Claim unlocked parent task-a
     claim(&server, &ws.id, "task-a", "agent-a", Some(&run.id)).await;
 
     // peer_discover for task-a sees only task-b, NOT isolated task-c
@@ -312,7 +312,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
     let edge = TaskEdge { id: "edge-1-2".to_string(), workspace_id: ws.id.clone(), from_task_id: "t1".to_string(), to_task_id: "t2".to_string(), kind: EdgeKind::ArtifactHandoff, condition: None, created_at: Utc::now() };
     store.create_edge(edge.clone()).await.unwrap();
 
-    let plan = compile_workflow(&[t1, t2], &[edge], &["t1".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(&[t1, t2], &[edge], &["t1".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string()], include_pinned_context: true }).unwrap();
     let (run, _, _) = store.start_run(&ws.id, plan, "human").await.unwrap();
 
     // 1. Register agent
@@ -321,7 +321,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
             capabilities: vec!["rust".to_string()], metadata: None, agent_id: Some("worker-1".to_string()),
         })).await.unwrap();
 
-    // 2. List ready tasks -> Wave 0 leaf t2 only (Bottom-Up!)
+    // 2. List ready tasks -> leaf t2 only (Bottom-Up!)
     let ready = parse_tool_json(server.task_list_ready(Parameters(TaskListReadyRequest { workspace_id: ws.id.clone(), run_id: Some(run.id.clone()), preferred_provider: None, limit: None, })).await.unwrap());
     assert_eq!(ready["tasks"].as_array().unwrap().len(), 1);
     assert_eq!(ready["tasks"][0]["id"], "t2");
@@ -405,7 +405,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
     assert_eq!(handoff2["task_status"], "in_review");
     let leaf_approval_id = handoff2["approval_id"].as_str().unwrap().to_string();
 
-    // 8. Human approves leaf t2 -> Wave 1 parent t1 unlocks -> claim t1 includes t2 handoff!
+    // 8. Human approves leaf t2 -> parent t1 unlocks -> claim t1 includes t2 handoff!
     store.resolve_approval(&leaf_approval_id, true, "human_director", Some("Leaf verified")).await.unwrap();
 
     let claim1 = claim(&server, &ws.id, "t1", "worker-1", Some(&run.id)).await;
@@ -483,7 +483,7 @@ async fn task_submit_handoff_captures_git_diff_from_worktree() {
 
     let wt_task = make_task(&ws.id, "task-wt", "Worktree Task", IsolationMode::GitWorktree, ApprovalPolicy::None, DiscoveryPolicy::default(), vec!["src/**"]);
     store.create_task(wt_task.clone()).await.unwrap();
-    let plan = compile_workflow(&[wt_task], &[], &["task-wt".to_string()], &CompileOptions { entry_task_ids: vec!["task-wt".to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(&[wt_task], &[], &["task-wt".to_string()], &CompileOptions { entry_task_ids: vec!["task-wt".to_string()], include_pinned_context: true }).unwrap();
     let (run, _, _) = store.start_run(&ws.id, plan, "human").await.unwrap();
 
     reg_agent(&server, &ws.id, "wt-worker", AgentProvider::Codex, AgentTransport::McpStreamableHttp).await;
@@ -551,14 +551,14 @@ async fn discussion_post_and_read_resolve_channel_by_visible_name_and_id() {
 
     let t = make_task(
         &ws.id, "task-named", "Task With Named Channel", IsolationMode::SharedLock, ApprovalPolicy::OnComplete,
-        DiscoveryPolicy { mode: DiscoveryMode::SameWave, allowed_peer_ids: vec![], allowed_channels: vec![], max_messages_per_run: 5, allow_direct_peer_messaging: false }, vec!["src/**"],
+        DiscoveryPolicy { mode: DiscoveryMode::UpDownOnly, allowed_peer_ids: vec![], allowed_channels: vec![], max_messages_per_run: 5, allow_direct_peer_messaging: false }, vec!["src/**"],
     );
     store.create_task(t).await.unwrap();
 
     let tasks = store.list_tasks(&ws.id, None).await.unwrap();
     let edges = store.list_edges(&ws.id).await.unwrap();
     let docs = store.list_context_docs(&ws.id).await.unwrap();
-    let plan = lokiro_core::compile_workflow_with_docs(&tasks, &edges, &docs, &["task-named".to_string()], &CompileOptions { entry_task_ids: vec!["task-named".to_string()], max_parallel_per_wave: None, include_pinned_context: false }).unwrap();
+    let plan = lokiro_core::compile_workflow_with_docs(&tasks, &edges, &docs, &["task-named".to_string()], &CompileOptions { entry_task_ids: vec!["task-named".to_string()], include_pinned_context: false }).unwrap();
     let (run, _, _) = store.start_run(&ws.id, plan, "tester").await.unwrap();
 
     reg_agent(&server, &ws.id, "agent-named", AgentProvider::Antigravity, AgentTransport::McpStreamableHttp).await;
@@ -633,7 +633,7 @@ async fn mcp_cross_task_context_passing_handoff_patch_discussion_and_cross_run()
     let tasks = store.list_tasks(&ws.id, None).await.unwrap();
     let edges = store.list_edges(&ws.id).await.unwrap();
     let docs = store.list_context_docs(&ws.id).await.unwrap();
-    let plan = lokiro_core::compile_workflow_with_docs(&tasks, &edges, &docs, std::slice::from_ref(&root.id), &CompileOptions { entry_task_ids: vec![root.id.clone()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = lokiro_core::compile_workflow_with_docs(&tasks, &edges, &docs, std::slice::from_ref(&root.id), &CompileOptions { entry_task_ids: vec![root.id.clone()], include_pinned_context: true }).unwrap();
     let (run, _, channels) = store.start_run(&ws.id, plan, "human_director").await.unwrap();
     let shared_channel = channels.iter().find(|c| c.name == "global").map(|c| c.name.clone()).unwrap_or_else(|| format!("task:{}", leaf1.id));
 
@@ -682,7 +682,7 @@ async fn mcp_cross_task_context_passing_handoff_patch_discussion_and_cross_run()
     );
     let h2_app = h2["approval_id"].as_str().unwrap().to_string();
 
-    // Approve both leaves -> Wave 1 unlocks Root
+    // Approve both leaves -> unlocks Root
     store.resolve_approval(&h1_app, true, "human_director", Some("Verified Leaf1")).await.unwrap();
     store.resolve_approval(&h2_app, true, "human_director", Some("Verified Leaf2")).await.unwrap();
 
@@ -736,7 +736,7 @@ async fn mcp_create_subtask_enforces_git_worktree_and_conflict_channel_allows_bo
 
     let tasks = store.list_tasks(&ws.id, None).await.unwrap();
     let edges = store.list_edges(&ws.id).await.unwrap();
-    let plan = compile_workflow(&tasks, &edges, &["root-human-wt".to_string()], &CompileOptions { entry_task_ids: vec!["root-human-wt".to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(&tasks, &edges, &["root-human-wt".to_string()], &CompileOptions { entry_task_ids: vec!["root-human-wt".to_string()], include_pinned_context: true }).unwrap();
     let (run, _, _) = store.start_run(&ws.id, plan, "human_director").await.unwrap();
 
     for aid in ["ag-1", "ag-2", "ag-outsider"] {

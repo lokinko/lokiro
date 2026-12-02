@@ -443,7 +443,7 @@ impl Store {
         &self, approval_id: &str, approve: bool, decided_by: &str, decision_note: Option<&str>,
     ) -> LokiroResult<ApprovalRequest> { self.resolve_approval_with_options(approval_id, approve, decided_by, decision_note, true).await }
 
-    pub async fn resolve_approval_with_options(&self, approval_id: &str, approve: bool, decided_by: &str, decision_note: Option<&str>, advance_waves: bool) -> LokiroResult<ApprovalRequest> {
+    pub async fn resolve_approval_with_options(&self, approval_id: &str, approve: bool, decided_by: &str, decision_note: Option<&str>, advance_run: bool) -> LokiroResult<ApprovalRequest> {
         let approval = self.get_approval(approval_id).await?;
         if approval.status != ApprovalStatus::Pending {
             return Err(LokiroError::Conflict(format!("approval '{approval_id}' is already {:?}", approval.status)));
@@ -496,10 +496,10 @@ impl Store {
             row_to_approval(&sqlx::query("SELECT * FROM approvals WHERE id = ?").bind(approval_id).fetch_one(&mut *conn).await.map_err(map_sqlx_err)?)
         })?;
 
-        if advance_waves
+        if advance_run
             && updated.kind == ApprovalKind::TaskCompletion
             && let Some(ref rid) = updated.run_id
-        { let _ = self.advance_run_waves(rid).await?; }
+        { let _ = self.advance_run(rid).await?; }
         Ok(updated)
     }
 

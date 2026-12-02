@@ -1,6 +1,6 @@
 import type {
   AgentInfo, ApprovalRequest, AuditEvent, CompileOptions, CompiledChannelSpec, CompiledPlan, CompilerDiagnostic, ConnectorsStatusResponse, ContextPatchProposal, ContextPlanEntry,
-  DiscussionChannel, DiscussionMessage, ExecutionWave, FileLease, LlmUsageRecord, MasterContextDoc, MasterContextRevision, RunStep, TaskEdge, TaskNode, VisibilityEntry, WaveLane, WorkflowRun, Workspace,
+  DiscussionChannel, DiscussionMessage, FileLease, LlmUsageRecord, MasterContextDoc, MasterContextRevision, PlannedTask, RunStep, TaskEdge, TaskNode, VisibilityEntry, WorkflowRun, Workspace,
 } from "../types";
 import { defaultContextWindow, estimateUsageCost } from "../utils/dashboardAggregator";
 import { DEFAULT_PROVIDER_PRESETS } from "../utils/modelPresets";
@@ -105,11 +105,11 @@ export function createDemoSnapshot(): DemoSnapshot {
   ];
 
   const tasks = mkTasks(wsId, [
-    ["t-core-dto", "Core DTOs & DAG Compiler", "Freeze shared models and implement deterministic DAG-to-Wave compiler with cycle extraction.", "done", 10, "shared_lock", "none", "up_down_only", [], 20, false, ["crates/lokiro-core/**"], ["docs/specs/**"], ["doc-arch-invariants"], "agent-antigravity", "antigravity", 60, 160, 4, { acceptance_criteria: "All compiler tests pass including cycle path & serial barrier splitting.", role_tag: "rust-architect", runtime_hint: "antigravity-mcp" }, -5400, -2400],
-    ["t-sqlite-store", "SQLite WAL Store & Leases", "Implement 14-table migrations, atomic task claim transaction, and audit event broadcaster.", "ready", 9, "git_worktree", "none", "same_wave", ["wave:0"], 20, true, ["crates/lokiro-store/**"], ["crates/lokiro-core/**"], ["doc-arch-invariants", "doc-api-contracts"], null, "codex", 370, 60, 2, { acceptance_criteria: "Concurrent claim_task_atomic race test passes with 1 winner.", role_tag: "storage-engineer", runtime_hint: "codex-app-server" }, -4800, -1500],
-    ["t-runtime-adapters", "Worktree & Compliant Adapters", "Implement GitWorktreeManager, CodexAppServer JSON-RPC approval bridge, and Antigravity connector.", "running", 8, "git_worktree", "on_complete", "same_wave", ["wave:0"], 25, true, ["crates/lokiro-runtime/**"], ["crates/lokiro-core/**"], ["doc-arch-invariants"], "agent-codex-app", "codex", 370, 260, 3, { acceptance_criteria: "Real git init worktree edit -> diff capture -> merge test passes.", role_tag: "runtime-engineer", runtime_hint: "codex-app-server" }, -4500, -400],
+    ["t-core-dto", "Core DTOs & DAG Compiler", "Freeze shared models and implement deterministic Bottom-Up DAG compiler with cycle extraction.", "done", 10, "shared_lock", "none", "up_down_only", [], 20, false, ["crates/lokiro-core/**"], ["docs/specs/**"], ["doc-arch-invariants"], "agent-antigravity", "antigravity", 60, 160, 4, { acceptance_criteria: "All compiler tests pass including cycle path & scope conflict checks.", role_tag: "rust-architect", runtime_hint: "antigravity-mcp" }, -5400, -2400],
+    ["t-sqlite-store", "SQLite WAL Store & Leases", "Implement 14-table migrations, atomic task claim transaction, and audit event broadcaster.", "ready", 9, "git_worktree", "none", "channel_scoped", ["group:core-infra"], 20, true, ["crates/lokiro-store/**"], ["crates/lokiro-core/**"], ["doc-arch-invariants", "doc-api-contracts"], null, "codex", 370, 60, 2, { acceptance_criteria: "Concurrent claim_task_atomic race test passes with 1 winner.", role_tag: "storage-engineer", runtime_hint: "codex-app-server" }, -4800, -1500],
+    ["t-runtime-adapters", "Worktree & Compliant Adapters", "Implement GitWorktreeManager, CodexAppServer JSON-RPC approval bridge, and Antigravity connector.", "running", 8, "git_worktree", "on_complete", "channel_scoped", ["group:core-infra"], 25, true, ["crates/lokiro-runtime/**"], ["crates/lokiro-core/**"], ["doc-arch-invariants"], "agent-codex-app", "codex", 370, 260, 3, { acceptance_criteria: "Real git init worktree edit -> diff capture -> merge test passes.", role_tag: "runtime-engineer", runtime_hint: "codex-app-server" }, -4500, -400],
     ["t-mcp-tools", "rmcp 3.12 MCP Server Tools", "Expose 17 MCP tools and 3 lokiro:// resources over Streamable HTTP and stdio.", "ready", 7, "shared_lock", "on_context_write", "up_down_only", [], 15, false, ["crates/lokiro-mcp/**", "crates/lokiro-server/src/mcp_mount.rs"], ["crates/lokiro-store/**"], ["doc-api-contracts"], null, "antigravity", 700, 60, 1, { acceptance_criteria: "All 17 MCP tools enforce bounded discovery and lease checks.", role_tag: "mcp-engineer", runtime_hint: "antigravity-mcp" }, -4000, -1000],
-    ["t-server-api", "Axum Control Plane & WS Stream", "Build /api/v1/* endpoints, /ws/events catchup stream, and static console serving.", "in_review", 7, "shared_lock", "on_complete", "channel_scoped", ["wave:1"], 20, true, ["crates/lokiro-server/**"], ["crates/lokiro-core/**", "crates/lokiro-store/**"], ["doc-api-contracts"], "agent-codex-app", "codex", 700, 260, 5, { acceptance_criteria: "WebSocket stream delivers after_seq catchup without gaps.", role_tag: "api-engineer", runtime_hint: "codex-app-server", group_id: "backend-api", allowed_roles: ["mcp-engineer", "security-reviewer"] }, -3600, -200],
+    ["t-server-api", "Axum Control Plane & WS Stream", "Build /api/v1/* endpoints, /ws/events catchup stream, and static console serving.", "in_review", 7, "shared_lock", "on_complete", "channel_scoped", ["group:backend-api"], 20, true, ["crates/lokiro-server/**"], ["crates/lokiro-core/**", "crates/lokiro-store/**"], ["doc-api-contracts"], "agent-codex-app", "codex", 700, 260, 5, { acceptance_criteria: "WebSocket stream delivers after_seq catchup without gaps.", role_tag: "api-engineer", runtime_hint: "codex-app-server", group_id: "backend-api", allowed_roles: ["mcp-engineer", "security-reviewer"] }, -3600, -200],
     ["t-e2e-audit", "Security & E2E Smoke Audit", "Verify ToS compliance, zero leaked OAuth tokens, and full E2E mock workflow execution.", "backlog", 5, "read_only", "always", "workspace_wide", ["workspace:run"], 10, false, [], ["crates/**", "web/**"], ["doc-arch-invariants", "doc-ui-guidelines"], null, "gemini", 1020, 160, 1, { acceptance_criteria: "Zero compliance violations; E2E smoke test green.", role_tag: "security-reviewer", runtime_hint: "gemini-api" }, -3000, -3000],
   ]);
 
@@ -127,17 +127,18 @@ export function createDemoSnapshot(): DemoSnapshot {
   const runId = "run-demo-01";
   const historyRunId = "run-demo-00";
   const runs: WorkflowRun[] = [
-    { id: runId, workspace_id: wsId, plan_hash: initialPlan.plan_hash, compiled_plan: initialPlan, status: "running", current_wave: 0, triggered_by: "human_director", started_at: iso(-600), finished_at: null, created_at: iso(-610) },
-    { id: historyRunId, workspace_id: wsId, plan_hash: historyPlan.plan_hash, compiled_plan: historyPlan, status: "completed", current_wave: 0, triggered_by: "human_director", started_at: iso(-5350), finished_at: iso(-2400), created_at: iso(-5380) },
+    { id: runId, workspace_id: wsId, plan_hash: initialPlan.plan_hash, compiled_plan: initialPlan, status: "running", triggered_by: "human_director", started_at: iso(-600), finished_at: null, created_at: iso(-610) },
+    { id: historyRunId, workspace_id: wsId, plan_hash: historyPlan.plan_hash, compiled_plan: historyPlan, status: "completed", triggered_by: "human_director", started_at: iso(-5350), finished_at: iso(-2400), created_at: iso(-5380) },
   ];
 
   const runSteps: Record<string, RunStep[]> = {
-    [historyRunId]: [{ id: "step-hist-1", run_id: historyRunId, task_id: "t-core-dto", wave_index: 0, lane_index: 0, agent_id: "agent-antigravity", status: "done", provider: "antigravity", transport: "antigravity_conversation", requested_model: "gemini-4-hydrogen-high", effective_model: "pro", actual_model: "gemini-2.5-pro", fallback_from: "gemini-4-hydrogen-high", fallback_used: true, fallback_reason: "Requested model unavailable in ConversationService; fell back to pro tier", diff_summary: "crates/lokiro-core/src/compiler.rs | 184 +++", handoff_summary: "Core DTOs & DAG compiler completed with full unit test coverage.", started_at: iso(-5340), finished_at: iso(-2400) }],
+    [historyRunId]: [{ id: "step-hist-1", run_id: historyRunId, task_id: "t-core-dto", agent_id: "agent-antigravity", status: "done", provider: "antigravity", transport: "antigravity_conversation", requested_model: "gemini-4-hydrogen-high", effective_model: "pro", actual_model: "gemini-2.5-pro", fallback_from: "gemini-4-hydrogen-high", fallback_used: true, fallback_reason: "Requested model unavailable in ConversationService; fell back to pro tier", diff_summary: "crates/lokiro-core/src/compiler.rs | 184 +++", handoff_summary: "Core DTOs & DAG compiler completed with full unit test coverage.", started_at: iso(-5340), finished_at: iso(-2400) }],
     [runId]: [
-      { id: "step-1", run_id: runId, task_id: "t-sqlite-store", wave_index: 0, lane_index: 0, agent_id: null, status: "ready", worktree_path: ".lokiro/worktrees/run-demo/t-sqlite" },
-      { id: "step-2", run_id: runId, task_id: "t-runtime-adapters", wave_index: 0, lane_index: 1, agent_id: "agent-codex-app", status: "running", worktree_path: ".lokiro/worktrees/run-demo/t-runtim", started_at: iso(-400) }, { id: "step-3", run_id: runId, task_id: "t-mcp-tools", wave_index: 1, lane_index: 0, status: "backlog" },
-      { id: "step-4", run_id: runId, task_id: "t-server-api", wave_index: 2, lane_index: 0, agent_id: "agent-codex-app", status: "in_review", diff_summary: "crates/lokiro-server/src/routes.rs | 214 +++", handoff_summary: "REST routes & WebSocket /ws/events catchup implemented; awaiting approval." },
-      { id: "step-5", run_id: runId, task_id: "t-e2e-audit", wave_index: 3, lane_index: 0, status: "backlog" },
+      { id: "step-1", run_id: runId, task_id: "t-sqlite-store", agent_id: null, status: "ready", worktree_path: ".lokiro/worktrees/run-demo/t-sqlite" },
+      { id: "step-2", run_id: runId, task_id: "t-runtime-adapters", agent_id: "agent-codex-app", status: "running", worktree_path: ".lokiro/worktrees/run-demo/t-runtim", started_at: iso(-400) },
+      { id: "step-3", run_id: runId, task_id: "t-mcp-tools", status: "backlog" },
+      { id: "step-4", run_id: runId, task_id: "t-server-api", agent_id: "agent-codex-app", status: "in_review", diff_summary: "crates/lokiro-server/src/routes.rs | 214 +++", handoff_summary: "REST routes & WebSocket /ws/events catchup implemented; awaiting approval." },
+      { id: "step-5", run_id: runId, task_id: "t-e2e-audit", status: "backlog" },
     ],
   };
 
@@ -150,15 +151,15 @@ export function createDemoSnapshot(): DemoSnapshot {
   const leases: FileLease[] = [{ id: "lease-1", workspace_id: wsId, run_id: runId, task_id: "t-server-api", agent_id: "agent-codex-app", glob_pattern: "crates/lokiro-server/**", exclusive: true, acquired_at: iso(-350), expires_at: iso(250) }];
 
   const channels: DiscussionChannel[] = [
-    { id: "ch-wave-0", workspace_id: wsId, run_id: runId, name: "wave:0", topic: "Wave 0 parallel coordination: SQLite WAL Store & Runtime Adapters", participant_task_ids: ["t-sqlite-store", "t-runtime-adapters"], message_budget: 20, created_at: iso(-600) },
+    { id: "ch-core-infra", workspace_id: wsId, run_id: runId, name: "group:core-infra", topic: "Core infra coordination: SQLite WAL Store & Runtime Adapters", participant_task_ids: ["t-sqlite-store", "t-runtime-adapters"], message_budget: 20, created_at: iso(-600) },
     { id: "ch-handoff-api", workspace_id: wsId, run_id: runId, name: "handoff:t-mcp-tools->t-server-api", topic: "Contract sync between rmcp mount & Axum router", participant_task_ids: ["t-mcp-tools", "t-server-api"], message_budget: 12, created_at: iso(-450) },
   ];
 
   const messages: Record<string, DiscussionMessage[]> = {
-    "ch-wave-0": [
-      { id: "msg-1", channel_id: "ch-wave-0", workspace_id: wsId, sender_id: "agent-codex-app", sender_name: "codex-app-server-1", sender_type: "agent", task_id: "t-runtime-adapters", content: "Executing inside .lokiro/worktrees/run-demo/t-runtim. Will emit AdapterEvent::OutputDelta and forward commandExecution approvals to HITL queue.", created_at: iso(-380) },
-      { id: "msg-2", channel_id: "ch-wave-0", workspace_id: wsId, sender_id: "human_director", sender_name: "Human Director", sender_type: "human_director", content: "Keep CodexAppServer JSON-RPC approval payloads explicit with cwd and command array so the Approvals Queue renders them cleanly.", created_at: iso(-290) },
-      { id: "msg-3", channel_id: "ch-wave-0", workspace_id: wsId, sender_id: "agent-codex-app", sender_name: "codex-app-server-1", sender_type: "agent", task_id: "t-runtime-adapters", content: "Acknowledged. Included command, cwd, and sandbox_policy in ApprovalKind::CommandExecution payload.", reply_to_id: "msg-2", created_at: iso(-240) },
+    "ch-core-infra": [
+      { id: "msg-1", channel_id: "ch-core-infra", workspace_id: wsId, sender_id: "agent-codex-app", sender_name: "codex-app-server-1", sender_type: "agent", task_id: "t-runtime-adapters", content: "Executing inside .lokiro/worktrees/run-demo/t-runtim. Will emit AdapterEvent::OutputDelta and forward commandExecution approvals to HITL queue.", created_at: iso(-380) },
+      { id: "msg-2", channel_id: "ch-core-infra", workspace_id: wsId, sender_id: "human_director", sender_name: "Human Director", sender_type: "human_director", content: "Keep CodexAppServer JSON-RPC approval payloads explicit with cwd and command array so the Approvals Queue renders them cleanly.", created_at: iso(-290) },
+      { id: "msg-3", channel_id: "ch-core-infra", workspace_id: wsId, sender_id: "agent-codex-app", sender_name: "codex-app-server-1", sender_type: "agent", task_id: "t-runtime-adapters", content: "Acknowledged. Included command, cwd, and sandbox_policy in ApprovalKind::CommandExecution payload.", reply_to_id: "msg-2", created_at: iso(-240) },
     ],
     "ch-handoff-api": [{ id: "msg-4", channel_id: "ch-handoff-api", workspace_id: wsId, sender_id: "agent-antigravity", sender_name: "antigravity-ide-session", sender_type: "agent", task_id: "t-mcp-tools", content: "StreamableHttpService mounts cleanly on /mcp via nest_service without touching /api/v1.", created_at: iso(-210) }],
   };
@@ -174,14 +175,17 @@ export function createDemoSnapshot(): DemoSnapshot {
     [2, "evt-hist-2", historyRunId, "task.progress", "agent:agent-antigravity", -5330, { percent: 30, message: "Started Antigravity conversation conv-agy-9f1a2b with model pro (fallback from gemini-4-hydrogen-high) (Lokiro: Core DTOs & DAG Compiler)", requested_model: "gemini-4-hydrogen-high", effective_model: "pro", fallback_from: "gemini-4-hydrogen-high", fallback_used: true, fallback_reason: "Requested model unavailable in ConversationService; fell back to pro tier" }, "t-core-dto", "agent-antigravity"],
     [3, "evt-hist-3", historyRunId, "task.conversation_state", "agent:agent-antigravity", -2410, { phase: "executing", conversation_id: "conv-agy-9f1a2b", provider: "antigravity", model: "pro", requested_model: "gemini-4-hydrogen-high", effective_model: "pro", actual_model: "gemini-2.5-pro", fallback_from: "gemini-4-hydrogen-high", fallback_used: true, fallback_reason: "Requested model unavailable in ConversationService; fell back to pro tier", run_state: "RUN_STATE_IDLE", summary: "Core DTOs & DAG compiler completed and verified." }, "t-core-dto", "agent-antigravity"],
     [4, "evt-hist-4", historyRunId, "run.step_completed", "agent:agent-antigravity", -2400, { task_status: "done", actual_model: "gemini-2.5-pro", effective_model: "pro", requested_model: "gemini-4-hydrogen-high", fallback_from: "gemini-4-hydrogen-high", fallback_used: true, handoff_summary: "Core DTOs & DAG compiler completed with full unit test coverage." }, "t-core-dto", "agent-antigravity"],
-    [5, "evt-1", runId, "run.compiled", "human_director", -610, { plan_hash: initialPlan.plan_hash, waves: initialPlan.waves.length }], [6, "evt-2", runId, "run.started", "human_director", -600, { entry_task_ids: ["t-sqlite-store", "t-runtime-adapters"] }],
-    [7, "evt-3", runId, "run.wave_started", "system", -595, { wave_index: 0, parallel_lanes: 2 }], [8, "evt-4", runId, "worktree.created", "agent:agent-codex-app", -420, { branch: "lokiro/run-demo/t-runtim", path: ".lokiro/worktrees/run-demo/t-runtim" }, "t-runtime-adapters", "agent-codex-app"],
-    [9, "evt-5", runId, "orchestrator.step_dispatched", "system", -410, { provider: "codex", transport: "codex_app_server", model: "codex/gpt-6.2-sol", requested_model: "codex/gpt-6.2-sol", effort: "high", agent_id: "agent-codex-app" }, "t-runtime-adapters", "agent-codex-app"],
-    [10, "evt-5b", runId, "task.claimed", "agent:agent-codex-app", -400, { task_id: "t-runtime-adapters", status: "claimed" }, "t-runtime-adapters", "agent-codex-app"], [11, "evt-6", runId, "discussion.message_posted", "agent:agent-codex-app", -380, { channel: "wave:0", message_id: "msg-1" }, "t-runtime-adapters", "agent-codex-app"],
-    [12, "evt-7", runId, "lease.acquired", "agent:agent-codex-app", -350, { lease_id: "lease-1", glob_pattern: "crates/lokiro-server/**", exclusive: true }, "t-server-api", "agent-codex-app"],
-    [13, "evt-8", runId, "context.patch_proposed", "agent:agent-codex-app", -300, { proposal_id: "prop-1", doc_id: "doc-api-contracts", base_version: 2 }, "t-server-api", "agent-codex-app"], [14, "evt-9", runId, "discussion.message_posted", "human_director", -290, { channel: "wave:0", sender_type: "human_director", message_id: "msg-2" }],
-    [15, "evt-10", runId, "task.progress", "agent:agent-codex-app", -180, { percent: 65, message: "CodexAppServer JSON-RPC bridge & WorktreeManager implemented" }, "t-runtime-adapters", "agent-codex-app"],
-    [16, "evt-11", runId, "approval.requested", "agent:agent-codex-app", -120, { approval_id: "app-cmd-1", kind: "command_execution", title: "Run git worktree integration test" }, "t-runtime-adapters", "agent-codex-app"],
+    [5, "evt-1", runId, "run.compiled", "human_director", -610, { plan_hash: initialPlan.plan_hash, tasks: initialPlan.tasks.length }],
+    [6, "evt-2", runId, "run.started", "human_director", -600, { entry_task_ids: ["t-sqlite-store", "t-runtime-adapters"] }],
+    [7, "evt-4", runId, "worktree.created", "agent:agent-codex-app", -420, { branch: "lokiro/run-demo/t-runtim", path: ".lokiro/worktrees/run-demo/t-runtim" }, "t-runtime-adapters", "agent-codex-app"],
+    [8, "evt-5", runId, "orchestrator.step_dispatched", "system", -410, { provider: "codex", transport: "codex_app_server", model: "codex/gpt-6.2-sol", requested_model: "codex/gpt-6.2-sol", effort: "high", agent_id: "agent-codex-app" }, "t-runtime-adapters", "agent-codex-app"],
+    [9, "evt-5b", runId, "task.claimed", "agent:agent-codex-app", -400, { task_id: "t-runtime-adapters", status: "claimed" }, "t-runtime-adapters", "agent-codex-app"],
+    [10, "evt-6", runId, "discussion.message_posted", "agent:agent-codex-app", -380, { channel: "group:core-infra", message_id: "msg-1" }, "t-runtime-adapters", "agent-codex-app"],
+    [11, "evt-7", runId, "lease.acquired", "agent:agent-codex-app", -350, { lease_id: "lease-1", glob_pattern: "crates/lokiro-server/**", exclusive: true }, "t-server-api", "agent-codex-app"],
+    [12, "evt-8", runId, "context.patch_proposed", "agent:agent-codex-app", -300, { proposal_id: "prop-1", doc_id: "doc-api-contracts", base_version: 2 }, "t-server-api", "agent-codex-app"],
+    [13, "evt-9", runId, "discussion.message_posted", "human_director", -290, { channel: "group:core-infra", sender_type: "human_director", message_id: "msg-2" }],
+    [14, "evt-10", runId, "task.progress", "agent:agent-codex-app", -180, { percent: 65, message: "CodexAppServer JSON-RPC bridge & WorktreeManager implemented" }, "t-runtime-adapters", "agent-codex-app"],
+    [15, "evt-11", runId, "approval.requested", "agent:agent-codex-app", -120, { approval_id: "app-cmd-1", kind: "command_execution", title: "Run git worktree integration test" }, "t-runtime-adapters", "agent-codex-app"],
   ] as Parameters<typeof mkAudit>[1][]).map(r => mkAudit(wsId, r));
 
   const connectors: ConnectorsStatusResponse = {
@@ -244,7 +248,7 @@ export function createDemoSnapshot(): DemoSnapshot {
 
   const ws2Plan = compilePlanLocally(ws2Id, ws2Tasks, ws2Edges, ws2Docs, { entry_task_ids: ["t-atlas-ledger"], include_pinned_context: true });
   const ws2RunId = "run-atlas-01";
-  const ws2Runs: WorkflowRun[] = [{ id: ws2RunId, workspace_id: ws2Id, plan_hash: ws2Plan.plan_hash, compiled_plan: ws2Plan, status: "running", current_wave: 0, triggered_by: "human_director", started_at: iso(-420), finished_at: null, created_at: iso(-430) }];
+  const ws2Runs: WorkflowRun[] = [{ id: ws2RunId, workspace_id: ws2Id, plan_hash: ws2Plan.plan_hash, compiled_plan: ws2Plan, status: "running", triggered_by: "human_director", started_at: iso(-420), finished_at: null, created_at: iso(-430) }];
   const ws2Channels: DiscussionChannel[] = [{ id: "ch-atlas-ledger", workspace_id: ws2Id, run_id: ws2RunId, name: "task:t-atlas-ledger", topic: "Session channel for Idempotent Ledger Settlement Pipeline", participant_task_ids: ["t-atlas-ledger", "t-atlas-webhook"], message_budget: 50, created_at: iso(-400) }];
   const ws2Messages: Record<string, DiscussionMessage[]> = {
     "ch-atlas-ledger": [
@@ -263,7 +267,7 @@ export function createDemoSnapshot(): DemoSnapshot {
     [wsId]: { tasks, edges, docs, revisions, proposals, runs, runSteps, agents, leases, channels, messages, approvals, auditEvents, usageRecords },
     [ws2Id]: {
       tasks: ws2Tasks, edges: ws2Edges, docs: ws2Docs, revisions: {}, proposals: [], runs: ws2Runs,
-      runSteps: { [ws2RunId]: [{ id: "step-atlas-1", run_id: ws2RunId, task_id: "t-atlas-webhook", wave_index: 0, lane_index: 0, agent_id: "agent-atlas-agy", status: "in_review", handoff_summary: "Constant-time HMAC check implemented." }, { id: "step-atlas-2", run_id: ws2RunId, task_id: "t-atlas-ledger", wave_index: 1, lane_index: 0, agent_id: "agent-atlas-agy", status: "running", started_at: iso(-240) }] },
+      runSteps: { [ws2RunId]: [{ id: "step-atlas-1", run_id: ws2RunId, task_id: "t-atlas-webhook", agent_id: "agent-atlas-agy", status: "in_review", handoff_summary: "Constant-time HMAC check implemented." }, { id: "step-atlas-2", run_id: ws2RunId, task_id: "t-atlas-ledger", agent_id: "agent-atlas-agy", status: "running", started_at: iso(-240) }] },
       agents: [{ id: "agent-atlas-agy", workspace_id: ws2Id, name: "antigravity-atlas", provider: "antigravity", transport: "antigravity_conversation", status: "busy", capabilities: ["payments", "typescript", "security"], current_task_id: "t-atlas-ledger", last_heartbeat_at: iso(-8), metadata: { workspace_tag: "workspace:ws-atlas" }, registered_at: iso(-2400) }],
       leases: [], channels: ws2Channels, messages: ws2Messages, approvals: ws2Approvals, auditEvents: ws2AuditEvents, usageRecords: [],
     },
@@ -330,8 +334,13 @@ function selectRelevantDocIdsDemo(docs: MasterContextDoc[], task: TaskNode): str
   return Array.from(ids).sort();
 }
 
+function sanitizeShortTaskIdDemo(id: string): string {
+  const sanitized = id.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 8);
+  return sanitized || "task";
+}
+
 /**
- * Deterministic client-side DAG-to-Wave compiler mirror for offline/demo mode.
+ * Deterministic client-side Bottom-Up DAG compiler mirror for offline/demo mode.
  */
 export function compilePlanLocally(
   workspaceId: string, tasks: TaskNode[], edges: TaskEdge[], docs: MasterContextDoc[], options: CompileOptions
@@ -395,7 +404,17 @@ export function compilePlanLocally(
 
   for (const id of subIds) { indeg.set(id, 0); depth.set(id, 0); adj.set(id, new Set()); preds.set(id, new Set()); childrenMap.set(id, new Set()); }
 
-  for (const id of subIds) { const pid = taskMap.get(id)?.parent_task_id; if (pid && included.has(pid)) { childrenMap.get(pid)!.add(id); } }
+  for (const id of subIds) {
+    const pid = taskMap.get(id)?.parent_task_id;
+    if (pid && included.has(pid)) {
+      childrenMap.get(pid)!.add(id);
+      if (!adj.get(id)!.has(pid)) {
+        adj.get(id)!.add(pid);
+        preds.get(pid)!.add(id);
+        indeg.set(pid, (indeg.get(pid) ?? 0) + 1);
+      }
+    }
+  }
 
   for (const e of edges) {
     if (included.has(e.from_task_id) && included.has(e.to_task_id)) {
@@ -414,7 +433,7 @@ export function compilePlanLocally(
   if (leafTaskIds.length > 0) {
     diagnostics.push({
       code: "LEAF_HUMAN_CONFIRMATION_ENABLED", severity: "info",
-      message: `${leafTaskIds.length} bottom leaf case(s) scheduled first (Wave 0+) and require explicit human confirmation before parent waves unlock`,
+      message: `${leafTaskIds.length} bottom leaf task(s) scheduled first and require explicit human confirmation before parent tasks unlock`,
       task_ids: [...leafTaskIds],
     });
   }
@@ -462,11 +481,9 @@ export function compilePlanLocally(
     diagnostics.push({ code: "DAG_CYCLE_DETECTED", severity: "error", message: `Cycle detected in DAG: ${cycleLabels.join(" -> ")}`, task_ids: cyclePath });
   }
 
-  // Step 4 & 5: Wave grouping with SharedLock conflict splitting
-  const waves: ExecutionWave[] = [];
-  const maxDepth = Math.max(0, ...Array.from(depth.values()));
-  const maxPerWave = options.max_parallel_per_wave ?? Number.MAX_SAFE_INTEGER;
+  // Step 4: Flat Bottom-Up DAG task plan & scope diagnostics
   const hasErrors = diagnostics.some((d) => d.severity === "error");
+  const plannedTasks: PlannedTask[] = [];
 
   if (!hasErrors) {
     for (const id of subIds) {
@@ -480,88 +497,73 @@ export function compilePlanLocally(
       }
     }
 
-    for (let d = 0; d <= maxDepth; d++) {
-      const layerTasks = subIds
-        .filter((id) => depth.get(id) === d)
-        .map((id) => taskMap.get(id)!)
-        .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
+    // Compute transitive ancestors to identify potentially concurrent git_worktree pairs
+    const ancestorsByTask = new Map<string, Set<string>>();
+    const collectAncestors = (id: string): Set<string> => {
+      const cached = ancestorsByTask.get(id);
+      if (cached) return cached;
+      const set = new Set<string>();
+      for (const p of preds.get(id) ?? []) {
+        set.add(p);
+        for (const anc of collectAncestors(p)) set.add(anc);
+      }
+      ancestorsByTask.set(id, set);
+      return set;
+    };
+    for (const id of subIds) collectAncestors(id);
 
-      const buckets: Array<{ tasks: TaskNode[]; barrierReason: string | null }> = [];
-      const worktreeOverlapPairs = new Set<string>();
+    const sortedTasks = subIds
+      .map((id) => taskMap.get(id)!)
+      .sort(
+        (a, b) =>
+          (depth.get(a.id) ?? 0) - (depth.get(b.id) ?? 0) ||
+          b.priority - a.priority ||
+          a.created_at.localeCompare(b.created_at) ||
+          a.id.localeCompare(b.id)
+      );
 
-      for (const task of layerTasks) {
-        let placed = false;
-        for (const bucket of buckets) {
-          if (bucket.tasks.length >= maxPerWave) continue;
-
-          let conflicts = false;
-          for (const existing of bucket.tasks) {
-            if (existing.isolation_mode === "read_only" || task.isolation_mode === "read_only") { continue; }
-            if (existing.isolation_mode === "git_worktree" && task.isolation_mode === "git_worktree") {
-              const mergeOverlap = scopesOverlapDemo(existing.write_scope, task.write_scope);
-              if (mergeOverlap) {
-                const [firstId, secondId] = existing.id < task.id ? [existing.id, task.id] : [task.id, existing.id];
-                const pairKey = `${firstId}|${secondId}`;
-                if (!worktreeOverlapPairs.has(pairKey)) {
-                  worktreeOverlapPairs.add(pairKey);
-                  diagnostics.push({
-                    code: "WORKTREE_MERGE_OVERLAP", severity: "warning",
-                    message: `git_worktree tasks '${formatTaskLabelDemo(taskMap.get(firstId), firstId)}' and '${formatTaskLabelDemo(taskMap.get(secondId), secondId)}' have overlapping write_scope; plan merge reconciliation`,
-                    task_ids: [firstId, secondId],
-                  });
-                }
-              }
-              continue;
-            }
-            const overlap = scopesOverlapDemo(existing.write_scope, task.write_scope);
-            if (overlap) { conflicts = true; break; }
-          }
-
-          if (!conflicts) { bucket.tasks.push(task); placed = true; break; }
+    const worktreeOverlapPairs = new Set<string>();
+    for (let i = 0; i < sortedTasks.length; i++) {
+      const a = sortedTasks[i];
+      if (a.isolation_mode !== "git_worktree") continue;
+      for (let j = i + 1; j < sortedTasks.length; j++) {
+        const b = sortedTasks[j];
+        if (b.isolation_mode !== "git_worktree") continue;
+        if (ancestorsByTask.get(a.id)?.has(b.id) || ancestorsByTask.get(b.id)?.has(a.id)) {
+          continue;
         }
-
-        if (!placed) {
-          let reason: string | null = null;
-          if (buckets.length > 0) {
-            const conflictIds: string[] = [];
-            for (const prevBucket of buckets) {
-              for (const prev of prevBucket.tasks) {
-                if (
-                  task.isolation_mode !== "read_only" &&
-                  prev.isolation_mode !== "read_only" &&
-                  !(task.isolation_mode === "git_worktree" && prev.isolation_mode === "git_worktree") &&
-                  scopesOverlapDemo(task.write_scope, prev.write_scope) !== null
-                ) { conflictIds.push(prev.id); }
-              }
-            }
-            if (conflictIds.length === 0) {
-              reason = `max_parallel_per_wave limit (${maxPerWave}) reached; deferred '${formatTaskLabelDemo(task, task.id)}'`;
-            } else {
-              const conflictLabels = conflictIds.map((cid) => formatTaskLabelDemo(taskMap.get(cid), cid));
-              reason = `write_scope overlap between '${formatTaskLabelDemo(task, task.id)}' and [${conflictLabels.join(", ")}]`;
-            }
-            diagnostics.push({ code: "SERIAL_BARRIER_INSERTED", severity: "info", message: reason, task_ids: [task.id, ...conflictIds] });
+        if (scopesOverlapDemo(a.write_scope, b.write_scope)) {
+          const [firstId, secondId] = a.id < b.id ? [a.id, b.id] : [b.id, a.id];
+          const pairKey = `${firstId}|${secondId}`;
+          if (!worktreeOverlapPairs.has(pairKey)) {
+            worktreeOverlapPairs.add(pairKey);
+            diagnostics.push({
+              code: "WORKTREE_MERGE_OVERLAP", severity: "warning",
+              message: `git_worktree tasks '${formatTaskLabelDemo(taskMap.get(firstId), firstId)}' and '${formatTaskLabelDemo(taskMap.get(secondId), secondId)}' have overlapping write_scope; plan merge reconciliation`,
+              task_ids: [firstId, secondId],
+            });
           }
-          buckets.push({ tasks: [task], barrierReason: reason });
         }
       }
+    }
 
-      buckets.forEach((b, idx) => {
-        const waveIndex = waves.length;
-        const lanes: WaveLane[] = b.tasks.map((t, laneIdx) => ({
-          lane_index: laneIdx, task_id: t.id, isolation_mode: t.isolation_mode, write_scope: t.write_scope, assigned_agent_id: t.assigned_agent_id ?? null,
-          worktree_branch: t.isolation_mode === "git_worktree" ? `lokiro/w${waveIndex}/${t.id.slice(0, 8)}` : null,
-          is_leaf: leafSet.has(t.id), requires_human_confirmation: humanConfirmSet.has(t.id), created_by_type: t.created_by_type ?? "human",
-        }));
-        waves.push({ wave_index: waveIndex, lanes, is_serial_barrier: idx > 0 || b.barrierReason !== null, barrier_reason: b.barrierReason });
+    for (const t of sortedTasks) {
+      plannedTasks.push({
+        task_id: t.id,
+        isolation_mode: t.isolation_mode,
+        write_scope: t.write_scope,
+        assigned_agent_id: t.assigned_agent_id ?? null,
+        worktree_branch: t.isolation_mode === "git_worktree" ? `lokiro/task/${sanitizeShortTaskIdDemo(t.id)}` : null,
+        is_leaf: leafSet.has(t.id),
+        requires_human_confirmation: humanConfirmSet.has(t.id),
+        created_by_type: t.created_by_type ?? "human",
+        depends_on_task_ids: Array.from(preds.get(t.id) ?? []).sort(),
       });
     }
   }
 
-  // Step 6: Visibility matrix & Channels (aligned with backend compiler.rs)
+  // Step 5: Visibility matrix & Channels (aligned with backend compiler.rs)
   const visibility_matrix: VisibilityEntry[] = [];
-  const taskWaveMap = new Map<string, number>();
-  for (const w of waves) { for (const lane of w.lanes) { taskWaveMap.set(lane.task_id, w.wave_index); } }
 
   const channelDeclaredTasks = new Map<string, Set<string>>();
   for (const id of subIds) {
@@ -578,13 +580,8 @@ export function compilePlanLocally(
   for (const id of subIds) {
     const task = taskMap.get(id)!;
     const mode = task.discovery_policy.mode;
-    const waveIdx = taskWaveMap.get(id) ?? 0;
     const up = Array.from(preds.get(id) ?? []).sort();
     const down = Array.from(adj.get(id) ?? []).sort();
-    const sameWave = waves
-        .find((w) => w.wave_index === waveIdx)
-        ?.lanes.map((l) => l.task_id)
-        .filter((pid) => pid !== id) ?? [];
 
     const peers = new Set<string>();
     const chs = new Set<string>();
@@ -595,12 +592,10 @@ export function compilePlanLocally(
     };
     const addTaskCh = (chs: Set<string>, topicPrefix = "Task") => { const ch = `task:${id}`; registerChannelTopic(ch, `${topicPrefix} channel for '${task.title}'`); chs.add(ch); };
 
-    if (mode === "isolated") { addTaskCh(chs, "Isolated task"); } else if (mode === "up_down_only") {
-      addHandoffs(peers, chs); addTaskCh(chs);
-    } else if (mode === "same_wave") {
-      for (const p of sameWave) peers.add(p);
+    if (mode === "isolated") {
+      addTaskCh(chs, "Isolated task");
+    } else if (mode === "up_down_only") {
       addHandoffs(peers, chs);
-      const waveCh = `wave:${waveIdx}`; registerChannelTopic(waveCh, `Wave ${waveIdx} parallel coordination`); chs.add(waveCh);
       addTaskCh(chs);
     } else if (mode === "channel_scoped") {
       for (const peerId of task.discovery_policy.allowed_peer_ids) { if (peerId !== id && included.has(peerId)) peers.add(peerId); }
@@ -611,7 +606,6 @@ export function compilePlanLocally(
     } else if (mode === "workspace_wide") {
       for (const other of subIds) { if (other !== id) peers.add(other); }
       registerChannelTopic("workspace:run", "Workspace-wide run coordination"); chs.add("workspace:run");
-      const waveCh = `wave:${waveIdx}`; registerChannelTopic(waveCh, `Wave ${waveIdx} coordination`); chs.add(waveCh);
       addTaskCh(chs);
     }
 
@@ -628,7 +622,7 @@ export function compilePlanLocally(
       return { name, topic: channelTopics.get(name) ?? `Channel ${name}`, participant_task_ids: participantIds, message_budget: messageBudget || 20 };
     });
 
-  // Step 7: ContextPlanEntry slicing plan (pinned docs, relevant task docs, and upstream handoffs)
+  // Step 6: ContextPlanEntry slicing plan (pinned docs, relevant task docs, and upstream handoffs)
   const pinnedIds = options.include_pinned_context ? Array.from(new Set(docs .filter((d) => d.pinned) .sort((a, b) => a.slug.localeCompare(b.slug) || a.id.localeCompare(b.id)) .map((d) => d.id))) : [];
 
   const context_plan: ContextPlanEntry[] = subIds.map((id) => {
@@ -643,13 +637,13 @@ export function compilePlanLocally(
   });
 
   // Deterministic pseudo-hash for demo mode
-  const rawHashInput = JSON.stringify({ entry: sortedEntries, subIds, waves: waves.map((w) => w.lanes.map((l) => l.task_id)) });
+  const rawHashInput = JSON.stringify({ entry: sortedEntries, subIds, tasks: plannedTasks.map((pt) => [pt.task_id, pt.depends_on_task_ids ?? []]) });
   let h = 2166136261;
   for (let i = 0; i < rawHashInput.length; i++) { h ^= rawHashInput.charCodeAt(i); h = Math.imul(h, 16777619); }
   const hex = (h >>> 0).toString(16).padStart(8, "0");
 
   return {
     plan_hash: `sha256:${hex}demo9a4e7c21b0f3`,
-    workspace_id: workspaceId, entry_task_ids: sortedEntries, included_task_ids: subIds, execution_order: executionOrder, leaf_task_ids: leafTaskIds, human_confirm_task_ids: humanConfirmIds, waves, channels, visibility_matrix, context_plan, diagnostics, has_errors: hasErrors, compiled_at: new Date().toISOString(),
+    workspace_id: workspaceId, entry_task_ids: sortedEntries, included_task_ids: subIds, execution_order: executionOrder, leaf_task_ids: leafTaskIds, human_confirm_task_ids: humanConfirmIds, tasks: plannedTasks, channels, visibility_matrix, context_plan, diagnostics, has_errors: hasErrors, compiled_at: new Date().toISOString(),
   };
 }

@@ -336,9 +336,9 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                         Some(OrchestratorCommand::RunResumed { run_id }) => {
                             let mode = resolve_dispatch_mode_for_resume(&state, &run_id).await;
                             if mode != RunDispatchMode::None {
-                                mark_ready_wave_steps_deferred_if_in_flight(&state, &run_id).await;
+                                mark_ready_steps_deferred_if_in_flight(&state, &run_id).await;
                             }
-                            dispatch_wave_for_mode(&state, &run_id, mode, "command.run_resumed").await;
+                            dispatch_run_for_mode(&state, &run_id, mode, "command.run_resumed").await;
                         }
                         Some(OrchestratorCommand::RunCancelled { run_id }) => { cleanup_run_orchestrator_state(&state, &run_id, true).await; }
                         Some(OrchestratorCommand::RecoverRun { run_id }) => {
@@ -421,17 +421,17 @@ async fn dispatch_workers(state: &AppState, run_id: &str, is_mock: bool) -> Loki
             tracing::warn!(run_id = %run_id_c, is_mock, error = %err, "stage 1 decompose phase failed");
         }
         let _ = state_c.store.set_run_decomposing(&run_id_c, false).await;
-        let res = if is_mock { dispatch_mock_wave(&state_c, &run_id_c).await } else { dispatch_live_wave(&state_c, &run_id_c).await };
-        if let Err(err) = res { tracing::warn!(run_id = %run_id_c, is_mock, error = %err, "wave dispatch failed after decompose"); }
+        let res = if is_mock { dispatch_mock_run(&state_c, &run_id_c).await } else { dispatch_live_run(&state_c, &run_id_c).await };
+        if let Err(err) = res { tracing::warn!(run_id = %run_id_c, is_mock, error = %err, "DAG dispatch failed after decompose"); }
     });
     if let Some(prev) = state.active_runs.write().await.insert(run_id.to_string(), handle) { prev.abort(); }
     Ok(())
 }
 
-/// Enables mock worker execution for `run_id`: Stage 1 Top-Down decomposition -> Bottom-Up compile -> Wave 0.
+/// Enables mock worker execution for `run_id`: Stage 1 Top-Down decomposition -> Bottom-Up DAG dispatch.
 pub async fn dispatch_mock_workers(state: &AppState, run_id: &str) -> LokiroResult<()> { dispatch_workers(state, run_id, true).await }
 
-/// Enables live runtime execution for `run_id`: Stage 1 Top-Down decomposition -> Bottom-Up compile -> Wave 0.
+/// Enables live runtime execution for `run_id`: Stage 1 Top-Down decomposition -> Bottom-Up DAG dispatch.
 pub async fn dispatch_live_workers(state: &AppState, run_id: &str) -> LokiroResult<()> { dispatch_workers(state, run_id, false).await }
 
 pub(super) async fn resolve_dispatch_mode_for_resume(state: &AppState, run_id: &str) -> RunDispatchMode {

@@ -1,4 +1,4 @@
-//! Core domain models, Master Context slicing, DAG-to-Wave compiler, and policy engine for Lokiro.
+//! Core domain models, Master Context slicing, DAG workflow compiler, and policy engine for Lokiro.
 
 pub mod compiler;
 pub mod context;
