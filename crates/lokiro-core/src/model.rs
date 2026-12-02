@@ -154,7 +154,7 @@ pub struct ContextPatchProposal {
 
 /// Bounded peer discovery visibility scope for an executing task.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[serde(rename_all = "snake_case")] pub enum DiscoveryMode { Isolated, #[default] UpDownOnly, SameWave, ChannelScoped, WorkspaceWide }
+#[serde(rename_all = "snake_case")] pub enum DiscoveryMode { Isolated, #[default] #[serde(alias = "same_wave")] UpDownOnly, ChannelScoped, WorkspaceWide }
 
 /// Fine-grained peer discovery and discussion budget constraints for a task.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -179,7 +179,7 @@ pub const MAX_CHILDREN_PER_PARENT: usize = 3;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[serde(rename_all = "snake_case")] pub enum TaskAuthorType { #[default] Human, Agent }
 
-/// Execution direction used by the DAG-to-Wave Workflow Compiler (unified Bottom-Up pipeline).
+/// Execution direction used by the DAG Workflow Compiler (unified Bottom-Up pipeline).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[serde(rename_all = "snake_case")] pub enum ExecutionOrder { TopDown, #[default] BottomUp }
 
@@ -230,7 +230,6 @@ pub struct TaskEdge {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CompileOptions {
     pub entry_task_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub max_parallel_per_wave: Option<usize>,
     #[serde(default = "default_true")] pub include_pinned_context: bool,
 }
 
@@ -249,10 +248,9 @@ pub struct CompilerDiagnostic {
     #[serde(default)] pub task_ids: Vec<String>,
 }
 
-/// A single parallel lane inside an execution wave.
+/// A single compiled task entry in a Bottom-Up DAG execution plan.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct WaveLane {
-    pub lane_index: usize,
+pub struct PlannedTask {
     pub task_id: String,
     pub isolation_mode: IsolationMode,
     #[serde(default)] pub write_scope: Vec<String>,
@@ -261,15 +259,7 @@ pub struct WaveLane {
     #[serde(default)] pub is_leaf: bool,
     #[serde(default)] pub requires_human_confirmation: bool,
     #[serde(default)] pub created_by_type: TaskAuthorType,
-}
-
-/// A topological wave of tasks scheduled either concurrently across lanes or behind a serial barrier.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct ExecutionWave {
-    pub wave_index: usize,
-    pub lanes: Vec<WaveLane>,
-    pub is_serial_barrier: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub barrier_reason: Option<String>,
+    #[serde(default)] pub depends_on_task_ids: Vec<String>,
 }
 
 /// A discussion channel automatically provisioned for a compiled workflow run.
@@ -299,7 +289,7 @@ pub struct ContextPlanEntry {
     #[serde(default)] pub upstream_handoff_task_ids: Vec<String>,
 }
 
-/// Deterministic output of the Lokiro DAG-to-Wave Workflow Compiler.
+/// Deterministic output of the Lokiro DAG Workflow Compiler.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CompiledPlan {
     pub plan_hash: String,
@@ -309,7 +299,7 @@ pub struct CompiledPlan {
     #[serde(default)] pub execution_order: ExecutionOrder,
     #[serde(default)] pub leaf_task_ids: Vec<String>,
     #[serde(default)] pub human_confirm_task_ids: Vec<String>,
-    pub waves: Vec<ExecutionWave>,
+    #[serde(default)] pub tasks: Vec<PlannedTask>,
     #[serde(default)] pub channels: Vec<CompiledChannelSpec>,
     #[serde(default)] pub visibility_matrix: Vec<VisibilityEntry>,
     #[serde(default)] pub context_plan: Vec<ContextPlanEntry>,
@@ -330,7 +320,6 @@ pub struct WorkflowRun {
     pub plan_hash: String,
     pub compiled_plan: CompiledPlan,
     pub status: RunStatus,
-    pub current_wave: usize,
     pub triggered_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub finished_at: Option<DateTime<Utc>>,
@@ -343,8 +332,6 @@ pub struct RunStep {
     pub id: String,
     pub run_id: String,
     pub task_id: String,
-    pub wave_index: usize,
-    pub lane_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub agent_id: Option<String>,
     pub status: TaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub worktree_path: Option<String>,
@@ -564,7 +551,7 @@ impl_snake_enum_conv!(IsolationMode, SharedLock => "shared_lock", GitWorktree =>
 
 impl_snake_enum_conv!(ApprovalPolicy, None => "none", BeforeExecute => "before_execute", OnContextWrite => "on_context_write", OnComplete => "on_complete", Always => "always");
 
-impl_snake_enum_conv!(DiscoveryMode, Isolated => "isolated", UpDownOnly => "up_down_only", SameWave => "same_wave", ChannelScoped => "channel_scoped", WorkspaceWide => "workspace_wide");
+impl_snake_enum_conv!(DiscoveryMode, Isolated => "isolated", UpDownOnly => "up_down_only", ChannelScoped => "channel_scoped", WorkspaceWide => "workspace_wide");
 
 impl_snake_enum_conv!(DiagnosticSeverity, Info => "info", Warning => "warning", Error => "error");
 

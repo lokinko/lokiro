@@ -698,8 +698,8 @@ pub(super) fn collect_rollup_child_task_ids(compiled_plan: &CompiledPlan, task: 
 pub(super) fn is_parent_rollup_task(compiled_plan: &CompiledPlan, task: &TaskNode, all_tasks: &[TaskNode]) -> bool {
     if compiled_plan.leaf_task_ids.iter().any(|id| id == &task.id)
     { return false; }
-    let lane_is_leaf = compiled_plan.waves.iter().flat_map(|w| w.lanes.iter()).find(|l| l.task_id == task.id).is_some_and(|l| l.is_leaf);
-    if lane_is_leaf { return false; }
+    let planned_is_leaf = compiled_plan.tasks.iter().find(|t| t.task_id == task.id).is_some_and(|t| t.is_leaf);
+    if planned_is_leaf { return false; }
     !collect_rollup_child_task_ids(compiled_plan, task, all_tasks).is_empty()
 }
 
@@ -998,7 +998,7 @@ pub(super) async fn retry_conflict_resolution(state: &AppState, conflict_id: &st
     if matches!(outcome, MergeFinalization::Merged { .. }) {
         // Auto-resolve any still-pending FileConflictOverride approvals tied to this conflict so
         // manual retry via `/api/v1/worktree-conflicts/{id}/retry` settles the approval gate
-        // without triggering a duplicate retry or duplicate wave dispatch.
+        // without triggering a duplicate retry or duplicate dispatch.
         if let Ok(pending_approvals) = state.store.list_approvals(&rec.workspace_id, Some(ApprovalStatus::Pending)).await
         {
             for app in pending_approvals {

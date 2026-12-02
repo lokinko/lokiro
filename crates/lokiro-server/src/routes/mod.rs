@@ -34,11 +34,13 @@ pub(super) use crate::workspace_path::{
 
 mod collab_context;
 mod connectors;
+pub mod fs;
 mod tasks_runs;
 mod workspaces;
 
 use collab_context::*;
 use connectors::*;
+use fs::*;
 use tasks_runs::*;
 use workspaces::*;
 
@@ -53,6 +55,8 @@ async fn sync_and_enrich_workspace_audit(state: &AppState, workspace_id: &str, r
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
+        .route("/api/v1/fs/directories", get(list_directories))
+        .route("/api/v1/fs/pick-directory", post(pick_directory))
         .route("/api/v1/workspaces", get(list_workspaces).post(create_workspace))
         .route("/api/v1/workspaces/resolve", post(resolve_workspace))
         .route("/api/v1/workspaces/sessions", get(list_workspace_sessions))

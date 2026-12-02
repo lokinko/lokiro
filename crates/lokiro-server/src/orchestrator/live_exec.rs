@@ -72,7 +72,7 @@ pub(super) fn shared_conversation_enabled(task: &TaskNode) -> bool {
     task.metadata.get("shared_conversation").and_then(Value::as_bool).unwrap_or(true)
 }
 
-pub(super) async fn dispatch_live_wave(state: &AppState, run_id: &str) -> LokiroResult<()> {
+pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroResult<()> {
     let run = state.store.get_run(run_id).await?;
     if run.status != lokiro_core::RunStatus::Running { return Ok(()); }
 
@@ -81,7 +81,7 @@ pub(super) async fn dispatch_live_wave(state: &AppState, run_id: &str) -> Lokiro
     let steps = state.store.list_run_steps(run_id).await?;
     let decomposing_tasks_for_run = state.store.get_active_decomposing_task_ids(run_id).await.unwrap_or_default();
 
-    let ready_steps: Vec<_> = steps.into_iter().filter(|s| { s.wave_index == run.current_wave && s.status == TaskStatus::Ready && !decomposing_tasks_for_run.contains(&s.task_id) }).collect();
+    let ready_steps: Vec<_> = steps.into_iter().filter(|s| { s.status == TaskStatus::Ready && !decomposing_tasks_for_run.contains(&s.task_id) }).collect();
 
     if ready_steps.is_empty() { return Ok(()); }
 
@@ -123,7 +123,7 @@ pub(super) async fn dispatch_live_wave(state: &AppState, run_id: &str) -> Lokiro
     let mut active_batch_groups = Vec::new();
     for (gkey, mut items) in batch_groups {
         if items.len() >= 2 {
-            items.sort_by(|a, b| { a.step.lane_index.cmp(&b.step.lane_index).then_with(|| a.task.id.cmp(&b.task.id)) });
+            items.sort_by(|a, b| { b.task.priority.cmp(&a.task.priority).then_with(|| a.task.created_at.cmp(&b.task.created_at)).then_with(|| a.task.id.cmp(&b.task.id)) });
             active_batch_groups.push((gkey, items));
         } else if let Some(single) = items.pop() { individuals.push(single); }
     }
@@ -161,7 +161,11 @@ pub(super) async fn dispatch_live_wave(state: &AppState, run_id: &str) -> Lokiro
             state_c.finish_in_flight_steps(&keys).await;
 
             if let Err(err) = res {
-                tracing::warn!(run_id = %run_id_c, parent_task_id = %parent_id_c, error = %err, "shared sibling conversation execution failed");
+                if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
+                    tracing::debug!(run_id = %run_id_c, parent_task_id = %parent_id_c, error = %err, "shared sibling group deferred by transient lease/claim contention");
+                } else {
+                    tracing::warn!(run_id = %run_id_c, parent_task_id = %parent_id_c, error = %err, "shared sibling conversation execution failed");
+                }
                 for (step, _) in &steps_and_tasks {
                     let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
                     handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
@@ -170,9 +174,9 @@ pub(super) async fn dispatch_live_wave(state: &AppState, run_id: &str) -> Lokiro
         });
     }
 
-    // 2. Dispatch multi-turn resumable sibling groups sequentially per parent lane (parallel across parents)
+    // 2. Dispatch multi-turn resumable sibling groups sequentially per parent (parallel across parents)
     for (gkey, mut items) in resumable_groups {
-        items.sort_by(|a, b| { a.step.lane_index.cmp(&b.step.lane_index).then_with(|| a.task.id.cmp(&b.task.id)) });
+        items.sort_by(|a, b| { b.task.priority.cmp(&a.task.priority).then_with(|| a.task.created_at.cmp(&b.task.created_at)).then_with(|| a.task.id.cmp(&b.task.id)) });
         let mut claimed_items = Vec::new();
         {
             let mut in_flight = state.in_flight_steps.lock().await;
@@ -192,13 +196,17 @@ pub(super) async fn dispatch_live_wave(state: &AppState, run_id: &str) -> Lokiro
             let _guard = lock.lock().await;
 
             for (step, _) in &step_items {
-                let res = execute_live_step_with_session(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &step.id, &step.task_id, step.lane_index, Some(&parent_id_c)).await;
+                let res = execute_live_step_with_session(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &step.id, &step.task_id, Some(&parent_id_c)).await;
 
                 let key = (run_id_c.clone(), step.task_id.clone());
                 state_c.finish_in_flight_steps(std::slice::from_ref(&key)).await;
 
                 if let Err(err) = res {
-                    tracing::warn!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step execution failed");
+                    if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
+                        tracing::debug!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step deferred by transient lease/claim contention");
+                    } else {
+                        tracing::warn!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step execution failed");
+                    }
                     let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
                     handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
                 }
@@ -218,12 +226,16 @@ pub(super) async fn dispatch_live_wave(state: &AppState, run_id: &str) -> Lokiro
         let step = item.step;
 
         tokio::spawn(async move {
-            let res = execute_live_step_with_session(&state_cloned, &workspace_cloned.id, Path::new(&workspace_cloned.root_path), &run_id_owned, &plan_cloned, &step.id, &step.task_id, step.lane_index, None).await;
+            let res = execute_live_step_with_session(&state_cloned, &workspace_cloned.id, Path::new(&workspace_cloned.root_path), &run_id_owned, &plan_cloned, &step.id, &step.task_id, None).await;
 
             state_cloned.finish_in_flight_steps(std::slice::from_ref(&key)).await;
 
             if let Err(err) = res {
-                tracing::warn!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live runtime step execution failed");
+                if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
+                    tracing::debug!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live worker step deferred by transient lease/claim contention");
+                } else {
+                    tracing::warn!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live runtime step execution failed");
+                }
                 let fallback_agent = format!("live-{}-{}", short_id(&run_id_owned), short_id(&step.task_id));
                 handle_worker_step_error(&state_cloned, &workspace_cloned.id, &run_id_owned, &step.task_id, &fallback_agent, &err).await;
             }
@@ -506,9 +518,9 @@ pub(super) async fn reconcile_task_outcome(
 
             if !requires_approval {
                 // Non-approval tasks (e.g. parent roll-up nodes): merge/cleanup FIRST, then
-                // submit handoff and advance waves so Wave N+1 / run completion always sees
-                // merged commits and never races ahead of conflict escalation.
-                let mut hold_wave_advancement = false;
+                // submit handoff and advance DAG dependencies so downstream tasks / run completion
+                // always see merged commits and never race ahead of conflict escalation.
+                let mut hold_run_advancement = false;
                 if let Some(pending) = pending_item {
                     if has_worktree_commits {
                         let item = take_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
@@ -519,9 +531,9 @@ pub(super) async fn reconcile_task_outcome(
                             }
                             Ok(MergeFinalization::Escalated { .. }) => {
                                 // `finalize_worktree_merge_inner` keeps `pending_worktree_merge`
-                                // persisted; submit handoff so task is Done while holding waves
-                                // until FileConflictOverride resolves.
-                                hold_wave_advancement = true;
+                                // persisted; submit handoff so task is Done while holding downstream
+                                // unlocking until FileConflictOverride resolves.
+                                hold_run_advancement = true;
                             }
                             Err(err) => {
                                 if !is_merge_already_in_flight_err(&err) {
@@ -539,10 +551,10 @@ pub(super) async fn reconcile_task_outcome(
                 let _ = state.lease_mgr.release_for_task(task_id);
                 state.reconcile_workspace_leases(workspace_id).await;
 
-                if !hold_wave_advancement {
+                if !hold_run_advancement {
                     if handoff.task_status == TaskStatus::Done {
                         advance_and_dispatch_run(state, workspace_id, run_id).await;
-                    } else { advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await; }
+                    } else { advance_run_for_in_review_task(state, workspace_id, run_id, task_id).await; }
                 }
             } else {
                 // Approval-gated tasks (e.g. leaf cases): register pending worktree merge BEFORE
@@ -573,7 +585,7 @@ pub(super) async fn reconcile_task_outcome(
                     if !has_worktree_commits
                         && let Some(pending) = pending_item
                     { let _ = cleanup_worktree_only(state, &pending).await; }
-                    advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await;
+                    advance_run_for_in_review_task(state, workspace_id, run_id, task_id).await;
                 } else if let Some(pending) = pending_item {
                     if has_worktree_commits {
                         let item = take_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
@@ -613,7 +625,7 @@ pub(super) async fn reconcile_task_outcome(
                             advance_and_dispatch_run(state, workspace_id, run_id).await;
                         }
                         Ok(MergeFinalization::Escalated { .. }) => {
-                            // Keep pending_worktree_merge persisted and hold wave advancement.
+                            // Keep pending_worktree_merge persisted and hold downstream unlocking.
                         }
                         Err(err) => {
                             if !is_merge_already_in_flight_err(&err) {
@@ -657,12 +669,12 @@ pub(super) async fn reconcile_task_outcome(
                                 return Err(err);
                             }
                         }
-                    } else { advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await; }
+                    } else { advance_run_for_in_review_task(state, workspace_id, run_id, task_id).await; }
                 } else {
                     let _ = cleanup_worktree_only(state, &pending).await;
-                    advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await;
+                    advance_run_for_in_review_task(state, workspace_id, run_id, task_id).await;
                 }
-            } else { advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await; }
+            } else { advance_run_for_in_review_task(state, workspace_id, run_id, task_id).await; }
         }
         TaskStatus::Failed
         | TaskStatus::Ready
@@ -687,7 +699,7 @@ pub(super) async fn merge_task_metadata(state: &AppState, task_id: &str, patch_e
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_live_step_with_session(
-    state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, compiled_plan: &CompiledPlan, step_id: &str, task_id: &str, lane_index: usize, session_parent_override: Option<&str>,
+    state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, compiled_plan: &CompiledPlan, step_id: &str, task_id: &str, session_parent_override: Option<&str>,
 ) -> LokiroResult<()> {
     let task = state.store.get_task(task_id).await?;
     let run_override = run_model_override(&state.store, run_id).await;
@@ -787,7 +799,7 @@ pub(super) async fn execute_live_step_with_session(
     let inherited_from_parent = session_continuation.is_some();
 
     let agent_id = format!("live-{}-{}-{}", binding.provider.as_str(), short_id(run_id), short_id(task_id));
-    let mut agent_meta = json!({ "lane": lane_index });
+    let mut agent_meta = json!({});
     if let Some(obj) = agent_meta.as_object_mut() { binding.telemetry.write_to_json_object(obj, None); }
 
     state.store.register_agent(AgentInfo {
@@ -809,7 +821,7 @@ pub(super) async fn execute_live_step_with_session(
             id: String::new(), workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), task_id: task_id.to_string(), job_kind: RuntimeJobKind::Step,
             status: RuntimeJobStatus::Running, provider: Some(binding.provider), transport: Some(binding.transport), agent_id: Some(agent_id.clone()), conversation_id: None,
             model: binding.telemetry.effective_model.clone(), effort: binding.effort, attempt_count: 1, last_error: None,
-            payload_json: json!({ "step_id": step_id, "lane_index": lane_index, "session_key": session_key, "phase": step_phase, "step_role": step_role, "child_task_ids": child_task_ids, "session_strategy": session_strategy }),
+            payload_json: json!({ "step_id": step_id, "session_key": session_key, "phase": step_phase, "step_role": step_role, "child_task_ids": child_task_ids, "session_strategy": session_strategy }),
             started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
         }).await?;
 
@@ -984,7 +996,7 @@ pub(super) async fn execute_live_shared_group(
     for (step, task) in steps_and_tasks {
         let agent_id = format!("live-{}-{}-{}", binding.provider.as_str(), short_id(run_id), short_id(&task.id));
 
-        let mut agent_meta = json!({ "lane": step.lane_index, "shared_conversation": true, "shared_parent_task_id": parent_task_id });
+        let mut agent_meta = json!({ "shared_conversation": true, "shared_parent_task_id": parent_task_id });
         if let Some(obj) = agent_meta.as_object_mut() { binding.telemetry.write_to_json_object(obj, None); }
 
         if let Err(err) = state.store.register_agent(AgentInfo {
@@ -997,7 +1009,11 @@ pub(super) async fn execute_live_shared_group(
         {
             Ok(claimed) => state.track_leases(&claimed.leases),
             Err(err) => {
-                let err_copy = match &err { LokiroError::Conflict(msg) => LokiroError::Conflict(msg.clone()), other => LokiroError::Runtime(other.to_string()) };
+                let err_copy = match &err {
+                    LokiroError::Conflict(msg) => LokiroError::Conflict(msg.clone()),
+                    LokiroError::LeaseDenied(msg) => LokiroError::LeaseDenied(msg.clone()),
+                    other => LokiroError::Runtime(other.to_string()),
+                };
                 cleanup_prepared(prepared, err_copy).await;
                 return Err(err);
             }
@@ -1007,7 +1023,7 @@ pub(super) async fn execute_live_shared_group(
                 id: String::new(), workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), task_id: task.id.clone(), job_kind: RuntimeJobKind::SharedGroup,
                 status: RuntimeJobStatus::Running, provider: Some(binding.provider), transport: Some(binding.transport), agent_id: Some(agent_id.clone()),
                 conversation_id: None, model: binding.telemetry.effective_model.clone(), effort: binding.effort, attempt_count: 1, last_error: None,
-                payload_json: json!({ "parent_task_id": parent_task_id, "step_id": step.id, "lane_index": step.lane_index }), started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
+                payload_json: json!({ "parent_task_id": parent_task_id, "step_id": step.id }), started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
             }).await
         {
             Ok(j) => j,

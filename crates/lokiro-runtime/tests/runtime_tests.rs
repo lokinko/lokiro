@@ -510,7 +510,7 @@ async fn antigravity_conversation_adapter_create_and_poll_lifecycle() {
                 conv_json("conv-abc", "RUN_STATE_RUNNING", "")
             } else if poll_ref.fetch_add(1, Ordering::SeqCst) == 0 {
                 conv_json("conv-abc", "RUN_STATE_RUNNING", "Working...")
-            } else { conv_json("conv-abc", "RUN_STATE_IDLE", "Implemented Wave 0 task via Antigravity") };
+            } else { conv_json("conv-abc", "RUN_STATE_IDLE", "Implemented leaf task via Antigravity") };
             ("200 OK", body)
         }
     }).await;
@@ -531,7 +531,7 @@ async fn antigravity_conversation_adapter_create_and_poll_lifecycle() {
 
     let (tx, mut rx) = mpsc::channel(16);
     let outcome = adapter.execute(ctx, tx).await.expect("execute conversation");
-    assert_eq!(outcome.summary, "Implemented Wave 0 task via Antigravity");
+    assert_eq!(outcome.summary, "Implemented leaf task via Antigravity");
     assert_eq!(poll_count.load(Ordering::SeqCst), 2);
 
     let mut saw_completed = false;
