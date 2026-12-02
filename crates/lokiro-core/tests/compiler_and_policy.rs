@@ -2,82 +2,37 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 
 use lokiro_core::{
-    AgentProvider, AgentTransport, AncestorContextSlice, ApprovalPolicy, CompileOptions,
-    CompiledChannelSpec, DashboardQueryOptions, DiscoveryMode, DiscoveryPolicy, DiscussionChannel,
-    EdgeKind, ExecutionOrder, FileLease, IsolationMode, LlmUsageRecord, LokiroError,
-    MasterContextDoc, SenderType, SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus,
-    UpstreamHandoffSlice, allowed_peers, analyze_context_cache_diagnostics, build_context_packet,
-    build_dashboard_snapshot, can_direct_message, can_discover, can_post_message,
-    compile_workflow, compile_workflow_with_docs, derive_prompt_cache_key, estimate_tokens,
-    remaining_budget, render_layered_context_sections, sanitize_context_summary,
-    score_doc_relevance, scopes_overlap, truncate_to_token_budget,
+    AgentProvider, AgentTransport, AncestorContextSlice, ApprovalPolicy, CompileOptions, CompiledChannelSpec, DashboardQueryOptions, DiscoveryMode, DiscoveryPolicy, DiscussionChannel,
+    EdgeKind, ExecutionOrder, FileLease, IsolationMode, LlmUsageRecord, LokiroError, MasterContextDoc, SenderType, SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus,
+    UpstreamHandoffSlice, allowed_peers, analyze_context_cache_diagnostics, build_context_packet, build_dashboard_snapshot, can_direct_message, can_discover, can_post_message,
+    compile_workflow, compile_workflow_with_docs, derive_prompt_cache_key, estimate_tokens, remaining_budget, render_layered_context_sections, sanitize_context_summary, score_doc_relevance, scopes_overlap, truncate_to_token_budget,
 };
 
-fn ts(sec: i64) -> chrono::DateTime<Utc> {
-    Utc.timestamp_opt(1_700_000_000 + sec, 0).unwrap()
-}
+fn ts(sec: i64) -> chrono::DateTime<Utc> { Utc.timestamp_opt(1_700_000_000 + sec, 0).unwrap() }
 
 fn make_task(id: &str, status: TaskStatus, isolation: IsolationMode, scope: &[&str]) -> TaskNode {
     TaskNode {
-        id: id.to_string(),
-        workspace_id: "ws-1".to_string(),
-        title: format!("Task {id}"),
-        description: format!("Description for {id}"),
-        status,
-        priority: 10,
-        isolation_mode: isolation,
-        approval_policy: ApprovalPolicy::None,
-        discovery_policy: DiscoveryPolicy::default(),
-        write_scope: scope.iter().map(|s| (*s).to_string()).collect(),
-        read_scope: Vec::new(),
-        context_doc_ids: Vec::new(),
-        assigned_agent_id: None,
-        preferred_provider: None,
-        created_by_type: TaskAuthorType::Human,
-        created_by_id: "human_director".to_string(),
-        parent_task_id: None,
-        kanban_column: "backlog".to_string(),
-        position_x: 0.0,
-        position_y: 0.0,
-        version: 1,
-        metadata: json!({}),
-        created_at: ts(1),
-        updated_at: ts(1),
+        id: id.to_string(), workspace_id: "ws-1".to_string(), title: format!("Task {id}"), description: format!("Description for {id}"), status, priority: 10,
+        isolation_mode: isolation, approval_policy: ApprovalPolicy::None, discovery_policy: DiscoveryPolicy::default(),
+        write_scope: scope.iter().map(|s| (*s).to_string()).collect(), read_scope: Vec::new(), context_doc_ids: Vec::new(), assigned_agent_id: None, preferred_provider: None,
+        created_by_type: TaskAuthorType::Human, created_by_id: "human_director".to_string(), parent_task_id: None, kanban_column: "backlog".to_string(), position_x: 0.0,
+        position_y: 0.0, version: 1, metadata: json!({}), created_at: ts(1), updated_at: ts(1),
     }
 }
 
 fn make_edge(from: &str, to: &str, kind: EdgeKind) -> TaskEdge {
-    TaskEdge {
-        id: format!("edge-{from}-{to}-{kind}"),
-        workspace_id: "ws-1".to_string(),
-        from_task_id: from.to_string(),
-        to_task_id: to.to_string(),
-        kind,
-        condition: None,
-        created_at: ts(1),
-    }
+    TaskEdge { id: format!("edge-{from}-{to}-{kind}"), workspace_id: "ws-1".to_string(), from_task_id: from.to_string(), to_task_id: to.to_string(), kind, condition: None, created_at: ts(1) }
 }
 
 #[test]
 fn diamond_dag_compiles_deterministically() {
     let tasks = vec![
-        make_task("d", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/d/**"]),
-        make_task("b", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/b/**"]),
-        make_task("c", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/c/**"]),
-        make_task("a", TaskStatus::Ready, IsolationMode::SharedLock, &["crates/a/**"]),
+        make_task("d", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/d/**"]), make_task("b", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/b/**"]),
+        make_task("c", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/c/**"]), make_task("a", TaskStatus::Ready, IsolationMode::SharedLock, &["crates/a/**"]),
     ];
-    let edges = vec![
-        make_edge("b", "d", EdgeKind::HardDependency),
-        make_edge("a", "b", EdgeKind::HardDependency),
-        make_edge("c", "d", EdgeKind::ArtifactHandoff),
-        make_edge("a", "c", EdgeKind::HardDependency),
-    ];
+    let edges = vec![make_edge("b", "d", EdgeKind::HardDependency), make_edge("a", "b", EdgeKind::HardDependency), make_edge("c", "d", EdgeKind::ArtifactHandoff), make_edge("a", "c", EdgeKind::HardDependency)];
 
-    let opts = CompileOptions {
-        entry_task_ids: vec!["a".to_string()],
-        max_parallel_per_wave: None,
-        include_pinned_context: true,
-    };
+    let opts = CompileOptions { entry_task_ids: vec!["a".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
 
     let plan1 = compile_workflow(&tasks, &edges, &["a".to_string()], &opts).unwrap();
     assert!(!plan1.has_errors);
@@ -108,28 +63,15 @@ fn diamond_dag_compiles_deterministically() {
 #[test]
 fn cycle_detection_returns_exact_cycle_path() {
     let tasks = vec![
-        make_task("a", TaskStatus::Ready, IsolationMode::ReadOnly, &[]),
-        make_task("b", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]),
-        make_task("c", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]),
-        make_task("d", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]),
+        make_task("a", TaskStatus::Ready, IsolationMode::ReadOnly, &[]), make_task("b", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]),
+        make_task("c", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]), make_task("d", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]),
     ];
-    let edges = vec![
-        make_edge("a", "b", EdgeKind::HardDependency),
-        make_edge("b", "c", EdgeKind::HardDependency),
-        make_edge("c", "b", EdgeKind::HardDependency),
-        make_edge("c", "d", EdgeKind::HardDependency),
-    ];
-    let opts = CompileOptions {
-        entry_task_ids: vec!["a".to_string()],
-        max_parallel_per_wave: None,
-        include_pinned_context: true,
-    };
+    let edges = vec![make_edge("a", "b", EdgeKind::HardDependency), make_edge("b", "c", EdgeKind::HardDependency), make_edge("c", "b", EdgeKind::HardDependency), make_edge("c", "d", EdgeKind::HardDependency)];
+    let opts = CompileOptions { entry_task_ids: vec!["a".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
 
     let err = compile_workflow(&tasks, &edges, &["a".to_string()], &opts).unwrap_err();
     match err {
-        LokiroError::CycleDetected(path) => {
-            assert_eq!(path, vec!["b", "c", "b"]);
-        }
+        LokiroError::CycleDetected(path) => { assert_eq!(path, vec!["b", "c", "b"]); }
         other => panic!("expected CycleDetected, got {other:?}"),
     }
 }
@@ -137,24 +79,12 @@ fn cycle_detection_returns_exact_cycle_path() {
 #[test]
 fn subtree_slicing_skips_cancelled_and_confirms_all_leaves() {
     let tasks = vec![
-        make_task("a", TaskStatus::Backlog, IsolationMode::SharedLock, &["a/**"]),
-        make_task("b", TaskStatus::Backlog, IsolationMode::SharedLock, &["b/**"]),
-        make_task("c", TaskStatus::Ready, IsolationMode::SharedLock, &["c/**"]),
-        make_task("d", TaskStatus::Backlog, IsolationMode::SharedLock, &["d/**"]),
-        make_task("e", TaskStatus::Cancelled, IsolationMode::SharedLock, &["e/**"]),
+        make_task("a", TaskStatus::Backlog, IsolationMode::SharedLock, &["a/**"]), make_task("b", TaskStatus::Backlog, IsolationMode::SharedLock, &["b/**"]),
+        make_task("c", TaskStatus::Ready, IsolationMode::SharedLock, &["c/**"]), make_task("d", TaskStatus::Backlog, IsolationMode::SharedLock, &["d/**"]), make_task("e", TaskStatus::Cancelled, IsolationMode::SharedLock, &["e/**"]),
     ];
-    let edges = vec![
-        make_edge("a", "b", EdgeKind::HardDependency),
-        make_edge("b", "c", EdgeKind::HardDependency),
-        make_edge("c", "d", EdgeKind::HardDependency),
-        make_edge("c", "e", EdgeKind::HardDependency),
-    ];
+    let edges = vec![make_edge("a", "b", EdgeKind::HardDependency), make_edge("b", "c", EdgeKind::HardDependency), make_edge("c", "d", EdgeKind::HardDependency), make_edge("c", "e", EdgeKind::HardDependency)];
 
-    let opts = CompileOptions {
-        entry_task_ids: vec!["c".to_string()],
-        max_parallel_per_wave: None,
-        include_pinned_context: true,
-    };
+    let opts = CompileOptions { entry_task_ids: vec!["c".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
     let plan = compile_workflow(&tasks, &edges, &["c".to_string()], &opts).unwrap();
     assert!(!plan.has_errors);
     assert_eq!(plan.included_task_ids, vec!["c", "d"]);
@@ -163,71 +93,34 @@ fn subtree_slicing_skips_cancelled_and_confirms_all_leaves() {
     assert_eq!(plan.waves.len(), 2);
     assert_eq!(plan.waves[0].lanes[0].task_id, "d");
     assert_eq!(plan.waves[1].lanes[0].task_id, "c");
-    assert!(
-        plan.diagnostics
-            .iter()
-            .any(|d| d.code == "CANCELLED_DOWNSTREAM_SKIPPED")
-    );
-    assert!(
-        plan.diagnostics
-            .iter()
-            .any(|d| d.code == "LEAF_HUMAN_CONFIRMATION_ENABLED")
-    );
+    assert!(plan.diagnostics.iter().any(|d| d.code == "CANCELLED_DOWNSTREAM_SKIPPED"));
+    assert!(plan.diagnostics.iter().any(|d| d.code == "LEAF_HUMAN_CONFIRMATION_ENABLED"));
 }
 
 #[test]
 fn write_scope_overlap_auto_serializes_shared_lock_and_parallelizes_worktrees() {
     // Verify scopes_overlap predicate directly
-    assert!(scopes_overlap(
-        &["crates/lokiro-core/**".to_string()],
-        &["crates/lokiro-core/src/compiler.rs".to_string()]
-    ));
-    assert!(scopes_overlap(
-        &["src/**".to_string()],
-        &["src/api/*".to_string()]
-    ));
-    assert!(!scopes_overlap(
-        &["crates/lokiro-core/**".to_string()],
-        &["crates/lokiro-store/**".to_string()]
-    ));
-    assert!(!scopes_overlap(
-        &["crates/lokiro-core/src/a.rs".to_string()],
-        &["crates/lokiro-core/src/b.rs".to_string()]
-    ));
-    assert!(!scopes_overlap(
-        &["crates/core/**".to_string()],
-        &["crates/core-extra/**".to_string()]
-    ));
+    assert!(scopes_overlap(&["crates/lokiro-core/**".to_string()], &["crates/lokiro-core/src/compiler.rs".to_string()]));
+    assert!(scopes_overlap(&["src/**".to_string()], &["src/api/*".to_string()]));
+    assert!(!scopes_overlap(&["crates/lokiro-core/**".to_string()], &["crates/lokiro-store/**".to_string()]));
+    assert!(!scopes_overlap(&["crates/lokiro-core/src/a.rs".to_string()], &["crates/lokiro-core/src/b.rs".to_string()]));
+    assert!(!scopes_overlap(&["crates/core/**".to_string()], &["crates/core-extra/**".to_string()]));
 
     // SharedLock overlap splits into parallel wave + serial barrier
     let mut root = make_task("root", TaskStatus::Ready, IsolationMode::ReadOnly, &[]);
     root.priority = 100;
     let mut t1 = make_task("t1", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/core/**"]);
     t1.priority = 50;
-    let mut t2 = make_task(
-        "t2",
-        TaskStatus::Backlog,
-        IsolationMode::SharedLock,
-        &["crates/core/src/model.rs"],
-    );
+    let mut t2 = make_task("t2", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/core/src/model.rs"]);
     t2.priority = 40;
     let mut t3 = make_task("t3", TaskStatus::Backlog, IsolationMode::SharedLock, &["web/**"]);
     t3.priority = 30;
 
-    let edges = vec![
-        make_edge("root", "t1", EdgeKind::HardDependency),
-        make_edge("root", "t2", EdgeKind::HardDependency),
-        make_edge("root", "t3", EdgeKind::HardDependency),
-    ];
+    let edges = vec![make_edge("root", "t1", EdgeKind::HardDependency), make_edge("root", "t2", EdgeKind::HardDependency), make_edge("root", "t3", EdgeKind::HardDependency)];
 
-    let opts = CompileOptions {
-        entry_task_ids: vec!["root".to_string()],
-        max_parallel_per_wave: None,
-        include_pinned_context: true,
-    };
+    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
 
-    let plan = compile_workflow(&[root.clone(), t1, t2, t3], &edges, &["root".to_string()], &opts)
-        .unwrap();
+    let plan = compile_workflow(&[root.clone(), t1, t2, t3], &edges, &["root".to_string()], &opts).unwrap();
     assert_eq!(plan.waves.len(), 3);
     // Wave 0: t1 (crates/core/**) and t3 (web/**) leaves run in parallel
     assert!(!plan.waves[0].is_serial_barrier);
@@ -238,87 +131,38 @@ fn write_scope_overlap_auto_serializes_shared_lock_and_parallelizes_worktrees() 
     assert_eq!(plan.waves[1].lanes[0].task_id, "t2");
     // Wave 2: root rolls up confirmed leaves
     assert_eq!(plan.waves[2].lanes[0].task_id, "root");
-    assert!(
-        plan.diagnostics
-            .iter()
-            .any(|d| d.code == "SERIAL_BARRIER_INSERTED")
-    );
+    assert!(plan.diagnostics.iter().any(|d| d.code == "SERIAL_BARRIER_INSERTED"));
 
     // GitWorktree tasks with overlapping write_scope remain in the SAME Wave 0 with warning
     let w1 = make_task("w1", TaskStatus::Backlog, IsolationMode::GitWorktree, &["crates/core/**"]);
-    let w2 = make_task(
-        "w2",
-        TaskStatus::Backlog,
-        IsolationMode::GitWorktree,
-        &["crates/core/src/compiler.rs"],
-    );
-    let wt_edges = vec![
-        make_edge("root", "w1", EdgeKind::HardDependency),
-        make_edge("root", "w2", EdgeKind::HardDependency),
-    ];
+    let w2 = make_task("w2", TaskStatus::Backlog, IsolationMode::GitWorktree, &["crates/core/src/compiler.rs"]);
+    let wt_edges = vec![make_edge("root", "w1", EdgeKind::HardDependency), make_edge("root", "w2", EdgeKind::HardDependency)];
     let wt_plan = compile_workflow(&[root, w1, w2], &wt_edges, &["root".to_string()], &opts).unwrap();
     assert_eq!(wt_plan.waves.len(), 2);
     assert_eq!(wt_plan.waves[0].lanes.len(), 2);
     assert!(!wt_plan.waves[0].is_serial_barrier);
     assert_eq!(wt_plan.waves[1].lanes[0].task_id, "root");
-    assert!(
-        wt_plan
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "WORKTREE_MERGE_OVERLAP")
-    );
+    assert!(wt_plan .diagnostics.iter().any(|d| d.code == "WORKTREE_MERGE_OVERLAP"));
 }
 
 #[test]
 fn discovery_isolation_visibility_and_message_budgets() {
     let mut t_iso = make_task("iso", TaskStatus::Ready, IsolationMode::ReadOnly, &[]);
-    t_iso.discovery_policy = DiscoveryPolicy {
-        mode: DiscoveryMode::Isolated,
-        ..Default::default()
-    };
+    t_iso.discovery_policy = DiscoveryPolicy { mode: DiscoveryMode::Isolated, ..Default::default() };
 
     let mut t_updown = make_task("updown", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
-    t_updown.discovery_policy = DiscoveryPolicy {
-        mode: DiscoveryMode::UpDownOnly,
-        max_messages_per_run: 5,
-        allow_direct_peer_messaging: true,
-        ..Default::default()
-    };
+    t_updown.discovery_policy = DiscoveryPolicy { mode: DiscoveryMode::UpDownOnly, max_messages_per_run: 5, allow_direct_peer_messaging: true, ..Default::default() };
 
     let mut t_wave1 = make_task("w1", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
-    t_wave1.discovery_policy = DiscoveryPolicy {
-        mode: DiscoveryMode::SameWave,
-        max_messages_per_run: 3,
-        ..Default::default()
-    };
+    t_wave1.discovery_policy = DiscoveryPolicy { mode: DiscoveryMode::SameWave, max_messages_per_run: 3, ..Default::default() };
 
     let mut t_wave2 = make_task("w2", TaskStatus::Backlog, IsolationMode::ReadOnly, &[]);
-    t_wave2.discovery_policy = DiscoveryPolicy {
-        mode: DiscoveryMode::ChannelScoped,
-        allowed_channels: vec!["backend-sync".to_string()],
-        allowed_peer_ids: vec!["w1".to_string()],
-        max_messages_per_run: 2,
-        ..Default::default()
-    };
+    t_wave2.discovery_policy = DiscoveryPolicy { mode: DiscoveryMode::ChannelScoped, allowed_channels: vec!["backend-sync".to_string()], allowed_peer_ids: vec!["w1".to_string()], max_messages_per_run: 2, ..Default::default() };
 
-    let edges = vec![
-        make_edge("iso", "updown", EdgeKind::HardDependency),
-        make_edge("updown", "w1", EdgeKind::HardDependency),
-        make_edge("updown", "w2", EdgeKind::HardDependency),
-    ];
-    let opts = CompileOptions {
-        entry_task_ids: vec!["iso".to_string()],
-        max_parallel_per_wave: None,
-        include_pinned_context: true,
-    };
+    let edges = vec![make_edge("iso", "updown", EdgeKind::HardDependency), make_edge("updown", "w1", EdgeKind::HardDependency), make_edge("updown", "w2", EdgeKind::HardDependency)];
+    let opts = CompileOptions { entry_task_ids: vec!["iso".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
 
-    let plan = compile_workflow(
-        &[t_iso.clone(), t_updown.clone(), t_wave1.clone(), t_wave2.clone()],
-        &edges,
-        &["iso".to_string()],
-        &opts,
-    )
-    .unwrap();
+    let plan = compile_workflow(&[t_iso.clone(), t_updown.clone(), t_wave1.clone(), t_wave2.clone()], &edges, &["iso".to_string()], &opts).unwrap();
 
     // Isolated sees nobody
     assert!(allowed_peers(&plan, "iso").is_empty());
@@ -341,24 +185,11 @@ fn discovery_isolation_visibility_and_message_budgets() {
 
     // Message budget evaluation & HumanDirector bypass
     let channel = DiscussionChannel {
-        id: "ch-1".to_string(),
-        workspace_id: "ws-1".to_string(),
-        run_id: Some("run-1".to_string()),
-        name: "backend-sync".to_string(),
-        topic: "Sync".to_string(),
-        participant_task_ids: vec!["w2".to_string()],
-        message_budget: 2,
-        created_at: ts(1),
+        id: "ch-1".to_string(), workspace_id: "ws-1".to_string(), run_id: Some("run-1".to_string()), name: "backend-sync".to_string(), topic: "Sync".to_string(), participant_task_ids: vec!["w2".to_string()], message_budget: 2, created_at: ts(1),
     };
     assert_eq!(remaining_budget(2, 1), 1);
-    assert_eq!(
-        can_post_message(&channel, Some(&t_wave2), SenderType::Agent, 0, 0).unwrap(),
-        1
-    );
-    assert_eq!(
-        can_post_message(&channel, Some(&t_wave2), SenderType::Agent, 1, 1).unwrap(),
-        0
-    );
+    assert_eq!(can_post_message(&channel, Some(&t_wave2), SenderType::Agent, 0, 0).unwrap(), 1);
+    assert_eq!(can_post_message(&channel, Some(&t_wave2), SenderType::Agent, 1, 1).unwrap(), 0);
     let err = can_post_message(&channel, Some(&t_wave2), SenderType::Agent, 2, 2).unwrap_err();
     assert!(matches!(err, LokiroError::PolicyViolation(_)));
 
@@ -368,82 +199,34 @@ fn discovery_isolation_visibility_and_message_budgets() {
 
 #[test]
 fn context_packet_slicing_respects_pinned_scoring_and_budget() {
-    let mut task = make_task(
-        "t1",
-        TaskStatus::Ready,
-        IsolationMode::SharedLock,
-        &["crates/lokiro-core/**"],
-    );
+    let mut task = make_task("t1", TaskStatus::Ready, IsolationMode::SharedLock, &["crates/lokiro-core/**"]);
     task.context_doc_ids = vec!["doc-explicit".to_string()];
 
     let docs = vec![
         MasterContextDoc {
-            id: "doc-pinned".to_string(),
-            workspace_id: "ws-1".to_string(),
-            slug: "invariants".to_string(),
-            title: "Invariants".to_string(),
-            content: "Always obey WAL.".to_string(),
-            version: 1,
-            pinned: true,
-            tags: vec![],
-            updated_by: "human".to_string(),
-            created_at: ts(1),
-            updated_at: ts(1),
+            id: "doc-pinned".to_string(), workspace_id: "ws-1".to_string(), slug: "invariants".to_string(), title: "Invariants".to_string(),
+            content: "Always obey WAL.".to_string(), version: 1, pinned: true, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
         },
         MasterContextDoc {
-            id: "doc-explicit".to_string(),
-            workspace_id: "ws-1".to_string(),
-            slug: "api".to_string(),
-            title: "API".to_string(),
-            content: "Use rmcp 3.12.".to_string(),
-            version: 1,
-            pinned: false,
-            tags: vec![],
-            updated_by: "human".to_string(),
-            created_at: ts(1),
-            updated_at: ts(1),
+            id: "doc-explicit".to_string(), workspace_id: "ws-1".to_string(), slug: "api".to_string(), title: "API".to_string(), content: "Use rmcp 3.12.".to_string(),
+            version: 1, pinned: false, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
         },
         MasterContextDoc {
-            id: "doc-tagged".to_string(),
-            workspace_id: "ws-1".to_string(),
-            slug: "core-guide".to_string(),
-            title: "Core Guide".to_string(),
-            content: "x".repeat(400),
-            version: 1,
-            pinned: false,
-            tags: vec!["lokiro-core".to_string()],
-            updated_by: "human".to_string(),
-            created_at: ts(1),
-            updated_at: ts(1),
+            id: "doc-tagged".to_string(), workspace_id: "ws-1".to_string(), slug: "core-guide".to_string(), title: "Core Guide".to_string(), content: "x".repeat(400),
+            version: 1, pinned: false, tags: vec!["lokiro-core".to_string()], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
         },
     ];
 
-    let plan = compile_workflow_with_docs(&[task.clone()], &[], &docs, &["t1".to_string()], &CompileOptions {
-        entry_task_ids: vec!["t1".to_string()],
-        max_parallel_per_wave: None,
-        include_pinned_context: true,
-    })
-    .unwrap();
+    let plan = compile_workflow_with_docs(&[task.clone()], &[], &docs, &["t1".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
     assert_eq!(plan.context_plan[0].pinned_doc_ids, vec!["doc-pinned"]);
-    assert_eq!(
-        plan.context_plan[0].doc_ids,
-        vec!["doc-explicit", "doc-tagged"]
-    );
+    assert_eq!(plan.context_plan[0].doc_ids, vec!["doc-explicit", "doc-tagged"]);
 
     let packet = build_context_packet(
-        &task,
-        Some("run-1"),
-        &docs,
+        &task, Some("run-1"), &docs,
         vec![UpstreamHandoffSlice {
-            task_id: "t0".to_string(),
-            task_title: "T0".to_string(),
-            edge_kind: EdgeKind::HardDependency,
-            diff_summary: None,
-            handoff_summary: Some("Done".to_string()),
+            task_id: "t0".to_string(), task_title: "T0".to_string(), edge_kind: EdgeKind::HardDependency, diff_summary: None, handoff_summary: Some("Done".to_string()),
         }],
-        vec![],
-        vec![],
-        Some(50),
+        vec![], vec![], Some(50),
     );
     assert_eq!(packet.pinned_docs.len(), 1);
     assert_eq!(packet.scoped_docs.len(), 1);
@@ -465,26 +248,11 @@ fn bottom_up_compilation_runs_leaves_first_and_enforces_human_confirm_on_leaves(
     let mut leaf3 = make_task("leaf3", TaskStatus::Backlog, IsolationMode::GitWorktree, &["leaf3/**"]);
     leaf3.parent_task_id = Some("root".to_string());
 
-    let edges = vec![
-        make_edge("root", "mid", EdgeKind::HardDependency),
-        make_edge("root", "leaf3", EdgeKind::HardDependency),
-        make_edge("mid", "leaf1", EdgeKind::HardDependency),
-        make_edge("mid", "leaf2", EdgeKind::HardDependency),
-    ];
+    let edges = vec![make_edge("root", "mid", EdgeKind::HardDependency), make_edge("root", "leaf3", EdgeKind::HardDependency), make_edge("mid", "leaf1", EdgeKind::HardDependency), make_edge("mid", "leaf2", EdgeKind::HardDependency)];
 
-    let opts = CompileOptions {
-        entry_task_ids: vec!["root".to_string()],
-        max_parallel_per_wave: None,
-        include_pinned_context: true,
-    };
+    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
 
-    let plan = compile_workflow(
-        &[root, mid, leaf1, leaf2, leaf3],
-        &edges,
-        &["root".to_string()],
-        &opts,
-    )
-    .unwrap();
+    let plan = compile_workflow(&[root, mid, leaf1, leaf2, leaf3], &edges, &["root".to_string()], &opts).unwrap();
 
     assert!(!plan.has_errors);
     assert_eq!(plan.execution_order, ExecutionOrder::BottomUp);
@@ -496,15 +264,9 @@ fn bottom_up_compilation_runs_leaves_first_and_enforces_human_confirm_on_leaves(
     let w0: Vec<&str> = plan.waves[0].lanes.iter().map(|l| l.task_id.as_str()).collect();
     assert_eq!(w0, vec!["leaf1", "leaf2", "leaf3"]);
     assert!(plan.waves[0].lanes.iter().all(|l| l.is_leaf && l.requires_human_confirmation));
-    assert_eq!(
-        plan.waves[1].lanes.iter().map(|l| l.task_id.as_str()).collect::<Vec<_>>(),
-        vec!["mid"]
-    );
+    assert_eq!(plan.waves[1].lanes.iter().map(|l| l.task_id.as_str()).collect::<Vec<_>>(), vec!["mid"]);
     assert!(!plan.waves[1].lanes[0].is_leaf);
-    assert_eq!(
-        plan.waves[2].lanes.iter().map(|l| l.task_id.as_str()).collect::<Vec<_>>(),
-        vec!["root"]
-    );
+    assert_eq!(plan.waves[2].lanes.iter().map(|l| l.task_id.as_str()).collect::<Vec<_>>(), vec!["root"]);
 
     // Context plan flows bottom-up: mid receives handoffs from leaf1, leaf2; root from mid, leaf3
     let mid_ctx = plan.context_plan.iter().find(|c| c.task_id == "mid").unwrap();
@@ -525,32 +287,16 @@ fn hierarchy_guardrails_flag_exceeding_max_children_and_agent_depth() {
     grand.created_by_type = TaskAuthorType::Agent;
 
     let edges = vec![
-        make_edge("root", "a1", EdgeKind::HardDependency),
-        make_edge("root", "a2", EdgeKind::HardDependency),
-        make_edge("root", "a3", EdgeKind::HardDependency),
-        make_edge("root", "a4", EdgeKind::HardDependency),
-        make_edge("a1", "grand", EdgeKind::HardDependency),
+        make_edge("root", "a1", EdgeKind::HardDependency), make_edge("root", "a2", EdgeKind::HardDependency), make_edge("root", "a3", EdgeKind::HardDependency),
+        make_edge("root", "a4", EdgeKind::HardDependency), make_edge("a1", "grand", EdgeKind::HardDependency),
     ];
 
-    let opts = CompileOptions {
-        entry_task_ids: vec!["root".to_string()],
-        max_parallel_per_wave: None,
-        include_pinned_context: true,
-    };
+    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], max_parallel_per_wave: None, include_pinned_context: true };
 
-    let plan = compile_workflow(&[root, a1, a2, a3, a4, grand], &edges, &["root".to_string()], &opts)
-        .unwrap();
+    let plan = compile_workflow(&[root, a1, a2, a3, a4, grand], &edges, &["root".to_string()], &opts).unwrap();
     assert!(plan.has_errors);
-    assert!(
-        plan.diagnostics
-            .iter()
-            .any(|d| d.code == "HIERARCHY_MAX_CHILDREN_EXCEEDED")
-    );
-    assert!(
-        plan.diagnostics
-            .iter()
-            .any(|d| d.code == "AGENT_SUBTASK_DEPTH_EXCEEDED")
-    );
+    assert!(plan.diagnostics.iter().any(|d| d.code == "HIERARCHY_MAX_CHILDREN_EXCEEDED"));
+    assert!(plan.diagnostics.iter().any(|d| d.code == "AGENT_SUBTASK_DEPTH_EXCEEDED"));
 }
 
 #[test]
@@ -561,164 +307,70 @@ fn context_packet_with_hierarchy_updates_fields_tokens_and_hash() {
     let base_tokens = base.total_estimated_tokens;
 
     let ancestors = vec![AncestorContextSlice {
-        task_id: "root".to_string(),
-        title: "Root Goal".to_string(),
-        description: "Build auth + billing cleanly".to_string(),
-        decomposition_summary: Some("Split into Auth and Billing leaves".to_string()),
-        shared_conversation_id: Some("conv-parent-1".to_string()),
+        task_id: "root".to_string(), title: "Root Goal".to_string(), description: "Build auth + billing cleanly".to_string(),
+        decomposition_summary: Some("Split into Auth and Billing leaves".to_string()), shared_conversation_id: Some("conv-parent-1".to_string()),
     }];
     let siblings = vec![SiblingTaskSlice {
-        task_id: "leaf-2".to_string(),
-        title: "Billing Leaf".to_string(),
-        status: TaskStatus::Ready,
-        write_scope: vec!["src/billing/**".to_string()],
-        handoff_summary: Some("Schema drafted".to_string()),
+        task_id: "leaf-2".to_string(), title: "Billing Leaf".to_string(), status: TaskStatus::Ready, write_scope: vec!["src/billing/**".to_string()], handoff_summary: Some("Schema drafted".to_string()),
     }];
 
-    let enriched_a = base.clone().with_hierarchy(
-        ancestors.clone(),
-        siblings.clone(),
-        Some("conv-parent-1".to_string()),
-        Some("group:root".to_string()),
-    );
-    let enriched_b = base.with_hierarchy(
-        ancestors,
-        siblings,
-        Some("conv-parent-1".to_string()),
-        Some("group:root".to_string()),
-    );
+    let enriched_a = base.clone().with_hierarchy(ancestors.clone(), siblings.clone(), Some("conv-parent-1".to_string()), Some("group:root".to_string()));
+    let enriched_b = base.with_hierarchy(ancestors, siblings, Some("conv-parent-1".to_string()), Some("group:root".to_string()));
 
     assert_eq!(enriched_a.ancestor_chain.len(), 1);
     assert_eq!(enriched_a.sibling_tasks.len(), 1);
-    assert_eq!(
-        enriched_a.shared_conversation_id.as_deref(),
-        Some("conv-parent-1")
-    );
-    assert_eq!(
-        enriched_a.shared_context_group.as_deref(),
-        Some("group:root")
-    );
+    assert_eq!(enriched_a.shared_conversation_id.as_deref(), Some("conv-parent-1"));
+    assert_eq!(enriched_a.shared_context_group.as_deref(), Some("group:root"));
     assert!(enriched_a.total_estimated_tokens > base_tokens);
     assert_ne!(enriched_a.packet_sha256, base_sha);
     assert_eq!(enriched_a.packet_sha256, enriched_b.packet_sha256);
-    assert_eq!(
-        enriched_a.total_estimated_tokens,
-        enriched_b.total_estimated_tokens
-    );
+    assert_eq!(enriched_a.total_estimated_tokens, enriched_b.total_estimated_tokens);
 }
 
 #[test]
 fn context_packet_enforces_full_section_budget_with_utf8_safety() {
-    let mut task = make_task(
-        "leaf-budget",
-        TaskStatus::Ready,
-        IsolationMode::GitWorktree,
-        &["crates/lokiro-core/**"],
-    );
+    let mut task = make_task("leaf-budget", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/lokiro-core/**"]);
     task.context_doc_ids = vec!["doc-scoped-huge".to_string()];
 
     let docs = vec![
         MasterContextDoc {
-            id: "doc-pinned-huge".to_string(),
-            workspace_id: "ws-1".to_string(),
-            slug: "01-architecture".to_string(),
-            title: "核心架构规范".to_string(),
-            content: "中文架构说明🚀".repeat(200),
-            version: 1,
-            pinned: true,
-            tags: vec![],
-            updated_by: "human".to_string(),
-            created_at: ts(1),
-            updated_at: ts(1),
+            id: "doc-pinned-huge".to_string(), workspace_id: "ws-1".to_string(), slug: "01-architecture".to_string(), title: "核心架构规范".to_string(),
+            content: "中文架构说明🚀".repeat(200), version: 1, pinned: true, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
         },
         MasterContextDoc {
-            id: "doc-scoped-huge".to_string(),
-            workspace_id: "ws-1".to_string(),
-            slug: "02-scoped".to_string(),
-            title: "Scoped Guide".to_string(),
-            content: "Scoped content ".repeat(300),
-            version: 1,
-            pinned: false,
-            tags: vec!["lokiro-core".to_string()],
-            updated_by: "human".to_string(),
-            created_at: ts(1),
-            updated_at: ts(1),
+            id: "doc-scoped-huge".to_string(), workspace_id: "ws-1".to_string(), slug: "02-scoped".to_string(), title: "Scoped Guide".to_string(),
+            content: "Scoped content ".repeat(300), version: 1, pinned: false, tags: vec!["lokiro-core".to_string()], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
         },
     ];
 
     let handoffs = vec![UpstreamHandoffSlice {
-        task_id: "up-1".to_string(),
-        task_title: "Upstream Core Parser".to_string(),
-        edge_kind: EdgeKind::ArtifactHandoff,
-        diff_summary: Some("diff --git a/src/lib.rs b/src/lib.rs ".repeat(120)),
-        handoff_summary: Some("已完成核心解析器优化🎯".repeat(120)),
+        task_id: "up-1".to_string(), task_title: "Upstream Core Parser".to_string(), edge_kind: EdgeKind::ArtifactHandoff, diff_summary: Some("diff --git a/src/lib.rs b/src/lib.rs ".repeat(120)), handoff_summary: Some("已完成核心解析器优化🎯".repeat(120)),
     }];
 
     let leases = vec![FileLease {
-        id: "lease-1".to_string(),
-        workspace_id: "ws-1".to_string(),
-        run_id: Some("run-1".to_string()),
-        task_id: "leaf-other".to_string(),
-        agent_id: "agent-other".to_string(),
-        glob_pattern: "crates/lokiro-server/src/orchestrator.rs".to_string(),
-        exclusive: true,
-        acquired_at: ts(1),
-        expires_at: ts(600),
+        id: "lease-1".to_string(), workspace_id: "ws-1".to_string(), run_id: Some("run-1".to_string()), task_id: "leaf-other".to_string(), agent_id: "agent-other".to_string(),
+        glob_pattern: "crates/lokiro-server/src/orchestrator.rs".to_string(), exclusive: true, acquired_at: ts(1), expires_at: ts(600),
     }];
 
     let channels = vec![CompiledChannelSpec {
-        name: "core-sync".to_string(),
-        topic: "Synchronize core schema invariants".to_string(),
-        participant_task_ids: vec!["leaf-budget".to_string()],
-        message_budget: 10,
+        name: "core-sync".to_string(), topic: "Synchronize core schema invariants".to_string(), participant_task_ids: vec!["leaf-budget".to_string()], message_budget: 10,
     }];
 
     let budget = 240usize;
-    let packet = build_context_packet(
-        &task,
-        Some("run-1"),
-        &docs,
-        handoffs,
-        leases,
-        channels,
-        Some(budget),
-    );
-    assert!(
-        packet.total_estimated_tokens <= budget,
-        "base packet exceeded budget: {} > {}",
-        packet.total_estimated_tokens,
-        budget
-    );
+    let packet = build_context_packet(&task, Some("run-1"), &docs, handoffs, leases, channels, Some(budget));
+    assert!(packet.total_estimated_tokens <= budget, "base packet exceeded budget: {} > {}", packet.total_estimated_tokens, budget);
     assert_eq!(packet.total_estimated_tokens, packet.section_tokens.total());
 
     // Now attach large ancestors and siblings via with_hierarchy — must remain strictly <= budget.
     let ancestors = vec![AncestorContextSlice {
-        task_id: "parent-1".to_string(),
-        title: "Parent Root Goal".to_string(),
-        description: "优化整个上下文与缓存流水线".repeat(80),
-        decomposition_summary: Some("拆解为三个子任务".repeat(80)),
-        shared_conversation_id: Some("conv-1".to_string()),
+        task_id: "parent-1".to_string(), title: "Parent Root Goal".to_string(), description: "优化整个上下文与缓存流水线".repeat(80), decomposition_summary: Some("拆解为三个子任务".repeat(80)), shared_conversation_id: Some("conv-1".to_string()),
     }];
     let siblings = vec![SiblingTaskSlice {
-        task_id: "sib-1".to_string(),
-        title: "Sibling Runtime".to_string(),
-        status: TaskStatus::Running,
-        write_scope: vec!["crates/lokiro-runtime/**".to_string()],
-        handoff_summary: Some("运行时变更详情".repeat(100)),
+        task_id: "sib-1".to_string(), title: "Sibling Runtime".to_string(), status: TaskStatus::Running, write_scope: vec!["crates/lokiro-runtime/**".to_string()], handoff_summary: Some("运行时变更详情".repeat(100)),
     }];
 
-    let enriched = packet.with_hierarchy(
-        ancestors,
-        siblings,
-        Some("conv-1".to_string()),
-        Some("parent-1".to_string()),
-    );
-    assert!(
-        enriched.total_estimated_tokens <= budget,
-        "enriched packet exceeded budget: {} > {}",
-        enriched.total_estimated_tokens,
-        budget
-    );
+    let enriched = packet.with_hierarchy(ancestors, siblings, Some("conv-1".to_string()), Some("parent-1".to_string()));
+    assert!(enriched.total_estimated_tokens <= budget, "enriched packet exceeded budget: {} > {}", enriched.total_estimated_tokens, budget);
     assert_eq!(enriched.total_estimated_tokens, enriched.section_tokens.total());
     // Ensure UTF-8 truncation helper never exceeds token limit on multi-byte strings
     let truncated = truncate_to_token_budget(&"汉字🔥测试".repeat(50), 15);
@@ -731,30 +383,12 @@ fn stable_prefix_sha256_and_layered_render_stay_invariant_when_volatile_fields_c
     let task_b = make_task("leaf-b", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/b/**"]);
 
     let doc1 = MasterContextDoc {
-        id: "doc-1".to_string(),
-        workspace_id: "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string(),
-        slug: "01-arch".to_string(),
-        title: "Architecture".to_string(),
-        content: "Workspace layout & invariants.".to_string(),
-        version: 1,
-        pinned: true,
-        tags: vec![],
-        updated_by: "human".to_string(),
-        created_at: ts(1),
-        updated_at: ts(1),
+        id: "doc-1".to_string(), workspace_id: "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string(), slug: "01-arch".to_string(), title: "Architecture".to_string(),
+        content: "Workspace layout & invariants.".to_string(), version: 1, pinned: true, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
     };
     let doc2 = MasterContextDoc {
-        id: "doc-2".to_string(),
-        workspace_id: "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string(),
-        slug: "02-conventions".to_string(),
-        title: "Conventions".to_string(),
-        content: "Deterministic builds and tests.".to_string(),
-        version: 1,
-        pinned: true,
-        tags: vec![],
-        updated_by: "human".to_string(),
-        created_at: ts(1),
-        updated_at: ts(1),
+        id: "doc-2".to_string(), workspace_id: "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string(), slug: "02-conventions".to_string(), title: "Conventions".to_string(),
+        content: "Deterministic builds and tests.".to_string(), version: 1, pinned: true, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
     };
 
     let mut t_a = task_a;
@@ -763,33 +397,20 @@ fn stable_prefix_sha256_and_layered_render_stay_invariant_when_volatile_fields_c
     t_b.workspace_id = "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string();
 
     let ancestor = AncestorContextSlice {
-        task_id: "parent-root".to_string(),
-        title: "Optimize KV-Cache".to_string(),
-        description: "Separate stable prefix from volatile state.".to_string(),
-        decomposition_summary: Some("Initial plan".to_string()),
-        shared_conversation_id: Some("conv-1".to_string()),
+        task_id: "parent-root".to_string(), title: "Optimize KV-Cache".to_string(), description: "Separate stable prefix from volatile state.".to_string(),
+        decomposition_summary: Some("Initial plan".to_string()), shared_conversation_id: Some("conv-1".to_string()),
     };
 
     let packet_1 = build_context_packet(
-        &t_a,
-        Some("run-111"),
+        &t_a, Some("run-111"),
         &[doc2.clone(), doc1.clone()], // reversed doc order
-        vec![],
-        vec![],
-        vec![],
-        None,
-    )
-    .with_hierarchy(
+        vec![], vec![], vec![], None,
+    ).with_hierarchy(
         vec![ancestor.clone()],
         vec![SiblingTaskSlice {
-            task_id: "leaf-b".to_string(),
-            title: "Task leaf-b".to_string(),
-            status: TaskStatus::Ready,
-            write_scope: vec!["crates/b/**".to_string()],
-            handoff_summary: None,
+            task_id: "leaf-b".to_string(), title: "Task leaf-b".to_string(), status: TaskStatus::Ready, write_scope: vec!["crates/b/**".to_string()], handoff_summary: None,
         }],
-        Some("conv-1".to_string()),
-        Some("parent-root".to_string()),
+        Some("conv-1".to_string()), Some("parent-root".to_string()),
     );
 
     let mut ancestor_updated_summary = ancestor;
@@ -799,44 +420,26 @@ fn stable_prefix_sha256_and_layered_render_stay_invariant_when_volatile_fields_c
         Some("run-222"), // different run_id
         &[doc1, doc2],
         vec![UpstreamHandoffSlice {
-            task_id: "leaf-a".to_string(),
-            task_title: "Task leaf-a".to_string(),
-            edge_kind: EdgeKind::HardDependency,
-            diff_summary: Some("+42 -3".to_string()),
-            handoff_summary: Some("Completed leaf-a".to_string()),
+            task_id: "leaf-a".to_string(), task_title: "Task leaf-a".to_string(), edge_kind: EdgeKind::HardDependency, diff_summary: Some("+42 -3".to_string()), handoff_summary: Some("Completed leaf-a".to_string()),
         }],
         vec![FileLease {
-            id: "lease-live".to_string(),
-            workspace_id: "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string(),
-            run_id: Some("run-222".to_string()),
-            task_id: "leaf-b".to_string(),
-            agent_id: "agent-b".to_string(),
-            glob_pattern: "crates/b/**".to_string(),
-            exclusive: true,
-            acquired_at: ts(10),
-            expires_at: ts(300),
+            id: "lease-live".to_string(), workspace_id: "44b13fa6-6df1-46a7-8768-0955d21c8f7d".to_string(), run_id: Some("run-222".to_string()), task_id: "leaf-b".to_string(),
+            agent_id: "agent-b".to_string(), glob_pattern: "crates/b/**".to_string(), exclusive: true, acquired_at: ts(10), expires_at: ts(300),
         }],
-        vec![],
-        None,
-    )
-    .with_hierarchy(
+        vec![], None,
+    ).with_hierarchy(
         vec![ancestor_updated_summary],
         vec![SiblingTaskSlice {
-            task_id: "leaf-b".to_string(),
-            title: "Task leaf-b".to_string(),
+            task_id: "leaf-b".to_string(), title: "Task leaf-b".to_string(),
             status: TaskStatus::Done, // changed status!
             write_scope: vec!["crates/b/**".to_string()],
             handoff_summary: Some("Finished sibling work!".to_string()), // changed handoff!
         }],
-        Some("conv-2".to_string()),
-        Some("parent-root".to_string()),
+        Some("conv-2".to_string()), Some("parent-root".to_string()),
     );
 
     assert!(packet_1.stable_prefix_sha256.is_some());
-    assert_eq!(
-        packet_1.stable_prefix_sha256, packet_2.stable_prefix_sha256,
-        "stable_prefix_sha256 must stay byte-identical across run/lease/sibling status/handoff changes"
-    );
+    assert_eq!(packet_1.stable_prefix_sha256, packet_2.stable_prefix_sha256, "stable_prefix_sha256 must stay byte-identical across run/lease/sibling status/handoff changes");
     assert_eq!(packet_1.prompt_cache_key, packet_2.prompt_cache_key);
     assert_ne!(packet_1.packet_sha256, packet_2.packet_sha256);
 
@@ -874,10 +477,7 @@ fn sanitize_context_summary_filters_prompt_echoes_and_enforces_token_cap() {
 
     let mixed = "Lokiro Workspace `ws-1` | MCP Server URL: `http://127.0.0.1:7420/mcp`\n\
                  Split optimization work into core, runtime, and server crates.";
-    assert_eq!(
-        sanitize_context_summary(mixed, 256),
-        "Split optimization work into core, runtime, and server crates."
-    );
+    assert_eq!(sanitize_context_summary(mixed, 256), "Split optimization work into core, runtime, and server crates.");
 
     let long_clean = "Implemented context compaction and KV-cache diagnostics. ".repeat(40);
     let capped = sanitize_context_summary(&long_clean, 20);
@@ -889,45 +489,16 @@ fn sanitize_context_summary_filters_prompt_echoes_and_enforces_token_cap() {
 fn telemetry_diagnostics_classifies_all_three_cache_drop_causes_spikes_and_recommendations() {
     let t0 = ts(1_000);
     let make_rec = |id: &str,
-                    step: u64,
-                    secs: i64,
-                    model: &str,
-                    uncached: u64,
-                    cache_read: u64,
+                    step: u64, secs: i64, model: &str, uncached: u64, cache_read: u64,
                     tools: Vec<&str>| {
         let total_in = uncached + cache_read;
         LlmUsageRecord {
-            id: id.to_string(),
-            workspace_id: "ws-diag".to_string(),
-            run_id: Some("run-1".to_string()),
-            task_id: Some("task-1".to_string()),
-            step_id: Some(format!("turn-{step}")),
-            agent_id: Some("agent-1".to_string()),
-            provider: AgentProvider::Antigravity,
-            transport: AgentTransport::AntigravityConversation,
-            model: model.to_string(),
-            phase: "executing".to_string(),
-            input_tokens: uncached,
-            cache_read_tokens: cache_read,
-            cache_write_tokens: 0,
-            output_tokens: 1_000,
-            thinking_tokens: 300,
-            context_window: Some(1_000_000),
-            context_used_tokens: Some(total_in + 1_000),
-            ttft_ms: Some(400),
-            streaming_ms: Some(1_500),
-            duration_ms: 2_000,
-            tool_calls_count: tools.len() as u64,
-            tool_exec_ms: 100,
-            cost_usd: None,
-            cache_savings_usd: None,
-            estimated: false,
-            metadata: json!({
-                "conversation_id": "conv-diag-1",
-                "step_index": step,
-                "tool_names": tools,
-            }),
-            created_at: t0 + chrono::Duration::seconds(secs),
+            id: id.to_string(), workspace_id: "ws-diag".to_string(), run_id: Some("run-1".to_string()), task_id: Some("task-1".to_string()),
+            step_id: Some(format!("turn-{step}")), agent_id: Some("agent-1".to_string()), provider: AgentProvider::Antigravity,
+            transport: AgentTransport::AntigravityConversation, model: model.to_string(), phase: "executing".to_string(), input_tokens: uncached,
+            cache_read_tokens: cache_read, cache_write_tokens: 0, output_tokens: 1_000, thinking_tokens: 300, context_window: Some(1_000_000),
+            context_used_tokens: Some(total_in + 1_000), ttft_ms: Some(400), streaming_ms: Some(1_500), duration_ms: 2_000, tool_calls_count: tools.len() as u64, tool_exec_ms: 100, cost_usd: None, cache_savings_usd: None, estimated: false,
+            metadata: json!({ "conversation_id": "conv-diag-1", "step_index": step, "tool_names": tools }), created_at: t0 + chrono::Duration::seconds(secs),
         }
     };
 
@@ -938,12 +509,9 @@ fn telemetry_diagnostics_classifies_all_three_cache_drop_causes_spikes_and_recom
     // Turn 5 (+335s -> gap 15s, same model): prefix invalidation! (cache_read = 5k, uncached = 36k -> total_in = 41k, delta = 2k, wasted = 34k, steady = 2k)
     // Turn 6 (+350s, same model): huge context growth to 150k (cache_read = 41k, uncached = 109k -> delta = 109k -> spike #2, NOT cache drop)
     let records = vec![
-        make_rec("r1", 1, 0, "gemini-4-neon-high", 20_000, 0, vec!["read_file"]),
-        make_rec("r2", 2, 10, "gemini-4-neon-high", 15_000, 20_000, vec!["read_file"]),
-        make_rec("r3", 3, 20, "gemini-4-hydrogen-high", 37_000, 0, vec![]),
-        make_rec("r4", 4, 320, "gemini-4-hydrogen-high", 39_000, 0, vec![]),
-        make_rec("r5", 5, 335, "gemini-4-hydrogen-high", 36_000, 5_000, vec![]),
-        make_rec("r6", 6, 350, "gemini-4-hydrogen-high", 109_000, 41_000, vec!["read_file"]),
+        make_rec("r1", 1, 0, "gemini-4-neon-high", 20_000, 0, vec!["read_file"]), make_rec("r2", 2, 10, "gemini-4-neon-high", 15_000, 20_000, vec!["read_file"]),
+        make_rec("r3", 3, 20, "gemini-4-hydrogen-high", 37_000, 0, vec![]), make_rec("r4", 4, 320, "gemini-4-hydrogen-high", 39_000, 0, vec![]),
+        make_rec("r5", 5, 335, "gemini-4-hydrogen-high", 36_000, 5_000, vec![]), make_rec("r6", 6, 350, "gemini-4-hydrogen-high", 109_000, 41_000, vec!["read_file"]),
     ];
 
     // Empty docs triggers EMPTY_MASTER_CONTEXT recommendation as well
@@ -960,12 +528,7 @@ fn telemetry_diagnostics_classifies_all_three_cache_drop_causes_spikes_and_recom
     assert_eq!(diag.cache_drops.total_drops, 3);
     assert_eq!(diag.cache_drops.total_wasted_tokens, 106_000);
     assert_eq!(diag.mid_session_drop_uncached_tokens, 106_000);
-    assert_eq!(
-        diag.cold_start_uncached_tokens
-            + diag.mid_session_drop_uncached_tokens
-            + diag.steady_delta_uncached_tokens,
-        diag.total_uncached_input_tokens
-    );
+    assert_eq!(diag.cold_start_uncached_tokens + diag.mid_session_drop_uncached_tokens + diag.steady_delta_uncached_tokens, diag.total_uncached_input_tokens);
     assert_eq!(diag.single_turn_spike_count, 2); // turn 2 (+15k) and turn 6 (+109k)
     assert_eq!(diag.max_single_turn_delta, 109_000);
     assert_eq!(diag.peak_context_tokens, 151_000);
@@ -979,22 +542,8 @@ fn telemetry_diagnostics_classifies_all_three_cache_drop_causes_spikes_and_recom
     assert!(codes.contains(&"CONTEXT_SPIKE_BURSTS"), "codes={codes:?}");
 
     // Verify build_dashboard_snapshot populates context_diagnostics automatically
-    let snap = build_dashboard_snapshot(
-        "ws-diag",
-        &records,
-        &[],
-        &[],
-        &[],
-        &[],
-        &DashboardQueryOptions {
-            range: "all".to_string(),
-            now: Some(t0 + chrono::Duration::seconds(400)),
-            ..Default::default()
-        },
-    );
-    let snap_diag = snap
-        .context_diagnostics
-        .expect("dashboard snapshot must include context_diagnostics");
+    let snap = build_dashboard_snapshot("ws-diag", &records, &[], &[], &[], &[], &DashboardQueryOptions { range: "all".to_string(), now: Some(t0 + chrono::Duration::seconds(400)), ..Default::default() });
+    let snap_diag = snap.context_diagnostics.expect("dashboard snapshot must include context_diagnostics");
     assert_eq!(snap_diag.cache_drops.total_drops, 3);
     assert_eq!(snap_diag.peak_context_tokens, 151_000);
 }
@@ -1002,38 +551,15 @@ fn telemetry_diagnostics_classifies_all_three_cache_drop_causes_spikes_and_recom
 #[test]
 fn score_doc_relevance_ignores_volatile_bookkeeping_metadata_and_keeps_semantic_keys() {
     let mut task = make_task("t-meta", TaskStatus::Ready, IsolationMode::GitWorktree, &[]);
-    task.metadata = serde_json::json!({
-        "decomposition_summary": "mentions billing and auth",
-        "human_supplements": [{"note": "please check billing"}],
-        "shared_conversation_id": "conv-billing-123",
-        "area": "storage"
-    });
+    task.metadata = serde_json::json!({ "decomposition_summary": "mentions billing and auth", "human_supplements": [{"note": "please check billing"}], "shared_conversation_id": "conv-billing-123", "area": "storage" });
 
     let billing_doc = MasterContextDoc {
-        id: "doc-billing".to_string(),
-        workspace_id: "ws-1".to_string(),
-        slug: "billing".to_string(),
-        title: "Billing Rules".to_string(),
-        content: "Billing details".to_string(),
-        version: 1,
-        pinned: false,
-        tags: vec!["billing".to_string()],
-        updated_by: "human".to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        id: "doc-billing".to_string(), workspace_id: "ws-1".to_string(), slug: "billing".to_string(), title: "Billing Rules".to_string(),
+        content: "Billing details".to_string(), version: 1, pinned: false, tags: vec!["billing".to_string()], updated_by: "human".to_string(), created_at: Utc::now(), updated_at: Utc::now(),
     };
     let storage_doc = MasterContextDoc {
-        id: "doc-storage".to_string(),
-        workspace_id: "ws-1".to_string(),
-        slug: "storage".to_string(),
-        title: "Storage Guide".to_string(),
-        content: "Storage details".to_string(),
-        version: 1,
-        pinned: false,
-        tags: vec!["storage".to_string()],
-        updated_by: "human".to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        id: "doc-storage".to_string(), workspace_id: "ws-1".to_string(), slug: "storage".to_string(), title: "Storage Guide".to_string(),
+        content: "Storage details".to_string(), version: 1, pinned: false, tags: vec!["storage".to_string()], updated_by: "human".to_string(), created_at: Utc::now(), updated_at: Utc::now(),
     };
 
     assert_eq!(score_doc_relevance(&billing_doc, &task), 0);
@@ -1044,77 +570,31 @@ fn score_doc_relevance_ignores_volatile_bookkeeping_metadata_and_keeps_semantic_
 fn with_hierarchy_budgeted_deduplicates_upstream_and_bounds_tokens() {
     let task = make_task("leaf-1", TaskStatus::Ready, IsolationMode::GitWorktree, &["src/**"]);
     let base = build_context_packet(
-        &task,
-        Some("run-1"),
-        &[],
+        &task, Some("run-1"), &[],
         vec![UpstreamHandoffSlice {
-            task_id: "sib-1".to_string(),
-            task_title: "Sibling 1".to_string(),
-            edge_kind: EdgeKind::SoftContext,
-            diff_summary: None,
-            handoff_summary: Some("Upstream handoff summary".to_string()),
+            task_id: "sib-1".to_string(), task_title: "Sibling 1".to_string(), edge_kind: EdgeKind::SoftContext, diff_summary: None, handoff_summary: Some("Upstream handoff summary".to_string()),
         }],
-        vec![],
-        vec![],
-        Some(300),
+        vec![], vec![], Some(300),
     );
 
     let big_text = "x".repeat(4000);
     let ancestors = vec![
-        AncestorContextSlice {
-            task_id: "root".to_string(),
-            title: "Root".to_string(),
-            description: big_text.clone(),
-            decomposition_summary: Some(big_text.clone()),
-            shared_conversation_id: None,
-        },
-        AncestorContextSlice {
-            task_id: "parent".to_string(),
-            title: "Parent".to_string(),
-            description: big_text.clone(),
-            decomposition_summary: Some(big_text.clone()),
-            shared_conversation_id: Some("conv-p".to_string()),
-        },
+        AncestorContextSlice { task_id: "root".to_string(), title: "Root".to_string(), description: big_text.clone(), decomposition_summary: Some(big_text.clone()), shared_conversation_id: None },
+        AncestorContextSlice { task_id: "parent".to_string(), title: "Parent".to_string(), description: big_text.clone(), decomposition_summary: Some(big_text.clone()), shared_conversation_id: Some("conv-p".to_string()) },
     ];
     let siblings = vec![
-        SiblingTaskSlice {
-            task_id: "sib-1".to_string(),
-            title: "Sibling 1".to_string(),
-            status: TaskStatus::Done,
-            write_scope: vec![],
-            handoff_summary: Some("Upstream handoff summary".to_string()),
-        },
-        SiblingTaskSlice {
-            task_id: "sib-2".to_string(),
-            title: "Sibling 2".to_string(),
-            status: TaskStatus::Done,
-            write_scope: vec![],
-            handoff_summary: Some(big_text),
-        },
+        SiblingTaskSlice { task_id: "sib-1".to_string(), title: "Sibling 1".to_string(), status: TaskStatus::Done, write_scope: vec![], handoff_summary: Some("Upstream handoff summary".to_string()) },
+        SiblingTaskSlice { task_id: "sib-2".to_string(), title: "Sibling 2".to_string(), status: TaskStatus::Done, write_scope: vec![], handoff_summary: Some(big_text) },
     ];
 
-    let bounded = base.with_hierarchy_budgeted(
-        ancestors,
-        siblings,
-        Some("conv-p".to_string()),
-        Some("parent".to_string()),
-        Some(300),
-    );
+    let bounded = base.with_hierarchy_budgeted(ancestors, siblings, Some("conv-p".to_string()), Some("parent".to_string()), Some(300));
 
     // sib-1's handoff duplicates upstream_handoffs so it must be deduplicated
-    let sib1 = bounded
-        .sibling_tasks
-        .iter()
-        .find(|s| s.task_id == "sib-1")
-        .unwrap();
+    let sib1 = bounded.sibling_tasks.iter().find(|s| s.task_id == "sib-1").unwrap();
     assert!(sib1.handoff_summary.is_none());
 
     // Overall tokens should stay strictly bounded near/under budget
-    assert!(
-        bounded.total_estimated_tokens <= 340,
-        "expected compacted hierarchy tokens <= 340, got {}",
-        bounded.total_estimated_tokens
-    );
+    assert!(bounded.total_estimated_tokens <= 340, "expected compacted hierarchy tokens <= 340, got {}", bounded.total_estimated_tokens);
     assert_eq!(bounded.ancestor_chain.len(), 2);
     assert_eq!(bounded.ancestor_chain[1].task_id, "parent");
 }
@@ -1158,19 +638,11 @@ fn preview_worktree_branches_and_readable_diagnostics_preserve_determinism() {
 
     let tasks = vec![root, wt_a, wt_b, sl_empty, sl_overlap, done_leaf, cancelled_leaf];
     let edges = vec![
-        make_edge(root_id, wt_a_id, EdgeKind::HardDependency),
-        make_edge(root_id, wt_b_id, EdgeKind::HardDependency),
-        make_edge(root_id, sl_empty_id, EdgeKind::HardDependency),
-        make_edge(root_id, sl_overlap_id, EdgeKind::HardDependency),
-        make_edge(root_id, done_id, EdgeKind::HardDependency),
-        make_edge(root_id, cancelled_id, EdgeKind::HardDependency),
+        make_edge(root_id, wt_a_id, EdgeKind::HardDependency), make_edge(root_id, wt_b_id, EdgeKind::HardDependency), make_edge(root_id, sl_empty_id, EdgeKind::HardDependency), make_edge(root_id, sl_overlap_id, EdgeKind::HardDependency),
+        make_edge(root_id, done_id, EdgeKind::HardDependency), make_edge(root_id, cancelled_id, EdgeKind::HardDependency),
     ];
 
-    let opts = CompileOptions {
-        entry_task_ids: vec![root_id.to_string()],
-        max_parallel_per_wave: None,
-        include_pinned_context: true,
-    };
+    let opts = CompileOptions { entry_task_ids: vec![root_id.to_string()], max_parallel_per_wave: None, include_pinned_context: true };
 
     let plan = compile_workflow(&tasks, &edges, &[root_id.to_string()], &opts).unwrap();
 
@@ -1180,78 +652,44 @@ fn preview_worktree_branches_and_readable_diagnostics_preserve_determinism() {
             if lane.isolation_mode == IsolationMode::GitWorktree {
                 let expected = format!("lokiro/w{}/{}", wave.wave_index, &lane.task_id[..8]);
                 assert_eq!(lane.worktree_branch.as_deref(), Some(expected.as_str()));
-            } else {
-                assert_eq!(lane.worktree_branch, None);
-            }
+            } else { assert_eq!(lane.worktree_branch, None); }
         }
     }
 
     // Verify readable "Title (short_id)" labels in diagnostics & barrier_reason without raw UUIDs
-    let cancelled_diag = plan
-        .diagnostics
-        .iter()
-        .find(|d| d.code == "CANCELLED_DOWNSTREAM_SKIPPED")
-        .expect("CANCELLED_DOWNSTREAM_SKIPPED diagnostic");
+    let cancelled_diag = plan.diagnostics.iter().find(|d| d.code == "CANCELLED_DOWNSTREAM_SKIPPED").expect("CANCELLED_DOWNSTREAM_SKIPPED diagnostic");
     assert_eq!(cancelled_diag.task_ids, vec![cancelled_id]);
     assert!(cancelled_diag.message.contains("Cancelled Draft (77777777)"));
     assert!(cancelled_diag.message.contains("Release Rollup (11111111)"));
     assert!(!cancelled_diag.message.contains(cancelled_id));
 
-    let done_diag = plan
-        .diagnostics
-        .iter()
-        .find(|d| d.code == "DONE_TASK_SATISFIED")
-        .expect("DONE_TASK_SATISFIED diagnostic");
+    let done_diag = plan.diagnostics.iter().find(|d| d.code == "DONE_TASK_SATISFIED").expect("DONE_TASK_SATISFIED diagnostic");
     assert_eq!(done_diag.task_ids, vec![done_id]);
     assert!(done_diag.message.contains("Already Finished (66666666)"));
     assert!(!done_diag.message.contains(done_id));
 
-    let empty_scope_diag = plan
-        .diagnostics
-        .iter()
-        .find(|d| d.code == "EMPTY_WRITE_SCOPE_WILDCARD")
-        .expect("EMPTY_WRITE_SCOPE_WILDCARD diagnostic");
+    let empty_scope_diag = plan.diagnostics.iter().find(|d| d.code == "EMPTY_WRITE_SCOPE_WILDCARD").expect("EMPTY_WRITE_SCOPE_WILDCARD diagnostic");
     assert_eq!(empty_scope_diag.task_ids, vec![sl_empty_id]);
     assert!(empty_scope_diag.message.contains("Shared Lock Wildcard (44444444)"));
     assert!(!empty_scope_diag.message.contains(sl_empty_id));
 
-    let wt_overlap_diag = plan
-        .diagnostics
-        .iter()
-        .find(|d| d.code == "WORKTREE_MERGE_OVERLAP")
-        .expect("WORKTREE_MERGE_OVERLAP diagnostic");
+    let wt_overlap_diag = plan.diagnostics.iter().find(|d| d.code == "WORKTREE_MERGE_OVERLAP").expect("WORKTREE_MERGE_OVERLAP diagnostic");
     assert_eq!(wt_overlap_diag.task_ids, vec![wt_a_id, wt_b_id]);
     assert!(wt_overlap_diag.message.contains("Worktree Alpha (22222222)"));
     assert!(wt_overlap_diag.message.contains("Worktree Beta (33333333)"));
     assert!(!wt_overlap_diag.message.contains(wt_a_id));
 
-    let barrier_wave = plan
-        .waves
-        .iter()
-        .find(|w| w.is_serial_barrier)
-        .expect("serial barrier wave");
+    let barrier_wave = plan.waves.iter().find(|w| w.is_serial_barrier).expect("serial barrier wave");
     let barrier_reason = barrier_wave.barrier_reason.as_deref().unwrap();
-    assert!(
-        barrier_reason.contains("Shared Lock Wildcard (44444444)")
-            || barrier_reason.contains("Shared Lock Web (55555555)"),
-        "unexpected barrier_reason: {barrier_reason}"
-    );
+    assert!(barrier_reason.contains("Shared Lock Wildcard (44444444)") || barrier_reason.contains("Shared Lock Web (55555555)"), "unexpected barrier_reason: {barrier_reason}");
     assert!(!barrier_reason.contains(sl_empty_id));
     assert!(!barrier_reason.contains(sl_overlap_id));
 
-    let barrier_diag = plan
-        .diagnostics
-        .iter()
-        .find(|d| d.code == "SERIAL_BARRIER_INSERTED")
-        .expect("SERIAL_BARRIER_INSERTED diagnostic");
+    let barrier_diag = plan.diagnostics.iter().find(|d| d.code == "SERIAL_BARRIER_INSERTED").expect("SERIAL_BARRIER_INSERTED diagnostic");
     assert_eq!(barrier_diag.message, barrier_reason);
 
     // Hierarchy error diagnostics also format readable titles and keep full task_ids
-    let hierarchy_diag = plan
-        .diagnostics
-        .iter()
-        .find(|d| d.code == "HIERARCHY_MAX_CHILDREN_EXCEEDED")
-        .expect("HIERARCHY_MAX_CHILDREN_EXCEEDED diagnostic");
+    let hierarchy_diag = plan.diagnostics.iter().find(|d| d.code == "HIERARCHY_MAX_CHILDREN_EXCEEDED").expect("HIERARCHY_MAX_CHILDREN_EXCEEDED diagnostic");
     assert!(hierarchy_diag.message.contains("Release Rollup (11111111)"));
     assert!(!hierarchy_diag.message.contains(root_id));
     assert_eq!(hierarchy_diag.task_ids[0], root_id);
@@ -1265,21 +703,9 @@ fn preview_worktree_branches_and_readable_diagnostics_preserve_determinism() {
     assert_eq!(plan.plan_hash, plan2.plan_hash);
 
     // Verify max_parallel_per_wave barrier_reason uses readable title
-    let mp_opts = CompileOptions {
-        entry_task_ids: vec![root_id.to_string()],
-        max_parallel_per_wave: Some(1),
-        include_pinned_context: true,
-    };
+    let mp_opts = CompileOptions { entry_task_ids: vec![root_id.to_string()], max_parallel_per_wave: Some(1), include_pinned_context: true };
     let mp_plan = compile_workflow(&rev_tasks, &rev_edges, &[root_id.to_string()], &mp_opts).unwrap();
-    let deferred_wave = mp_plan
-        .waves
-        .iter()
-        .find(|w| {
-            w.barrier_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("max_parallel_per_wave limit (1)"))
-        })
-        .expect("max_parallel_per_wave deferred wave");
+    let deferred_wave = mp_plan.waves.iter().find(|w| { w.barrier_reason.as_deref().is_some_and(|r| r.contains("max_parallel_per_wave limit (1)")) }).expect("max_parallel_per_wave deferred wave");
     let deferred_reason = deferred_wave.barrier_reason.as_deref().unwrap();
     assert!(deferred_reason.contains("Worktree Beta (33333333)"));
     assert!(!deferred_reason.contains(wt_b_id));

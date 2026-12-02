@@ -8,22 +8,11 @@ use thiserror::Error;
 
 /// Relationship between a Lokiro Workspace and an Antigravity Conversation Project.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkspaceProjectBindingStatus {
-    Bound,
-    HostMatched,
-    Mismatch,
-    Unbound,
-}
+#[serde(rename_all = "snake_case")] pub enum WorkspaceProjectBindingStatus { Bound, HostMatched, Mismatch, Unbound }
 
 /// Metadata describing an Antigravity project discovered from the local Language Server.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct AntigravityProjectDescriptor {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub workspace_paths: Vec<String>,
-}
+pub struct AntigravityProjectDescriptor { pub id: String, pub name: String, #[serde(default)] pub workspace_paths: Vec<String> }
 
 /// Evaluated Antigravity project binding status for a Lokiro Workspace.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -31,19 +20,13 @@ pub struct WorkspaceAntigravityBinding {
     pub workspace_id: String,
     pub workspace_name: String,
     pub normalized_root_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub antigravity_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_antigravity_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_workspace_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matched_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matched_project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub antigravity_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub host_antigravity_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub host_workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub matched_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub matched_project_name: Option<String>,
     pub status: WorkspaceProjectBindingStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub warning: Option<String>,
 }
 
 /// A collaborative Lokiro working space bound to a repository root.
@@ -52,53 +35,33 @@ pub struct Workspace {
     pub id: String,
     pub name: String,
     pub root_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub description: Option<String>,
     pub default_isolation: IsolationMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub antigravity_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub antigravity_project_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 /// Aggregated task counts for a workspace inside the multi-task session view.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct WorkspaceTaskCounts {
-    pub total: usize,
-    pub active: usize,
-    pub in_review: usize,
-    pub done: usize,
-    pub blocked: usize,
-}
+pub struct WorkspaceTaskCounts { pub total: usize, pub active: usize, pub in_review: usize, pub done: usize, pub blocked: usize }
 
 /// Session-oriented summary of a single task within a workspace session group.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct TaskSessionSummary {
     pub task: TaskNode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_state: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-    #[serde(default)]
-    pub active: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<AgentProvider>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport: Option<AgentTransport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub shared_conversation: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_parent_task_id: Option<String>,
-    #[serde(default)]
-    pub child_count: usize,
-    #[serde(default)]
-    pub pending_approvals: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub conversation_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub phase: Option<String>,
+    #[serde(default)] pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub provider: Option<AgentProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub transport: Option<AgentTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub model: Option<String>,
+    #[serde(default)] pub shared_conversation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub shared_parent_task_id: Option<String>,
+    #[serde(default)] pub child_count: usize,
+    #[serde(default)] pub pending_approvals: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub latest_summary: Option<String>,
     pub last_activity_at: DateTime<Utc>,
 }
 
@@ -108,29 +71,18 @@ pub struct WorkspaceSessionGroup {
     pub workspace: Workspace,
     pub normalized_root_path: String,
     pub task_counts: WorkspaceTaskCounts,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub antigravity_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_antigravity_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_workspace_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_binding_status: Option<WorkspaceProjectBindingStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_binding_warning: Option<String>,
-    #[serde(default)]
-    pub tasks: Vec<TaskSessionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub active_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub antigravity_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub host_antigravity_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub host_workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub project_binding_status: Option<WorkspaceProjectBindingStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub project_binding_warning: Option<String>,
+    #[serde(default)] pub tasks: Vec<TaskSessionSummary>,
 }
 
 /// Result returned when idempotently resolving or creating a workspace by working path.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct ResolveWorkspaceResult {
-    pub workspace: Workspace,
-    pub created: bool,
-    pub normalized_root_path: String,
-}
+pub struct ResolveWorkspaceResult { pub workspace: Workspace, pub created: bool, pub normalized_root_path: String }
 
 /// A versioned Master Context document governed by the workspace.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -142,8 +94,7 @@ pub struct MasterContextDoc {
     pub content: String,
     pub version: i64,
     pub pinned: bool,
-    #[serde(default)]
-    pub tags: Vec<String>,
+    #[serde(default)] pub tags: Vec<String>,
     pub updated_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -164,14 +115,7 @@ pub struct MasterContextRevision {
 
 /// Lifecycle status of a proposed Master Context patch.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum PatchStatus {
-    Pending,
-    Approved,
-    Rejected,
-    Applied,
-    Superseded,
-}
+#[serde(rename_all = "snake_case")] pub enum PatchStatus { Pending, Approved, Rejected, Applied, Superseded }
 
 /// A controlled write-back proposal targeting a Master Context document.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -183,99 +127,48 @@ pub struct ContextPatchProposal {
     pub proposed_content: String,
     pub diff_summary: String,
     pub rationale: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proposer_agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub proposer_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub task_id: Option<String>,
     pub status: PatchStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviewed_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub reviewed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub review_comment: Option<String>,
     pub created_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviewed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub reviewed_at: Option<DateTime<Utc>>,
 }
 
 /// Execution lifecycle state of a task node in Kanban / DAG views.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Backlog,
-    Ready,
-    Claimed,
-    Running,
-    Blocked,
-    InReview,
-    Done,
-    Failed,
-    Cancelled,
-}
+#[serde(rename_all = "snake_case")] pub enum TaskStatus { Backlog, Ready, Claimed, Running, Blocked, InReview, Done, Failed, Cancelled }
 
 /// Semantic relationship between two task nodes in the workspace DAG.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum EdgeKind {
-    HardDependency,
-    SoftContext,
-    ArtifactHandoff,
-}
+#[serde(rename_all = "snake_case")] pub enum EdgeKind { HardDependency, SoftContext, ArtifactHandoff }
 
 /// Filesystem isolation strategy enforced when executing a task.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum IsolationMode {
-    #[default]
-    SharedLock,
-    GitWorktree,
-    ReadOnly,
-}
+#[serde(rename_all = "snake_case")] pub enum IsolationMode { #[default] SharedLock, GitWorktree, ReadOnly }
 
 /// Human-in-the-loop approval policy attached to a task.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalPolicy {
-    #[default]
-    None,
-    BeforeExecute,
-    OnContextWrite,
-    OnComplete,
-    Always,
-}
+#[serde(rename_all = "snake_case")] pub enum ApprovalPolicy { #[default] None, BeforeExecute, OnContextWrite, OnComplete, Always }
 
 /// Bounded peer discovery visibility scope for an executing task.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum DiscoveryMode {
-    Isolated,
-    #[default]
-    UpDownOnly,
-    SameWave,
-    ChannelScoped,
-    WorkspaceWide,
-}
+#[serde(rename_all = "snake_case")] pub enum DiscoveryMode { Isolated, #[default] UpDownOnly, SameWave, ChannelScoped, WorkspaceWide }
 
 /// Fine-grained peer discovery and discussion budget constraints for a task.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct DiscoveryPolicy {
     pub mode: DiscoveryMode,
-    #[serde(default)]
-    pub allowed_peer_ids: Vec<String>,
-    #[serde(default)]
-    pub allowed_channels: Vec<String>,
+    #[serde(default)] pub allowed_peer_ids: Vec<String>,
+    #[serde(default)] pub allowed_channels: Vec<String>,
     pub max_messages_per_run: u32,
     pub allow_direct_peer_messaging: bool,
 }
 
 impl Default for DiscoveryPolicy {
     fn default() -> Self {
-        Self {
-            mode: DiscoveryMode::UpDownOnly,
-            allowed_peer_ids: Vec::new(),
-            allowed_channels: Vec::new(),
-            max_messages_per_run: 20,
-            allow_direct_peer_messaging: false,
-        }
+        Self { mode: DiscoveryMode::UpDownOnly, allowed_peer_ids: Vec::new(), allowed_channels: Vec::new(), max_messages_per_run: 20, allow_direct_peer_messaging: false }
     }
 }
 
@@ -284,25 +177,13 @@ pub const MAX_CHILDREN_PER_PARENT: usize = 3;
 
 /// Authorship classification for a task node (human-defined vs agent-created subtask).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskAuthorType {
-    #[default]
-    Human,
-    Agent,
-}
+#[serde(rename_all = "snake_case")] pub enum TaskAuthorType { #[default] Human, Agent }
 
 /// Execution direction used by the DAG-to-Wave Workflow Compiler (unified Bottom-Up pipeline).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionOrder {
-    TopDown,
-    #[default]
-    BottomUp,
-}
+#[serde(rename_all = "snake_case")] pub enum ExecutionOrder { TopDown, #[default] BottomUp }
 
-fn default_human_author() -> String {
-    "human_director".to_string()
-}
+fn default_human_author() -> String { "human_director".to_string() }
 
 /// A task node represented simultaneously on the Kanban board and DAG canvas.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -316,28 +197,19 @@ pub struct TaskNode {
     pub isolation_mode: IsolationMode,
     pub approval_policy: ApprovalPolicy,
     pub discovery_policy: DiscoveryPolicy,
-    #[serde(default)]
-    pub write_scope: Vec<String>,
-    #[serde(default)]
-    pub read_scope: Vec<String>,
-    #[serde(default)]
-    pub context_doc_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assigned_agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_provider: Option<AgentProvider>,
-    #[serde(default)]
-    pub created_by_type: TaskAuthorType,
-    #[serde(default = "default_human_author")]
-    pub created_by_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_task_id: Option<String>,
+    #[serde(default)] pub write_scope: Vec<String>,
+    #[serde(default)] pub read_scope: Vec<String>,
+    #[serde(default)] pub context_doc_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub assigned_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub preferred_provider: Option<AgentProvider>,
+    #[serde(default)] pub created_by_type: TaskAuthorType,
+    #[serde(default = "default_human_author")] pub created_by_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub parent_task_id: Option<String>,
     pub kanban_column: String,
     pub position_x: f64,
     pub position_y: f64,
     pub version: i64,
-    #[serde(default)]
-    pub metadata: Value,
+    #[serde(default)] pub metadata: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -350,8 +222,7 @@ pub struct TaskEdge {
     pub from_task_id: String,
     pub to_task_id: String,
     pub kind: EdgeKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub condition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub condition: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -359,24 +230,15 @@ pub struct TaskEdge {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CompileOptions {
     pub entry_task_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_parallel_per_wave: Option<usize>,
-    #[serde(default = "default_true")]
-    pub include_pinned_context: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub max_parallel_per_wave: Option<usize>,
+    #[serde(default = "default_true")] pub include_pinned_context: bool,
 }
 
-const fn default_true() -> bool {
-    true
-}
+const fn default_true() -> bool { true }
 
 /// Severity level for DAG compiler diagnostics.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DiagnosticSeverity {
-    Info,
-    Warning,
-    Error,
-}
+#[serde(rename_all = "snake_case")] pub enum DiagnosticSeverity { Info, Warning, Error }
 
 /// A structured diagnostic emitted during DAG compilation.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -384,8 +246,7 @@ pub struct CompilerDiagnostic {
     pub code: String,
     pub severity: DiagnosticSeverity,
     pub message: String,
-    #[serde(default)]
-    pub task_ids: Vec<String>,
+    #[serde(default)] pub task_ids: Vec<String>,
 }
 
 /// A single parallel lane inside an execution wave.
@@ -394,18 +255,12 @@ pub struct WaveLane {
     pub lane_index: usize,
     pub task_id: String,
     pub isolation_mode: IsolationMode,
-    #[serde(default)]
-    pub write_scope: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assigned_agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_branch: Option<String>,
-    #[serde(default)]
-    pub is_leaf: bool,
-    #[serde(default)]
-    pub requires_human_confirmation: bool,
-    #[serde(default)]
-    pub created_by_type: TaskAuthorType,
+    #[serde(default)] pub write_scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub assigned_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub worktree_branch: Option<String>,
+    #[serde(default)] pub is_leaf: bool,
+    #[serde(default)] pub requires_human_confirmation: bool,
+    #[serde(default)] pub created_by_type: TaskAuthorType,
 }
 
 /// A topological wave of tasks scheduled either concurrently across lanes or behind a serial barrier.
@@ -414,8 +269,7 @@ pub struct ExecutionWave {
     pub wave_index: usize,
     pub lanes: Vec<WaveLane>,
     pub is_serial_barrier: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub barrier_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub barrier_reason: Option<String>,
 }
 
 /// A discussion channel automatically provisioned for a compiled workflow run.
@@ -423,8 +277,7 @@ pub struct ExecutionWave {
 pub struct CompiledChannelSpec {
     pub name: String,
     pub topic: String,
-    #[serde(default)]
-    pub participant_task_ids: Vec<String>,
+    #[serde(default)] pub participant_task_ids: Vec<String>,
     pub message_budget: u32,
 }
 
@@ -432,10 +285,8 @@ pub struct CompiledChannelSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct VisibilityEntry {
     pub task_id: String,
-    #[serde(default)]
-    pub visible_peer_task_ids: Vec<String>,
-    #[serde(default)]
-    pub visible_channels: Vec<String>,
+    #[serde(default)] pub visible_peer_task_ids: Vec<String>,
+    #[serde(default)] pub visible_channels: Vec<String>,
     pub discovery_mode: DiscoveryMode,
 }
 
@@ -443,12 +294,9 @@ pub struct VisibilityEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ContextPlanEntry {
     pub task_id: String,
-    #[serde(default)]
-    pub doc_ids: Vec<String>,
-    #[serde(default)]
-    pub pinned_doc_ids: Vec<String>,
-    #[serde(default)]
-    pub upstream_handoff_task_ids: Vec<String>,
+    #[serde(default)] pub doc_ids: Vec<String>,
+    #[serde(default)] pub pinned_doc_ids: Vec<String>,
+    #[serde(default)] pub upstream_handoff_task_ids: Vec<String>,
 }
 
 /// Deterministic output of the Lokiro DAG-to-Wave Workflow Compiler.
@@ -458,37 +306,21 @@ pub struct CompiledPlan {
     pub workspace_id: String,
     pub entry_task_ids: Vec<String>,
     pub included_task_ids: Vec<String>,
-    #[serde(default)]
-    pub execution_order: ExecutionOrder,
-    #[serde(default)]
-    pub leaf_task_ids: Vec<String>,
-    #[serde(default)]
-    pub human_confirm_task_ids: Vec<String>,
+    #[serde(default)] pub execution_order: ExecutionOrder,
+    #[serde(default)] pub leaf_task_ids: Vec<String>,
+    #[serde(default)] pub human_confirm_task_ids: Vec<String>,
     pub waves: Vec<ExecutionWave>,
-    #[serde(default)]
-    pub channels: Vec<CompiledChannelSpec>,
-    #[serde(default)]
-    pub visibility_matrix: Vec<VisibilityEntry>,
-    #[serde(default)]
-    pub context_plan: Vec<ContextPlanEntry>,
-    #[serde(default)]
-    pub diagnostics: Vec<CompilerDiagnostic>,
+    #[serde(default)] pub channels: Vec<CompiledChannelSpec>,
+    #[serde(default)] pub visibility_matrix: Vec<VisibilityEntry>,
+    #[serde(default)] pub context_plan: Vec<ContextPlanEntry>,
+    #[serde(default)] pub diagnostics: Vec<CompilerDiagnostic>,
     pub has_errors: bool,
     pub compiled_at: DateTime<Utc>,
 }
 
 /// Overall execution status of a workflow run.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum RunStatus {
-    Pending,
-    Running,
-    Paused,
-    WaitingApproval,
-    Completed,
-    Failed,
-    Cancelled,
-}
+#[serde(rename_all = "snake_case")] pub enum RunStatus { Pending, Running, Paused, WaitingApproval, Completed, Failed, Cancelled }
 
 /// A compiled and executing workflow run rooted at selected entry tasks.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -500,10 +332,8 @@ pub struct WorkflowRun {
     pub status: RunStatus,
     pub current_wave: usize,
     pub triggered_by: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub finished_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -515,72 +345,33 @@ pub struct RunStep {
     pub task_id: String,
     pub wave_index: usize,
     pub lane_index: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub agent_id: Option<String>,
     pub status: TaskStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff_summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff_summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub diff_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub handoff_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub finished_at: Option<DateTime<Utc>>,
 }
 
 /// Supported external/internal agent ecosystems.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentProvider {
-    Antigravity,
-    Codex,
-    Gemini,
-    Claude,
-    Custom,
-    Mock,
-}
+#[serde(rename_all = "snake_case")] pub enum AgentProvider { Antigravity, Codex, Gemini, Claude, Custom, Mock }
 
 /// Legal integration transport used by a connected or runtime-launched agent.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentTransport {
-    McpStreamableHttp,
-    McpStdio,
-    CodexAppServer,
-    CodexExec,
-    CodexApi,
-    GeminiApi,
-    AntigravityCli,
-    AntigravityConversation,
-    InProcess,
+#[serde(rename_all = "snake_case")] pub enum AgentTransport {
+    McpStreamableHttp, McpStdio, CodexAppServer, CodexExec, CodexApi, GeminiApi, AntigravityCli, AntigravityConversation, InProcess,
 }
 
 /// Live liveness status of a registered agent.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentStatus {
-    Idle,
-    Busy,
-    Offline,
-    Error,
-}
+#[serde(rename_all = "snake_case")] pub enum AgentStatus { Idle, Busy, Offline, Error }
 
 /// Reasoning effort level configured for an MCP connector or task execution.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningEffort {
-    Minimal,
-    Low,
-    Medium,
-    High,
-    #[serde(rename = "xhigh")]
-    XHigh,
-    Max,
-}
+#[serde(rename_all = "snake_case")] pub enum ReasoningEffort { Minimal, Low, Medium, High, #[serde(rename = "xhigh")] XHigh, Max }
 
 /// Reusable MCP connector profile binding provider, transport, model, and reasoning effort.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -590,17 +381,12 @@ pub struct ConnectorProfile {
     pub name: String,
     pub provider: AgentProvider,
     pub transport: AgentTransport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<ReasoningEffort>,
-    #[serde(default)]
-    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub effort: Option<ReasoningEffort>,
+    #[serde(default)] pub roles: Vec<String>,
     pub mcp_server_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custom_mcp_url: Option<String>,
-    #[serde(default)]
-    pub extra_config: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub custom_mcp_url: Option<String>,
+    #[serde(default)] pub extra_config: Value,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -615,13 +401,10 @@ pub struct AgentInfo {
     pub provider: AgentProvider,
     pub transport: AgentTransport,
     pub status: AgentStatus,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_task_id: Option<String>,
+    #[serde(default)] pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub current_task_id: Option<String>,
     pub last_heartbeat_at: DateTime<Utc>,
-    #[serde(default)]
-    pub metadata: Value,
+    #[serde(default)] pub metadata: Value,
     pub registered_at: DateTime<Utc>,
 }
 
@@ -630,8 +413,7 @@ pub struct AgentInfo {
 pub struct FileLease {
     pub id: String,
     pub workspace_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub run_id: Option<String>,
     pub task_id: String,
     pub agent_id: String,
     pub glob_pattern: String,
@@ -642,24 +424,17 @@ pub struct FileLease {
 
 /// Origin classification for a discussion message.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum SenderType {
-    Agent,
-    HumanDirector,
-    System,
-}
+#[serde(rename_all = "snake_case")] pub enum SenderType { Agent, HumanDirector, System }
 
 /// A scoped discussion channel for bounded multi-agent coordination.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct DiscussionChannel {
     pub id: String,
     pub workspace_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub run_id: Option<String>,
     pub name: String,
     pub topic: String,
-    #[serde(default)]
-    pub participant_task_ids: Vec<String>,
+    #[serde(default)] pub participant_task_ids: Vec<String>,
     pub message_budget: u32,
     pub created_at: DateTime<Utc>,
 }
@@ -673,60 +448,39 @@ pub struct DiscussionMessage {
     pub sender_id: String,
     pub sender_name: String,
     pub sender_type: SenderType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub task_id: Option<String>,
     pub content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub reply_to_id: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
 /// Category of a Human-in-the-Loop approval gate.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalKind {
-    ContextPatch,
-    TaskExecution,
-    TaskCompletion,
-    CommandExecution,
-    FileConflictOverride,
-    Custom,
+#[serde(rename_all = "snake_case")] pub enum ApprovalKind {
+    ContextPatch, TaskExecution, TaskCompletion, CommandExecution, FileConflictOverride, Custom,
 }
 
 /// Decision state for an approval request.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalStatus {
-    Pending,
-    Approved,
-    Rejected,
-    Expired,
-}
+#[serde(rename_all = "snake_case")] pub enum ApprovalStatus { Pending, Approved, Rejected, Expired }
 
 /// A Human-in-the-Loop approval request surfaced in the Lokiro console.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct ApprovalRequest {
     pub id: String,
     pub workspace_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub agent_id: Option<String>,
     pub kind: ApprovalKind,
     pub title: String,
     pub description: String,
-    #[serde(default)]
-    pub payload: Value,
+    #[serde(default)] pub payload: Value,
     pub status: ApprovalStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decided_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub decision_note: Option<String>,
     pub created_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decided_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub decided_at: Option<DateTime<Utc>>,
 }
 
 /// An immutable append-only audit event used for timeline replay and WebSocket streaming.
@@ -735,16 +489,12 @@ pub struct AuditEvent {
     pub seq: i64,
     pub id: String,
     pub workspace_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub agent_id: Option<String>,
     pub event_type: String,
     pub actor: String,
-    #[serde(default)]
-    pub payload: Value,
+    #[serde(default)] pub payload: Value,
     pub created_at: DateTime<Utc>,
 }
 
@@ -789,181 +539,54 @@ macro_rules! impl_snake_enum_conv {
     ($ty:ty, $( $variant:ident => $str:literal ),+ $(,)?) => {
         impl $ty {
             /// Returns the canonical `snake_case` string representation of this enum variant.
-            pub const fn as_str(&self) -> &'static str {
-                match self {
-                    $( Self::$variant => $str, )+
-                }
-            }
+            pub const fn as_str(&self) -> &'static str { match self { $( Self::$variant => $str, )+ } }
         }
 
-        impl std::fmt::Display for $ty {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
+        impl std::fmt::Display for $ty { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) } }
 
         impl std::str::FromStr for $ty {
             type Err = LokiroError;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                match s {
-                    $( $str => Ok(Self::$variant), )+
-                    _ => Err(LokiroError::Validation(format!(
-                        "invalid {} value: '{s}'",
-                        stringify!($ty)
-                    ))),
-                }
+                match s { $( $str => Ok(Self::$variant), )+ _ => Err(LokiroError::Validation(format!("invalid {} value: '{s}'", stringify!($ty)))) }
             }
         }
     };
 }
 
-impl_snake_enum_conv!(
-    PatchStatus,
-    Pending => "pending",
-    Approved => "approved",
-    Rejected => "rejected",
-    Applied => "applied",
-    Superseded => "superseded",
-);
+impl_snake_enum_conv!(PatchStatus, Pending => "pending", Approved => "approved", Rejected => "rejected", Applied => "applied", Superseded => "superseded");
+
+impl_snake_enum_conv!(TaskStatus, Backlog => "backlog", Ready => "ready", Claimed => "claimed", Running => "running", Blocked => "blocked", InReview => "in_review", Done => "done", Failed => "failed", Cancelled => "cancelled");
+
+impl_snake_enum_conv!(EdgeKind, HardDependency => "hard_dependency", SoftContext => "soft_context", ArtifactHandoff => "artifact_handoff");
+
+impl_snake_enum_conv!(IsolationMode, SharedLock => "shared_lock", GitWorktree => "git_worktree", ReadOnly => "read_only");
+
+impl_snake_enum_conv!(ApprovalPolicy, None => "none", BeforeExecute => "before_execute", OnContextWrite => "on_context_write", OnComplete => "on_complete", Always => "always");
+
+impl_snake_enum_conv!(DiscoveryMode, Isolated => "isolated", UpDownOnly => "up_down_only", SameWave => "same_wave", ChannelScoped => "channel_scoped", WorkspaceWide => "workspace_wide");
+
+impl_snake_enum_conv!(DiagnosticSeverity, Info => "info", Warning => "warning", Error => "error");
+
+impl_snake_enum_conv!(RunStatus, Pending => "pending", Running => "running", Paused => "paused", WaitingApproval => "waiting_approval", Completed => "completed", Failed => "failed", Cancelled => "cancelled");
+
+impl_snake_enum_conv!(AgentProvider, Antigravity => "antigravity", Codex => "codex", Gemini => "gemini", Claude => "claude", Custom => "custom", Mock => "mock");
 
 impl_snake_enum_conv!(
-    TaskStatus,
-    Backlog => "backlog",
-    Ready => "ready",
-    Claimed => "claimed",
-    Running => "running",
-    Blocked => "blocked",
-    InReview => "in_review",
-    Done => "done",
-    Failed => "failed",
-    Cancelled => "cancelled",
+    AgentTransport, McpStreamableHttp => "mcp_streamable_http", McpStdio => "mcp_stdio", CodexAppServer => "codex_app_server", CodexExec => "codex_exec",
+    CodexApi => "codex_api", GeminiApi => "gemini_api", AntigravityCli => "antigravity_cli", AntigravityConversation => "antigravity_conversation", InProcess => "in_process",
 );
 
-impl_snake_enum_conv!(
-    EdgeKind,
-    HardDependency => "hard_dependency",
-    SoftContext => "soft_context",
-    ArtifactHandoff => "artifact_handoff",
-);
+impl_snake_enum_conv!(AgentStatus, Idle => "idle", Busy => "busy", Offline => "offline", Error => "error");
 
-impl_snake_enum_conv!(
-    IsolationMode,
-    SharedLock => "shared_lock",
-    GitWorktree => "git_worktree",
-    ReadOnly => "read_only",
-);
+impl_snake_enum_conv!(ReasoningEffort, Minimal => "minimal", Low => "low", Medium => "medium", High => "high", XHigh => "xhigh", Max => "max");
 
-impl_snake_enum_conv!(
-    ApprovalPolicy,
-    None => "none",
-    BeforeExecute => "before_execute",
-    OnContextWrite => "on_context_write",
-    OnComplete => "on_complete",
-    Always => "always",
-);
+impl_snake_enum_conv!(SenderType, Agent => "agent", HumanDirector => "human_director", System => "system");
 
-impl_snake_enum_conv!(
-    DiscoveryMode,
-    Isolated => "isolated",
-    UpDownOnly => "up_down_only",
-    SameWave => "same_wave",
-    ChannelScoped => "channel_scoped",
-    WorkspaceWide => "workspace_wide",
-);
+impl_snake_enum_conv!(ApprovalKind, ContextPatch => "context_patch", TaskExecution => "task_execution", TaskCompletion => "task_completion", CommandExecution => "command_execution", FileConflictOverride => "file_conflict_override", Custom => "custom");
 
-impl_snake_enum_conv!(
-    DiagnosticSeverity,
-    Info => "info",
-    Warning => "warning",
-    Error => "error",
-);
+impl_snake_enum_conv!(ApprovalStatus, Pending => "pending", Approved => "approved", Rejected => "rejected", Expired => "expired");
 
-impl_snake_enum_conv!(
-    RunStatus,
-    Pending => "pending",
-    Running => "running",
-    Paused => "paused",
-    WaitingApproval => "waiting_approval",
-    Completed => "completed",
-    Failed => "failed",
-    Cancelled => "cancelled",
-);
+impl_snake_enum_conv!(TaskAuthorType, Human => "human", Agent => "agent");
 
-impl_snake_enum_conv!(
-    AgentProvider,
-    Antigravity => "antigravity",
-    Codex => "codex",
-    Gemini => "gemini",
-    Claude => "claude",
-    Custom => "custom",
-    Mock => "mock",
-);
-
-impl_snake_enum_conv!(
-    AgentTransport,
-    McpStreamableHttp => "mcp_streamable_http",
-    McpStdio => "mcp_stdio",
-    CodexAppServer => "codex_app_server",
-    CodexExec => "codex_exec",
-    CodexApi => "codex_api",
-    GeminiApi => "gemini_api",
-    AntigravityCli => "antigravity_cli",
-    AntigravityConversation => "antigravity_conversation",
-    InProcess => "in_process",
-);
-
-impl_snake_enum_conv!(
-    AgentStatus,
-    Idle => "idle",
-    Busy => "busy",
-    Offline => "offline",
-    Error => "error",
-);
-
-impl_snake_enum_conv!(
-    ReasoningEffort,
-    Minimal => "minimal",
-    Low => "low",
-    Medium => "medium",
-    High => "high",
-    XHigh => "xhigh",
-    Max => "max",
-);
-
-impl_snake_enum_conv!(
-    SenderType,
-    Agent => "agent",
-    HumanDirector => "human_director",
-    System => "system",
-);
-
-impl_snake_enum_conv!(
-    ApprovalKind,
-    ContextPatch => "context_patch",
-    TaskExecution => "task_execution",
-    TaskCompletion => "task_completion",
-    CommandExecution => "command_execution",
-    FileConflictOverride => "file_conflict_override",
-    Custom => "custom",
-);
-
-impl_snake_enum_conv!(
-    ApprovalStatus,
-    Pending => "pending",
-    Approved => "approved",
-    Rejected => "rejected",
-    Expired => "expired",
-);
-
-impl_snake_enum_conv!(
-    TaskAuthorType,
-    Human => "human",
-    Agent => "agent",
-);
-
-impl_snake_enum_conv!(
-    ExecutionOrder,
-    TopDown => "top_down",
-    BottomUp => "bottom_up",
-);
+impl_snake_enum_conv!(ExecutionOrder, TopDown => "top_down", BottomUp => "bottom_up");
