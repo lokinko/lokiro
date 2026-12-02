@@ -83,7 +83,8 @@ pub(super) async fn get_workspace_connectors_status(State(state): State<AppState
     let ws = state.store.get_workspace(&id).await?;
     let profiles = state.store.list_connector_profiles(&id).await?;
     let session = resolve_antigravity_session_info(&state).await;
-    let binding = evaluate_workspace_antigravity_binding(&ws, &[], session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
+    let (_ls_available, projects) = discover_antigravity_projects_from_ls(&session).await;
+    let binding = evaluate_workspace_antigravity_binding(&ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
     Ok(Json(build_connectors_status(Path::new(&binding.normalized_root_path), state.http_port, profiles, Some(&binding), &session).await))
 }
 
@@ -99,7 +100,12 @@ pub(super) async fn get_global_connectors_status(State(state): State<AppState>, 
         let profs = state.store.list_connector_profiles(&first.id).await?;
         (PathBuf::from(resolve_local_workspace_root_path(&first.root_path)), profs, Some(first))
     } else { (std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), Vec::new(), None) };
-    let binding = ws_opt.as_ref().map(|ws| { evaluate_workspace_antigravity_binding(ws, &[], session.host_project_id.as_deref(), session.host_workspace_root.as_deref()) });
+    let binding = if let Some(ref ws) = ws_opt {
+        let (_ls_available, projects) = discover_antigravity_projects_from_ls(&session).await;
+        Some(evaluate_workspace_antigravity_binding(ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref()))
+    } else {
+        None
+    };
     Ok(Json(build_connectors_status(&root, state.http_port, profiles, binding.as_ref(), &session).await))
 }
 

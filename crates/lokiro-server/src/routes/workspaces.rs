@@ -237,7 +237,7 @@ pub(super) async fn create_workspace(State(state): State<AppState>, Json(req): J
     if req.root_path.trim().is_empty() { return Err(LokiroError::Validation("workspace root_path must not be empty".into()).into()); }
     let normalized = resolve_local_workspace_root_path(&req.root_path);
     let target_key = workspace_path_key(&normalized);
-    let clean_pid = req.antigravity_project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+    let clean_pid = normalize_antigravity_project_id(req.antigravity_project_id.as_deref());
     if let Some(existing) = find_workspace_by_path_key(&state.store, &target_key).await? {
         if req.resolve_existing {
             if existing.antigravity_project_id.is_none()
@@ -267,8 +267,29 @@ pub(super) async fn resolve_workspace(State(state): State<AppState>, Json(req): 
 pub(super) async fn get_workspace(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<Workspace>> { Ok(Json(state.store.get_workspace(&id).await?)) }
 
 pub(super) async fn update_workspace(State(state): State<AppState>, AxumPath(id): AxumPath<String>, Json(req): Json<UpdateWorkspaceRequest>) -> ApiResult<Json<Workspace>> {
+    let existing = state.store.get_workspace(&id).await?;
     let resolved_root = req.root_path.as_deref().map(resolve_local_workspace_root_path);
-    let updated = state.store.update_workspace(&id, WorkspaceUpdatePatch { name: req.name, root_path: resolved_root, description: req.description, default_isolation: req.default_isolation, antigravity_project_id: req.antigravity_project_id }).await?;
+    let old_key = workspace_path_key(&resolve_local_workspace_root_path(&existing.root_path));
+    let root_path_changed = resolved_root
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .is_some_and(|next_root| workspace_path_key(next_root) != old_key);
+    let next_antigravity_project_id = match req.antigravity_project_id {
+        Some(explicit_opt) => Some(normalize_antigravity_project_id(explicit_opt.as_deref())),
+        None if root_path_changed => match existing.antigravity_project_id.as_deref() {
+            Some(existing_pid) if is_standalone_antigravity_project_id(existing_pid) => {
+                if existing_pid == ANTIGRAVITY_STANDALONE_PROJECT_ID {
+                    None
+                } else {
+                    Some(Some(ANTIGRAVITY_STANDALONE_PROJECT_ID.to_string()))
+                }
+            }
+            Some(_) => Some(None),
+            None => None,
+        },
+        None => None,
+    };
+    let updated = state.store.update_workspace(&id, WorkspaceUpdatePatch { name: req.name, root_path: resolved_root, description: req.description, default_isolation: req.default_isolation, antigravity_project_id: next_antigravity_project_id }).await?;
     Ok(Json(updated))
 }
 
@@ -291,7 +312,7 @@ pub(super) async fn resolve_workspace_antigravity_project(
 
     // 1. Explicit bind / clear requested by caller.
     if let Some(explicit_opt) = req.antigravity_project_id {
-        let clean = explicit_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| { if is_standalone_antigravity_project_id(raw) { ANTIGRAVITY_STANDALONE_PROJECT_ID.to_string() } else { raw.to_string() } });
+        let clean = normalize_antigravity_project_id(explicit_opt.as_deref());
         let updated = state.store.set_workspace_antigravity_project_id(&id, clean.as_deref()).await?;
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
         let (resolved, source, message) = if let Some(ref pid) = clean {
@@ -421,12 +442,13 @@ pub(super) fn is_task_channel(channel: &DiscussionChannel, task_id: &str) -> boo
 pub(super) async fn list_workspace_sessions(State(state): State<AppState>, Query(q): Query<WorkspaceSessionsQuery>) -> ApiResult<Json<WorkspaceSessionsResponse>> {
     let include_done = q.include_done.unwrap_or(true);
     let session = resolve_antigravity_session_info(&state).await;
+    let (_ls_available, projects) = discover_antigravity_projects_from_ls(&session).await;
     let workspaces = state.store.list_workspaces().await?;
     let mut groups_with_ts: Vec<(DateTime<Utc>, WorkspaceSessionGroup)> =
         Vec::with_capacity(workspaces.len());
 
     for ws in workspaces {
-        let binding = evaluate_workspace_antigravity_binding(&ws, &[], session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
+        let binding = evaluate_workspace_antigravity_binding(&ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
         let normalized_root_path = binding.normalized_root_path.clone();
         let tasks = state.store.list_tasks(&ws.id, None).await?;
         let runs = state.store.list_runs(&ws.id).await?;

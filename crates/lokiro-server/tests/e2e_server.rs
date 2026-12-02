@@ -4699,6 +4699,224 @@ async fn e2e_pause_while_in_flight_patch_ready_resume_defers_and_redispatches() 
 }
 
 #[tokio::test]
+async fn workspace_path_change_clears_stale_binding_normalizes_standalone_and_evaluates_ls_projects() {
+    use axum::routing::post;
+    use lokiro_server::state::AntigravitySessionOverride;
+
+    let (ls_listener, ls_addr) = bind_mock().await;
+    let ls_router = Router::new().route(
+        "/product.v1.ProjectService/ListProjects",
+        post(|| async {
+            axum::Json(json!({
+                "projects": [
+                    { "id": "proj-host-ls", "name": "host-repo", "workspacePaths": ["D:/repos/host-repo"] },
+                    { "id": "proj-alpha-ls", "name": "alpha-repo", "workspacePaths": ["D:/repos/alpha-repo"] },
+                    { "id": "proj-beta-ls", "name": "beta-repo", "workspacePaths": ["D:/repos/beta-repo"] }
+                ]
+            }))
+        }),
+    );
+    let ls_handle = tokio::spawn(async move { let _ = axum::serve(ls_listener, ls_router).await; });
+
+    let store = Store::in_memory().await.unwrap();
+    let (listener, addr) = bind_mock().await;
+    let (state, _cmd_rx) = AppState::with_port(store, addr.port());
+    *state.antigravity_session_override.write().await = Some(AntigravitySessionOverride {
+        ls_base_url: Some(format!("http://{ls_addr}")),
+        csrf_token: Some("csrf-binding-sync".to_string()),
+        host_project_id: Some("proj-host-ls".to_string()),
+        host_workspace_root: Some(r"D:\repos\host-repo".to_string()),
+    });
+
+    let app = build_app(state.clone(), None, None);
+    let srv_handle = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+    // 1. `standalone` / case variants normalize to `outside-of-project` across create, resolve, by-path, and patch.
+    let created_standalone = api_post(
+        addr,
+        "/api/v1/workspaces",
+        json!({ "name": "standalone-a", "root_path": r"D:\repos\standalone-a", "antigravity_project_id": "Standalone" }),
+        201,
+    )
+    .await;
+    let ws_standalone_id = jid(&created_standalone);
+    assert_eq!(created_standalone["antigravity_project_id"], "outside-of-project");
+
+    let resolved_standalone = api_post(
+        addr,
+        "/api/v1/workspaces/resolve",
+        json!({ "name": "standalone-b", "root_path": r"D:\repos\standalone-b", "antigravity_project_id": "STANDALONE" }),
+        201,
+    )
+    .await;
+    assert_eq!(resolved_standalone["workspace"]["antigravity_project_id"], "outside-of-project");
+
+    let by_path_standalone = api_post(
+        addr,
+        "/api/v1/tasks/by-path",
+        json!({
+            "working_path": r"D:\repos\standalone-c",
+            "workspace_name": "standalone-c",
+            "antigravity_project_id": "Outside-Of-Project",
+            "title": "Standalone task"
+        }),
+        201,
+    )
+    .await;
+    assert_eq!(by_path_standalone["workspace"]["antigravity_project_id"], "outside-of-project");
+
+    // 2. PATCH changing root_path preserves standalone (`outside-of-project`) when antigravity_project_id is omitted.
+    let moved_standalone = api_patch(
+        addr,
+        &format!("/api/v1/workspaces/{ws_standalone_id}"),
+        json!({ "root_path": r"D:\repos\standalone-a-moved" }),
+        200,
+    )
+    .await;
+    assert_eq!(moved_standalone["root_path"], "D:/repos/standalone-a-moved");
+    assert_eq!(moved_standalone["antigravity_project_id"], "outside-of-project");
+
+    // 3. Create workspace bound to `proj-alpha-ls`.
+    let created_alpha = api_post(
+        addr,
+        "/api/v1/workspaces",
+        json!({ "name": "alpha-repo", "root_path": r"D:\repos\alpha-repo", "antigravity_project_id": "proj-alpha-ls" }),
+        201,
+    )
+    .await;
+    let ws_alpha_id = jid(&created_alpha);
+    assert_eq!(created_alpha["antigravity_project_id"], "proj-alpha-ls");
+
+    // 3a. PATCH with equivalent path key (different slash/trailing slash) does NOT clear binding.
+    let same_key_patch = api_patch(
+        addr,
+        &format!("/api/v1/workspaces/{ws_alpha_id}"),
+        json!({ "root_path": "d:/repos/alpha-repo/" }),
+        200,
+    )
+    .await;
+    assert_eq!(same_key_patch["antigravity_project_id"], "proj-alpha-ls");
+
+    // 3b. PATCH changing root_path to beta-repo WITHOUT antigravity_project_id auto-clears stale non-standalone binding.
+    let moved_to_beta = api_patch(
+        addr,
+        &format!("/api/v1/workspaces/{ws_alpha_id}"),
+        json!({ "root_path": r"D:\repos\beta-repo" }),
+        200,
+    )
+    .await;
+    assert_eq!(moved_to_beta["root_path"], "D:/repos/beta-repo");
+    assert!(
+        moved_to_beta.get("antigravity_project_id").is_none(),
+        "stale non-standalone binding should be auto-cleared on root_path change: {moved_to_beta}"
+    );
+
+    // 4. Unbound beta-repo evaluated against LS projects in /sessions & /connectors/status exposes matched suggestion.
+    let sessions_unbound = api_get(addr, "/api/v1/workspaces/sessions").await;
+    let beta_sess_unbound = sessions_unbound["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["workspace"]["id"] == ws_alpha_id)
+        .expect("beta workspace in sessions");
+    assert_eq!(beta_sess_unbound["project_binding_status"], "mismatch");
+    assert!(
+        beta_sess_unbound["project_binding_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("proj-beta-ls")),
+        "sessions warning should mention LS matched project proj-beta-ls: {beta_sess_unbound}"
+    );
+
+    let ws_conn_unbound = api_get(addr, &format!("/api/v1/workspaces/{ws_alpha_id}/connectors/status")).await;
+    assert_eq!(ws_conn_unbound["project_binding_status"], "mismatch");
+    assert!(
+        ws_conn_unbound["project_binding_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("proj-beta-ls")),
+        "workspace connectors/status warning should mention LS matched project proj-beta-ls: {ws_conn_unbound}"
+    );
+
+    let global_conn_unbound = api_get(addr, &format!("/api/v1/connectors/status?workspace_id={ws_alpha_id}")).await;
+    assert_eq!(global_conn_unbound["project_binding_status"], "mismatch");
+    assert!(
+        global_conn_unbound["project_binding_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("proj-beta-ls")),
+        "global connectors/status warning should mention LS matched project proj-beta-ls: {global_conn_unbound}"
+    );
+
+    // 5. Explicitly binding beta-repo to conflicting non-host LS project `proj-alpha-ls` is detected as `mismatch`
+    //    (requires LS project paths rather than `&[]`) across /sessions and /connectors/status.
+    let conflicting_patch = api_patch(
+        addr,
+        &format!("/api/v1/workspaces/{ws_alpha_id}"),
+        json!({ "antigravity_project_id": "proj-alpha-ls" }),
+        200,
+    )
+    .await;
+    assert_eq!(conflicting_patch["antigravity_project_id"], "proj-alpha-ls");
+
+    let sessions_conflict = api_get(addr, "/api/v1/workspaces/sessions").await;
+    let beta_sess_conflict = sessions_conflict["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["workspace"]["id"] == ws_alpha_id)
+        .expect("beta workspace in sessions");
+    assert_eq!(beta_sess_conflict["project_binding_status"], "mismatch");
+    assert!(
+        beta_sess_conflict["project_binding_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("proj-alpha-ls") && w.contains("proj-beta-ls")),
+        "sessions should detect non-host LS path conflict and suggest proj-beta-ls: {beta_sess_conflict}"
+    );
+
+    let ws_conn_conflict = api_get(addr, &format!("/api/v1/workspaces/{ws_alpha_id}/connectors/status")).await;
+    assert_eq!(ws_conn_conflict["project_binding_status"], "mismatch");
+    assert!(
+        ws_conn_conflict["project_binding_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("proj-alpha-ls") && w.contains("proj-beta-ls")),
+        "workspace connectors/status should detect non-host LS path conflict: {ws_conn_conflict}"
+    );
+
+    let global_conn_conflict = api_get(addr, &format!("/api/v1/connectors/status?workspace_id={ws_alpha_id}")).await;
+    assert_eq!(global_conn_conflict["project_binding_status"], "mismatch");
+    assert!(
+        global_conn_conflict["project_binding_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("proj-alpha-ls") && w.contains("proj-beta-ls")),
+        "global connectors/status should detect non-host LS path conflict: {global_conn_conflict}"
+    );
+
+    // 6. PATCH with both root_path and explicit antigravity_project_id retains explicit binding (and normalizes standalone).
+    let explicit_move = api_patch(
+        addr,
+        &format!("/api/v1/workspaces/{ws_alpha_id}"),
+        json!({ "root_path": r"D:\repos\beta-repo", "antigravity_project_id": "proj-beta-ls" }),
+        200,
+    )
+    .await;
+    assert_eq!(explicit_move["antigravity_project_id"], "proj-beta-ls");
+    let ws_conn_bound = api_get(addr, &format!("/api/v1/workspaces/{ws_alpha_id}/connectors/status")).await;
+    assert_eq!(ws_conn_bound["project_binding_status"], "bound");
+    assert!(ws_conn_bound.get("project_binding_warning").is_none());
+
+    let explicit_standalone_patch = api_patch(
+        addr,
+        &format!("/api/v1/workspaces/{ws_alpha_id}"),
+        json!({ "root_path": r"D:\repos\gamma-repo", "antigravity_project_id": "Standalone" }),
+        200,
+    )
+    .await;
+    assert_eq!(explicit_standalone_patch["root_path"], "D:/repos/gamma-repo");
+    assert_eq!(explicit_standalone_patch["antigravity_project_id"], "outside-of-project");
+
+    srv_handle.abort();
+    ls_handle.abort();
+}
+
+#[tokio::test]
 async fn e2e_dag_independent_branches_and_shared_lock_lease_serialization() {
     let temp_ws = TempDirGuard::new("lokiro-e2e-dag-pure");
     let db_path = temp_ws.path.join("test.db");

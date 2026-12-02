@@ -28,7 +28,7 @@ pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntim
 pub(super) use crate::orchestrator;
 pub(super) use crate::state::{AppState, OrchestratorCommand, OrchestratorModelOverride};
 pub(super) use crate::workspace_path::{
-    default_workspace_name_from_path, evaluate_workspace_antigravity_binding, find_workspace_by_path_key, host_antigravity_project_id, normalize_antigravity_project_path,
+    default_workspace_name_from_path, evaluate_workspace_antigravity_binding, find_workspace_by_path_key, host_antigravity_project_id, normalize_antigravity_project_id, normalize_antigravity_project_path,
     resolve_host_workspace_root, resolve_local_workspace_root_path, resolve_or_create_workspace_in_store, workspace_path_key,
 };
 
