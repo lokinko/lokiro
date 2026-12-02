@@ -1,8 +1,8 @@
-//! DAG-to-Wave Workflow Compiler for Lokiro.
+//! DAG Workflow Compiler for Lokiro.
 //!
-//! Compiles an arbitrary entry-node subgraph into deterministic parallel execution waves
-//! and serial conflict barriers, computes bounded peer discovery matrices, slices Master Context,
-//! and produces a canonical SHA-256 `plan_hash`.
+//! Compiles an arbitrary entry-node subgraph into a deterministic Bottom-Up DAG execution plan,
+//! computes bounded peer discovery matrices, slices Master Context, and produces a canonical
+//! SHA-256 `plan_hash`.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 
 use crate::context::select_relevant_doc_ids;
 use crate::model::{
-    ApprovalPolicy, CompileOptions, CompiledChannelSpec, CompiledPlan, CompilerDiagnostic, ContextPlanEntry, DiagnosticSeverity, DiscoveryMode, ExecutionOrder, ExecutionWave,
-    IsolationMode, LokiroError, LokiroResult, MAX_CHILDREN_PER_PARENT, MasterContextDoc, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, VisibilityEntry, WaveLane,
+    ApprovalPolicy, CompileOptions, CompiledChannelSpec, CompiledPlan, CompilerDiagnostic, ContextPlanEntry, DiagnosticSeverity, DiscoveryMode, ExecutionOrder,
+    IsolationMode, LokiroError, LokiroResult, MAX_CHILDREN_PER_PARENT, MasterContextDoc, PlannedTask, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, VisibilityEntry,
 };
 
 /// Normalizes a workspace-relative scope path or glob pattern.
@@ -151,10 +151,32 @@ fn format_task_label(task: &TaskNode) -> String {
     if title.is_empty() { short_id } else { format!("{title} ({short_id})") }
 }
 
-fn preview_worktree_branch(wave_index: usize, task_id: &str) -> String {
+fn preview_worktree_branch(task_id: &str) -> String {
     let sanitized: String = task_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(8).collect();
     let short_id = if sanitized.is_empty() { "task".to_string() } else { sanitized };
-    format!("lokiro/w{wave_index}/{short_id}")
+    format!("lokiro/task/{short_id}")
+}
+
+fn compute_descendants(included_task_ids: &[String], internal_adj: &HashMap<String, BTreeSet<String>>) -> HashMap<String, HashSet<String>> {
+    let mut descendants: HashMap<String, HashSet<String>> = HashMap::with_capacity(included_task_ids.len());
+    for start in included_task_ids {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        if let Some(neighbors) = internal_adj.get(start) {
+            for next in neighbors {
+                if visited.insert(next.clone()) { queue.push_back(next.as_str()); }
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if let Some(neighbors) = internal_adj.get(curr) {
+                for next in neighbors {
+                    if visited.insert(next.clone()) { queue.push_back(next.as_str()); }
+                }
+            }
+        }
+        descendants.insert(start.clone(), visited);
+    }
+    descendants
 }
 
 fn extract_cycle_path(remaining: &BTreeSet<String>, adj: &HashMap<String, BTreeSet<String>>) -> Vec<String> {
@@ -198,7 +220,7 @@ fn extract_cycle_path(remaining: &BTreeSet<String>, adj: &HashMap<String, BTreeS
 #[derive(Serialize)]
 struct CanonicalPlanHashInput<'a> {
     workspace_id: &'a str, entry_task_ids: &'a [String], included_task_ids: &'a [String], execution_order: ExecutionOrder, leaf_task_ids: &'a [String],
-    human_confirm_task_ids: &'a [String], waves: &'a [ExecutionWave], channels: &'a [CompiledChannelSpec], visibility_matrix: &'a [VisibilityEntry], context_plan: &'a [ContextPlanEntry], diagnostics: &'a [CompilerDiagnostic], has_errors: bool,
+    human_confirm_task_ids: &'a [String], tasks: &'a [PlannedTask], channels: &'a [CompiledChannelSpec], visibility_matrix: &'a [VisibilityEntry], context_plan: &'a [ContextPlanEntry], diagnostics: &'a [CompilerDiagnostic], has_errors: bool,
 }
 
 /// Compiles a workflow DAG starting from arbitrary `entry_task_ids`.
@@ -214,8 +236,6 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
     let raw_entries = if entry_task_ids.is_empty() { &options.entry_task_ids } else { entry_task_ids };
 
     if raw_entries.is_empty() { return Err(LokiroError::Validation("entry_task_ids must not be empty".to_string())); }
-
-    if let Some(0) = options.max_parallel_per_wave { return Err(LokiroError::Validation("max_parallel_per_wave must be at least 1".to_string())); }
 
     let mut task_map: HashMap<String, &TaskNode> = HashMap::with_capacity(tasks.len());
     for t in tasks {
@@ -349,7 +369,7 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
     if !leaf_task_ids.is_empty() {
         diagnostics.push(CompilerDiagnostic {
             code: "LEAF_HUMAN_CONFIRMATION_ENABLED".to_string(), severity: DiagnosticSeverity::Info,
-            message: format!("{} bottom leaf case(s) scheduled first (Wave 0+) and require explicit human confirmation before parent waves unlock", leaf_task_ids.len()), task_ids: leaf_task_ids.clone(),
+            message: format!("{} bottom leaf case(s) scheduled first and require explicit human confirmation before parent tasks unlock", leaf_task_ids.len()), task_ids: leaf_task_ids.clone(),
         });
     }
 
@@ -366,12 +386,12 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
         topo_depth.insert(id.clone(), 0);
     }
 
-    for edge in edges {
-        if edge.workspace_id != workspace_id { continue; }
-        if included_set.contains(&edge.from_task_id) && included_set.contains(&edge.to_task_id) {
-            let (exec_from, exec_to) = (&edge.to_task_id, &edge.from_task_id);
-            if internal_adj.get_mut(exec_from).is_some_and(|set| set.insert(exec_to.clone()))
-            { internal_preds.entry(exec_to.clone()).or_default().insert(exec_from.clone()); *indeg.entry(exec_to.clone()).or_insert(0) += 1; }
+    for (parent_id, children) in &children_by_parent {
+        for child_id in children {
+            if internal_adj.get_mut(child_id).is_some_and(|set| set.insert(parent_id.clone())) {
+                internal_preds.entry(parent_id.clone()).or_default().insert(child_id.clone());
+                *indeg.entry(parent_id.clone()).or_insert(0) += 1;
+            }
         }
     }
 
@@ -409,104 +429,55 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
         }
     }
 
-    // Step 4 & 5: Group by topological depth & split into parallel waves / serial barriers
+    // Step 4: Detect concurrent GitWorktree write_scope overlap for incomparable DAG tasks
+    let descendants = compute_descendants(&included_task_ids, &internal_adj);
+    for (i, id_a) in included_task_ids.iter().enumerate() {
+        let task_a = task_map[id_a];
+        if task_a.isolation_mode != IsolationMode::GitWorktree { continue; }
+        let scope_a = effective_write_scope(task_a);
+        for id_b in included_task_ids.iter().skip(i + 1) {
+            let task_b = task_map[id_b];
+            if task_b.isolation_mode != IsolationMode::GitWorktree { continue; }
+            if descendants[id_a].contains(id_b) || descendants[id_b].contains(id_a) { continue; }
+            let scope_b = effective_write_scope(task_b);
+            if scopes_overlap(&scope_a, &scope_b) {
+                diagnostics.push(CompilerDiagnostic {
+                    code: "WORKTREE_MERGE_OVERLAP".to_string(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!("git_worktree tasks '{}' and '{}' have overlapping write_scope; plan merge reconciliation", format_task_label(task_a), format_task_label(task_b)),
+                    task_ids: vec![id_a.clone(), id_b.clone()],
+                });
+            }
+        }
+    }
+
+    // Step 5: Order PlannedTasks deterministically by Bottom-Up topological depth, priority DESC, created_at ASC, id ASC
     let mut by_depth: BTreeMap<usize, Vec<&TaskNode>> = BTreeMap::new();
     for id in &included_task_ids { let d = topo_depth[id]; by_depth.entry(d).or_default().push(task_map[id]); }
 
-    let max_parallel = options.max_parallel_per_wave.unwrap_or(usize::MAX);
-    let mut waves: Vec<ExecutionWave> = Vec::new();
-    let mut task_wave_index: HashMap<String, usize> = HashMap::new();
-
+    let mut planned_tasks: Vec<PlannedTask> = Vec::with_capacity(included_task_ids.len());
     for (_depth, mut depth_tasks) in by_depth {
         depth_tasks.sort_by(|a, b| { Reverse(a.priority).cmp(&Reverse(b.priority)).then_with(|| a.created_at.cmp(&b.created_at)).then_with(|| a.id.cmp(&b.id)) });
-
-        let mut depth_waves: Vec<(Vec<&TaskNode>, bool, Option<String>)> = Vec::new();
-        let mut worktree_overlap_pairs: HashSet<(String, String)> = HashSet::new();
-
-        for task in depth_tasks {
-            let task_eff_scope = effective_write_scope(task);
-            let mut placed = false;
-
-            for (wave_tasks, _, _) in &mut depth_waves {
-                if wave_tasks.len() >= max_parallel { continue; }
-
-                let mut conflicts = false;
-                for &existing in wave_tasks.iter() {
-                    if task.isolation_mode == IsolationMode::ReadOnly
-                        || existing.isolation_mode == IsolationMode::ReadOnly
-                    { continue; }
-                    let existing_eff_scope = effective_write_scope(existing);
-                    let overlap = scopes_overlap(&task_eff_scope, &existing_eff_scope);
-                    if task.isolation_mode == IsolationMode::GitWorktree
-                        && existing.isolation_mode == IsolationMode::GitWorktree
-                    {
-                        if overlap {
-                            let pair = if existing.id < task.id { (existing.id.clone(), task.id.clone()) } else { (task.id.clone(), existing.id.clone()) };
-                            if worktree_overlap_pairs.insert(pair.clone()) {
-                                diagnostics.push(CompilerDiagnostic {
-                                    code: "WORKTREE_MERGE_OVERLAP".to_string(), severity: DiagnosticSeverity::Warning,
-                                    message: format!("git_worktree tasks '{}' and '{}' have overlapping write_scope; plan merge reconciliation", format_task_label(task_map[&pair.0]), format_task_label(task_map[&pair.1])), task_ids: vec![pair.0, pair.1],
-                                });
-                            }
-                        }
-                        continue;
-                    }
-                    // At least one task is SharedLock and both mutate files
-                    if overlap { conflicts = true; break; }
-                }
-
-                if !conflicts { wave_tasks.push(task); placed = true; break; }
-            }
-
-            if !placed {
-                let (is_barrier, reason) = if depth_waves.is_empty() { (false, None) } else {
-                    let mut conflict_ids = Vec::new();
-                    for (prev_tasks, _, _) in &depth_waves {
-                        for &prev in prev_tasks {
-                            if task.isolation_mode != IsolationMode::ReadOnly
-                                && prev.isolation_mode != IsolationMode::ReadOnly
-                                && !(task.isolation_mode == IsolationMode::GitWorktree && prev.isolation_mode == IsolationMode::GitWorktree)
-                                && scopes_overlap(&task_eff_scope, &effective_write_scope(prev))
-                            { conflict_ids.push(prev.id.clone()); }
-                        }
-                    }
-                    let reason = if conflict_ids.is_empty() {
-                        format!("max_parallel_per_wave limit ({max_parallel}) reached; deferred '{}'", format_task_label(task))
-                    } else {
-                        let conflict_labels: Vec<String> = conflict_ids.iter().map(|cid| format_task_label(task_map[cid])).collect();
-                        format!("write_scope overlap between '{}' and [{}]", format_task_label(task), conflict_labels.join(", "))
-                    };
-                    diagnostics.push(CompilerDiagnostic { code: "SERIAL_BARRIER_INSERTED".to_string(), severity: DiagnosticSeverity::Info, message: reason.clone(), task_ids: std::iter::once(task.id.clone()).chain(conflict_ids).collect() });
-                    (true, Some(reason))
-                };
-                depth_waves.push((vec![task], is_barrier, reason));
-            }
-        }
-
-        for (wave_tasks, is_serial_barrier, barrier_reason) in depth_waves {
-            let wave_index = waves.len();
-            let lanes = wave_tasks.into_iter().enumerate().map(|(lane_index, t)| {
-                    task_wave_index.insert(t.id.clone(), wave_index);
-                    let worktree_branch = if t.isolation_mode == IsolationMode::GitWorktree {
-                        Some(preview_worktree_branch(wave_index, &t.id))
-                    } else { None };
-                    WaveLane {
-                        lane_index, task_id: t.id.clone(), isolation_mode: t.isolation_mode, write_scope: t.write_scope.clone(), assigned_agent_id: t.assigned_agent_id.clone(), worktree_branch, is_leaf: leaf_set.contains(&t.id),
-                        requires_human_confirmation: human_confirm_set.contains(&t.id), created_by_type: t.created_by_type,
-                    }
-                }).collect();
-
-            waves.push(ExecutionWave { wave_index, lanes, is_serial_barrier, barrier_reason });
+        for t in depth_tasks {
+            let worktree_branch = if t.isolation_mode == IsolationMode::GitWorktree {
+                Some(preview_worktree_branch(&t.id))
+            } else { None };
+            let depends_on_task_ids: Vec<String> = internal_preds.get(&t.id).map(|set| set.iter().cloned().collect()).unwrap_or_default();
+            planned_tasks.push(PlannedTask {
+                task_id: t.id.clone(),
+                isolation_mode: t.isolation_mode,
+                write_scope: t.write_scope.clone(),
+                assigned_agent_id: t.assigned_agent_id.clone(),
+                worktree_branch,
+                is_leaf: leaf_set.contains(&t.id),
+                requires_human_confirmation: human_confirm_set.contains(&t.id),
+                created_by_type: t.created_by_type,
+                depends_on_task_ids,
+            });
         }
     }
 
     // Step 6: Compiled bounded discovery visibility matrix & channels
-    let mut wave_tasks_map: HashMap<usize, BTreeSet<String>> = HashMap::new();
-    for wave in &waves {
-        let set = wave_tasks_map.entry(wave.wave_index).or_default();
-        for lane in &wave.lanes { set.insert(lane.task_id.clone()); }
-    }
-
     // Map explicit channel names declared on ChannelScoped tasks for peer matching
     let mut channel_declared_tasks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for id in &included_task_ids {
@@ -522,7 +493,6 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
 
     for id in &included_task_ids {
         let t = task_map[id];
-        let wave_idx = task_wave_index[id];
         let up = &internal_preds[id];
         let down = &internal_adj[id];
 
@@ -556,32 +526,6 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
                 channel_topics.entry(task_ch.clone()).or_insert_with(|| format!("Task channel for '{}'", t.title));
                 chs.insert(task_ch);
             }
-            DiscoveryMode::SameWave => {
-                if let Some(same_wave) = wave_tasks_map.get(&wave_idx) { for p in same_wave { if p != id { peers.insert(p.clone()); } } }
-                for u in up {
-                    if u != id {
-                        peers.insert(u.clone());
-                        let h = format!("handoff:{u}->{id}");
-                        channel_topics.entry(h.clone()).or_insert_with(|| { format!("Handoff coordination {} -> {}", format_task_label(task_map[u]), format_task_label(t)) });
-                        chs.insert(h);
-                    }
-                }
-                for v in down {
-                    if v != id {
-                        peers.insert(v.clone());
-                        let h = format!("handoff:{id}->{v}");
-                        channel_topics.entry(h.clone()).or_insert_with(|| { format!("Handoff coordination {} -> {}", format_task_label(t), format_task_label(task_map[v])) });
-                        chs.insert(h);
-                    }
-                }
-                let wave_ch = format!("wave:{wave_idx}");
-                channel_topics.entry(wave_ch.clone()).or_insert_with(|| format!("Wave {wave_idx} parallel coordination"));
-                chs.insert(wave_ch);
-
-                let task_ch = format!("task:{id}");
-                channel_topics.entry(task_ch.clone()).or_insert_with(|| format!("Task channel for '{}'", t.title));
-                chs.insert(task_ch);
-            }
             DiscoveryMode::ChannelScoped => {
                 for peer_id in &t.discovery_policy.allowed_peer_ids {
                     if peer_id != id && included_set.contains(peer_id) { peers.insert(peer_id.clone()); }
@@ -597,10 +541,6 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
                 let ws_ch = "workspace:run".to_string();
                 channel_topics.entry(ws_ch.clone()).or_insert_with(|| "Workspace-wide run coordination".to_string());
                 chs.insert(ws_ch);
-
-                let wave_ch = format!("wave:{wave_idx}");
-                channel_topics.entry(wave_ch.clone()).or_insert_with(|| format!("Wave {wave_idx} coordination"));
-                chs.insert(wave_ch);
 
                 let task_ch = format!("task:{id}");
                 channel_topics.entry(task_ch.clone()).or_insert_with(|| format!("Task channel for '{}'", t.title));
@@ -650,14 +590,14 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
     // Step 8: Deterministic plan_hash (excluding volatile compiled_at)
     let canonical = CanonicalPlanHashInput {
         workspace_id: &workspace_id, entry_task_ids: &sorted_entries, included_task_ids: &included_task_ids, execution_order: ExecutionOrder::BottomUp,
-        leaf_task_ids: &leaf_task_ids, human_confirm_task_ids: &human_confirm_task_ids, waves: &waves, channels: &channels, visibility_matrix: &visibility_matrix, context_plan: &context_plan, diagnostics: &diagnostics, has_errors,
+        leaf_task_ids: &leaf_task_ids, human_confirm_task_ids: &human_confirm_task_ids, tasks: &planned_tasks, channels: &channels, visibility_matrix: &visibility_matrix, context_plan: &context_plan, diagnostics: &diagnostics, has_errors,
     };
     let canonical_bytes = serde_json::to_vec(&canonical).map_err(|e| { LokiroError::Internal(format!("failed to serialize canonical plan for hashing: {e}")) })?;
     let digest = Sha256::digest(&canonical_bytes);
     let plan_hash = format!("sha256:{digest:x}");
 
     Ok(CompiledPlan {
-        plan_hash, workspace_id, entry_task_ids: sorted_entries, included_task_ids, execution_order: ExecutionOrder::BottomUp, leaf_task_ids, human_confirm_task_ids, waves,
+        plan_hash, workspace_id, entry_task_ids: sorted_entries, included_task_ids, execution_order: ExecutionOrder::BottomUp, leaf_task_ids, human_confirm_task_ids, tasks: planned_tasks,
         channels, visibility_matrix, context_plan, diagnostics, has_errors, compiled_at: Utc::now(),
     })
 }

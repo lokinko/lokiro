@@ -245,14 +245,13 @@ pub(super) fn row_to_edge(row: &SqliteRow) -> LokiroResult<TaskEdge> {
 pub(super) fn row_to_run(row: &SqliteRow) -> LokiroResult<WorkflowRun> {
     Ok(WorkflowRun {
         id: row.s("id"), workspace_id: row.s("workspace_id"), plan_hash: row.s("plan_hash"), compiled_plan: row.json("compiled_plan_json")?, status: row.parsed("status")?,
-        current_wave: row.get::<i64, _>("current_wave") as usize, triggered_by: row.s("triggered_by"), started_at: row.odt("started_at")?, finished_at: row.odt("finished_at")?, created_at: row.dt("created_at")?,
+        triggered_by: row.s("triggered_by"), started_at: row.odt("started_at")?, finished_at: row.odt("finished_at")?, created_at: row.dt("created_at")?,
     })
 }
 
 pub(super) fn row_to_run_step(row: &SqliteRow) -> LokiroResult<RunStep> {
     Ok(RunStep {
-        id: row.s("id"), run_id: row.s("run_id"), task_id: row.s("task_id"), wave_index: row.get::<i64, _>("wave_index") as usize,
-        lane_index: row.get::<i64, _>("lane_index") as usize, agent_id: row.os("agent_id"), status: row.parsed("status")?, worktree_path: row.os("worktree_path"),
+        id: row.s("id"), run_id: row.s("run_id"), task_id: row.s("task_id"), agent_id: row.os("agent_id"), status: row.parsed("status")?, worktree_path: row.os("worktree_path"),
         diff_summary: row.os("diff_summary"), handoff_summary: row.os("handoff_summary"), error_message: row.os("error_message"), started_at: row.odt("started_at")?, finished_at: row.odt("finished_at")?,
     })
 }

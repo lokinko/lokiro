@@ -124,7 +124,7 @@ pub(super) async fn recompile_and_replan_run(state: &AppState, run_id: &str, blo
     let tasks = state.store.list_tasks(ws_id, None).await?;
     let edges = state.store.list_edges(ws_id).await?;
     let docs = state.store.list_context_docs(ws_id).await?;
-    let new_plan = compile_workflow_with_docs(&tasks, &edges, &docs, &run.compiled_plan.entry_task_ids, &CompileOptions { entry_task_ids: run.compiled_plan.entry_task_ids.clone(), max_parallel_per_wave: None, include_pinned_context: true })?;
+    let new_plan = compile_workflow_with_docs(&tasks, &edges, &docs, &run.compiled_plan.entry_task_ids, &CompileOptions { entry_task_ids: run.compiled_plan.entry_task_ids.clone(), include_pinned_context: true })?;
     state.store.replan_run_preserving_progress(run_id, new_plan, blocked_task_ids).await?;
     Ok(())
 }
@@ -374,21 +374,21 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
                         && !matches!(latest.status, lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval)
                     { join_set.abort_all(); break; }
                     let _ = recompile_and_replan_run(&state_c, &run_id_c, &still_decomposing).await;
-                    if use_mock { let _ = dispatch_mock_wave(&state_c, &run_id_c).await; } else { let _ = dispatch_live_wave(&state_c, &run_id_c).await; }
+                    if use_mock { let _ = dispatch_mock_run(&state_c, &run_id_c).await; } else { let _ = dispatch_live_run(&state_c, &run_id_c).await; }
                 }
             }
 
             let _ = state_c.store.set_run_decomposing(&run_id_c, false).await;
-            let _ = state_c.store.advance_run_waves(&run_id_c).await;
+            let _ = state_c.store.advance_run(&run_id_c).await;
             let _ = state_c.store.append_audit_event(&ws_id_c, Some(&run_id_c), None, None, "run.decomposing_completed", "system:recovery", json!({ "created_subtasks": total_created, "recovered": true })).await;
-            if use_mock { let _ = dispatch_mock_wave(&state_c, &run_id_c).await; } else { let _ = dispatch_live_wave(&state_c, &run_id_c).await; }
+            if use_mock { let _ = dispatch_mock_run(&state_c, &run_id_c).await; } else { let _ = dispatch_live_run(&state_c, &run_id_c).await; }
             state_c.active_runs.write().await.remove(&run_id_c);
         });
         state.active_runs.write().await.insert(run_id.to_string(), handle);
     } else if rt_state.decomposing || !decompose_jobs.is_empty() {
         let _ = recompile_and_replan_run(state, run_id, &HashSet::new()).await;
         let _ = state.store.set_run_decomposing(run_id, false).await;
-        let _ = state.store.advance_run_waves(run_id).await;
+        let _ = state.store.advance_run(run_id).await;
         let _ = state.store.append_audit_event(&run.workspace_id, Some(run_id), None, None, "run.decomposing_completed", "system:recovery", json!({ "created_subtasks": finalized_created_total, "recovered": true })).await;
     }
 
@@ -483,7 +483,7 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
         }
     }
 
-    let _ = state.store.advance_run_waves(run_id).await;
+    let _ = state.store.advance_run(run_id).await;
     state.reconcile_workspace_leases(&latest_run.workspace_id).await;
 
     // Reset any worktree conflict left in `resolving` across server restart so it can be retried.
@@ -506,9 +506,9 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
         && refreshed_run.status == lokiro_core::RunStatus::Running
     {
         if rt_state.dispatch_mode != RunDispatchMode::None {
-            mark_ready_wave_steps_deferred_if_in_flight(state, run_id).await;
+            mark_ready_steps_deferred_if_in_flight(state, run_id).await;
         }
-        dispatch_wave_for_mode(state, run_id, rt_state.dispatch_mode, "recover_run").await;
+        dispatch_run_for_mode(state, run_id, rt_state.dispatch_mode, "recover_run").await;
     }
 
     Ok(report)
@@ -632,17 +632,28 @@ pub(super) async fn run_watchdog_tick(state: &AppState) {
             continue;
         }
 
-        // Self-healing safeguard: if an active run (`Running` or `WaitingApproval`) has all
-        // current-wave steps in `Done`/`Cancelled` with zero in-flight workers, zero active
-        // conflicts, and zero pending approvals, advance and dispatch the next wave (or complete).
+        // Self-healing safeguard: if an active run (`Running` or `WaitingApproval`) has ready steps,
+        // unlockable blocked steps, or all steps in `Done`/`Cancelled` with zero in-flight workers,
+        // advance DAG dependencies and dispatch ready work (or complete).
         if matches!(run.status, lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval) {
-            let wave_steps: Vec<&lokiro_core::RunStep> = steps.iter().filter(|s| s.wave_index == run.current_wave).collect();
-            let wave_all_done = !wave_steps.is_empty()
-                && wave_steps.iter().all(|s| matches!(s.status, TaskStatus::Done | TaskStatus::Cancelled));
-            if wave_all_done {
+            let all_steps_terminal = !steps.is_empty()
+                && steps.iter().all(|s| matches!(s.status, TaskStatus::Done | TaskStatus::Cancelled));
+            let has_ready_steps = run.status == lokiro_core::RunStatus::Running
+                && steps.iter().any(|s| s.status == TaskStatus::Ready);
+            let has_unlockable_blocked = steps.iter().any(|s| {
+                s.status == TaskStatus::Blocked
+                    && s.started_at.is_none()
+                    && run.compiled_plan.tasks.iter().find(|p| p.task_id == s.task_id).is_none_or(|p| {
+                        p.depends_on_task_ids.iter().all(|dep| {
+                            steps.iter().find(|ds| ds.task_id == *dep)
+                                .is_none_or(|ds| matches!(ds.status, TaskStatus::Done | TaskStatus::Cancelled))
+                        })
+                    })
+            });
+            if all_steps_terminal || has_ready_steps || has_unlockable_blocked {
                 let any_in_flight = {
                     let in_flight = state.in_flight_steps.lock().await;
-                    wave_steps.iter().any(|s| in_flight.contains(&(run.id.clone(), s.task_id.clone())))
+                    steps.iter().any(|s| in_flight.contains(&(run.id.clone(), s.task_id.clone())))
                 };
                 if !any_in_flight
                     && !run_has_merge_or_conflict_blockers(state, &run.workspace_id, &run.id).await
@@ -651,7 +662,9 @@ pub(super) async fn run_watchdog_tick(state: &AppState) {
                             a.run_id.as_deref() == Some(run.id.as_str())
                                 && matches!(a.kind, ApprovalKind::TaskCompletion | ApprovalKind::FileConflictOverride)
                         });
-                    if !has_pending_run_approval { advance_and_dispatch_run(state, &run.workspace_id, &run.id).await; }
+                    if has_ready_steps || !has_pending_run_approval {
+                        advance_and_dispatch_run(state, &run.workspace_id, &run.id).await;
+                    }
                 }
             }
         }
@@ -697,9 +710,9 @@ pub(super) async fn handle_worker_step_error(state: &AppState, workspace_id: &st
         return;
     }
 
-    // Conflict errors (e.g., concurrent claim race, already-handed-off task, non-running run)
-    // must never fail a task or clobber another worker's active execution.
-    if matches!(err, LokiroError::Conflict(_)) { return; }
+    // Transient contention errors (concurrent claim race, overlapping SharedLock file lease,
+    // already-handed-off task, non-running run) must never fail a task or clobber active work.
+    if matches!(err, LokiroError::Conflict(_) | LokiroError::LeaseDenied(_)) { return; }
 
     let _ = state.store.release_or_fail_task(workspace_id, Some(run_id), task_id, &agent_id, true, &err.to_string()).await;
     let _ = state.lease_mgr.release_for_task(task_id);
@@ -727,22 +740,28 @@ pub(super) fn is_merge_already_in_flight_err(err: &LokiroError) -> bool {
     matches!(err, LokiroError::Conflict(msg) if msg.contains("already in flight"))
 }
 
-pub(super) async fn run_has_merge_or_conflict_blockers(state: &AppState, workspace_id: &str, run_id: &str) -> bool {
-    let Ok(run) = state.store.get_run(run_id).await else { return false; };
+pub(super) async fn run_has_in_flight_merges(state: &AppState, run_id: &str) -> bool {
     let steps = state.store.list_run_steps(run_id).await.unwrap_or_default();
-    let wave_task_ids: std::collections::HashSet<&str> = steps.iter().filter(|s| s.wave_index == run.current_wave).map(|s| s.task_id.as_str()).collect();
+    let run_task_ids: std::collections::HashSet<&str> = steps.iter().map(|s| s.task_id.as_str()).collect();
     {
         let pending_approvals = in_flight_approval_merges().lock().await;
-        if wave_task_ids.iter().any(|tid| pending_approvals.contains_key(&(run_id.to_string(), (*tid).to_string())))
+        if run_task_ids.iter().any(|tid| pending_approvals.contains_key(&(run_id.to_string(), (*tid).to_string())))
         { return true; }
     }
     {
         let in_flight_conf = state.in_flight_conflicts.lock().await;
-        if wave_task_ids.iter().any(|tid| in_flight_conf.contains(&AppState::conflict_guard_key(run_id, tid)))
+        if run_task_ids.iter().any(|tid| in_flight_conf.contains(&AppState::conflict_guard_key(run_id, tid)))
         { return true; }
     }
+    false
+}
+
+pub(super) async fn run_has_merge_or_conflict_blockers(state: &AppState, workspace_id: &str, run_id: &str) -> bool {
+    if run_has_in_flight_merges(state, run_id).await { return true; }
+    let steps = state.store.list_run_steps(run_id).await.unwrap_or_default();
+    let run_task_ids: std::collections::HashSet<&str> = steps.iter().map(|s| s.task_id.as_str()).collect();
     if let Ok(conflicts) = state.store.list_worktree_merge_conflicts(workspace_id, Some(run_id)).await
-        && conflicts.iter().any(|c| { wave_task_ids.contains(c.incoming_task_id.as_str()) && matches!(c.status, WorktreeConflictStatus::Resolving | WorktreeConflictStatus::Escalated) })
+        && conflicts.iter().any(|c| { run_task_ids.contains(c.incoming_task_id.as_str()) && matches!(c.status, WorktreeConflictStatus::Resolving | WorktreeConflictStatus::Escalated) })
     { return true; }
     if let Ok(approvals) = state.store.list_approvals(workspace_id, Some(ApprovalStatus::Pending)).await
         && approvals.iter().any(|a| { a.run_id.as_deref() == Some(run_id) && a.kind == ApprovalKind::FileConflictOverride })
@@ -750,33 +769,34 @@ pub(super) async fn run_has_merge_or_conflict_blockers(state: &AppState, workspa
     false
 }
 
-pub(super) async fn advance_run_waves_for_in_review_task(state: &AppState, workspace_id: &str, run_id: &str, task_id: &str) {
+pub(super) async fn advance_run_for_in_review_task(state: &AppState, workspace_id: &str, run_id: &str, task_id: &str) {
     // Only synchronize `Running -> WaitingApproval` if the task is STILL `InReview`.
-    // If a human already approved it, `handle_approval_resolved` owns advancing waves strictly
+    // If a human already approved it, `handle_approval_resolved` owns advancing DAG progress strictly
     // AFTER the deferred worktree merge / conflict resolution finishes.
     if let Ok(latest) = state.store.get_task(task_id).await
         && latest.status == TaskStatus::InReview
+        && !run_has_in_flight_merges(state, run_id).await
         && !run_has_merge_or_conflict_blockers(state, workspace_id, run_id).await
-    { let _ = state.store.advance_run_waves(run_id).await; }
+    { let _ = state.store.advance_run(run_id).await; }
 }
 
-pub(super) async fn dispatch_wave_for_mode(state: &AppState, run_id: &str, mode: RunDispatchMode, context: &str) {
+pub(super) async fn dispatch_run_for_mode(state: &AppState, run_id: &str, mode: RunDispatchMode, context: &str) {
     match mode {
         RunDispatchMode::Mock => {
-            if let Err(err) = dispatch_mock_wave(state, run_id).await {
-                tracing::warn!(run_id = %run_id, context, error = %err, "dispatch_mock_wave failed");
+            if let Err(err) = dispatch_mock_run(state, run_id).await {
+                tracing::warn!(run_id = %run_id, context, error = %err, "dispatch_mock_run failed");
             }
         }
         RunDispatchMode::Live => {
-            if let Err(err) = dispatch_live_wave(state, run_id).await {
-                tracing::warn!(run_id = %run_id, context, error = %err, "dispatch_live_wave failed");
+            if let Err(err) = dispatch_live_run(state, run_id).await {
+                tracing::warn!(run_id = %run_id, context, error = %err, "dispatch_live_run failed");
             }
         }
         RunDispatchMode::None => {}
     }
 }
 
-pub(super) async fn mark_ready_wave_steps_deferred_if_in_flight(state: &AppState, run_id: &str) {
+pub(super) async fn mark_ready_steps_deferred_if_in_flight(state: &AppState, run_id: &str) {
     let has_in_flight_for_run = {
         let in_flight = state.in_flight_steps.lock().await;
         in_flight.iter().any(|(rid, _)| rid == run_id)
@@ -786,7 +806,7 @@ pub(super) async fn mark_ready_wave_steps_deferred_if_in_flight(state: &AppState
     if run.status != lokiro_core::RunStatus::Running { return; }
     let Ok(steps) = state.store.list_run_steps(run_id).await else { return; };
     for step in steps {
-        if step.wave_index == run.current_wave && step.status == TaskStatus::Ready {
+        if step.status == TaskStatus::Ready {
             let _ = state.mark_step_deferred_if_in_flight(run_id, &step.task_id).await;
         }
     }
@@ -795,13 +815,13 @@ pub(super) async fn mark_ready_wave_steps_deferred_if_in_flight(state: &AppState
 pub(super) fn advance_and_dispatch_run<'a>(state: &'a AppState, workspace_id: &'a str, run_id: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
         if is_run_decomposing(&state.store, run_id).await { return; }
-        if run_has_merge_or_conflict_blockers(state, workspace_id, run_id).await { return; }
-        if let Err(err) = state.store.advance_run_waves(run_id).await {
-            tracing::debug!(run_id = %run_id, error = %err, "advance_run_waves after merge/cleanup failed");
+        if run_has_in_flight_merges(state, run_id).await { return; }
+        if let Err(err) = state.store.advance_run(run_id).await {
+            tracing::debug!(run_id = %run_id, error = %err, "advance_run after merge/cleanup failed");
         }
         state.reconcile_workspace_leases(workspace_id).await;
         let mode = run_dispatch_mode(&state.store, run_id).await;
-        dispatch_wave_for_mode(state, run_id, mode, "after merge/cleanup").await;
+        dispatch_run_for_mode(state, run_id, mode, "after merge/cleanup").await;
     })
 }
 
@@ -815,19 +835,22 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                 if is_in_review {
                     if !is_decomposing
                         && let Some(ref tid) = ev.task_id
-                    { advance_run_waves_for_in_review_task(state, &ev.workspace_id, rid, tid).await; }
+                    { advance_run_for_in_review_task(state, &ev.workspace_id, rid, tid).await; }
+                    // Dispatch any Ready tasks that were deferred by file leases just released on handoff.
+                    let mode = run_dispatch_mode(&state.store, rid).await;
+                    dispatch_run_for_mode(state, rid, mode, "task.handoff_in_review").await;
                     return;
                 }
                 let defer_to_in_flight_worker = if let Some(ref tid) = ev.task_id {
                     state.in_flight_steps.lock().await.contains(&(rid.clone(), tid.clone()))
                 } else { false };
                 if defer_to_in_flight_worker { return; }
-                if run_has_merge_or_conflict_blockers(state, &ev.workspace_id, rid).await { return; }
+                if run_has_in_flight_merges(state, rid).await { return; }
                 if !is_decomposing
-                    && let Err(err) = state.store.advance_run_waves(rid).await
-                { tracing::debug!(run_id = %rid, error = %err, "advance_run_waves on handoff"); }
+                    && let Err(err) = state.store.advance_run(rid).await
+                { tracing::debug!(run_id = %rid, error = %err, "advance_run on handoff"); }
                 let mode = run_dispatch_mode(&state.store, rid).await;
-                dispatch_wave_for_mode(state, rid, mode, &ev.event_type).await;
+                dispatch_run_for_mode(state, rid, mode, &ev.event_type).await;
             }
         }
         "task.updated" => {
@@ -840,20 +863,20 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                 {
                     let _ = state.mark_step_deferred_if_in_flight(rid, tid).await;
                 }
-                dispatch_wave_for_mode(state, rid, mode, "task.updated").await;
+                dispatch_run_for_mode(state, rid, mode, "task.updated").await;
             }
         }
-        "run.wave_started" | "run.resumed" => {
+        "run.resumed" => {
             if let Some(ref rid) = ev.run_id {
                 let mode = run_dispatch_mode(&state.store, rid).await;
-                if ev.event_type == "run.resumed" && mode != RunDispatchMode::None {
+                if mode != RunDispatchMode::None {
                     if let Some(ref tid) = ev.task_id {
                         let _ = state.mark_step_deferred_if_in_flight(rid, tid).await;
                     } else {
-                        mark_ready_wave_steps_deferred_if_in_flight(state, rid).await;
+                        mark_ready_steps_deferred_if_in_flight(state, rid).await;
                     }
                 }
-                dispatch_wave_for_mode(state, rid, mode, &ev.event_type).await;
+                dispatch_run_for_mode(state, rid, mode, &ev.event_type).await;
             }
         }
         "approval.resolved" => {
@@ -893,13 +916,13 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
         && let Some(proposal_id) = approval.payload.get("proposal_id").and_then(Value::as_str)
     { auto_apply_approved_proposal(state, proposal_id).await; }
 
-    // 3. Complete any deferred Git worktree merge/cleanup and advance waves on TaskCompletion.
+    // 3. Complete any deferred Git worktree merge/cleanup and advance DAG dependencies on TaskCompletion.
     if approval.kind == ApprovalKind::TaskCompletion
         && let (Some(rid), Some(tid)) = (&approval.run_id, &approval.task_id)
     {
         if continue_with_supplement {
             // Ensure run transitions out of waiting_approval if needed before re-dispatching.
-            let _ = state.store.advance_run_waves(rid).await;
+            let _ = state.store.advance_run(rid).await;
             let mut mode = run_dispatch_mode(&state.store, rid).await;
             if mode == RunDispatchMode::None && auto_redispatch {
                 let _ = ensure_run_runtime_state(&state.store, rid, &approval.workspace_id, RunDispatchMode::Live).await;
@@ -907,7 +930,7 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
             }
             // Keep existing worktree & branch so re-dispatch continues from prior changes.
             if mode != RunDispatchMode::None { let _ = state.mark_step_deferred_if_in_flight(rid, tid).await; }
-            dispatch_wave_for_mode(state, rid, mode, "approval.supplement").await;
+            dispatch_run_for_mode(state, rid, mode, "approval.supplement").await;
             return;
         }
 
@@ -924,7 +947,7 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
                     match finalize_worktree_merge_or_resolve_conflict(state, &merge_item, approval.agent_id.as_deref(), Some(&approval), None).await
                     {
                         Ok(MergeFinalization::Escalated { .. }) => {
-                            // Hold wave advancement until the escalated conflict override is resolved.
+                            // Hold downstream unlocking until the escalated conflict override is resolved.
                             clear_approval_merge_pending(rid, tid).await;
                             return;
                         }
@@ -945,15 +968,15 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
 
         if approved { clear_approval_merge_pending(rid, tid).await; }
 
-        // Advance waves strictly AFTER deferred worktree merge/cleanup so Wave N+1 sees merged commits
-        // and rejected approvals transition the run out of waiting_approval cleanly.
-        if !run_has_merge_or_conflict_blockers(state, &approval.workspace_id, rid).await {
-            let _ = state.store.advance_run_waves(rid).await;
+        // Advance DAG dependencies strictly AFTER deferred worktree merge/cleanup so parent tasks
+        // see merged commits and rejected approvals transition the run out of waiting_approval cleanly.
+        if !run_has_in_flight_merges(state, rid).await {
+            let _ = state.store.advance_run(rid).await;
             state.reconcile_workspace_leases(&approval.workspace_id).await;
 
             if approved {
                 let mode = run_dispatch_mode(&state.store, rid).await;
-                dispatch_wave_for_mode(state, rid, mode, "approval.approved").await;
+                dispatch_run_for_mode(state, rid, mode, "approval.approved").await;
             }
         } else { state.reconcile_workspace_leases(&approval.workspace_id).await; }
     } else if approval.kind == ApprovalKind::FileConflictOverride
@@ -961,7 +984,7 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
     {
         if approved || continue_with_supplement {
             // `retry_conflict_resolution` handles settling any remaining pending approvals for
-            // `conflict_id`, advancing waves, reconciling leases, and dispatching the next wave once.
+            // `conflict_id`, advancing DAG dependencies, reconciling leases, and dispatching ready tasks once.
             if let Err(err) =
                 retry_conflict_resolution(state, conflict_id, approval.decision_note.as_deref()).await
             {

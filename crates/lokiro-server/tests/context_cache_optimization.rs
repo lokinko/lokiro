@@ -57,14 +57,14 @@ fn static_system_prefix_is_byte_identical_across_sibling_status_handoff_and_scop
     };
     sib_a.context_doc_ids = vec!["doc-scoped".to_string()];
 
-    let tasks_wave_start = vec![parent.clone(), sib_a.clone(), sib_b.clone()];
-    let prefix_1 = build_cacheable_context_prefix(ws_id, 7420, Some(&tmp.path), &[pinned.clone(), scoped.clone()], &sib_a, &tasks_wave_start, &edges);
+    let tasks_stage_start = vec![parent.clone(), sib_a.clone(), sib_b.clone()];
+    let prefix_1 = build_cacheable_context_prefix(ws_id, 7420, Some(&tmp.path), &[pinned.clone(), scoped.clone()], &sib_a, &tasks_stage_start, &edges);
 
     // Mutate sibling statuses, add volatile handoff info, and evaluate for sibling B
     sib_a.status = TaskStatus::Done;
     sib_b.status = TaskStatus::Running;
-    let tasks_wave_mid = vec![parent, sib_a, sib_b.clone()];
-    let prefix_2 = build_cacheable_context_prefix(ws_id, 7420, Some(&tmp.path), &[pinned, scoped], &sib_b, &tasks_wave_mid, &edges);
+    let tasks_stage_mid = vec![parent, sib_a, sib_b.clone()];
+    let prefix_2 = build_cacheable_context_prefix(ws_id, 7420, Some(&tmp.path), &[pinned, scoped], &sib_b, &tasks_stage_mid, &edges);
 
     assert_eq!(prefix_1, prefix_2, "system_prefix must stay 100% byte-identical across sibling status/scoped-doc changes");
     assert!(!prefix_1.contains("Shared Sibling Plan"), "volatile Shared Sibling Plan must not appear in static system_prefix");

@@ -1,5 +1,5 @@
 //! SQLite WAL repository (`Store`) implementing full CRUD, transactional task claiming,
-//! optimistic context locking, wave progression, HITL approvals, and append-only audit replay.
+//! optimistic context locking, DAG dependency progression, HITL approvals, and append-only audit replay.
 
 macro_rules! in_tx {
     ($self:expr, $conn:ident, $body:block) => {{

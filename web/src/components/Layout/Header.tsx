@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, ListTodo, MessageSquare, MessagesSquare, Moon, Plug, Plus, RefreshCw, Sparkles, Sun, Workflow,
+  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, ListTodo, MessageSquare, MessagesSquare, Moon, Pause, Play, Plug, Plus, RefreshCw, Sparkles, Square, Sun,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { ModalShell } from "../shared/ModalShell";
@@ -15,7 +15,7 @@ import {
 interface HeaderProps { store: LokiroStore; }
 
 export function Header({ store }: HeaderProps) {
-  const { locale, toggleLocale, t, wsStateLabel, isolationLabel } = useI18n();
+  const { locale, toggleLocale, t, wsStateLabel, isolationLabel, runStatusLabel } = useI18n();
   const [wsMenuOpen, setWsMenuOpen] = useState(false);
   const wsMenuRef = useRef<HTMLDivElement | null>(null);
   const [showNewWs, setShowNewWs] = useState(false);
@@ -38,7 +38,7 @@ export function Header({ store }: HeaderProps) {
     Icon: typeof GitBranch;
     badge?: number;
   }> = [
-    { id: "board", label: t("任务板", "Board"), Icon: GitBranch }, { id: "sessions", label: t("会话", "Sessions"), Icon: MessagesSquare }, { id: "dashboard", label: t("看板", "Dashboard"), Icon: BarChart3 }, { id: "waves", label: t("波次", "Waves"), Icon: Workflow },
+    { id: "board", label: t("任务板", "Board"), Icon: GitBranch }, { id: "sessions", label: t("会话", "Sessions"), Icon: MessagesSquare }, { id: "dashboard", label: t("看板", "Dashboard"), Icon: BarChart3 },
     { id: "approvals", label: t("审批", "Approvals"), Icon: CheckSquare, badge: store.pendingApprovalsCount > 0 ? store.pendingApprovalsCount : undefined }, { id: "context", label: t("上下文", "Context"), Icon: BookOpen, badge: store.pendingProposalsCount > 0 ? store.pendingProposalsCount : undefined },
     { id: "discussions", label: t("讨论", "Discussions"), Icon: MessageSquare }, { id: "connectors", label: t("连接器", "Connectors"), Icon: Plug }, { id: "replay", label: t("回放", "Replay"), Icon: History },
   ];
@@ -119,8 +119,24 @@ export function Header({ store }: HeaderProps) {
     } finally { setCreating(false); }
   };
 
-  const isRunLive = store.activeRun &&
-    (store.activeRun.status === "running" || store.activeRun.status === "waiting_approval");
+  const isControllableStatus = (status: string) =>
+    status === "running" || status === "waiting_approval" || status === "paused";
+  const liveOrPausedRun =
+    store.activeRun && isControllableStatus(store.activeRun.status)
+      ? store.activeRun
+      : store.runs.find((r) => isControllableStatus(r.status)) ?? null;
+
+  const handleQuickControlRun = async (action: "pause" | "resume" | "cancel") => {
+    if (!liveOrPausedRun) return;
+    try {
+      await store.controlRun(liveOrPausedRun.id, action);
+    } catch (err) {
+      store.notify(
+        "error",
+        err instanceof Error ? err.message : t("控制运行失败", "Failed to update run state")
+      );
+    }
+  };
 
   return (
     <>
@@ -260,19 +276,68 @@ export function Header({ store }: HeaderProps) {
 
           {/* Right: Active run, connection, language & theme */}
           <div className="order-2 flex shrink-0 items-center gap-1.5 lg:order-3">
-            {isRunLive && store.activeRun && (
-              <button
-                type="button"
-                onClick={() => store.setActiveTab("waves")}
-                title={t(
-                  `当前运行 · 第 ${store.activeRun.current_wave + 1} 波次`,
-                  `Active run · Wave ${store.activeRun.current_wave + 1}`
-                )}
-                className="hidden items-center gap-1.5 rounded-full bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-600 transition hover:bg-indigo-500/15 lg:inline-flex dark:text-indigo-300"
+            {liveOrPausedRun && (
+              <div
+                className={`hidden items-center gap-0.5 rounded-full border px-1.5 py-0.5 text-[11px] font-medium lg:inline-flex ${
+                  liveOrPausedRun.status === "waiting_approval"
+                    ? "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                    : liveOrPausedRun.status === "paused"
+                    ? "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                    : "border-indigo-500/25 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300"
+                }`}
               >
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-500" />
-                {t(`波次 ${store.activeRun.current_wave + 1}`, `Wave ${store.activeRun.current_wave + 1}`)}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => store.setActiveTab("sessions")}
+                  title={t(
+                    `当前运行 #${liveOrPausedRun.id.slice(0, 8)} · ${runStatusLabel(liveOrPausedRun.status)}（点击查看会话）`,
+                    `Active run #${liveOrPausedRun.id.slice(0, 8)} · ${runStatusLabel(liveOrPausedRun.status)} (open Sessions)`
+                  )}
+                  className="inline-flex items-center gap-1.5 rounded-full px-1.5 py-0.5 transition hover:bg-black/5 dark:hover:bg-white/10"
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      liveOrPausedRun.status === "waiting_approval"
+                        ? "animate-pulse bg-violet-500"
+                        : liveOrPausedRun.status === "paused"
+                        ? "bg-amber-500"
+                        : "animate-pulse bg-indigo-500"
+                    }`}
+                  />
+                  <span>{runStatusLabel(liveOrPausedRun.status)}</span>
+                </button>
+                {liveOrPausedRun.status === "running" && (
+                  <button
+                    type="button"
+                    onClick={() => void handleQuickControlRun("pause")}
+                    title={t("暂停运行", "Pause run")}
+                    aria-label={t("暂停运行", "Pause run")}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-black/10 dark:hover:bg-white/15"
+                  >
+                    <Pause className="h-3 w-3" />
+                  </button>
+                )}
+                {liveOrPausedRun.status === "paused" && (
+                  <button
+                    type="button"
+                    onClick={() => void handleQuickControlRun("resume")}
+                    title={t("恢复运行", "Resume run")}
+                    aria-label={t("恢复运行", "Resume run")}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full text-emerald-600 transition hover:bg-emerald-500/15 dark:text-emerald-300"
+                  >
+                    <Play className="h-3 w-3 fill-current" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleQuickControlRun("cancel")}
+                  title={t("停止运行", "Stop run")}
+                  aria-label={t("停止运行", "Stop run")}
+                  className="inline-flex h-5 w-5 items-center justify-center rounded-full text-rose-600 transition hover:bg-rose-500/15 dark:text-rose-400"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                </button>
+              </div>
             )}
 
             {store.backendMode === "live" ? (

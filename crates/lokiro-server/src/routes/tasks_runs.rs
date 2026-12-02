@@ -232,7 +232,7 @@ pub(super) async fn compile_workspace(State(state): State<AppState>, AxumPath(id
     let mut plan =
         compile_workflow_with_docs(&tasks, &edges, &docs, &options.entry_task_ids, &options)?;
 
-    let worktree_task_ids: Vec<String> = plan.waves.iter().flat_map(|w| w.lanes.iter()).filter(|l| l.isolation_mode == IsolationMode::GitWorktree).map(|l| l.task_id.clone()).collect();
+    let worktree_task_ids: Vec<String> = plan.tasks.iter().filter(|t| t.isolation_mode == IsolationMode::GitWorktree).map(|t| t.task_id.clone()).collect();
     if !worktree_task_ids.is_empty() {
         let mut dirty = state.worktree_mgr.list_dirty_paths(Path::new(&ws.root_path)).await;
         if !dirty.is_empty() {
@@ -244,7 +244,7 @@ pub(super) async fn compile_workspace(State(state): State<AppState>, AxumPath(id
             plan.diagnostics.push(CompilerDiagnostic {
                 code: "DIRTY_WORKSPACE_REPO".to_string(), severity: DiagnosticSeverity::Warning,
                 message: format!(
-                    "Workspace '{}' ({}) Git repository has {} uncommitted/untracked path(s): [{}]; git_worktree lanes branch from HEAD and will not include uncommitted edits (merge back may conflict).",
+                    "Workspace '{}' ({}) Git repository has {} uncommitted/untracked path(s): [{}]; git_worktree tasks branch from HEAD and will not include uncommitted edits (merge back may conflict).",
                     ws.name, ws.root_path, dirty.len(), paths_detail
                 ),
                 task_ids: worktree_task_ids,
@@ -252,13 +252,13 @@ pub(super) async fn compile_workspace(State(state): State<AppState>, AxumPath(id
         }
     }
 
-    let _ = state.store.append_audit_event(&id, None, None, None, "run.compiled", "human_director", json!({ "plan_hash": plan.plan_hash, "wave_count": plan.waves.len(), "has_errors": plan.has_errors })).await;
+    let _ = state.store.append_audit_event(&id, None, None, None, "run.compiled", "human_director", json!({ "plan_hash": plan.plan_hash, "task_count": plan.tasks.len(), "has_errors": plan.has_errors })).await;
     Ok(Json(plan))
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct StartRunRequest {
-    entry_task_ids: Vec<String>, max_parallel_per_wave: Option<usize>,
+    entry_task_ids: Vec<String>,
     #[serde(default = "default_true")] include_pinned_context: bool,
     triggered_by: Option<String>,
     #[serde(default)] dispatch_mock_agents: bool,
@@ -280,7 +280,7 @@ pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumP
     let edges = state.store.list_edges(&id).await?;
     let docs = if req.include_pinned_context { state.store.list_context_docs(&id).await? } else { state.store.list_context_docs(&id).await?.into_iter().filter(|d| !d.pinned).collect() };
 
-    let options = CompileOptions { entry_task_ids: req.entry_task_ids.clone(), max_parallel_per_wave: req.max_parallel_per_wave, include_pinned_context: req.include_pinned_context };
+    let options = CompileOptions { entry_task_ids: req.entry_task_ids.clone(), include_pinned_context: req.include_pinned_context };
     let mut plan = compile_workflow_with_docs(&tasks, &edges, &docs, &req.entry_task_ids, &options)?;
 
     if req.reset_done_tasks && !plan.has_errors {
