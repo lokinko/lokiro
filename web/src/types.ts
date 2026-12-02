@@ -2,7 +2,7 @@ export type IsolationMode = "shared_lock" | "git_worktree" | "read_only";
 
 export type ApprovalPolicy = "none" | "before_execute" | "on_context_write" | "on_complete" | "always";
 
-export type DiscoveryMode = "isolated" | "up_down_only" | "same_wave" | "channel_scoped" | "workspace_wide";
+export type DiscoveryMode = "isolated" | "up_down_only" | "channel_scoped" | "workspace_wide";
 
 export type TaskStatus = "backlog" | "ready" | "claimed" | "running" | "blocked" | "in_review" | "done" | "failed" | "cancelled";
 
@@ -80,14 +80,21 @@ export interface TaskNode { id: string; workspace_id: string; title: string; des
 
 export interface TaskEdge { id: string; workspace_id: string; from_task_id: string; to_task_id: string; kind: EdgeKind; condition?: string | null; created_at: string; }
 
-export interface CompileOptions { entry_task_ids: string[]; max_parallel_per_wave?: number | null; include_pinned_context: boolean; }
+export interface CompileOptions { entry_task_ids: string[]; include_pinned_context: boolean; }
 
 export interface CompilerDiagnostic { code: string; severity: DiagnosticSeverity; message: string; task_ids: string[]; }
 
-export interface WaveLane { lane_index: number; task_id: string; isolation_mode: IsolationMode; write_scope: string[]; assigned_agent_id?: string | null;
-  worktree_branch?: string | null; is_leaf?: boolean; requires_human_confirmation?: boolean; created_by_type?: TaskAuthorType; }
-
-export interface ExecutionWave { wave_index: number; lanes: WaveLane[]; is_serial_barrier: boolean; barrier_reason?: string | null; }
+export interface PlannedTask {
+  task_id: string;
+  isolation_mode: IsolationMode;
+  write_scope: string[];
+  assigned_agent_id?: string | null;
+  worktree_branch?: string | null;
+  is_leaf?: boolean;
+  requires_human_confirmation?: boolean;
+  created_by_type?: TaskAuthorType;
+  depends_on_task_ids?: string[];
+}
 
 export interface CompiledChannelSpec { name: string; topic: string; participant_task_ids: string[]; message_budget: number; }
 
@@ -96,13 +103,13 @@ export interface VisibilityEntry { task_id: string; visible_peer_task_ids: strin
 export interface ContextPlanEntry { task_id: string; doc_ids: string[]; pinned_doc_ids: string[]; upstream_handoff_task_ids: string[]; }
 
 export interface CompiledPlan { plan_hash: string; workspace_id: string; entry_task_ids: string[]; included_task_ids: string[]; execution_order?: ExecutionOrder;
-  leaf_task_ids?: string[]; human_confirm_task_ids?: string[]; waves: ExecutionWave[]; channels: CompiledChannelSpec[]; visibility_matrix: VisibilityEntry[];
+  leaf_task_ids?: string[]; human_confirm_task_ids?: string[]; tasks: PlannedTask[]; channels: CompiledChannelSpec[]; visibility_matrix: VisibilityEntry[];
   context_plan: ContextPlanEntry[]; diagnostics: CompilerDiagnostic[]; has_errors: boolean; compiled_at: string; }
 
-export interface WorkflowRun { id: string; workspace_id: string; plan_hash: string; compiled_plan: CompiledPlan; status: RunStatus; current_wave: number;
+export interface WorkflowRun { id: string; workspace_id: string; plan_hash: string; compiled_plan: CompiledPlan; status: RunStatus;
   triggered_by: string; started_at?: string | null; finished_at?: string | null; created_at: string; }
 
-export interface RunStep { id: string; run_id: string; task_id: string; wave_index: number; lane_index: number; agent_id?: string | null; status: TaskStatus;
+export interface RunStep { id: string; run_id: string; task_id: string; agent_id?: string | null; status: TaskStatus;
   worktree_path?: string | null; diff_summary?: string | null; handoff_summary?: string | null; error_message?: string | null; started_at?: string | null;
   finished_at?: string | null; provider?: AgentProvider | null; transport?: AgentTransport | null; model?: string | null; requested_model?: string | null;
   effective_model?: string | null; actual_model?: string | null; fallback_from?: string | null; fallback_used?: boolean; fallback_reason?: string | null; }
@@ -225,7 +232,7 @@ export interface GenerateTaskTitleResponse { title: string; description: string;
 
 export interface CreateEdgeRequest { from_task_id: string; to_task_id: string; kind: EdgeKind; condition?: string | null; }
 
-export interface StartRunRequest { entry_task_ids: string[]; max_parallel_per_wave?: number | null; include_pinned_context?: boolean; triggered_by?: string;
+export interface StartRunRequest { entry_task_ids: string[]; include_pinned_context?: boolean; triggered_by?: string;
   dispatch_mock_agents?: boolean; dispatch_live_agents?: boolean; reset_done_tasks?: boolean; default_provider?: AgentProvider | null; default_model?: string | null;
   default_effort?: ReasoningEffort | null; }
 
@@ -294,7 +301,7 @@ export interface InitConnectorsRequest { mcp_url?: string; mcp_server_name?: str
 export interface InitConnectorsResponse { config_path: string; antigravity_config_json: string; generic_mcp_config_json?: string; codex_mcp_add_command: string;
   codex_launch_command?: string; agent_bootstrap_prompt?: string; written: boolean; }
 
-export type ConsoleTab = "board" | "sessions" | "dashboard" | "waves" | "context" | "discussions" | "approvals" | "connectors" | "replay";
+export type ConsoleTab = "board" | "sessions" | "dashboard" | "context" | "discussions" | "approvals" | "connectors" | "replay";
 
 export type DashboardRange = "today" | "7d" | "30d" | "all";
 

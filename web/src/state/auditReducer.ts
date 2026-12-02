@@ -25,7 +25,6 @@ export interface ReplayStateSnapshot {
   seq: number;
   timestamp: string;
   runStatus: RunStatus;
-  currentWave: number;
   tasks: Record<string, ReplayTaskSnapshot>;
   activeLeases: Record<
     string,
@@ -47,7 +46,7 @@ export function createInitialReplaySnapshot(
   const tasks: Record<string, ReplayTaskSnapshot> = {};
   for (const t of taskSeed) { tasks[t.id] = { id: t.id, title: t.title, status: t.status ?? "backlog" }; }
   return {
-    seq: 0, timestamp: "", runStatus: "pending", currentWave: 0, tasks, activeLeases: {}, pendingApprovals: {}, agents: {}, discussionCount: 0, contextVersion: {}, recentEventTypes: [],
+    seq: 0, timestamp: "", runStatus: "pending", tasks, activeLeases: {}, pendingApprovals: {}, agents: {}, discussionCount: 0, contextVersion: {}, recentEventTypes: [],
   };
 }
 
@@ -98,7 +97,6 @@ export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEv
     case "run.waiting_approval": next.runStatus = "waiting_approval";
       break;
     case "run.status_changed": { const status = payload.status as RunStatus | undefined; if (status) next.runStatus = status; break; }
-    case "run.wave_started": { const waveIdx = Number(payload.wave_index ?? next.currentWave); if (!Number.isNaN(waveIdx)) next.currentWave = waveIdx; next.runStatus = "running"; break; }
     case "run.completed": next.runStatus = "completed";
       break;
     case "run.failed": next.runStatus = "failed";

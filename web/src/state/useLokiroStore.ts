@@ -1650,108 +1650,346 @@ export function useLokiroStore() {
         setActiveRunId(run.id);
         setRunSteps(steps);
         setCompileModalEntryIds(null);
-        setActiveTab("waves");
         notify("success", tr(`工作流运行 ${run.id.slice(0, 10)} 已启动。`, `Workflow run ${run.id.slice(0, 10)} started.`));
         await loadWorkspaceData(activeWorkspaceId);
         return run;
       }
 
-      // Offline Demo Run + Optional Mock Agent Simulation
+      // Offline Demo Run + Optional Mock Agent DAG Simulation
       let effectiveTasks = tasks;
-      let plan = compilePlanLocally(activeWorkspaceId, effectiveTasks, edges, docs, { entry_task_ids: req.entry_task_ids, max_parallel_per_wave: req.max_parallel_per_wave, include_pinned_context: req.include_pinned_context ?? true });
+      let plan = compilePlanLocally(activeWorkspaceId, effectiveTasks, edges, docs, {
+        entry_task_ids: req.entry_task_ids,
+        include_pinned_context: req.include_pinned_context ?? true,
+      });
       if (req.reset_done_tasks && !plan.has_errors) {
         const inc = new Set(plan.included_task_ids);
         effectiveTasks = tasks.map((task) =>
           inc.has(task.id) &&
-          (task.status === "done" || task.status === "failed" || task.status === "in_review" || task.status === "blocked") ? { ...task, status: "ready", kanban_column: "ready", assigned_agent_id: null } : task
+          (task.status === "done" || task.status === "failed" || task.status === "in_review" || task.status === "blocked")
+            ? { ...task, status: "ready", kanban_column: "ready", assigned_agent_id: null }
+            : task
         );
         setTasks(effectiveTasks);
-        plan = compilePlanLocally(activeWorkspaceId, effectiveTasks, edges, docs, { entry_task_ids: req.entry_task_ids, max_parallel_per_wave: req.max_parallel_per_wave, include_pinned_context: req.include_pinned_context ?? true });
+        plan = compilePlanLocally(activeWorkspaceId, effectiveTasks, edges, docs, {
+          entry_task_ids: req.entry_task_ids,
+          include_pinned_context: req.include_pinned_context ?? true,
+        });
       }
 
       const runId = makeId("run");
       const nowIso = new Date().toISOString();
-      const newRun: WorkflowRun = { id: runId, workspace_id: activeWorkspaceId, plan_hash: plan.plan_hash, compiled_plan: plan, status: "running", current_wave: 0, triggered_by: req.triggered_by ?? "human_director", started_at: nowIso, created_at: nowIso };
-      const steps: RunStep[] = plan.waves.flatMap((w) => w.lanes.map((lane) => ({
-        id: makeId("step"), run_id: runId, task_id: lane.task_id, wave_index: w.wave_index, lane_index: lane.lane_index, agent_id: req.dispatch_mock_agents ? "agent-mock-1" : lane.assigned_agent_id ?? null, status: w.wave_index === 0 ? "ready" : "blocked",
-        worktree_path: lane.isolation_mode === "git_worktree" ? `.lokiro/worktrees/${runId}/${lane.task_id}` : null,
-      })));
+      const plannedTasks = plan.tasks ?? [];
+      const doneTaskIds = new Set(effectiveTasks.filter((t) => t.status === "done").map((t) => t.id));
+      const plannedIdSet = new Set(plannedTasks.map((pt) => pt.task_id));
+      const isDepsSatisfied = (pt: (typeof plannedTasks)[number], completed: Set<string>) =>
+        (pt.depends_on_task_ids ?? []).every((depId) => completed.has(depId) || !plannedIdSet.has(depId));
 
-      const wave0Ids = new Set((plan.waves[0]?.lanes ?? []).map((l) => l.task_id));
-      const laterWaveIds = new Set(plan.waves.slice(1).flatMap((w) => w.lanes.map((l) => l.task_id)));
-      setTasks((prev) => prev.map((t) => t.status === "done" || t.status === "cancelled" ? t : wave0Ids.has(t.id) ? { ...t, status: "ready", kanban_column: "ready", assigned_agent_id: null } : laterWaveIds.has(t.id) ? { ...t, status: "blocked", kanban_column: "blocked", assigned_agent_id: null } : t));
-      setRuns((prev) => [newRun, ...prev]); setActiveRunId(runId); setRunSteps(steps); setCompileModalEntryIds(null); setActiveTab("waves");
+      const newRun: WorkflowRun = {
+        id: runId,
+        workspace_id: activeWorkspaceId,
+        plan_hash: plan.plan_hash,
+        compiled_plan: plan,
+        status: "running",
+        triggered_by: req.triggered_by ?? "human_director",
+        started_at: nowIso,
+        created_at: nowIso,
+      };
+      const steps: RunStep[] = plannedTasks.map((pt) => {
+        const alreadyDone = doneTaskIds.has(pt.task_id);
+        return {
+          id: makeId("step"),
+          run_id: runId,
+          task_id: pt.task_id,
+          agent_id: req.dispatch_mock_agents ? "agent-mock-1" : pt.assigned_agent_id ?? null,
+          status: alreadyDone ? "done" : isDepsSatisfied(pt, doneTaskIds) ? "ready" : "blocked",
+          worktree_path: pt.isolation_mode === "git_worktree" ? `.lokiro/worktrees/${runId}/${pt.task_id}` : null,
+        };
+      });
+
+      const initialReadyIds = new Set(
+        plannedTasks
+          .filter((pt) => !doneTaskIds.has(pt.task_id) && isDepsSatisfied(pt, doneTaskIds))
+          .map((pt) => pt.task_id)
+      );
+      const initialBlockedIds = new Set(
+        plannedTasks
+          .filter((pt) => !doneTaskIds.has(pt.task_id) && !isDepsSatisfied(pt, doneTaskIds))
+          .map((pt) => pt.task_id)
+      );
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.status === "done" || t.status === "cancelled"
+            ? t
+            : initialReadyIds.has(t.id)
+            ? { ...t, status: "ready", kanban_column: "ready", assigned_agent_id: null }
+            : initialBlockedIds.has(t.id)
+            ? { ...t, status: "blocked", kanban_column: "blocked", assigned_agent_id: null }
+            : t
+        )
+      );
+      setRuns((prev) => [newRun, ...prev]);
+      setActiveRunId(runId);
+      setRunSteps(steps);
+      setCompileModalEntryIds(null);
       appendLocalAudit("run.started", "human_director", { entry_task_ids: req.entry_task_ids, plan_hash: plan.plan_hash }, { run_id: runId });
 
       if (req.dispatch_mock_agents) {
-        notify("info", tr("演示运行已启动 —— 正在各波次间调度模拟 Agent...", "Demo run started — dispatching simulated Mock Agents across waves..."));
-        setAgents((prev) => prev.some((a) => a.provider === "mock") ? prev : [...prev, { id: "agent-mock-1", workspace_id: activeWorkspaceId, name: "mock-wave-runner", provider: "mock", transport: "in_process", status: "busy", capabilities: ["mock-runner", "worktree", "handoff"], last_heartbeat_at: nowIso, metadata: { mode: "deterministic-demo" }, registered_at: nowIso }]);
+        notify("info", tr("演示运行已启动 —— 正在按 DAG 依赖调度模拟 Agent...", "Demo run started — dispatching simulated Mock Agents along the DAG..."));
+        setAgents((prev) =>
+          prev.some((a) => a.provider === "mock")
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: "agent-mock-1",
+                  workspace_id: activeWorkspaceId,
+                  name: "mock-dag-runner",
+                  provider: "mock",
+                  transport: "in_process",
+                  status: "busy",
+                  capabilities: ["mock-runner", "worktree", "handoff"],
+                  last_heartbeat_at: nowIso,
+                  metadata: { mode: "deterministic-demo" },
+                  registered_at: nowIso,
+                },
+              ]
+        );
 
-        let delay = 700;
         const demoChildIdsByParent = new Map<string, string[]>();
         for (const t of effectiveTasks) {
-          if (t.parent_task_id && t.status !== "cancelled") { const l = demoChildIdsByParent.get(t.parent_task_id) ?? []; l.push(t.id); demoChildIdsByParent.set(t.parent_task_id, l); }
+          if (t.parent_task_id && t.status !== "cancelled") {
+            const list = demoChildIdsByParent.get(t.parent_task_id) ?? [];
+            list.push(t.id);
+            demoChildIdsByParent.set(t.parent_task_id, list);
+          }
         }
         const mergedCountByParent = new Map<string, number>();
-        const laneInfo = (lane: typeof plan.waves[number]["lanes"][number]) => {
-          const laneTask = effectiveTasks.find((t) => t.id === lane.task_id);
-          const childIds = demoChildIdsByParent.get(lane.task_id) ?? [];
-          const isParentRollup = !lane.is_leaf && childIds.length > 0;
-          return { laneTask, childIds, isParentRollup, laneModel: laneTask?.metadata?.model ?? req.default_model ?? "mock-wave-runner", laneProvider: laneTask?.preferred_provider ?? req.default_provider ?? "mock" };
+        const resolveTaskMeta = (pt: (typeof plannedTasks)[number]) => {
+          const taskNode = effectiveTasks.find((t) => t.id === pt.task_id);
+          const childIds = demoChildIdsByParent.get(pt.task_id) ?? [];
+          const isParentRollup = !pt.is_leaf && childIds.length > 0;
+          return {
+            taskNode,
+            childIds,
+            isParentRollup,
+            model: taskNode?.metadata?.model ?? req.default_model ?? "mock-dag-runner",
+            provider: taskNode?.preferred_provider ?? req.default_provider ?? "mock",
+          };
         };
 
-        plan.waves.forEach((wave, wIdx) => {
-          mockTimersRef.current.push(window.setTimeout(() => {
-            setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, current_wave: wave.wave_index } : r)));
-            appendLocalAudit("run.wave_started", "system", { wave_index: wave.wave_index, parallel_lanes: wave.lanes.length }, { run_id: runId });
-            for (const lane of wave.lanes) {
-              const { childIds, isParentRollup, laneModel, laneProvider } = laneInfo(lane);
-              const stepPhase = isParentRollup ? "optimizing" : "executing", stepRole = isParentRollup ? "parent_rollup" : "leaf";
-              setRunSteps((prev) => prev.map((s) => s.run_id === runId && s.task_id === lane.task_id ? { ...s, status: "running", agent_id: "agent-mock-1", provider: laneProvider, model: laneModel, started_at: new Date().toISOString() } : s));
-              setTasks((prev) => prev.map((t) => t.id === lane.task_id ? { ...t, status: "running", kanban_column: "running", assigned_agent_id: "agent-mock-1" } : t));
-              const evMeta = { wave_index: wave.wave_index, lane_index: lane.lane_index, phase: stepPhase, step_role: stepRole, provider: laneProvider, requested_model: laneModel, model: laneModel };
-              appendLocalAudit("orchestrator.step_dispatched", "system", { ...evMeta, child_task_ids: childIds }, { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" });
-              appendLocalAudit("run.step_started", "agent:agent-mock-1", evMeta, { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" });
-            }
-          }, delay));
-          delay += 1400;
+        const simDone = new Set<string>(doneTaskIds);
+        const simPending = new Set<string>(
+          plannedTasks.filter((pt) => !simDone.has(pt.task_id)).map((pt) => pt.task_id)
+        );
+        const unlockedNotified = new Set<string>(initialReadyIds);
 
-          const mergeableLanes = wave.lanes.filter((lane) => Boolean(effectiveTasks.find((t) => t.id === lane.task_id)?.parent_task_id));
-          mockTimersRef.current.push(window.setTimeout(() => {
-            for (const lane of wave.lanes) {
-              const { laneTask, isParentRollup, laneModel, laneProvider } = laneInfo(lane);
-              setRunSteps((prev) => prev.map((s) => s.run_id === runId && s.task_id === lane.task_id ? { ...s, status: "done", provider: laneProvider, effective_model: laneModel, actual_model: laneModel, diff_summary: `${lane.write_scope[0] ?? "workspace"} | 42 +++`, handoff_summary: isParentRollup ? `Parent rollup optimization completed in Wave ${wave.wave_index}.` : `Mock agent completed Wave ${wave.wave_index} Lane ${lane.lane_index}.`, finished_at: new Date().toISOString() } : s));
-              setTasks((prev) => prev.map((t) => t.id === lane.task_id ? { ...t, status: "done", kanban_column: "done" } : t));
-              appendLocalAudit("run.step_completed", "agent:agent-mock-1", { wave_index: wave.wave_index, lane_index: lane.lane_index, task_status: "done", provider: laneProvider, actual_model: laneModel, effective_model: laneModel, handoff_summary: isParentRollup ? `Completed parent rollup optimization in Wave ${wave.wave_index}` : `Completed Wave ${wave.wave_index} Lane ${lane.lane_index}` }, { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" });
-              if (laneTask?.parent_task_id) {
-                const pid = laneTask.parent_task_id;
-                appendLocalAudit("worktree.merge_started", "system", { branch: `lokiro/${runId.slice(0, 8)}/${lane.task_id.slice(0, 8)}`, target_branch: "main", parent_task_id: pid, merged_child_count: mergedCountByParent.get(pid) ?? 0, total_child_count: (demoChildIdsByParent.get(pid) ?? []).length, agent_id: "agent-mock-1" }, { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" });
-              }
-              const synthIn = 1800 + ((wave.wave_index + lane.lane_index) % 4) * 420, synthCacheRead = 11200 + wave.wave_index * 3600 + lane.lane_index * 1100, synthCacheWrite = wave.wave_index === 0 ? 1200 : 400, synthOut = 1350 + lane.lane_index * 260;
-              const synthCost = estimateUsageCost(laneModel, synthIn, synthCacheRead, synthCacheWrite, synthOut);
-              setDemoUsageRecords((prev) => [makeUsageRecord(activeWorkspaceId, [makeId("use"), runId, lane.task_id, "agent-mock-1", laneProvider, "in_process", laneModel, isParentRollup ? "optimizing" : "executing", synthIn, synthCacheRead, synthCacheWrite, synthOut, Math.round(synthOut * 0.25), 8400, 480 + lane.lane_index * 65, 3, synthCost.costUsd, synthCost.savingsUsd, 0, true]), ...prev]);
-            }
-            if (wIdx === plan.waves.length - 1) {
-              setRuns((prev) => prev.map((r) => r.id === runId ? { ...r, status: "completed", finished_at: new Date().toISOString() } : r));
-              appendLocalAudit("run.completed", "system", { plan_hash: plan.plan_hash }, { run_id: runId });
-              notify("success", tr("模拟 Agent 波次执行已完成。", "Mock agent wave execution completed."));
-            }
-          }, delay));
+        const finishRun = () => {
+          setRuns((prev) =>
+            prev.map((r) => (r.id === runId ? { ...r, status: "completed", finished_at: new Date().toISOString() } : r))
+          );
+          appendLocalAudit("run.completed", "system", { plan_hash: plan.plan_hash }, { run_id: runId });
+          notify("success", tr("模拟 Agent DAG 执行已完成。", "Mock agent DAG execution completed."));
+        };
 
-          if (mergeableLanes.length > 0 && wIdx < plan.waves.length - 1) {
-            delay += 450;
-            mockTimersRef.current.push(window.setTimeout(() => {
-              for (const lane of mergeableLanes) {
-                const pid = effectiveTasks.find((t) => t.id === lane.task_id)?.parent_task_id;
-                if (!pid) continue;
-                const nextMerged = (mergedCountByParent.get(pid) ?? 0) + 1;
-                mergedCountByParent.set(pid, nextMerged);
-                appendLocalAudit("worktree.merged", "system", { branch: `lokiro/${runId.slice(0, 8)}/${lane.task_id.slice(0, 8)}`, target_branch: "main", merge_sha: makeId("sha"), parent_task_id: pid, merged_child_count: nextMerged, total_child_count: (demoChildIdsByParent.get(pid) ?? []).length, changed_files: lane.write_scope }, { run_id: runId, task_id: lane.task_id, agent_id: "agent-mock-1" });
-              }
-            }, delay));
+        const scheduleReadyBatch = (batchIndex: number) => {
+          const readyBatch = plannedTasks.filter(
+            (pt) => simPending.has(pt.task_id) && isDepsSatisfied(pt, simDone)
+          );
+          if (readyBatch.length === 0) {
+            finishRun();
+            return;
           }
-          delay += 500;
-        });
+          for (const pt of readyBatch) {
+            simPending.delete(pt.task_id);
+          }
+
+          mockTimersRef.current.push(
+            window.setTimeout(() => {
+              for (const pt of readyBatch) {
+                const { childIds, isParentRollup, model, provider } = resolveTaskMeta(pt);
+                const stepPhase = isParentRollup ? "optimizing" : "executing";
+                const stepRole = isParentRollup ? "parent_rollup" : "leaf";
+                setRunSteps((prev) =>
+                  prev.map((s) =>
+                    s.run_id === runId && s.task_id === pt.task_id
+                      ? { ...s, status: "running", agent_id: "agent-mock-1", provider, model, started_at: new Date().toISOString() }
+                      : s
+                  )
+                );
+                setTasks((prev) =>
+                  prev.map((t) =>
+                    t.id === pt.task_id
+                      ? { ...t, status: "running", kanban_column: "running", assigned_agent_id: "agent-mock-1" }
+                      : t
+                  )
+                );
+                const evMeta = { phase: stepPhase, step_role: stepRole, provider, requested_model: model, model };
+                appendLocalAudit("orchestrator.step_dispatched", "system", { ...evMeta, child_task_ids: childIds }, { run_id: runId, task_id: pt.task_id, agent_id: "agent-mock-1" });
+                appendLocalAudit("run.step_started", "agent:agent-mock-1", evMeta, { run_id: runId, task_id: pt.task_id, agent_id: "agent-mock-1" });
+              }
+
+              mockTimersRef.current.push(
+                window.setTimeout(() => {
+                  const mergeableItems: typeof readyBatch = [];
+                  readyBatch.forEach((pt, itemIdx) => {
+                    const { taskNode, isParentRollup, model, provider } = resolveTaskMeta(pt);
+                    simDone.add(pt.task_id);
+                    const handoffSummary = isParentRollup
+                      ? "Parent roll-up optimization completed."
+                      : `Mock agent completed task ${pt.task_id.slice(0, 8)}.`;
+                    setRunSteps((prev) =>
+                      prev.map((s) =>
+                        s.run_id === runId && s.task_id === pt.task_id
+                          ? {
+                              ...s,
+                              status: "done",
+                              provider,
+                              effective_model: model,
+                              actual_model: model,
+                              diff_summary: `${pt.write_scope[0] ?? "workspace"} | 42 +++`,
+                              handoff_summary: handoffSummary,
+                              finished_at: new Date().toISOString(),
+                            }
+                          : s
+                      )
+                    );
+                    setTasks((prev) =>
+                      prev.map((t) => (t.id === pt.task_id ? { ...t, status: "done", kanban_column: "done" } : t))
+                    );
+                    appendLocalAudit(
+                      "run.step_completed",
+                      "agent:agent-mock-1",
+                      { task_status: "done", provider, actual_model: model, effective_model: model, handoff_summary: handoffSummary },
+                      { run_id: runId, task_id: pt.task_id, agent_id: "agent-mock-1" }
+                    );
+                    if (taskNode?.parent_task_id) {
+                      mergeableItems.push(pt);
+                      const pid = taskNode.parent_task_id;
+                      appendLocalAudit(
+                        "worktree.merge_started",
+                        "system",
+                        {
+                          branch: `lokiro/${runId.slice(0, 8)}/${pt.task_id.slice(0, 8)}`,
+                          target_branch: "main",
+                          parent_task_id: pid,
+                          merged_child_count: mergedCountByParent.get(pid) ?? 0,
+                          total_child_count: (demoChildIdsByParent.get(pid) ?? []).length,
+                          agent_id: "agent-mock-1",
+                        },
+                        { run_id: runId, task_id: pt.task_id, agent_id: "agent-mock-1" }
+                      );
+                    }
+                    const synthIn = 1800 + ((batchIndex + itemIdx) % 4) * 420;
+                    const synthCacheRead = 11200 + batchIndex * 3600 + itemIdx * 1100;
+                    const synthCacheWrite = batchIndex === 0 ? 1200 : 400;
+                    const synthOut = 1350 + itemIdx * 260;
+                    const synthCost = estimateUsageCost(model, synthIn, synthCacheRead, synthCacheWrite, synthOut);
+                    setDemoUsageRecords((prev) => [
+                      makeUsageRecord(activeWorkspaceId, [
+                        makeId("use"),
+                        runId,
+                        pt.task_id,
+                        "agent-mock-1",
+                        provider,
+                        "in_process",
+                        model,
+                        isParentRollup ? "optimizing" : "executing",
+                        synthIn,
+                        synthCacheRead,
+                        synthCacheWrite,
+                        synthOut,
+                        Math.round(synthOut * 0.25),
+                        8400,
+                        480 + itemIdx * 65,
+                        3,
+                        synthCost.costUsd,
+                        synthCost.savingsUsd,
+                        0,
+                        true,
+                      ]),
+                      ...prev,
+                    ]);
+                  });
+
+                  // Unlock dependent tasks whose prerequisites are now satisfied
+                  const newlyUnlockedIds = plannedTasks
+                    .filter(
+                      (pt) =>
+                        simPending.has(pt.task_id) &&
+                        !unlockedNotified.has(pt.task_id) &&
+                        isDepsSatisfied(pt, simDone)
+                    )
+                    .map((pt) => pt.task_id);
+                  if (newlyUnlockedIds.length > 0) {
+                    const unlockedSet = new Set(newlyUnlockedIds);
+                    for (const uid of newlyUnlockedIds) unlockedNotified.add(uid);
+                    setTasks((prev) =>
+                      prev.map((t) =>
+                        unlockedSet.has(t.id) && t.status === "blocked"
+                          ? { ...t, status: "ready", kanban_column: "ready", assigned_agent_id: null }
+                          : t
+                      )
+                    );
+                    setRunSteps((prev) =>
+                      prev.map((s) =>
+                        s.run_id === runId && unlockedSet.has(s.task_id) && s.status === "blocked"
+                          ? { ...s, status: "ready" }
+                          : s
+                      )
+                    );
+                    for (const uid of newlyUnlockedIds) {
+                      appendLocalAudit(
+                        "task.updated",
+                        "system",
+                        { status: "ready", previous_status: "blocked", reason: "prerequisites_unlocked" },
+                        { run_id: runId, task_id: uid }
+                      );
+                    }
+                  }
+
+                  if (simPending.size === 0) {
+                    finishRun();
+                    return;
+                  }
+
+                  if (mergeableItems.length > 0) {
+                    mockTimersRef.current.push(
+                      window.setTimeout(() => {
+                        for (const pt of mergeableItems) {
+                          const pid = effectiveTasks.find((t) => t.id === pt.task_id)?.parent_task_id;
+                          if (!pid) continue;
+                          const nextMerged = (mergedCountByParent.get(pid) ?? 0) + 1;
+                          mergedCountByParent.set(pid, nextMerged);
+                          appendLocalAudit(
+                            "worktree.merged",
+                            "system",
+                            {
+                              branch: `lokiro/${runId.slice(0, 8)}/${pt.task_id.slice(0, 8)}`,
+                              target_branch: "main",
+                              merge_sha: makeId("sha"),
+                              parent_task_id: pid,
+                              merged_child_count: nextMerged,
+                              total_child_count: (demoChildIdsByParent.get(pid) ?? []).length,
+                              changed_files: pt.write_scope,
+                            },
+                            { run_id: runId, task_id: pt.task_id, agent_id: "agent-mock-1" }
+                          );
+                        }
+                        scheduleReadyBatch(batchIndex + 1);
+                      }, 450)
+                    );
+                  } else {
+                    mockTimersRef.current.push(
+                      window.setTimeout(() => scheduleReadyBatch(batchIndex + 1), 500)
+                    );
+                  }
+                }, 1400)
+              );
+            }, 650)
+          );
+        };
+
+        scheduleReadyBatch(0);
       }
 
       return newRun;

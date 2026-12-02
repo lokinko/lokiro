@@ -81,7 +81,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const edgeKindLabel = (kind: EdgeKind): string => { if (kind === "artifact_handoff") return t("产物交接", "ArtifactHandoff"); if (kind === "soft_context") return t("软上下文", "SoftContext"); return t("硬依赖", "HardDep"); };
 
   const discoveryModeLabel = (mode: DiscoveryMode): string => {
-    const map: Record<DiscoveryMode, [string, string]> = { isolated: ["完全隔离", "Isolated"], up_down_only: ["仅上下游", "UpDownOnly"], same_wave: ["同波次可见", "SameWave"], channel_scoped: ["频道限定", "ChannelScoped"], workspace_wide: ["工作区全局", "WorkspaceWide"] };
+    const map: Record<DiscoveryMode, [string, string]> = { isolated: ["完全隔离", "Isolated"], up_down_only: ["仅上下游", "UpDownOnly"], channel_scoped: ["频道限定", "ChannelScoped"], workspace_wide: ["工作区全局", "WorkspaceWide"] };
     const pair = map[mode] ?? map.up_down_only;
     return locale === "zh" ? pair[0] : pair[1];
   };
