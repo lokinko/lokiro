@@ -364,9 +364,9 @@ export function applyAuditEventToActivity(prev: TaskLiveActivity | undefined, ev
       }
       return prev;
     }
-    case "task.handoff": case "task.completed": case "run.step_completed": case "run.step_recovered":
+    case "task.handoff": case "task.completed": case "run.step_completed": case "run.step_recovered": case "run.step_stalled":
     case "task.released": {
-      if (ev.event_type === "run.step_recovered") {
+      if (ev.event_type === "run.step_recovered" || ev.event_type === "run.step_stalled") {
         return prev ? { ...prev, phase: prev.phase === "optimizing" ? "optimizing" : "executing", active: false, ...mergeTelemetryFields(prev, tel), conversationState: "RUN_STATE_IDLE", message: readStr(payload.reason) ?? prev.message, error: undefined, updatedAt: ev.created_at } : prev;
       }
       const merged = mergeTelemetryFields(prev, tel);

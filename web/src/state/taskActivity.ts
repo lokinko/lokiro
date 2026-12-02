@@ -85,6 +85,9 @@ export function applyAuditEventToTasks(tasks: TaskNode[], ev: AuditEvent): TaskN
       const nextStatus = parseTaskStatus(payload.status) ?? "ready";
       return patchTask({ status: nextStatus, kanban_column: nextStatus, assigned_agent_id: null, updated_at: ev.created_at });
     }
+    case "run.step_stalled": {
+      return patchTask({ status: "ready", kanban_column: "ready", assigned_agent_id: null, updated_at: ev.created_at });
+    }
     default: return tasks;
   }
 }
@@ -146,6 +149,9 @@ export function applyAuditEventToRunSteps(steps: RunStep[], ev: AuditEvent, acti
     case "run.step_recovered": {
       const nextStatus = parseTaskStatus(payload.status) ?? "ready";
       return patchStep({ status: nextStatus, agent_id: null, finished_at: null });
+    }
+    case "run.step_stalled": {
+      return patchStep({ status: "ready", agent_id: null, error_message: readStr(payload.reason) ?? cur.error_message, finished_at: null });
     }
     default: return steps;
   }
@@ -346,4 +352,82 @@ export function deriveTaskActivities(
   for (const [key, act] of Object.entries(runMap)) { runMap[key] = reconcileTaskActivity(act, taskById, runById, decomposingTaskIds); }
 
   return { taskActivityById: map, runTaskActivityByKey: runMap };
+}
+
+/**
+ * Computes total handled recovery items from a backend RecoveryReport payload,
+ * including force-aborted stalled steps.
+ */
+export function sumRecoveryReportActions(report: Record<string, number> | null | undefined): number {
+  if (!report) return 0;
+  return (
+    (report.aborted_stalled_steps ?? 0) +
+    (report.finalized_decomposes ?? 0) +
+    (report.reattached_decomposes ?? 0) +
+    (report.retried_decomposes ?? 0) +
+    (report.reattached_steps ?? 0) +
+    (report.reset_steps ?? 0) +
+    (report.completed_empty_runs ?? 0) +
+    (report.expired_approvals ?? 0)
+  );
+}
+
+/**
+ * Pure offline-demo state transition for resuming a paused, failed, or cancelled run:
+ * reopens the run to `running` (clearing `finished_at`), preserves `done` and `in_review`
+ * steps/tasks, and recomputes incomplete steps to `ready` vs `blocked` from the run's
+ * DAG `compiled_plan.tasks` and `depends_on_task_ids`.
+ */
+export function applyOfflineResumeRunState(
+  runId: string,
+  runs: WorkflowRun[],
+  runSteps: RunStep[],
+  tasks: TaskNode[]
+): { runs: WorkflowRun[]; runSteps: RunStep[]; tasks: TaskNode[] } {
+  const targetRun = runs.find((r) => r.id === runId);
+  const targetSteps = runSteps.filter((s) => s.run_id === runId);
+  const plannedTasks = Array.isArray(targetRun?.compiled_plan?.tasks)
+    ? targetRun.compiled_plan.tasks
+    : [];
+  const plannedByTaskId = new Map(plannedTasks.map((pt) => [pt.task_id, pt]));
+  const runTaskIdSet = new Set<string>([
+    ...plannedTasks.map((pt) => pt.task_id),
+    ...targetSteps.map((s) => s.task_id),
+  ]);
+  const doneTaskIds = new Set<string>();
+  for (const s of targetSteps) {
+    if (s.status === "done") doneTaskIds.add(s.task_id);
+  }
+  for (const t of tasks) {
+    if (t.status === "done") doneTaskIds.add(t.id);
+  }
+
+  const isDepsSatisfied = (taskId: string): boolean => {
+    const deps = plannedByTaskId.get(taskId)?.depends_on_task_ids ?? [];
+    return deps.every((depId) => doneTaskIds.has(depId) || !runTaskIdSet.has(depId));
+  };
+
+  const nextRuns = runs.map((r) =>
+    r.id === runId ? { ...r, status: "running" as const, finished_at: undefined } : r
+  );
+
+  const taskStatusOverride = new Map<string, TaskStatus>();
+  const nextRunSteps = runSteps.map((s) => {
+    if (s.run_id !== runId || s.status === "done" || s.status === "in_review") {
+      return s;
+    }
+    const nextStatus: TaskStatus = isDepsSatisfied(s.task_id) ? "ready" : "blocked";
+    taskStatusOverride.set(s.task_id, nextStatus);
+    return { ...s, status: nextStatus, agent_id: null, finished_at: null, error_message: null };
+  });
+
+  const nextTasks = tasks.map((t) => {
+    const nextStatus = taskStatusOverride.get(t.id);
+    if (!nextStatus || t.status === "done" || t.status === "in_review" || t.status === "cancelled") {
+      return t;
+    }
+    return { ...t, status: nextStatus, kanban_column: nextStatus, assigned_agent_id: null };
+  });
+
+  return { runs: nextRuns, runSteps: nextRunSteps, tasks: nextTasks };
 }

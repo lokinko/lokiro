@@ -22,7 +22,7 @@ export type PreviewLocale = "zh" | "en";
 
 export type DiagnosticVisibilityBucket = "blocking_error" | "actionable_warning" | "background_info";
 
-export type TaskExecutionAction = "execute" | "skip_done" | "reset_rerun" | "auto_decompose";
+export type TaskExecutionAction = "execute" | "resume_checkpoint" | "skip_done" | "reset_rerun" | "auto_decompose";
 
 export type TaskRole = "leaf" | "rollup";
 
@@ -170,6 +170,7 @@ export interface PlanKpiSummary {
   totalTasks: number;
   executeCount: number;
   directExecuteCount: number;
+  resumeCheckpointCount: number;
   skipDoneCount: number;
   resetRerunCount: number;
   autoDecomposeCount: number;
@@ -215,7 +216,7 @@ export interface CompiledPlanPreviewModel {
 
 const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 
-const RESETTABLE_STATUSES = new Set<TaskStatus>(["done", "failed", "in_review", "blocked"]);
+const RESETTABLE_STATUSES = new Set<TaskStatus>(["done", "failed", "in_review", "blocked", "claimed", "running"]);
 
 export function shortTaskId(id: string): string {
   return id.slice(0, 8);
@@ -414,6 +415,20 @@ export function resolveTaskExecutionAction(
 
   if (resetDoneTasks && isResettableTaskStatus(status)) {
     return { action: "reset_rerun", willReset: true, willAutoDecompose: isUnexpandedHumanLeaf };
+  }
+
+  const hasPriorSession =
+    typeof task?.metadata?.shared_conversation_id === "string" &&
+    task.metadata.shared_conversation_id.trim().length > 0;
+  const isResumableCheckpoint =
+    !resetDoneTasks &&
+    (status === "failed" ||
+      status === "running" ||
+      status === "claimed" ||
+      (hasPriorSession && status !== "done" && status !== "cancelled"));
+
+  if (isResumableCheckpoint) {
+    return { action: "resume_checkpoint", willReset: false, willAutoDecompose: isUnexpandedHumanLeaf };
   }
 
   if (isUnexpandedHumanLeaf) {
@@ -897,6 +912,7 @@ export function buildCompiledPlanPreview(
   });
 
   let directExecuteCount = 0;
+  let resumeCheckpointCount = 0;
   let skipDoneCount = 0;
   let resetRerunCount = 0;
   let autoDecomposeCount = 0;
@@ -920,6 +936,7 @@ export function buildCompiledPlanPreview(
     );
 
     if (action === "execute") directExecuteCount += 1;
+    if (action === "resume_checkpoint") resumeCheckpointCount += 1;
     if (action === "skip_done") skipDoneCount += 1;
     if (action === "reset_rerun") resetRerunCount += 1;
     if (willAutoDecompose) autoDecomposeCount += 1;
@@ -1046,6 +1063,7 @@ export function buildCompiledPlanPreview(
       totalTasks: includedIds.length,
       executeCount,
       directExecuteCount,
+      resumeCheckpointCount,
       skipDoneCount,
       resetRerunCount,
       autoDecomposeCount,

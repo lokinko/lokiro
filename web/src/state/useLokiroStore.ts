@@ -26,6 +26,7 @@ import {
   type PostChannelMessageRequest,
   type PostTaskSessionMessageRequest,
   type PostTaskSessionMessageResponse,
+  type RecoverRunOptions,
   type ResolveApprovalRequest,
   type ResolvePatchProposalRequest,
   type ResolveWorkspaceProjectRequest,
@@ -57,7 +58,7 @@ import {
 } from "../utils/workspacePath";
 import { collectCascadeDeleteTaskIds } from "../utils/taskHierarchy";
 import { compactLocalTaskTitle, mergePreservedTaskDescription } from "../utils/taskTitle";
-import { applyAuditEventToRunSteps, applyAuditEventToTasks, deriveTaskActivities } from "./taskActivity";
+import { applyAuditEventToRunSteps, applyAuditEventToTasks, applyOfflineResumeRunState, deriveTaskActivities, sumRecoveryReportActions } from "./taskActivity";
 import {
   computeWorkspaceSummary, createWorkspaceSwitchResetState, DEFAULT_MAX_CACHED_AUDIT_EVENTS, mergeWorkspaceAuditEvents, persistActiveWorkspaceId, pruneWorkspaceSummaries, readPersistedWorkspaceId, readWorkspaceIdFromSearch, resolveInitialWorkspaceId, syncWorkspaceIdToUrl, WorkspaceSwitchCoordinator, type WorkspaceSummary,
 } from "./workspaceSync";
@@ -1763,7 +1764,7 @@ export function useLokiroStore() {
         const inc = new Set(plan.included_task_ids);
         effectiveTasks = tasks.map((task) =>
           inc.has(task.id) &&
-          (task.status === "done" || task.status === "failed" || task.status === "in_review" || task.status === "blocked")
+          (task.status === "done" || task.status === "failed" || task.status === "in_review" || task.status === "blocked" || task.status === "claimed" || task.status === "running")
             ? { ...task, status: "ready", kanban_column: "ready", assigned_agent_id: null }
             : task
         );
@@ -1776,8 +1777,31 @@ export function useLokiroStore() {
 
       const runId = makeId("run");
       const nowIso = new Date().toISOString();
+      const shouldSupersede = req.supersede_active_runs !== false;
+      const includedSet = new Set(plan.included_task_ids);
+      const supersededRunIds = shouldSupersede
+        ? runs
+            .filter(
+              (r) =>
+                (r.status === "running" || r.status === "waiting_approval" || r.status === "paused") &&
+                (r.compiled_plan.included_task_ids?.length ? r.compiled_plan.included_task_ids : r.compiled_plan.entry_task_ids ?? []).some((tid) => includedSet.has(tid))
+            )
+            .map((r) => r.id)
+        : [];
+      if (supersededRunIds.length > 0) {
+        for (const t of mockTimersRef.current) { window.clearTimeout(t); }
+        mockTimersRef.current = [];
+      }
+      const supersededSet = new Set(supersededRunIds);
+
       const plannedTasks = plan.tasks ?? [];
+      const effectiveTaskById = new Map(effectiveTasks.map((t) => [t.id, t]));
       const doneTaskIds = new Set(effectiveTasks.filter((t) => t.status === "done").map((t) => t.id));
+      const preservedInReviewIds = new Set(
+        !req.reset_done_tasks
+          ? effectiveTasks.filter((t) => t.status === "in_review").map((t) => t.id)
+          : []
+      );
       const plannedIdSet = new Set(plannedTasks.map((pt) => pt.task_id));
       const isDepsSatisfied = (pt: (typeof plannedTasks)[number], completed: Set<string>) =>
         (pt.depends_on_task_ids ?? []).every((depId) => completed.has(depId) || !plannedIdSet.has(depId));
@@ -1793,30 +1817,34 @@ export function useLokiroStore() {
         created_at: nowIso,
       };
       const steps: RunStep[] = plannedTasks.map((pt) => {
-        const alreadyDone = doneTaskIds.has(pt.task_id);
+        const taskNode = effectiveTaskById.get(pt.task_id);
+        const preservedStatus =
+          !req.reset_done_tasks && (taskNode?.status === "done" || taskNode?.status === "in_review")
+            ? taskNode.status
+            : null;
         return {
           id: makeId("step"),
           run_id: runId,
           task_id: pt.task_id,
           agent_id: req.dispatch_mock_agents ? "agent-mock-1" : pt.assigned_agent_id ?? null,
-          status: alreadyDone ? "done" : isDepsSatisfied(pt, doneTaskIds) ? "ready" : "blocked",
+          status: preservedStatus ?? (isDepsSatisfied(pt, doneTaskIds) ? "ready" : "blocked"),
           worktree_path: pt.isolation_mode === "git_worktree" ? `.lokiro/worktrees/${runId}/${pt.task_id}` : null,
         };
       });
 
       const initialReadyIds = new Set(
         plannedTasks
-          .filter((pt) => !doneTaskIds.has(pt.task_id) && isDepsSatisfied(pt, doneTaskIds))
+          .filter((pt) => !doneTaskIds.has(pt.task_id) && !preservedInReviewIds.has(pt.task_id) && isDepsSatisfied(pt, doneTaskIds))
           .map((pt) => pt.task_id)
       );
       const initialBlockedIds = new Set(
         plannedTasks
-          .filter((pt) => !doneTaskIds.has(pt.task_id) && !isDepsSatisfied(pt, doneTaskIds))
+          .filter((pt) => !doneTaskIds.has(pt.task_id) && !preservedInReviewIds.has(pt.task_id) && !isDepsSatisfied(pt, doneTaskIds))
           .map((pt) => pt.task_id)
       );
       setTasks((prev) =>
         prev.map((t) =>
-          t.status === "done" || t.status === "cancelled"
+          t.status === "done" || t.status === "cancelled" || preservedInReviewIds.has(t.id)
             ? t
             : initialReadyIds.has(t.id)
             ? { ...t, status: "ready", kanban_column: "ready", assigned_agent_id: null }
@@ -1825,11 +1853,19 @@ export function useLokiroStore() {
             : t
         )
       );
-      setRuns((prev) => [newRun, ...prev]);
+      setRuns((prev) => [
+        newRun,
+        ...prev.map((r) => (supersededSet.has(r.id) ? { ...r, status: "cancelled" as const, finished_at: nowIso } : r)),
+      ]);
       setActiveRunId(runId);
       setRunSteps(steps);
       setCompileModalEntryIds(null);
-      appendLocalAudit("run.started", "human_director", { entry_task_ids: req.entry_task_ids, plan_hash: plan.plan_hash }, { run_id: runId });
+      appendLocalAudit(
+        "run.started",
+        "human_director",
+        { entry_task_ids: req.entry_task_ids, plan_hash: plan.plan_hash, superseded_run_ids: supersededRunIds },
+        { run_id: runId }
+      );
 
       if (req.dispatch_mock_agents) {
         notify("info", tr("演示运行已启动 —— 正在按 DAG 依赖调度模拟 Agent...", "Demo run started — dispatching simulated Mock Agents along the DAG..."));
@@ -2092,14 +2128,45 @@ export function useLokiroStore() {
 
       return newRun;
     },
-    [activeWorkspaceId, appendLocalAudit, backendMode, docs, edges, loadWorkspaceData, notify, tasks]
+    [activeWorkspaceId, appendLocalAudit, backendMode, docs, edges, loadWorkspaceData, notify, runs, tasks]
   );
 
   const controlRun = useCallback(
     async (runId: string, action: "pause" | "resume" | "cancel") => {
-      if (backendMode === "live") { const updated = action === "pause" ? await lokiroApi.pauseRun(runId) : action === "resume" ? await lokiroApi.resumeRun(runId) : await lokiroApi.cancelRun(runId); setRuns((prev) => prev.map((r) => (r.id === runId ? updated : r))); return; }
+      if (backendMode === "live") {
+        const reqWsId = activeWorkspaceId;
+        const reqSwitchGen = wsSyncRef.current.switchGen;
+        const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
+        const updated = action === "pause" ? await lokiroApi.pauseRun(runId) : action === "resume" ? await lokiroApi.resumeRun(runId) : await lokiroApi.cancelRun(runId);
+        if (!isCurrentWs()) return;
+        setRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
+        if (action === "resume" && reqWsId) {
+          const [nextRuns, nextTasks, nextApprovals, nextLeases, detail] = await Promise.all([
+            lokiroApi.listRuns(reqWsId).catch(() => null),
+            lokiroApi.listTasks(reqWsId).catch(() => null),
+            lokiroApi.listApprovals(reqWsId).catch(() => null),
+            lokiroApi.listLeases(reqWsId).catch(() => null),
+            lokiroApi.getRunDetail(runId).catch(() => null),
+          ]);
+          if (!isCurrentWs()) return;
+          if (nextRuns) setRuns(nextRuns);
+          if (nextTasks) setTasks(nextTasks);
+          if (nextApprovals) setApprovals(nextApprovals);
+          if (nextLeases) setLeases(nextLeases);
+          if (detail && (!activeRunIdRef.current || activeRunIdRef.current === detail.run.id)) { setRunSteps(detail.steps); }
+        }
+        return;
+      }
       const statusMap = { pause: "paused", resume: "running", cancel: "cancelled" } as const;
       if (action === "pause" || action === "cancel") { for (const t of mockTimersRef.current) { window.clearTimeout(t); } mockTimersRef.current = []; }
+      if (action === "resume") {
+        const next = applyOfflineResumeRunState(runId, runs, runSteps, tasks);
+        setRuns(next.runs);
+        setRunSteps(next.runSteps);
+        setTasks(next.tasks);
+        appendLocalAudit("run.resumed", "human_director", {}, { run_id: runId });
+        return;
+      }
       setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, status: statusMap[action] } : r)));
       if (action === "cancel") {
         const nowIso = new Date().toISOString();
@@ -2125,16 +2192,16 @@ export function useLokiroStore() {
       }
       appendLocalAudit(`run.${action === "cancel" ? "cancelled" : `${action}d`}`, "human_director", {}, { run_id: runId });
     },
-    [appendLocalAudit, backendMode, runSteps]
+    [activeWorkspaceId, appendLocalAudit, backendMode, runSteps, runs, tasks]
   );
 
   const recoverRun = useCallback(
-    async (runId: string) => {
+    async (runId: string, options?: RecoverRunOptions) => {
       if (backendMode !== "live") { notify("info", tr("演示模式无需故障恢复。", "Demo mode does not require recovery.")); return null; }
       const reqWsId = activeWorkspaceId;
       const reqSwitchGen = wsSyncRef.current.switchGen;
       const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
-      const report = await lokiroApi.recoverRun(runId);
+      const report = await lokiroApi.recoverRun(runId, options);
       if (reqWsId && isCurrentWs()) {
         const [nextRuns, nextTasks, nextEdges, nextApprovals, nextLeases, nextAgents, detail, nextAudit] = await Promise.all([
           lokiroApi.listRuns(reqWsId).catch(() => null), lokiroApi.listTasks(reqWsId).catch(() => null), lokiroApi.listEdges(reqWsId).catch(() => null), lokiroApi.listApprovals(reqWsId).catch(() => null), lokiroApi.listLeases(reqWsId).catch(() => null), lokiroApi.listAgents(reqWsId).catch(() => null),
@@ -2156,17 +2223,17 @@ export function useLokiroStore() {
           setAuditEvents((prev) => mergeWorkspaceAuditEvents(prev, nextAudit, reqWsId, MAX_CACHED_AUDIT_EVENTS));
         }
       }
-      const totalActions =
-        (report.finalized_decomposes ?? 0) +
-        (report.reattached_decomposes ?? 0) +
-        (report.retried_decomposes ?? 0) +
-        (report.reattached_steps ?? 0) +
-        (report.reset_steps ?? 0) +
-        (report.completed_empty_runs ?? 0) +
-        (report.expired_approvals ?? 0);
+      const abortedCount = report.aborted_stalled_steps ?? 0;
+      const totalActions = sumRecoveryReportActions(report);
       notify(
         "success",
-        totalActions > 0 ? tr(`已恢复运行状态（处理 ${totalActions} 项中断任务）。`, `Recovered run (${totalActions} item(s) handled).`) : tr("已触发故障检查，未发现中断项。", "Recovery check finished; no interrupted items found.")
+        options?.force && abortedCount > 0
+          ? tr(`已强制中断 ${abortedCount} 个卡死步骤并重新续跑（共处理 ${totalActions} 项）。`, `Force-aborted ${abortedCount} stalled step(s) and resumed (${totalActions} item(s) handled).`)
+          : totalActions > 0
+          ? tr(`已恢复运行状态（处理 ${totalActions} 项中断任务）。`, `Recovered run (${totalActions} item(s) handled).`)
+          : options?.force
+          ? tr("已触发强制恢复检查，未发现卡死或中断项。", "Force recovery finished; no stalled or interrupted items found.")
+          : tr("已触发故障检查，未发现中断项。", "Recovery check finished; no interrupted items found.")
       );
       return report;
     },

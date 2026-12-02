@@ -237,8 +237,11 @@ export const lokiroApi = {
   cancelRun: (runId: string) =>
     request<WorkflowRun>(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
 
-  recoverRun: (runId: string) =>
-    request<Record<string, number>>(`/api/v1/runs/${encodeURIComponent(runId)}/recover`, { method: "POST" }),
+  recoverRun: (runId: string, options?: { force?: boolean }) =>
+    request<Record<string, number>>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/recover`,
+      options !== undefined ? { method: "POST", body: JSON.stringify({ force: Boolean(options.force) }) } : { method: "POST" }
+    ),
 
   // Agents & Leases
   listAgents: async (workspaceId: string): Promise<AgentInfo[]> => {

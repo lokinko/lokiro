@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { CheckSquare, ChevronDown, Columns3, Folder, HelpCircle, ListTree, Loader2, MessagesSquare, Network, Pause, Play, Plus, RotateCcw, Search, Sparkles, Square, Workflow, X } from "lucide-react";
+import { AlertOctagon, CheckSquare, ChevronDown, Columns3, Folder, HelpCircle, ListTree, Loader2, MessagesSquare, Network, Pause, Play, Plus, RotateCcw, Search, Sparkles, Square, Workflow, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { formatWorkspacePathSummary, getWorkspaceAccent } from "../../state/workspaceSync";
@@ -19,7 +19,8 @@ interface BoardAndDagWorkbenchProps { store: LokiroStore; }
 export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const { t, locale, runStatusLabel } = useI18n();
   const [viewMode, setViewMode] = useState<"tree" | "outline" | "kanban">("tree");
-  const [recoveringRun, setRecoveringRun] = useState(false);
+  const [recoverMode, setRecoverMode] = useState<null | "normal" | "force">(null);
+  const recoveringRun = recoverMode !== null;
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SPACE_RAIL_COLLAPSED_STORAGE_KEY) === "1";
@@ -67,13 +68,34 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const runningTasksCount = store.isWorkspaceLoading ? (activeSummary?.runningTasks ?? 0) : store.tasks.filter((task) => task.status === "running" || task.status === "claimed").length;
   const activeRunsCount = store.isWorkspaceLoading ? (activeSummary?.activeRuns ?? 0) : store.runs.filter((run) => run.status === "running" || run.status === "waiting_approval")
         .length;
-  const isRunControllable = (status: string) =>
+  const isRunActive = (status: string) =>
     status === "running" || status === "waiting_approval" || status === "paused";
+  const isRunControllable = (status: string) =>
+    isRunActive(status) || status === "failed" || status === "cancelled";
+  const latestRun = store.runs[0] ?? null;
   const controllableRun = store.isWorkspaceLoading
     ? null
-    : store.activeRun && isRunControllable(store.activeRun.status)
+    : store.activeRun && isRunActive(store.activeRun.status)
     ? store.activeRun
-    : store.runs.find((run) => isRunControllable(run.status)) ?? null;
+    : store.runs.find((run) => isRunActive(run.status)) ??
+      (store.activeRun && isRunControllable(store.activeRun.status)
+        ? store.activeRun
+        : !store.activeRun && latestRun && isRunControllable(latestRun.status)
+        ? latestRun
+        : null);
+  const controllableRunIsActive = controllableRun !== null && isRunActive(controllableRun.status);
+  const hasInFlightWork =
+    runningTasksCount > 0 ||
+    (controllableRun !== null &&
+      store.runSteps.some(
+        (s) =>
+          s.run_id === controllableRun.id &&
+          (s.status === "running" || s.status === "claimed")
+      )) ||
+    Object.values(store.decomposingTaskIds).some(Boolean) ||
+    Object.values(store.taskActivityById).some(
+      (act) => act.phase === "decomposing" && act.active
+    );
   const pendingApprovalsCount = store.isWorkspaceLoading ? (activeSummary?.pendingApprovals ?? store.pendingApprovalsCount) : store.pendingApprovalsCount;
   const activePathSummary = formatWorkspacePathSummary(activeWorkspace?.root_path, 3);
 
@@ -89,18 +111,23 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
     }
   };
 
-  const handleRecoverRun = async () => {
+  const handleRecoverRun = async (force = false) => {
     if (!controllableRun || recoveringRun) return;
-    setRecoveringRun(true);
+    setRecoverMode(force ? "force" : "normal");
     try {
-      await store.recoverRun(controllableRun.id);
+      await store.recoverRun(controllableRun.id, force ? { force: true } : undefined);
     } catch (err) {
       store.notify(
         "error",
-        err instanceof Error ? err.message : t("故障恢复失败", "Failed to recover run")
+        err instanceof Error
+          ? err.message
+          : t(
+              force ? "强制中断续跑失败" : "故障恢复失败",
+              force ? "Failed to force-recover run" : "Failed to recover run"
+            )
       );
     } finally {
-      setRecoveringRun(false);
+      setRecoverMode(null);
     }
   };
 
@@ -223,7 +250,15 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
               )}
 
               {controllableRun ? (
-                <div className="inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/8 px-1.5 py-0.5 dark:bg-emerald-500/12">
+                <div
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 ${
+                    controllableRun.status === "failed"
+                      ? "border-rose-500/30 bg-rose-500/8 dark:bg-rose-500/12"
+                      : controllableRun.status === "cancelled"
+                      ? "border-zinc-300/80 bg-zinc-500/8 dark:border-zinc-700 dark:bg-zinc-800/60"
+                      : "border-emerald-500/25 bg-emerald-500/8 dark:bg-emerald-500/12"
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => store.setActiveTab("sessions")}
@@ -231,7 +266,13 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                       `运行 #${controllableRun.id.slice(0, 8)} · ${runStatusLabel(controllableRun.status)}（前往会话）`,
                       `Run #${controllableRun.id.slice(0, 8)} · ${runStatusLabel(controllableRun.status)} (open Sessions)`
                     )}
-                    className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium text-emerald-700 transition hover:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/20"
+                    className={`inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium transition ${
+                      controllableRun.status === "failed"
+                        ? "text-rose-700 hover:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/20"
+                        : controllableRun.status === "cancelled"
+                        ? "text-zinc-700 hover:bg-zinc-500/15 dark:text-zinc-300 dark:hover:bg-zinc-700/60"
+                        : "text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/20"
+                    }`}
                   >
                     <Workflow className="h-3 w-3" />
                     <span>
@@ -251,36 +292,66 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                       <span className="hidden sm:inline">{t("暂停", "Pause")}</span>
                     </button>
                   )}
-                  {controllableRun.status === "paused" && (
+                  {(controllableRun.status === "paused" ||
+                    controllableRun.status === "failed" ||
+                    controllableRun.status === "cancelled") && (
                     <button
                       type="button"
                       onClick={() => void handleControlRun("resume")}
-                      title={t("恢复运行", "Resume run")}
+                      title={
+                        controllableRun.status === "paused"
+                          ? t("恢复已暂停的运行", "Resume paused run")
+                          : t(
+                              "保留已完成步骤与工作树断点并重新续跑",
+                              "Reopen run preserving completed steps and worktree checkpoints"
+                            )
+                      }
                       className="inline-flex items-center gap-0.5 rounded bg-emerald-600 px-1.5 py-0.5 font-medium text-white transition hover:bg-emerald-500"
                     >
                       <Play className="h-3 w-3 fill-current" />
-                      <span className="hidden sm:inline">{t("恢复", "Resume")}</span>
+                      <span className="hidden sm:inline">
+                        {controllableRun.status === "paused" ? t("恢复", "Resume") : t("续跑", "Resume")}
+                      </span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    disabled={recoveringRun}
-                    onClick={() => void handleRecoverRun()}
-                    title={t("检查并恢复卡住或中断的任务", "Recover stuck or interrupted tasks")}
-                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-amber-700 transition hover:bg-amber-500/15 disabled:opacity-50 dark:text-amber-300 dark:hover:bg-amber-500/20"
-                  >
-                    <RotateCcw className={`h-3 w-3 ${recoveringRun ? "animate-spin" : ""}`} />
-                    <span className="hidden md:inline">{t("恢复卡住", "Recover")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleControlRun("cancel")}
-                    title={t("停止运行", "Stop run")}
-                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-rose-600 transition hover:bg-rose-500/15 dark:text-rose-400 dark:hover:bg-rose-500/20"
-                  >
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                    <span className="hidden sm:inline">{t("停止", "Stop")}</span>
-                  </button>
+                  {controllableRunIsActive && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={recoveringRun}
+                        onClick={() => void handleRecoverRun(false)}
+                        title={t("检查并恢复卡住或中断的任务", "Recover stuck or interrupted tasks")}
+                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-amber-700 transition hover:bg-amber-500/15 disabled:opacity-50 dark:text-amber-300 dark:hover:bg-amber-500/20"
+                      >
+                        <RotateCcw className={`h-3 w-3 ${recoverMode === "normal" ? "animate-spin" : ""}`} />
+                        <span className="hidden md:inline">{t("恢复卡住", "Recover")}</span>
+                      </button>
+                      {hasInFlightWork && (
+                        <button
+                          type="button"
+                          disabled={recoveringRun}
+                          onClick={() => void handleRecoverRun(true)}
+                          title={t(
+                            "强制中止当前卡死的执行句柄，保存工作树断点后立即续跑",
+                            "Force-abort hung in-flight step handles, checkpoint worktrees, and re-dispatch"
+                          )}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-rose-700 transition hover:bg-rose-500/15 disabled:opacity-50 dark:text-rose-300 dark:hover:bg-rose-500/20"
+                        >
+                          <AlertOctagon className={`h-3 w-3 ${recoverMode === "force" ? "animate-pulse" : ""}`} />
+                          <span className="hidden md:inline">{t("强制中断续跑", "Force Recover")}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleControlRun("cancel")}
+                        title={t("停止运行", "Stop run")}
+                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-rose-600 transition hover:bg-rose-500/15 dark:text-rose-400 dark:hover:bg-rose-500/20"
+                      >
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        <span className="hidden sm:inline">{t("停止", "Stop")}</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               ) : activeRunsCount > 0 ? (
                 <button type="button" onClick={() => store.setActiveTab("sessions")} className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25">

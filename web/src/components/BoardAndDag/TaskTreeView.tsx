@@ -531,7 +531,11 @@ export function TaskTreeView({
 
           <button
             type="button"
-            title={t("从此任务开始运行", "Run from this task")}
+            title={
+              effectiveStatus === "failed" || effectiveStatus === "running" || effectiveStatus === "claimed"
+                ? t("从此任务续跑（保留已完成进度与断点）", "Resume from this task (preserving checkpoints)")
+                : t("从此任务开始运行", "Run from this task")
+            }
             onClick={(e) => {
               e.stopPropagation();
               store.setCompileModalEntryIds([task.id]);
@@ -539,11 +543,15 @@ export function TaskTreeView({
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
               selected
                 ? "bg-indigo-600 text-white hover:bg-indigo-500"
+                : effectiveStatus === "failed" || effectiveStatus === "running" || effectiveStatus === "claimed"
+                ? "bg-sky-500/10 text-sky-700 hover:bg-sky-600 hover:text-white dark:bg-sky-500/15 dark:text-sky-300"
                 : "text-zinc-500 hover:bg-indigo-600 hover:text-white group-hover:bg-indigo-500/10 group-hover:text-indigo-600 dark:text-zinc-400 dark:group-hover:text-indigo-300"
             }`}
           >
             <Play className="h-2.5 w-2.5 fill-current" />
-            {t("运行", "Run")}
+            {effectiveStatus === "failed" || effectiveStatus === "running" || effectiveStatus === "claimed"
+              ? t("续跑", "Resume")
+              : t("运行", "Run")}
           </button>
         </div>
       </div>
