@@ -808,6 +808,7 @@ async fn e2e_live_step_self_handoff_merges_worktree_and_preserves_fail_or_releas
     let sf_id = self_fail_id.clone();
     let sr_id = self_release_id.clone();
     let ls_seq = Arc::new(AtomicUsize::new(0));
+    let ls_seq_srv = Arc::clone(&ls_seq);
     let conv_idle_hits = Arc::new(AtomicUsize::new(0));
     let conv_idle_hits_srv = Arc::clone(&conv_idle_hits);
 
@@ -819,16 +820,11 @@ async fn e2e_live_step_self_handoff_merges_worktree_and_preserves_fail_or_releas
             let sh_id = sh_id.clone();
             let sf_id = sf_id.clone();
             let sr_id = sr_id.clone();
-            let seq_ref = Arc::clone(&ls_seq);
+            let seq_ref = Arc::clone(&ls_seq_srv);
             let idle_ref = Arc::clone(&conv_idle_hits_srv);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                let Ok(n) = sock.read(&mut buf).await else { return; };
-                if n == 0 { return; }
-                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let Some((req_text, body_json)) = read_http_json_req(&mut sock).await else { return; };
                 let resp_body = if req_text.contains("CreateConversation") {
-                    let body_raw = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
-                    let body_json: Value = serde_json::from_str(body_raw).unwrap_or(Value::Null);
                     let prompt_text = body_json["prompt"][0]["text"].as_str().unwrap_or(&req_text);
                     let run_id = extract_backtick_after(prompt_text, "(Run `").unwrap_or_default();
                     let agent_id = extract_backtick_after(prompt_text, ", Agent `").unwrap_or_default();
@@ -863,14 +859,22 @@ async fn e2e_live_step_self_handoff_merges_worktree_and_preserves_fail_or_releas
 
     // Case B: Agent self-fails via MCP -> execute_live_step must NOT overwrite status to Done
     let hits_before_b = conv_idle_hits.load(Ordering::SeqCst);
-    let _ = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [self_fail_id], "dispatch_live_agents": true }), 201).await;
+    let seq_before_b = ls_seq.load(Ordering::SeqCst);
+    let run_b = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [self_fail_id], "dispatch_live_agents": true }), 201).await;
+    let run_b_id = jid(&run_b["run"]);
 
     let deadline_b = Instant::now() + WORKTREE_TEST_TIMEOUT;
-    while conv_idle_hits.load(Ordering::SeqCst) == hits_before_b {
-        assert!(Instant::now() < deadline_b, "timed out waiting for Case B poll");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    loop {
+        let created = ls_seq.load(Ordering::SeqCst) > seq_before_b;
+        let polled = conv_idle_hits.load(Ordering::SeqCst) > hits_before_b;
+        let settled = !srv.state.in_flight_steps.lock().await.iter().any(|(rid, _)| rid == &run_b_id);
+        if created && (polled || settled) {
+            break;
+        }
+        assert!(Instant::now() < deadline_b, "timed out waiting for Case B completion (created={created}, polled={polled}, settled={settled})");
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let task_b = api_get(addr, &format!("/api/v1/tasks/{self_fail_id}")).await;
     assert_eq!(task_b["status"], "failed", "failed task must stay failed after execute_live_step exits: {task_b}");
 

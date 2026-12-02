@@ -3,10 +3,10 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -20,7 +20,7 @@ use lokiro_server::state::{AntigravitySessionOverride, AppState};
 use lokiro_server::workspace_path::normalize_workspace_root_path;
 use lokiro_store::Store;
 
-static ENV_MUTEX: Mutex<()> = Mutex::new(());
+static ENV_MUTEX: Mutex<()> = Mutex::const_new(());
 
 struct TempDirGuard {
     path: PathBuf,
@@ -379,7 +379,7 @@ async fn e2e_fs_directories_error_validation_404_and_400() {
 
 #[tokio::test]
 async fn e2e_fs_pick_directory_disabled_fallback_without_gui() {
-    let _lock = ENV_MUTEX.lock().expect("lock ENV_MUTEX");
+    let _lock = ENV_MUTEX.lock().await;
     let _guard = EnvVarGuard::set("LOKIRO_DISABLE_NATIVE_PICKER", "1");
 
     let env = TestEnv::plain().await;

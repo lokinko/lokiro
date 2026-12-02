@@ -146,6 +146,10 @@ pub(super) fn record_to_pending_merge(rec: PendingWorktreeMergeRecord) -> Pendin
     }
 }
 
+pub(super) async fn peek_pending_worktree_merge_item(store: &lokiro_store::Store, run_id: &str, task_id: &str) -> Option<PendingWorktreeMerge> {
+    store.get_pending_worktree_merge(run_id, task_id).await.ok().flatten().map(record_to_pending_merge)
+}
+
 pub(super) async fn take_pending_worktree_merge_item(store: &lokiro_store::Store, run_id: &str, task_id: &str) -> Option<PendingWorktreeMerge> {
     store.take_pending_worktree_merge(run_id, task_id).await.ok().flatten().map(record_to_pending_merge)
 }

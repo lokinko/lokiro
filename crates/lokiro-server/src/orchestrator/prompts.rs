@@ -521,27 +521,21 @@ async fn build_resume_checkpoint_section(
     // 1. Inspect isolated worktree commits ahead & local edits vs base branch.
     if working_dir != workspace_root && working_dir.join(".git").exists() {
         let target_branch = current_git_branch(workspace_root).await.unwrap_or_else(|| "main".to_string());
-        let rev_range = format!("{target_branch}..HEAD");
-        if let Ok(out) = Command::new(resolve_git_binary()).args(["log", "-n", "5", "--format=%s", &rev_range]).current_dir(working_dir).output().await
-            && out.status.success()
-        {
-            let subjects: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect();
-            if !subjects.is_empty() {
-                bullets.push(format!("- Prior checkpoint commits ahead of `{target_branch}` ({}): {}", subjects.len(), subjects.join("; ")));
+        if let Ok(rs) = state.worktree_mgr.describe_resume_state(working_dir, &target_branch).await {
+            if !rs.recent_commit_subjects.is_empty() {
+                let count = rs.commits_ahead.max(rs.recent_commit_subjects.len() as u64);
+                let subjects = rs.recent_commit_subjects.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
+                bullets.push(format!("- Prior checkpoint commits ahead of `{target_branch}` ({count}): {subjects}"));
             }
-        }
-        if let Ok(stat_out) = Command::new(resolve_git_binary()).args(["diff", "--stat", &target_branch]).current_dir(working_dir).output().await
-            && stat_out.status.success()
-        {
-            let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_string();
+            let stat = rs.diff_stat.trim();
             if !stat.is_empty() {
-                bullets.push(format!("- Existing worktree diff vs `{target_branch}`:\n```text\n{}\n```", truncate_text_bounded(&stat, 800)));
+                bullets.push(format!("- Existing worktree diff vs `{target_branch}`:\n```text\n{}\n```", truncate_text_bounded(stat, 800)));
             }
-        }
-        if let Ok(uncommitted) = state.worktree_mgr.capture_diff_summary(working_dir).await
-            && !uncommitted.changed_files.is_empty()
-        {
-            bullets.push(format!("- Uncommitted files in working directory: {}", uncommitted.changed_files.join(", ")));
+            if rs.has_uncommitted_changes && !rs.changed_files.is_empty() {
+                bullets.push(format!("- Uncommitted/changed files in working directory: {}", rs.changed_files.join(", ")));
+            } else if !rs.changed_files.is_empty() && stat.is_empty() {
+                bullets.push(format!("- Changed files vs `{target_branch}`: {}", rs.changed_files.join(", ")));
+            }
         }
     }
 

@@ -1067,7 +1067,7 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
             return;
         }
 
-        let pending = take_pending_worktree_merge_item(&state.store, rid, tid).await;
+        let pending = peek_pending_worktree_merge_item(&state.store, rid, tid).await;
         if let Some(merge_item) = pending {
             if approved {
                 let task_title = state.store.get_task(tid).await.map(|t| t.title).unwrap_or_else(|_| tid.to_string());

@@ -957,18 +957,31 @@ pub(super) async fn emit_merged_and_cleanup(
         && let Some(obj) = payload.as_object_mut()
     { obj.insert("conflict_resolved_by".to_string(), json!(parties)); }
 
+    let _ = take_pending_worktree_merge_item(&state.store, &item.run_id, &item.task_id).await;
     let _ = state.store.append_audit_event(ws_id, Some(&item.run_id), Some(&item.task_id), Some(agent_id), "worktree.merged", "system", payload).await;
 
-    {
+    let cleanup_res = {
         let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
         let _guard = lock.lock().await;
-        state.worktree_mgr.cleanup_worktree(&item.worktree.repo_root, &item.worktree.worktree_path, Some(&item.worktree.branch)).await?;
-    }
+        state.worktree_mgr.cleanup_worktree(&item.worktree.repo_root, &item.worktree.worktree_path, Some(&item.worktree.branch)).await
+    };
 
-    let _ = state.store.append_audit_event(
-            ws_id, Some(&item.run_id), Some(&item.task_id), Some(agent_id), "worktree.removed", "system",
-            json!({ "branch": item.worktree.branch, "parent_task_id": merge_progress.parent_task_id, "worktree_path": item.worktree.worktree_path.to_string_lossy() }),
-        ).await;
+    match cleanup_res {
+        Ok(()) => {
+            let _ = state.store.append_audit_event(
+                ws_id, Some(&item.run_id), Some(&item.task_id), Some(agent_id), "worktree.removed", "system",
+                json!({ "branch": item.worktree.branch, "parent_task_id": merge_progress.parent_task_id, "worktree_path": item.worktree.worktree_path.to_string_lossy() }),
+            ).await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                run_id = %item.run_id,
+                task_id = %item.task_id,
+                error = %err,
+                "post-merge worktree cleanup failed after branch was already merged"
+            );
+        }
+    }
 
     Ok(())
 }
@@ -978,7 +991,7 @@ pub(super) async fn retry_conflict_resolution(state: &AppState, conflict_id: &st
     if rec.status == WorktreeConflictStatus::Resolved { return Ok(None); }
 
     let ws = state.store.get_workspace(&rec.workspace_id).await?;
-    let pending = take_pending_worktree_merge_item(&state.store, &rec.run_id, &rec.incoming_task_id).await.unwrap_or_else(|| PendingWorktreeMerge {
+    let pending = peek_pending_worktree_merge_item(&state.store, &rec.run_id, &rec.incoming_task_id).await.unwrap_or_else(|| PendingWorktreeMerge {
             worktree: WorktreeInfo { repo_root: std::path::PathBuf::from(&ws.root_path), worktree_path: std::path::PathBuf::from(&rec.worktree_path), branch: rec.branch.clone(), base_ref: rec.target_branch.clone() },
             target_branch: rec.target_branch.clone(), run_id: rec.run_id.clone(), task_id: rec.incoming_task_id.clone(),
         });

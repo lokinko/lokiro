@@ -345,8 +345,14 @@ pub(super) async fn resolve_live_binding(
     ResolvedLiveBinding { provider, transport, model: telemetry.effective_model.clone(), effort: telemetry.effort, telemetry, adapter, fallback_reason }
 }
 
+struct CheckpointRuntimeSpec<'a> {
+    provider: AgentProvider,
+    transport: AgentTransport,
+    model: Option<&'a str>,
+}
+
 async fn persist_live_conversation_checkpoint(
-    store: &lokiro_store::Store, workspace_id: &str, run_id: Option<&str>, task_ids: &[&str], conversation_id: &str, provider: AgentProvider, transport: AgentTransport, model: Option<&str>,
+    store: &lokiro_store::Store, workspace_id: &str, run_id: Option<&str>, task_ids: &[&str], conversation_id: &str, runtime: CheckpointRuntimeSpec<'_>,
 ) {
     let cid = conversation_id.trim();
     if cid.is_empty() { return; }
@@ -355,20 +361,20 @@ async fn persist_live_conversation_checkpoint(
         let existing = load_workspace_shared_session(store, workspace_id, run_id, &task_session_key).await;
         let session = match existing {
             Some(mut prev) if prev.conversation_id == cid => {
-                prev.provider = provider;
-                prev.transport = transport;
-                if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) { prev.model = Some(m.to_string()); }
+                prev.provider = runtime.provider;
+                prev.transport = runtime.transport;
+                if let Some(m) = runtime.model.map(str::trim).filter(|s| !s.is_empty()) { prev.model = Some(m.to_string()); }
                 prev
             }
             Some(mut prev) => {
                 prev.conversation_id = cid.to_string();
-                prev.provider = provider;
-                prev.transport = transport;
-                prev.model = model.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).or(prev.model);
+                prev.provider = runtime.provider;
+                prev.transport = runtime.transport;
+                prev.model = runtime.model.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).or(prev.model);
                 prev
             }
             None => SharedConversationSession {
-                conversation_id: cid.to_string(), provider, transport, model: model.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+                conversation_id: cid.to_string(), provider: runtime.provider, transport: runtime.transport, model: runtime.model.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
                 turns: Vec::new(), frozen_system_prompt: None, prefix_sha256: None, seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(),
                 seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: vec![tid.to_string()],
             },
@@ -377,13 +383,13 @@ async fn persist_live_conversation_checkpoint(
 
         if let Ok(task) = store.get_task(tid).await {
             let already_same = task.metadata.get("shared_conversation_id").and_then(Value::as_str) == Some(cid)
-                && task.metadata.get("shared_conversation_provider").and_then(Value::as_str) == Some(provider.as_str())
-                && task.metadata.get("shared_conversation_transport").and_then(Value::as_str) == Some(transport.as_str());
+                && task.metadata.get("shared_conversation_provider").and_then(Value::as_str) == Some(runtime.provider.as_str())
+                && task.metadata.get("shared_conversation_transport").and_then(Value::as_str) == Some(runtime.transport.as_str());
             if !already_same {
                 let mut map = match task.metadata { Value::Object(m) => m, _ => serde_json::Map::new() };
                 map.insert("shared_conversation_id".to_string(), json!(cid));
-                map.insert("shared_conversation_provider".to_string(), json!(provider.as_str()));
-                map.insert("shared_conversation_transport".to_string(), json!(transport.as_str()));
+                map.insert("shared_conversation_provider".to_string(), json!(runtime.provider.as_str()));
+                map.insert("shared_conversation_transport".to_string(), json!(runtime.transport.as_str()));
                 let _ = store.update_task(tid, TaskUpdatePatch { metadata: Some(Value::Object(map)), expected_version: Some(task.version), ..Default::default() }).await;
             }
         }
@@ -407,7 +413,19 @@ async fn relay_conversation_state_updates(
     }
     for jid in &ctx.job_ids { let _ = store.update_runtime_job_conversation(jid, conversation_id, snapshot.effective_model.as_deref()).await; }
     if cid_changed && !task_ids.is_empty() {
-        persist_live_conversation_checkpoint(store, workspace_id, run_id, task_ids, conversation_id, provider, ctx.transport, snapshot.effective_model.as_deref()).await;
+        persist_live_conversation_checkpoint(
+            store,
+            workspace_id,
+            run_id,
+            task_ids,
+            conversation_id,
+            CheckpointRuntimeSpec {
+                provider,
+                transport: ctx.transport,
+                model: snapshot.effective_model.as_deref(),
+            },
+        )
+        .await;
     }
     snapshot
 }
@@ -641,14 +659,14 @@ pub(super) async fn provision_step_worktree(
         // with commits or edits for this task, checkpoint its uncommitted edits and branch Run #2 from it.
         if let Ok(Some(prior)) = state.store.find_latest_pending_worktree_for_task(&task.id).await {
             let prior_wt_path = PathBuf::from(&prior.worktree_path);
-            if prior_wt_path.exists() && prior_wt_path.join(".git").exists() {
-                let _ = state.worktree_mgr.commit_worktree_changes(
-                    &prior_wt_path,
-                    &format!("lokiro(checkpoint): preserve prior edits for {}", short_id(&task.id)),
-                ).await;
-            }
-            if resolve_git_branch_head_sha(workspace_root, &prior.branch).await.is_some() {
-                let created_res = if prior.run_id == run_id {
+            if prior.run_id == run_id {
+                if prior_wt_path.exists() && prior_wt_path.join(".git").exists() {
+                    let _ = state.worktree_mgr.checkpoint_worktree_changes(
+                        &prior_wt_path,
+                        &format!("lokiro(checkpoint): preserve prior edits for {}", short_id(&task.id)),
+                    ).await;
+                }
+                if resolve_git_branch_head_sha(workspace_root, &prior.branch).await.is_some() {
                     // Same run resumed after directory was removed while its branch still exists.
                     let _ = Command::new(resolve_git_binary()).args(["worktree", "prune"]).current_dir(workspace_root).output().await;
                     if let Some(parent) = existing_wt_path.parent() {
@@ -656,7 +674,7 @@ pub(super) async fn provision_step_worktree(
                     }
                     let wt_str = existing_wt_path.to_string_lossy().replace('\\', "/");
                     let out = Command::new(resolve_git_binary()).args(["worktree", "add", &wt_str, &prior.branch]).current_dir(workspace_root).output().await;
-                    match out {
+                    let created_res = match out {
                         Ok(o) if o.status.success() => Ok(WorktreeInfo {
                             repo_root: workspace_root.to_path_buf(),
                             worktree_path: existing_wt_path.clone(),
@@ -664,28 +682,47 @@ pub(super) async fn provision_step_worktree(
                             base_ref: target_branch.clone(),
                         }),
                         _ => state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, Some(&prior.branch)).await,
+                    };
+                    if let Ok(wt_info) = created_res {
+                        let _ = state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await;
+                        let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
+                        let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+                        let _ = state.store.append_audit_event(
+                            workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"),
+                            json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy(), "resumed_from_prior": true, "prior_run_id": prior.run_id, "prior_branch": prior.branch }),
+                        ).await;
+                        let dir = wt_info.worktree_path.clone();
+                        return Ok((dir, Some((wt_info, target_branch))));
                     }
-                } else {
-                    state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, Some(&prior.branch)).await
-                };
-
-                if let Ok(wt_info) = created_res {
-                    let _ = state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await;
-                    let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
-                    let _ = persist_pending_worktree_merge(&state.store, &pending).await;
-                    if prior.run_id != run_id {
-                        let _ = state.store.take_pending_worktree_merge(&prior.run_id, &task.id).await;
-                        if prior_wt_path != wt_info.worktree_path {
-                            let _ = state.worktree_mgr.cleanup_worktree(workspace_root, &prior_wt_path, Some(&prior.branch)).await;
-                        }
+                }
+            } else if let Ok((wt_info, resumed_from_prior)) = state.worktree_mgr.adopt_or_create_worktree(
+                workspace_root,
+                run_id,
+                &task.id,
+                Some(&prior_wt_path),
+                Some(&prior.branch),
+                Some(&target_branch),
+            ).await {
+                state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await?;
+                let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
+                let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+                if resumed_from_prior {
+                    let _ = state.store.take_pending_worktree_merge(&prior.run_id, &task.id).await;
+                    if prior_wt_path != wt_info.worktree_path {
+                        let _ = state.worktree_mgr.cleanup_worktree(workspace_root, &prior_wt_path, Some(&prior.branch)).await;
                     }
                     let _ = state.store.append_audit_event(
                         workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"),
                         json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy(), "resumed_from_prior": true, "prior_run_id": prior.run_id, "prior_branch": prior.branch }),
                     ).await;
-                    let dir = wt_info.worktree_path.clone();
-                    return Ok((dir, Some((wt_info, target_branch))));
+                } else {
+                    let _ = state.store.append_audit_event(
+                        workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"),
+                        json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy() }),
+                    ).await;
                 }
+                let dir = wt_info.worktree_path.clone();
+                return Ok((dir, Some((wt_info, target_branch))));
             }
         }
 
@@ -729,7 +766,7 @@ pub(super) async fn reconcile_task_outcome(
                 let mut hold_run_advancement = false;
                 if let Some(pending) = pending_item {
                     if has_worktree_commits {
-                        let item = take_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
+                        let item = peek_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
                         match finalize_worktree_merge_or_resolve_conflict(state, &item, Some(agent_id), None, None).await
                         {
                             Ok(MergeFinalization::Merged { .. }) => {
@@ -794,7 +831,7 @@ pub(super) async fn reconcile_task_outcome(
                     advance_run_for_in_review_task(state, workspace_id, run_id, task_id).await;
                 } else if let Some(pending) = pending_item {
                     if has_worktree_commits {
-                        let item = take_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
+                        let item = peek_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
                         match finalize_worktree_merge_or_resolve_conflict(state, &item, Some(agent_id), None, None).await
                         {
                             Ok(MergeFinalization::Merged { .. }) => { advance_and_dispatch_run(state, workspace_id, run_id).await; }
@@ -822,7 +859,7 @@ pub(super) async fn reconcile_task_outcome(
                 let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(state, &wt_info, &target_branch, task_id, &task.title).await;
                 let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
                 if has_commits {
-                    let item = take_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
+                    let item = peek_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
                     match finalize_worktree_merge_or_resolve_conflict(state, &item, Some(agent_id), None, None).await
                     {
                         Ok(MergeFinalization::Merged { .. }) => {
@@ -859,7 +896,7 @@ pub(super) async fn reconcile_task_outcome(
                     if let Ok(latest) = state.store.get_task(task_id).await
                         && latest.status == TaskStatus::Done
                         && let Some(item) =
-                            take_pending_worktree_merge_item(&state.store, run_id, task_id).await
+                            peek_pending_worktree_merge_item(&state.store, run_id, task_id).await
                     {
                         match finalize_worktree_merge_or_resolve_conflict(state, &item, Some(agent_id), None, None).await
                         {
@@ -1391,7 +1428,13 @@ pub(super) async fn commit_worktree_and_check_ahead(state: &AppState, wt_info: &
     let committed = {
         let lock = state.repo_lock(wt_info.repo_root.clone()).await;
         let _guard = lock.lock().await;
-        state.worktree_mgr.commit_worktree_changes(&wt_info.worktree_path, &format!("lokiro({}): {}", short_id(task_id), task_title)).await.ok().flatten()
+        match state.worktree_mgr.commit_worktree_changes(&wt_info.worktree_path, &format!("lokiro({}): {}", short_id(task_id), task_title)).await {
+            Ok(sha_opt) => sha_opt,
+            Err(err) => {
+                tracing::warn!(worktree = %wt_info.worktree_path.display(), task_id = %task_id, error = %err, "commit_worktree_changes failed");
+                None
+            }
+        }
     };
     let has_commits = committed.is_some()
         || state.worktree_mgr.has_commits_ahead(&wt_info.repo_root, &wt_info.branch, target_branch).await;
