@@ -263,9 +263,13 @@ pub(super) struct StartRunRequest {
     triggered_by: Option<String>,
     #[serde(default)] dispatch_mock_agents: bool,
     #[serde(default)] dispatch_live_agents: bool,
-    /// When true, resets already-completed/failed/blocked tasks in the entry subgraph to Ready
+    /// When true, resets already-completed/failed/blocked/claimed/running tasks in the entry subgraph to Ready
     /// before compiling and starting the run so every node in the subgraph executes fresh.
     #[serde(default)] reset_done_tasks: bool,
+    /// When true (default: `!reset_done_tasks`), preserves Done/InReview progress and adopts prior worktree checkpoints.
+    #[serde(default)] resume_from_checkpoint: Option<bool>,
+    /// When true (default: true), atomically supersedes overlapping active runs and aborts hung workers.
+    #[serde(default)] supersede_active_runs: Option<bool>,
     #[serde(default)] default_provider: Option<AgentProvider>,
     #[serde(default)] default_model: Option<String>,
     #[serde(default)] default_effort: Option<ReasoningEffort>,
@@ -283,11 +287,17 @@ pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumP
     let options = CompileOptions { entry_task_ids: req.entry_task_ids.clone(), max_parallel_per_wave: req.max_parallel_per_wave, include_pinned_context: req.include_pinned_context };
     let mut plan = compile_workflow_with_docs(&tasks, &edges, &docs, &req.entry_task_ids, &options)?;
 
+    let resume_from_checkpoint = req.resume_from_checkpoint.unwrap_or(!req.reset_done_tasks);
+    let supersede_active_runs = req.supersede_active_runs.unwrap_or(true);
+
     if req.reset_done_tasks && !plan.has_errors {
         let mut reset_any = false;
-        for tid in &plan.included_task_ids {
+        let included_ids = plan.included_task_ids.clone();
+        let _ = state.store.cancel_active_runtime_jobs_for_tasks(&included_ids, "reset for fresh run").await;
+        orchestrator::cleanup_worktree_checkpoints_for_tasks(&state, &included_ids).await;
+        for tid in &included_ids {
             if let Some(t) = tasks.iter().find(|t| &t.id == tid)
-                && matches!(t.status, TaskStatus::Done | TaskStatus::Failed | TaskStatus::InReview | TaskStatus::Blocked)
+                && matches!(t.status, TaskStatus::Done | TaskStatus::Failed | TaskStatus::InReview | TaskStatus::Blocked | TaskStatus::Claimed | TaskStatus::Running)
             {
                 let _ = state.store.update_task(tid, TaskUpdatePatch { status: Some(TaskStatus::Ready), assigned_agent_id: Some(None), kanban_column: Some("ready".to_string()), ..Default::default() }).await?;
                 reset_any = true;
@@ -300,7 +310,19 @@ pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumP
     }
 
     let triggered_by = req.triggered_by.as_deref().unwrap_or("human_director");
-    let (run, steps, _) = state.store.start_run(&id, plan, triggered_by).await?;
+    let started = state.store.start_run_with_options(
+        &id,
+        plan,
+        triggered_by,
+        lokiro_store::StartRunOptions { resume_from_checkpoint, supersede_active_runs },
+    ).await?;
+    let run = started.run;
+    let steps = started.steps;
+
+    for old_run_id in &started.superseded_run_ids {
+        orchestrator::abort_and_checkpoint_superseded_run(&state, old_run_id, resume_from_checkpoint).await;
+    }
+
     state.reconcile_workspace_leases(&id).await;
 
     let clean_model = req.default_model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -334,7 +356,8 @@ pub(super) async fn pause_run(State(state): State<AppState>, AxumPath(run_id): A
 }
 
 pub(super) async fn resume_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRun>> {
-    let run = state.store.update_run_status(&run_id, RunStatus::Running, "human_director").await?;
+    let run = state.store.reopen_run_for_resume(&run_id, "human_director").await?;
+    state.reconcile_workspace_leases(&run.workspace_id).await;
     let _ = state.orchestrator_tx.send(OrchestratorCommand::RunResumed { run_id: run.id.clone(), }).await;
     Ok(Json(run))
 }
@@ -361,8 +384,21 @@ pub(super) async fn dispatch_live_run(State(state): State<AppState>, AxumPath(ru
     Ok(Json(WorkflowRunDetail { run, steps }))
 }
 
-pub(super) async fn recover_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<orchestrator::RecoveryReport>> {
-    let report = orchestrator::recover_run(&state, &run_id).await?;
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct RecoverRunRequest {
+    #[serde(default)]
+    force: bool,
+}
+
+pub(super) async fn recover_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>, body: axum::body::Bytes) -> ApiResult<Json<orchestrator::RecoveryReport>> {
+    let force = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        false
+    } else {
+        serde_json::from_slice::<RecoverRunRequest>(&body)
+            .map_err(|err| LokiroError::Validation(format!("invalid recover request payload: {err}")))?
+            .force
+    };
+    let report = orchestrator::recover_run_with_options(&state, &run_id, force).await?;
     if let Ok(run) = state.store.get_run(&run_id).await { state.reconcile_workspace_leases(&run.workspace_id).await; }
     Ok(Json(report))
 }

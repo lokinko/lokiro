@@ -6,5 +6,5 @@ pub mod repo;
 pub use lokiro_core::{LokiroError, LokiroResult};
 pub use repo::{
     ClaimedTaskResult, ConnectorProfilePatch, CreateSubtaskInput, CreateSubtaskResult, DeleteTaskOutcome, HandoffResult, PendingWorktreeMergeRecord, RunDispatchMode, RunRuntimeState,
-    RuntimeJob, RuntimeJobKind, RuntimeJobStatus, SharedSessionRecord, Store, TaskUpdatePatch, WorkspaceUpdatePatch, WorktreeConflictStatus, WorktreeMergeConflictRecord,
+    RuntimeJob, RuntimeJobKind, RuntimeJobStatus, SharedSessionRecord, StartRunOptions, StartRunResult, Store, TaskUpdatePatch, WorkspaceUpdatePatch, WorktreeConflictStatus, WorktreeMergeConflictRecord,
 };

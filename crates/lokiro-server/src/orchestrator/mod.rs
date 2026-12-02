@@ -52,6 +52,7 @@ pub struct RecoveryReport {
     pub failed_decomposes: usize,
     pub reattached_steps: usize,
     pub reset_steps: usize,
+    pub aborted_stalled_steps: usize,
     pub completed_empty_runs: usize,
     pub expired_approvals: usize,
 }
@@ -64,6 +65,7 @@ impl RecoveryReport {
             || self.failed_decomposes > 0
             || self.reattached_steps > 0
             || self.reset_steps > 0
+            || self.aborted_stalled_steps > 0
             || self.completed_empty_runs > 0
             || self.expired_approvals > 0
     }
@@ -82,8 +84,9 @@ mod titles_summary;
 pub use context_cache::*;
 pub use decompose::*;
 pub use prompts::build_cacheable_context_prefix;
-pub use recovery::{recover_orchestrator_state, recover_run};
+pub use recovery::{recover_orchestrator_state, recover_run, recover_run_with_options};
 pub use titles_summary::{ ApprovalAiSummary, GenerateTaskTitleOutcome, SubmitApprovalSummaryInput, compact_readable_title, generate_concise_task_title, is_overly_long_task_title, submit_approval_summary, summarize_approval_with_model };
+pub(crate) use live_exec::cleanup_worktree_checkpoints_for_tasks;
 pub(crate) use merge_conflict::cleanup_orphaned_worktree_records;
 pub(crate) use recovery::{clear_approval_merge_pending, mark_approval_merge_pending};
 pub(crate) use telemetry::{enrich_audit_event, enrich_audit_events};
@@ -331,7 +334,7 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                             }
                         }
                         Some(OrchestratorCommand::RunResumed { run_id }) => {
-                            let mode = run_dispatch_mode(&state.store, &run_id).await;
+                            let mode = resolve_dispatch_mode_for_resume(&state, &run_id).await;
                             if mode != RunDispatchMode::None {
                                 mark_ready_wave_steps_deferred_if_in_flight(&state, &run_id).await;
                             }
@@ -431,6 +434,73 @@ pub async fn dispatch_mock_workers(state: &AppState, run_id: &str) -> LokiroResu
 /// Enables live runtime execution for `run_id`: Stage 1 Top-Down decomposition -> Bottom-Up compile -> Wave 0.
 pub async fn dispatch_live_workers(state: &AppState, run_id: &str) -> LokiroResult<()> { dispatch_workers(state, run_id, false).await }
 
+pub(super) async fn resolve_dispatch_mode_for_resume(state: &AppState, run_id: &str) -> RunDispatchMode {
+    let current = run_dispatch_mode(&state.store, run_id).await;
+    if current != RunDispatchMode::None {
+        return current;
+    }
+    let Ok(run) = state.store.get_run(run_id).await else { return RunDispatchMode::None; };
+    if let Ok(events) = state.store.list_timeline(&run.workspace_id, Some(run_id), None, None, Some(200)).await {
+        let mut inferred = RunDispatchMode::None;
+        for ev in &events {
+            match ev.event_type.as_str() {
+                "orchestrator.mock_dispatched" => { inferred = RunDispatchMode::Mock; }
+                "orchestrator.step_dispatched" | "task.conversation_state" => {
+                    if ev.payload.get("provider").and_then(Value::as_str) == Some("mock") {
+                        inferred = RunDispatchMode::Mock;
+                    } else {
+                        inferred = RunDispatchMode::Live;
+                    }
+                }
+                "run.decomposing_started" | "task.decompose_dispatched" => {
+                    if ev.payload.get("mode").and_then(Value::as_str) == Some("mock")
+                        || ev.payload.get("provider").and_then(Value::as_str) == Some("mock")
+                    {
+                        inferred = RunDispatchMode::Mock;
+                    } else if inferred == RunDispatchMode::None {
+                        inferred = RunDispatchMode::Live;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if inferred != RunDispatchMode::None {
+            let _ = ensure_run_runtime_state(&state.store, run_id, &run.workspace_id, inferred).await;
+            return inferred;
+        }
+    }
+    RunDispatchMode::None
+}
+
+pub(crate) async fn abort_and_checkpoint_superseded_run(state: &AppState, run_id: &str, preserve_checkpoints: bool) {
+    let _ = state.store.set_run_decomposing(run_id, false).await;
+    let _ = state.store.cancel_runtime_jobs_for_run(run_id, "superseded by new workflow run").await;
+    if let Some(handle) = state.active_runs.write().await.remove(run_id) { handle.abort(); }
+    let _ = state.abort_in_flight_run_steps(run_id).await;
+    let _ = state.lease_mgr.release_for_run(run_id);
+
+    if preserve_checkpoints {
+        let pending_items: Vec<PendingWorktreeMerge> = state.store
+            .list_pending_worktree_merges_for_run(run_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(record_to_pending_merge)
+            .collect();
+        for item in pending_items {
+            let title = state.store.get_task(&item.task_id).await.map(|t| t.title).unwrap_or_else(|_| item.task_id.clone());
+            let _ = checkpoint_or_cleanup_worktree(state, &item, &title, "run_superseded").await;
+        }
+    } else {
+        let orphaned_worktrees = take_all_pending_worktree_merges_items(&state.store, run_id).await;
+        for item in orphaned_worktrees { let _ = cleanup_worktree_only(state, &item).await; }
+    }
+
+    if let Ok(run) = state.store.get_run(run_id).await {
+        state.reconcile_workspace_leases(&run.workspace_id).await;
+    }
+}
+
 pub(super) async fn cleanup_run_orchestrator_state(state: &AppState, run_id: &str, abort_workers: bool) {
     let _ = state.store.set_run_decomposing(run_id, false).await;
     state.deferred_redispatch_steps.lock().await.retain(|(rid, _)| rid != run_id);
@@ -444,8 +514,18 @@ pub(super) async fn cleanup_run_orchestrator_state(state: &AppState, run_id: &st
     if abort_workers {
         let _ = state.store.cancel_runtime_jobs_for_run(run_id, "workflow run terminated").await;
         if let Some(handle) = state.active_runs.write().await.remove(run_id) { handle.abort(); }
-        let orphaned_worktrees = take_all_pending_worktree_merges_items(&state.store, run_id).await;
-        for item in orphaned_worktrees { let _ = cleanup_worktree_only(state, &item).await; }
+        let _ = state.abort_in_flight_run_steps(run_id).await;
+        let pending_worktrees: Vec<PendingWorktreeMerge> = state.store
+            .list_pending_worktree_merges_for_run(run_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(record_to_pending_merge)
+            .collect();
+        for item in pending_worktrees {
+            let title = state.store.get_task(&item.task_id).await.map(|t| t.title).unwrap_or_else(|_| item.task_id.clone());
+            let _ = checkpoint_or_cleanup_worktree(state, &item, &title, "run_terminated").await;
+        }
     }
     state.store.compact_memory().await;
     trim_process_memory(false);

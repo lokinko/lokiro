@@ -221,21 +221,80 @@ pub(super) async fn recover_decomposing_job_sync_or_queue(
     }
 }
 
+/// Default step stall timeout in seconds before the watchdog aborts and recovers an inactive worker.
+const DEFAULT_STEP_STALL_TIMEOUT_SECS: u64 = 1200;
+
+fn step_stall_timeout() -> Duration {
+    std::env::var("LOKIRO_STEP_STALL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_STEP_STALL_TIMEOUT_SECS))
+}
+
 /// Triggers idempotent crash/error recovery for a single workflow `run_id`.
 pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<RecoveryReport> {
+    recover_run_with_options(state, run_id, false).await
+}
+
+/// Triggers crash/error recovery for `run_id`. When `force == true`, aborts hung in-memory
+/// decompose and step workers, checkpoints any dirty worktrees instead of discarding them,
+/// reopens `Paused`/`Failed`/`Cancelled` runs, resets interrupted/failed steps to `Ready`,
+/// and re-dispatches cleanly.
+pub async fn recover_run_with_options(state: &AppState, run_id: &str, force: bool) -> LokiroResult<RecoveryReport> {
     let recover_lock = state.parent_session_lock("__recover_run__".to_string(), run_id.to_string()).await;
     let _recover_guard = recover_lock.lock_owned().await;
 
-    {
+    let mut report = RecoveryReport::default();
+    let mut force_aborted_tasks: Vec<String> = Vec::new();
+
+    if force {
+        let aborted_decompose_handle = {
+            let mut active = state.active_runs.write().await;
+            active.retain(|_, handle| !handle.is_finished());
+            if let Some(handle) = active.remove(run_id) {
+                let was_running = !handle.is_finished();
+                handle.abort();
+                was_running
+            } else {
+                false
+            }
+        };
+        force_aborted_tasks = state.abort_in_flight_run_steps(run_id).await;
+        report.aborted_stalled_steps += force_aborted_tasks.len();
+        if aborted_decompose_handle && force_aborted_tasks.is_empty() {
+            report.aborted_stalled_steps += 1;
+        }
+
+        // Preserve any dirty worktrees as checkpoint commits before resetting steps.
+        let pending_worktrees: Vec<PendingWorktreeMerge> = state.store
+            .list_pending_worktree_merges_for_run(run_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(record_to_pending_merge)
+            .collect();
+        for item in pending_worktrees {
+            let title = state.store.get_task(&item.task_id).await.map(|t| t.title).unwrap_or_else(|_| item.task_id.clone());
+            let _ = checkpoint_or_cleanup_worktree(state, &item, &title, "force_recover").await;
+        }
+
+        let _ = state.store.reset_run_recovery_attempts(run_id).await;
+        let current_run = state.store.get_run(run_id).await?;
+        if matches!(current_run.status, lokiro_core::RunStatus::Paused | lokiro_core::RunStatus::Failed | lokiro_core::RunStatus::Cancelled) {
+            let _ = state.store.reopen_run_for_resume(run_id, "human_director:force_recover").await?;
+            report.reset_steps += 1;
+        }
+    } else {
         let mut active = state.active_runs.write().await;
         active.retain(|_, handle| !handle.is_finished());
         if active.contains_key(run_id) { return Ok(RecoveryReport::default()); }
     }
 
     let run = state.store.get_run(run_id).await?;
-    if !matches!(run.status, lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval) { return Ok(RecoveryReport::default()); }
+    if !matches!(run.status, lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval) { return Ok(report); }
 
-    let mut report = RecoveryReport::default();
     let rt_state = reconstruct_legacy_run_state_if_needed(state, &run).await?;
     report.expired_approvals = state.store.expire_orphaned_command_approvals(run_id, "server restarted while awaiting command approval").await?;
 
@@ -267,6 +326,15 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
     let mut finalized_created_total = 0usize;
 
     for job in &decompose_jobs {
+        if force {
+            let current_child_count = state.store.count_task_children(&run.workspace_id, &job.task_id).await.unwrap_or(0);
+            if current_child_count == 0 {
+                let _ = state.store.finish_runtime_job(&job.id, RuntimeJobStatus::Failed, Some("force aborted hung decompose worker")).await;
+                report.retried_decomposes += 1;
+                bg_retry_decomposes.push(job.clone());
+                continue;
+            }
+        }
         match recover_decomposing_job_sync_or_queue(state, job, &run.workspace_id, Some(run_id), ag_adapter.as_ref()).await
         {
             Ok((reattach_opt, retry_opt, created, finalized, failed)) => {
@@ -396,8 +464,13 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
     let mut step_job_by_task: HashMap<String, RuntimeJob> = HashMap::new();
     for job in step_jobs { step_job_by_task.insert(job.task_id.clone(), job); }
     let mut interrupted_task_ids: BTreeSet<String> = step_job_by_task.keys().cloned().collect();
+    for tid in &force_aborted_tasks { interrupted_task_ids.insert(tid.clone()); }
     for step in &run_steps {
-        if matches!(step.status, TaskStatus::Claimed | TaskStatus::Running) { interrupted_task_ids.insert(step.task_id.clone()); }
+        if matches!(step.status, TaskStatus::Claimed | TaskStatus::Running)
+            || (force && step.wave_index == run.current_wave && matches!(step.status, TaskStatus::Failed | TaskStatus::Cancelled))
+        {
+            interrupted_task_ids.insert(step.task_id.clone());
+        }
     }
 
     let latest_run = state.store.get_run(run_id).await.unwrap_or(run);
@@ -407,11 +480,22 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
         let task_opt = state.store.get_task(&task_id).await.ok();
         let step_opt = run_steps.iter().find(|s| s.task_id == task_id);
 
-        if let Some(ref task) = task_opt
-            && !matches!(task.status, TaskStatus::Claimed | TaskStatus::Running)
-        { if let Some(ref job) = job_opt { let _ = state.store.finish_runtime_job(&job.id, RuntimeJobStatus::Completed, None).await; } continue; }
+        if let Some(ref task) = task_opt {
+            let task_recoverable = if force {
+                matches!(task.status, TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Failed | TaskStatus::Cancelled)
+            } else {
+                matches!(task.status, TaskStatus::Claimed | TaskStatus::Running)
+            };
+            if !task_recoverable {
+                if let Some(ref job) = job_opt {
+                    let _ = state.store.finish_runtime_job(&job.id, RuntimeJobStatus::Completed, None).await;
+                }
+                continue;
+            }
+        }
 
-        if let Some(ref job) = job_opt
+        if !force
+            && let Some(ref job) = job_opt
             && (job.transport == Some(AgentTransport::AntigravityConversation) || (job.transport.is_none() && job.conversation_id.is_some()))
             && let (Some(ag), Some(cid), Some(task)) = (ag_adapter.as_ref(), job.conversation_id.as_deref(), task_opt.as_ref())
             && let Ok(conv) = ag.get_conversation(cid).await
@@ -439,7 +523,9 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
                     let rid_c = latest_run.id.clone();
                     let step_id_c = step_opt.map(|s| s.id.clone()).unwrap_or_else(|| format!("step-{}", short_id(&task_id)));
                     let cid_c = cid.to_string();
-                    tokio::spawn(async move {
+                    let rid_for_reg = rid_c.clone();
+                    let tid_for_reg = task_c.id.clone();
+                    let handle = tokio::spawn(async move {
                         let res = attach_and_drain_events(&ag_c, step_id_c, task_c.id.clone(), cid_c, job_c.model.clone()).await;
                         match res {
                             Ok(outcome) => {
@@ -460,6 +546,7 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
                         }
                         st.finish_in_flight_steps(&[(rid_c, task_c.id)]).await;
                     });
+                    state.register_in_flight_step_handle(&rid_for_reg, &tid_for_reg, handle.abort_handle()).await;
                     report.reattached_steps += 1;
                     continue;
                 }
@@ -467,14 +554,16 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
         }
 
         if let Some(ref job) = job_opt {
-            let _ = state.store.finish_runtime_job(&job.id, RuntimeJobStatus::Failed, Some("interrupted by server restart")).await;
+            let reason = if force { "force aborted hung worker" } else { "interrupted by server restart" };
+            let _ = state.store.finish_runtime_job(&job.id, RuntimeJobStatus::Failed, Some(reason)).await;
         }
         let step_attempts = state.store.count_runtime_jobs_for_task(Some(run_id), &task_id, RuntimeJobKind::Step).await?
             + state.store.count_runtime_jobs_for_task(Some(run_id), &task_id, RuntimeJobKind::SharedGroup).await?;
         let agent_id = job_opt.as_ref().and_then(|j| j.agent_id.clone()).or_else(|| step_opt.and_then(|s| s.agent_id.clone())).unwrap_or_else(|| "system:recovery".to_string());
 
-        if step_attempts < MAX_RECOVERY_ATTEMPTS {
-            if state.store.reset_interrupted_step_to_ready(&latest_run.workspace_id, run_id, &task_id, "recovered after server restart").await?
+        if force || step_attempts < MAX_RECOVERY_ATTEMPTS {
+            let reason = if force { "force recovered and re-dispatched" } else { "recovered after server restart" };
+            if state.store.reset_step_to_ready_for_recovery(&latest_run.workspace_id, run_id, &task_id, reason, force).await?
             { let _ = state.lease_mgr.release_for_task(&task_id); report.reset_steps += 1; }
         } else {
             let _ = state.store.release_or_fail_task(&latest_run.workspace_id, Some(run_id), &task_id, &agent_id, true, "recovery attempt limit exceeded after server restart").await;
@@ -497,7 +586,9 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
     }
     if report.has_activity() {
         report.recovered_runs = 1;
-        let _ = state.store.increment_run_recovery_attempts(run_id, None).await;
+        if !force {
+            let _ = state.store.increment_run_recovery_attempts(run_id, None).await;
+        }
         let _ = state.store.append_audit_event(&latest_run.workspace_id, Some(run_id), None, None, "run.recovered", "system:recovery", serde_json::to_value(&report).unwrap_or_else(|_| json!({}))).await;
     }
 
@@ -505,10 +596,15 @@ pub async fn recover_run(state: &AppState, run_id: &str) -> LokiroResult<Recover
         && let Ok(refreshed_run) = state.store.get_run(run_id).await
         && refreshed_run.status == lokiro_core::RunStatus::Running
     {
-        if rt_state.dispatch_mode != RunDispatchMode::None {
+        let effective_mode = if rt_state.dispatch_mode == RunDispatchMode::None {
+            resolve_dispatch_mode_for_resume(state, run_id).await
+        } else {
+            rt_state.dispatch_mode
+        };
+        if effective_mode != RunDispatchMode::None {
             mark_ready_wave_steps_deferred_if_in_flight(state, run_id).await;
         }
-        dispatch_wave_for_mode(state, run_id, rt_state.dispatch_mode, "recover_run").await;
+        dispatch_wave_for_mode(state, run_id, effective_mode, if force { "recover_run_force" } else { "recover_run" }).await;
     }
 
     Ok(report)
@@ -528,6 +624,7 @@ pub async fn recover_orchestrator_state(state: &AppState) -> LokiroResult<Recove
                 aggregate.failed_decomposes += rep.failed_decomposes;
                 aggregate.reattached_steps += rep.reattached_steps;
                 aggregate.reset_steps += rep.reset_steps;
+                aggregate.aborted_stalled_steps += rep.aborted_stalled_steps;
                 aggregate.completed_empty_runs += rep.completed_empty_runs;
                 aggregate.expired_approvals += rep.expired_approvals;
             }
@@ -603,6 +700,37 @@ pub async fn recover_orchestrator_state(state: &AppState) -> LokiroResult<Recove
 }
 
 pub(super) async fn run_watchdog_tick(state: &AppState) {
+    // 0. Detect and abort locally stalled in-flight step workers past `LOKIRO_STEP_STALL_TIMEOUT_SECS`.
+    let stalled_steps = state.list_stalled_in_flight_steps(step_stall_timeout()).await;
+    let mut stalled_runs: BTreeSet<String> = BTreeSet::new();
+    for (rid, tid, idle) in stalled_steps {
+        if state.abort_in_flight_step(&rid, &tid).await {
+            let reason = format!("step stalled with no activity for {}s", idle.as_secs());
+            if let Ok(Some(rec)) = state.store.get_pending_worktree_merge(&rid, &tid).await {
+                let item = record_to_pending_merge(rec);
+                let title = state.store.get_task(&tid).await.map(|t| t.title).unwrap_or_else(|_| tid.clone());
+                let _ = checkpoint_or_cleanup_worktree(state, &item, &title, "watchdog_stalled").await;
+            }
+            if let Ok(run) = state.store.get_run(&rid).await {
+                let _ = state.store.append_audit_event(
+                    &run.workspace_id, Some(&rid), Some(&tid), None, "run.step_stalled", "system:watchdog",
+                    json!({ "idle_secs": idle.as_secs(), "reason": &reason }),
+                ).await;
+            }
+            if let Ok(jobs) = state.store.list_active_runtime_jobs(Some(&rid)).await {
+                for job in jobs.into_iter().filter(|j| j.task_id == tid) {
+                    let _ = state.store.finish_runtime_job(&job.id, RuntimeJobStatus::Failed, Some(&reason)).await;
+                }
+            }
+            stalled_runs.insert(rid);
+        }
+    }
+    for rid in stalled_runs {
+        if let Err(err) = recover_run(state, &rid).await {
+            tracing::debug!(run_id = %rid, error = %err, "watchdog stall recovery failed");
+        }
+    }
+
     let Ok(active_runs) = state.store.list_active_runs_all_workspaces().await else { return; };
 
     { let mut guard = state.active_runs.write().await; guard.retain(|_, h| !h.is_finished()); }
@@ -845,7 +973,11 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
         }
         "run.wave_started" | "run.resumed" => {
             if let Some(ref rid) = ev.run_id {
-                let mode = run_dispatch_mode(&state.store, rid).await;
+                let mode = if ev.event_type == "run.resumed" {
+                    resolve_dispatch_mode_for_resume(state, rid).await
+                } else {
+                    run_dispatch_mode(&state.store, rid).await
+                };
                 if ev.event_type == "run.resumed" && mode != RunDispatchMode::None {
                     if let Some(ref tid) = ev.task_id {
                         let _ = state.mark_step_deferred_if_in_flight(rid, tid).await;

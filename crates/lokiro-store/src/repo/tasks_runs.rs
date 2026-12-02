@@ -15,7 +15,7 @@ use super::rows::{
     RowExt, collect_cascade_delete_task_ids, insert_approval_tx, insert_audit_tx, resolve_active_run_for_task_tx, row_to_agent, row_to_edge, row_to_lease,
     row_to_pending_worktree_merge, row_to_run, row_to_run_step, row_to_task, to_json_string, unlock_ready_downstream_tx, validate_parent_for_child_tx,
 };
-use super::{ ClaimedTaskResult, CreateSubtaskInput, CreateSubtaskResult, DeleteTaskOutcome, HandoffResult, Store, TaskUpdatePatch };
+use super::{ ClaimedTaskResult, CreateSubtaskInput, CreateSubtaskResult, DeleteTaskOutcome, HandoffResult, StartRunOptions, StartRunResult, Store, TaskUpdatePatch };
 use crate::db::{fmt_dt, map_sqlx_err};
 
 async fn insert_task_tx(conn: &mut SqliteConnection, task: &TaskNode) -> LokiroResult<()> {
@@ -504,15 +504,49 @@ impl Store {
     // -------------------------------------------------------------------------
 
     pub async fn start_run(&self, workspace_id: &str, plan: CompiledPlan, triggered_by: &str) -> LokiroResult<(WorkflowRun, Vec<RunStep>, Vec<DiscussionChannel>)> {
+        let res = self.start_run_with_options(
+            workspace_id,
+            plan,
+            triggered_by,
+            StartRunOptions { resume_from_checkpoint: false, supersede_active_runs: false },
+        ).await?;
+        Ok((res.run, res.steps, res.channels))
+    }
+
+    pub async fn start_run_with_options(
+        &self, workspace_id: &str, plan: CompiledPlan, triggered_by: &str, options: StartRunOptions,
+    ) -> LokiroResult<StartRunResult> {
         if plan.has_errors { return Err(LokiroError::Validation("cannot start workflow run from a compiled plan containing errors".to_string())); }
 
         let now = Utc::now();
         let now_str = fmt_dt(now);
         let run_id = Uuid::new_v4().to_string();
         let entry_set: HashSet<&str> = plan.entry_task_ids.iter().map(String::as_str).collect();
+        let included_set: HashSet<&str> = plan.included_task_ids.iter().map(String::as_str).collect();
         let compiled_plan_json = to_json_string(&plan)?;
 
-        let (run, channels) = in_tx!(self, conn, events, {
+        let (run, channels, superseded_run_ids) = in_tx!(self, conn, events, {
+            // Identify non-entry InReview tasks with pending task_completion approvals before any superseding cleanup.
+            let mut preserved_in_review_ids: HashSet<String> = HashSet::new();
+            if options.resume_from_checkpoint {
+                for wave in &plan.waves {
+                    for lane in &wave.lanes {
+                        if entry_set.contains(lane.task_id.as_str()) { continue; }
+                        let task_status_opt: Option<String> = sqlx::query_scalar(
+                            "SELECT status FROM tasks WHERE id = ? AND workspace_id = ?",
+                        ).bind(&lane.task_id).bind(workspace_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?;
+                        if task_status_opt.as_deref() == Some("in_review") {
+                            let pending_count: i64 = sqlx::query_scalar(
+                                "SELECT COUNT(*) FROM approvals WHERE task_id = ? AND kind = 'task_completion' AND status = 'pending'",
+                            ).bind(&lane.task_id).fetch_one(&mut *conn).await.map_err(map_sqlx_err)?;
+                            if pending_count > 0 {
+                                preserved_in_review_ids.insert(lane.task_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
             let run = WorkflowRun {
                 id: run_id.clone(), workspace_id: workspace_id.to_string(), plan_hash: plan.plan_hash.clone(), compiled_plan: plan.clone(),
                 status: if plan.waves.is_empty() { RunStatus::Completed } else { RunStatus::Running }, current_wave: 0, triggered_by: triggered_by.to_string(), started_at: Some(now), finished_at: plan.waves.is_empty().then_some(now), created_at: now,
@@ -521,6 +555,58 @@ impl Store {
             sqlx::query(
                 "INSERT INTO workflow_runs (id, workspace_id, plan_hash, compiled_plan_json, status, current_wave, triggered_by, started_at, finished_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ).bind(&run.id).bind(&run.workspace_id).bind(&run.plan_hash).bind(compiled_plan_json).bind(run.status.as_str()).bind(run.current_wave as i64).bind(&run.triggered_by).bind(run.started_at.map(fmt_dt)).bind(run.finished_at.map(fmt_dt)).bind(fmt_dt(run.created_at)).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+
+            // Re-link pending task_completion approvals & pending worktree merges for preserved InReview tasks to the new run_id.
+            for tid in &preserved_in_review_ids {
+                sqlx::query(
+                    "UPDATE approvals SET run_id = ? WHERE task_id = ? AND kind = 'task_completion' AND status = 'pending'",
+                ).bind(&run_id).bind(tid).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+
+                if let Some(old_wt_row) = sqlx::query(
+                    "SELECT * FROM pending_worktree_merges WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+                ).bind(tid).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)? {
+                    let old_wt = row_to_pending_worktree_merge(&old_wt_row)?;
+                    if old_wt.run_id != run_id {
+                        sqlx::query(
+                            "INSERT INTO pending_worktree_merges (run_id, task_id, repo_root, worktree_path, branch, target_branch, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, task_id) DO UPDATE SET repo_root = excluded.repo_root, worktree_path = excluded.worktree_path, branch = excluded.branch, target_branch = excluded.target_branch, created_at = excluded.created_at",
+                        ).bind(&run_id).bind(&old_wt.task_id).bind(&old_wt.repo_root).bind(&old_wt.worktree_path).bind(&old_wt.branch).bind(&old_wt.target_branch).bind(fmt_dt(old_wt.created_at)).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                        sqlx::query("DELETE FROM pending_worktree_merges WHERE run_id = ? AND task_id = ?").bind(&old_wt.run_id).bind(&old_wt.task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                    }
+                }
+            }
+
+            // Atomically supersede overlapping active runs and cancel stale runtime_jobs for included tasks.
+            let mut superseded_run_ids = Vec::new();
+            if options.supersede_active_runs && !included_set.is_empty() {
+                let active_run_rows = sqlx::query(
+                    "SELECT * FROM workflow_runs WHERE workspace_id = ? AND id != ? AND status IN ('running', 'waiting_approval', 'paused')",
+                ).bind(workspace_id).bind(&run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?;
+
+                for arow in active_run_rows {
+                    let old_run = row_to_run(&arow)?;
+                    let step_tids: Vec<String> = sqlx::query_scalar("SELECT task_id FROM run_steps WHERE run_id = ?").bind(&old_run.id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?;
+                    let overlaps = step_tids.iter().any(|tid| included_set.contains(tid.as_str()))
+                        || old_run.compiled_plan.included_task_ids.iter().any(|tid| included_set.contains(tid.as_str()))
+                        || old_run.compiled_plan.entry_task_ids.iter().any(|tid| included_set.contains(tid.as_str()));
+                    if !overlaps { continue; }
+
+                    sqlx::query("UPDATE workflow_runs SET status = 'cancelled', finished_at = COALESCE(finished_at, ?) WHERE id = ?").bind(&now_str).bind(&old_run.id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                    super::rows::cleanup_terminated_run_with_preserved_tx(
+                        &mut conn, &old_run, RunStatus::Cancelled, triggered_by, &now_str, &preserved_in_review_ids, &mut events,
+                    ).await?;
+                    events.push(insert_audit_tx(
+                        &mut conn, workspace_id, Some(&old_run.id), None, None, "run.cancelled", triggered_by,
+                        json!({ "status": RunStatus::Cancelled, "superseded_by_run_id": &run_id, "reason": "superseded_by_new_run" }),
+                    ).await?);
+                    superseded_run_ids.push(old_run.id);
+                }
+
+                for tid in &plan.included_task_ids {
+                    sqlx::query(
+                        "UPDATE runtime_jobs SET status = 'cancelled', last_error = COALESCE(last_error, 'superseded by new workflow run'), updated_at = ?, finished_at = COALESCE(finished_at, ?) WHERE task_id = ? AND status IN ('pending', 'running')",
+                    ).bind(&now_str).bind(&now_str).bind(tid).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                }
+            }
 
             let mut status_updates = Vec::new();
             for wave in &plan.waves {
@@ -531,7 +617,17 @@ impl Store {
 
                     let is_already_done =
                         current_status == TaskStatus::Done && !entry_set.contains(lane.task_id.as_str());
-                    let step_status = if is_already_done { TaskStatus::Done } else if wave.wave_index == 0 { TaskStatus::Ready } else { TaskStatus::Blocked };
+                    let is_preserved_in_review =
+                        options.resume_from_checkpoint && preserved_in_review_ids.contains(&lane.task_id);
+                    let step_status = if is_already_done {
+                        TaskStatus::Done
+                    } else if is_preserved_in_review {
+                        TaskStatus::InReview
+                    } else if wave.wave_index == 0 {
+                        TaskStatus::Ready
+                    } else {
+                        TaskStatus::Blocked
+                    };
 
                     if matches!(step_status, TaskStatus::Ready | TaskStatus::Blocked) {
                         if matches!(current_status, TaskStatus::Claimed | TaskStatus::Running | TaskStatus::InReview) {
@@ -548,9 +644,22 @@ impl Store {
                         if current_status != step_status { status_updates.push((lane.task_id.clone(), step_status, current_status, wave.wave_index)); }
                     }
 
+                    let prior_step_meta = if is_preserved_in_review {
+                        sqlx::query(
+                            "SELECT agent_id, worktree_path, diff_summary, handoff_summary FROM run_steps WHERE task_id = ? ORDER BY COALESCE(finished_at, started_at) DESC, id DESC LIMIT 1",
+                        ).bind(&lane.task_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?
+                    } else { None };
+
                     let step = RunStep {
                         id: Uuid::new_v4().to_string(), run_id: run_id.clone(), task_id: lane.task_id.clone(), wave_index: wave.wave_index, lane_index: lane.lane_index,
-                        agent_id: None, status: step_status, worktree_path: None, diff_summary: None, handoff_summary: None, error_message: None, started_at: None, finished_at: is_already_done.then_some(now),
+                        agent_id: prior_step_meta.as_ref().and_then(|r| r.os("agent_id")),
+                        status: step_status,
+                        worktree_path: prior_step_meta.as_ref().and_then(|r| r.os("worktree_path")),
+                        diff_summary: prior_step_meta.as_ref().and_then(|r| r.os("diff_summary")),
+                        handoff_summary: prior_step_meta.as_ref().and_then(|r| r.os("handoff_summary")),
+                        error_message: None,
+                        started_at: None,
+                        finished_at: is_already_done.then_some(now),
                     };
                     insert_run_step_tx(&mut conn, &step).await?;
                 }
@@ -559,7 +668,10 @@ impl Store {
             let channels =
                 insert_run_channels_tx(&mut conn, workspace_id, &run_id, &plan, now, false).await?;
 
-            events.push(insert_audit_tx( &mut conn, workspace_id, Some(&run.id), None, None, "run.started", triggered_by, json!({ "plan_hash": run.plan_hash, "wave_count": plan.waves.len(), "task_count": plan.included_task_ids.len() }), ).await?);
+            events.push(insert_audit_tx(
+                &mut conn, workspace_id, Some(&run.id), None, None, "run.started", triggered_by,
+                json!({ "plan_hash": run.plan_hash, "wave_count": plan.waves.len(), "task_count": plan.included_task_ids.len(), "resume_from_checkpoint": options.resume_from_checkpoint, "superseded_run_ids": &superseded_run_ids }),
+            ).await?);
 
             for (tid, next_status, prev_status, wave_index) in status_updates {
                 events.push(
@@ -571,12 +683,126 @@ impl Store {
                 events.push(insert_audit_tx( &mut conn, workspace_id, Some(&run.id), None, None, "run.wave_started", triggered_by, json!({ "wave_index": 0 }), ).await?);
             }
 
-            Ok((run, channels))
+            Ok((run, channels, superseded_run_ids))
         })?;
 
         let updated_run = self.advance_run_waves(&run.id).await?;
         let updated_steps = self.list_run_steps(&run.id).await?;
-        Ok((updated_run, updated_steps, channels))
+        Ok(StartRunResult { run: updated_run, steps: updated_steps, channels, superseded_run_ids })
+    }
+
+    /// Reopens a `Paused`, `Failed`, or `Cancelled` workflow run back to `Running` (`finished_at = NULL`),
+    /// preserving `Done` and pending-approval `InReview` steps while resetting incomplete steps to
+    /// `Ready`/`Blocked`, releasing stale leases/agents, cancelling stale active `runtime_jobs`, and
+    /// resetting `run_runtime_state.recovery_attempts = 0`.
+    pub async fn reopen_run_for_resume(&self, run_id: &str, actor: &str) -> LokiroResult<WorkflowRun> {
+        let now = Utc::now();
+        let now_str = fmt_dt(now);
+        let reopened = in_tx!(self, conn, events, {
+            let run = load_run_tx(&mut conn, run_id).await?;
+            if run.status == RunStatus::Completed {
+                return Err(LokiroError::Conflict(format!("workflow run '{run_id}' is already Completed and cannot be resumed")));
+            }
+            if run.status == RunStatus::Running {
+                return Ok(run);
+            }
+
+            let steps: Vec<RunStep> = sqlx::query(
+                "SELECT * FROM run_steps WHERE run_id = ? ORDER BY wave_index ASC, lane_index ASC",
+            ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?.iter().map(row_to_run_step).collect::<LokiroResult<_>>()?;
+
+            let mut step_preserve_kind: HashMap<String, TaskStatus> = HashMap::new();
+            for step in &steps {
+                let task_status_opt: Option<String> = sqlx::query_scalar(
+                    "SELECT status FROM tasks WHERE id = ? AND workspace_id = ?",
+                ).bind(&step.task_id).bind(&run.workspace_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?;
+                let task_is_done = task_status_opt.as_deref() == Some("done");
+                if step.status == TaskStatus::Done || task_is_done {
+                    step_preserve_kind.insert(step.id.clone(), TaskStatus::Done);
+                    continue;
+                }
+                if step.status == TaskStatus::InReview || task_status_opt.as_deref() == Some("in_review") {
+                    let pending_approval: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM approvals WHERE task_id = ? AND kind = 'task_completion' AND status = 'pending'",
+                    ).bind(&step.task_id).fetch_one(&mut *conn).await.map_err(map_sqlx_err)?;
+                    if pending_approval > 0 {
+                        sqlx::query(
+                            "UPDATE approvals SET run_id = ? WHERE task_id = ? AND kind = 'task_completion' AND status = 'pending'",
+                        ).bind(run_id).bind(&step.task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                        step_preserve_kind.insert(step.id.clone(), TaskStatus::InReview);
+                    }
+                }
+            }
+
+            let resume_wave = steps
+                .iter()
+                .filter(|s| !step_preserve_kind.contains_key(&s.id))
+                .map(|s| s.wave_index)
+                .min()
+                .or_else(|| steps.iter().filter(|s| step_preserve_kind.get(&s.id) != Some(&TaskStatus::Done)).map(|s| s.wave_index).min())
+                .unwrap_or(run.current_wave);
+
+            let mut reset_count: usize = 0;
+            let mut reset_task_ids: Vec<String> = Vec::new();
+            for step in &steps {
+                if let Some(&preserved) = step_preserve_kind.get(&step.id) {
+                    if step.status != preserved {
+                        let fin = (preserved == TaskStatus::Done).then_some(now_str.as_str());
+                        sqlx::query("UPDATE run_steps SET status = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?")
+                            .bind(preserved.as_str()).bind(fin).bind(&step.id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                    }
+                    continue;
+                }
+
+                // Skip steps in earlier waves if somehow not preserved (already covered by resume_wave = min).
+                let next_status = if step.wave_index <= resume_wave { TaskStatus::Ready } else { TaskStatus::Blocked };
+                release_task_leases_and_agent_tx(&mut conn, &step.task_id, &now_str).await?;
+
+                sqlx::query(
+                    "UPDATE run_steps SET status = ?, agent_id = NULL, started_at = NULL, finished_at = NULL WHERE id = ?",
+                ).bind(next_status.as_str()).bind(&step.id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+
+                sqlx::query(
+                    "UPDATE tasks SET status = ?, kanban_column = ?, assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ?",
+                ).bind(next_status.as_str()).bind(next_status.as_str()).bind(&now_str).bind(&step.task_id).bind(&run.workspace_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+
+                reset_count += 1;
+                reset_task_ids.push(step.task_id.clone());
+                events.push(insert_audit_tx(
+                    &mut conn, &run.workspace_id, Some(run_id), Some(&step.task_id), None, "task.updated", actor,
+                    json!({ "status": next_status, "previous_status": step.status, "wave_index": step.wave_index, "reason": "run_reopened_for_resume" }),
+                ).await?);
+            }
+
+            // Release any lingering run-level leases and cancel stale active runtime_jobs for this run and reset tasks.
+            sqlx::query("UPDATE file_leases SET released_at = ? WHERE run_id = ? AND released_at IS NULL").bind(&now_str).bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+            sqlx::query(
+                "UPDATE runtime_jobs SET status = 'cancelled', last_error = COALESCE(last_error, 'cancelled on run resume'), updated_at = ?, finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND status IN ('pending', 'running')",
+            ).bind(&now_str).bind(&now_str).bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+            for tid in &reset_task_ids {
+                sqlx::query(
+                    "UPDATE runtime_jobs SET status = 'cancelled', last_error = COALESCE(last_error, 'cancelled on run resume'), updated_at = ?, finished_at = COALESCE(finished_at, ?) WHERE task_id = ? AND status IN ('pending', 'running')",
+                ).bind(&now_str).bind(&now_str).bind(tid).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+            }
+
+            sqlx::query(
+                "UPDATE workflow_runs SET status = 'running', current_wave = ?, finished_at = NULL WHERE id = ?",
+            ).bind(resume_wave as i64).bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+
+            sqlx::query(
+                "UPDATE run_runtime_state SET decomposing = 0, recovery_attempts = 0, last_error = NULL, updated_at = ? WHERE run_id = ?",
+            ).bind(&now_str).bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+
+            events.push(insert_audit_tx(
+                &mut conn, &run.workspace_id, Some(run_id), None, None, "run.resumed", actor,
+                json!({ "status": RunStatus::Running, "reopened_from": run.status, "resume_wave": resume_wave, "reset_steps": reset_count }),
+            ).await?);
+
+            load_run_tx(&mut conn, run_id).await
+        })?;
+
+        let _ = reopened;
+        self.advance_run_waves(run_id).await
     }
 
     pub async fn replan_run_after_decomposition(&self, run_id: &str, new_plan: CompiledPlan) -> LokiroResult<(WorkflowRun, Vec<RunStep>, Vec<DiscussionChannel>)> {

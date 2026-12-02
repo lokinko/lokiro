@@ -2097,3 +2097,207 @@ async fn workspace_antigravity_project_id_persistence_update_and_consolidation()
     let primary = store.get_workspace("ws-lokiro").await.unwrap();
     assert_eq!(primary.antigravity_project_id.as_deref(), Some("proj-lokiro-preserved"));
 }
+
+#[tokio::test]
+async fn start_run_with_options_supersedes_overlapping_runs_preserves_in_review_and_rebinds_checkpoints() {
+    use lokiro_store::{PendingWorktreeMergeRecord, RuntimeJob, RuntimeJobKind, RuntimeJobStatus, StartRunOptions};
+
+    let store = seed_ws("ws-supersede", "/tmp/ws-supersede", &[]).await;
+    reg_agent(&store, "ag-1", "ws-supersede").await;
+    reg_agent(&store, "ag-2", "ws-supersede").await;
+
+    let mut parent = make_task("p-sup", "ws-supersede", TaskStatus::Ready, IsolationMode::GitWorktree, &["src/**"]);
+    parent.approval_policy = ApprovalPolicy::None;
+    let mut c_done = make_task("c-done", "ws-supersede", TaskStatus::Ready, IsolationMode::GitWorktree, &["src/done.rs"]);
+    c_done.parent_task_id = Some("p-sup".to_string());
+    c_done.approval_policy = ApprovalPolicy::None;
+    let mut c_review = make_task("c-review", "ws-supersede", TaskStatus::Ready, IsolationMode::GitWorktree, &["src/review.rs"]);
+    c_review.parent_task_id = Some("p-sup".to_string());
+    c_review.approval_policy = ApprovalPolicy::OnComplete;
+    let mut c_stalled = make_task("c-stalled", "ws-supersede", TaskStatus::Ready, IsolationMode::GitWorktree, &["src/stalled.rs"]);
+    c_stalled.parent_task_id = Some("p-sup".to_string());
+    c_stalled.approval_policy = ApprovalPolicy::None;
+    let mut unrelated = make_task("u-other", "ws-supersede", TaskStatus::Ready, IsolationMode::SharedLock, &["docs/**"]);
+    unrelated.approval_policy = ApprovalPolicy::None;
+
+    for t in [parent, c_done, c_review, c_stalled, unrelated] {
+        store.create_task(t).await.unwrap();
+    }
+    for cid in ["c-done", "c-review", "c-stalled"] {
+        add_edge(&store, format!("e-{cid}"), "ws-supersede".to_string(), "p-sup".to_string(), cid.to_string(), EdgeKind::HardDependency).await;
+    }
+
+    let tasks = store.list_tasks("ws-supersede", None).await.unwrap();
+    let edges = store.list_edges("ws-supersede").await.unwrap();
+    let plan = compile_workflow(&tasks, &edges, &["p-sup".to_string()], &compile_opts(&["p-sup"])).unwrap();
+    let other_plan = compile_workflow(&tasks, &edges, &["u-other".to_string()], &compile_opts(&["u-other"])).unwrap();
+
+    // Start overlapping Run #1 and an unrelated Run #U.
+    let (run1, _, _) = store.start_run("ws-supersede", plan.clone(), "human_director").await.unwrap();
+    let (run_u, _, _) = store.start_run("ws-supersede", other_plan, "human_director").await.unwrap();
+
+    // Advance c-done -> Done (resolving leaf approval gate), c-review -> InReview (with pending approval + worktree), c-stalled -> Running (with active job + checkpoint worktree).
+    store.claim_task_atomic("ws-supersede", Some(&run1.id), "c-done", "ag-1", Some(120)).await.unwrap();
+    let done_h = store.submit_task_handoff("ws-supersede", Some(&run1.id), "c-done", "ag-1", "done leaf", None, false).await.unwrap();
+    if let Some(aid) = done_h.approval_id.as_deref() {
+        store.resolve_approval(aid, true, "human_director", Some("looks good")).await.unwrap();
+    }
+    assert_eq!(store.get_task("c-done").await.unwrap().status, TaskStatus::Done);
+
+    store.claim_task_atomic("ws-supersede", Some(&run1.id), "c-review", "ag-1", Some(120)).await.unwrap();
+    store.upsert_pending_worktree_merge(PendingWorktreeMergeRecord {
+        run_id: run1.id.clone(), task_id: "c-review".to_string(), repo_root: "/tmp/ws-supersede".to_string(),
+        worktree_path: "/tmp/ws-supersede/.lokiro/worktrees/r1/c-review".to_string(), branch: "lokiro/r1/c-review".to_string(),
+        target_branch: "main".to_string(), created_at: Utc::now(),
+    }).await.unwrap();
+    let review_h = store.submit_task_handoff("ws-supersede", Some(&run1.id), "c-review", "ag-1", "review leaf", None, true).await.unwrap();
+    let review_approval_id = review_h.approval_id.expect("pending approval");
+
+    store.claim_task_atomic("ws-supersede", Some(&run1.id), "c-stalled", "ag-2", Some(120)).await.unwrap();
+    store.upsert_pending_worktree_merge(PendingWorktreeMergeRecord {
+        run_id: run1.id.clone(), task_id: "c-stalled".to_string(), repo_root: "/tmp/ws-supersede".to_string(),
+        worktree_path: "/tmp/ws-supersede/.lokiro/worktrees/r1/c-stalled".to_string(), branch: "lokiro/r1/c-stalled".to_string(),
+        target_branch: "main".to_string(), created_at: Utc::now(),
+    }).await.unwrap();
+    store.create_runtime_job(RuntimeJob {
+        id: String::new(), workspace_id: "ws-supersede".to_string(), run_id: Some(run1.id.clone()), task_id: "c-stalled".to_string(),
+        job_kind: RuntimeJobKind::Step, status: RuntimeJobStatus::Running, provider: Some(AgentProvider::Antigravity),
+        transport: Some(AgentTransport::AntigravityConversation), agent_id: Some("ag-2".to_string()),
+        conversation_id: Some("conv-stalled-1".to_string()), model: None, effort: None, attempt_count: 1, last_error: None,
+        payload_json: json!({}), started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
+    }).await.unwrap();
+    store.create_runtime_job(RuntimeJob {
+        id: String::new(), workspace_id: "ws-supersede".to_string(), run_id: Some(run1.id.clone()), task_id: "p-sup".to_string(),
+        job_kind: RuntimeJobKind::Decompose, status: RuntimeJobStatus::Running, provider: Some(AgentProvider::Antigravity),
+        transport: Some(AgentTransport::AntigravityConversation), agent_id: None,
+        conversation_id: Some("conv-dec-stalled".to_string()), model: None, effort: None, attempt_count: 1, last_error: None,
+        payload_json: json!({}), started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
+    }).await.unwrap();
+
+    // Start Run #2 with resume_from_checkpoint + supersede_active_runs.
+    let res2 = store.start_run_with_options("ws-supersede", plan, "human_director", StartRunOptions { resume_from_checkpoint: true, supersede_active_runs: true }).await.unwrap();
+    assert_eq!(res2.superseded_run_ids, vec![run1.id.clone()]);
+    assert_eq!(store.get_run(&run1.id).await.unwrap().status, RunStatus::Cancelled);
+    assert_eq!(store.get_run(&run_u.id).await.unwrap().status, RunStatus::Running, "non-overlapping run must stay Running");
+
+    // Stale active runtime_jobs must be cancelled so Run #2 is never blocked by 409 Conflict.
+    assert!(!store.has_active_runtime_job_for_task("p-sup", RuntimeJobKind::Decompose).await.unwrap());
+    assert!(!store.has_active_runtime_job_for_task("c-stalled", RuntimeJobKind::Step).await.unwrap());
+    let latest_job = store.find_latest_runtime_job_for_task("ws-supersede", "c-stalled", Some(RuntimeJobKind::Step)).await.unwrap().expect("latest job");
+    assert_eq!(latest_job.conversation_id.as_deref(), Some("conv-stalled-1"));
+    assert_eq!(latest_job.status, RuntimeJobStatus::Cancelled);
+
+    // c-done stays Done, c-review stays InReview with its approval re-linked to run2, c-stalled resets to Ready while preserving its pending worktree checkpoint!
+    let step_done = res2.steps.iter().find(|s| s.task_id == "c-done").unwrap();
+    let step_review = res2.steps.iter().find(|s| s.task_id == "c-review").unwrap();
+    let step_stalled = res2.steps.iter().find(|s| s.task_id == "c-stalled").unwrap();
+    assert_eq!(step_done.status, TaskStatus::Done);
+    assert_eq!(step_review.status, TaskStatus::InReview);
+    assert_eq!(step_stalled.status, TaskStatus::Ready);
+
+    let approval = store.get_approval(&review_approval_id).await.unwrap();
+    assert_eq!(approval.status, ApprovalStatus::Pending);
+    assert_eq!(approval.run_id.as_deref(), Some(res2.run.id.as_str()));
+
+    let review_wt = store.find_latest_pending_worktree_for_task("c-review").await.unwrap().expect("review wt rebound");
+    assert_eq!(review_wt.run_id, res2.run.id);
+
+    let stalled_wt = store.find_latest_pending_worktree_for_task("c-stalled").await.unwrap().expect("stalled wt preserved");
+    assert_eq!(stalled_wt.run_id, run1.id);
+    let rebound = store.rebind_pending_worktree_merge(&run1.id, &res2.run.id, "c-stalled").await.unwrap().expect("rebound");
+    assert_eq!(rebound.run_id, res2.run.id);
+    assert_eq!(rebound.branch, "lokiro/r1/c-stalled");
+}
+
+#[tokio::test]
+async fn reopen_run_for_resume_reopens_failed_and_cancelled_runs_preserving_done_steps() {
+    use lokiro_store::{RunDispatchMode, RunRuntimeState, RuntimeJob, RuntimeJobKind, RuntimeJobStatus};
+
+    let store = seed_ws("ws-reopen", "/tmp/ws-reopen", &[]).await;
+    reg_agent(&store, "ag-r1", "ws-reopen").await;
+    reg_agent(&store, "ag-r2", "ws-reopen").await;
+
+    let mut parent = make_task("p-reopen", "ws-reopen", TaskStatus::Ready, IsolationMode::SharedLock, &["src/p.rs"]);
+    parent.approval_policy = ApprovalPolicy::None;
+    let mut c1 = make_task("c1-reopen", "ws-reopen", TaskStatus::Ready, IsolationMode::SharedLock, &["src/c1.rs"]);
+    c1.parent_task_id = Some("p-reopen".to_string());
+    c1.approval_policy = ApprovalPolicy::None;
+    let mut c2 = make_task("c2-reopen", "ws-reopen", TaskStatus::Ready, IsolationMode::SharedLock, &["src/c2.rs"]);
+    c2.parent_task_id = Some("p-reopen".to_string());
+    c2.approval_policy = ApprovalPolicy::None;
+
+    for t in [parent, c1, c2] { store.create_task(t).await.unwrap(); }
+    for cid in ["c1-reopen", "c2-reopen"] {
+        add_edge(&store, format!("er-{cid}"), "ws-reopen".to_string(), "p-reopen".to_string(), cid.to_string(), EdgeKind::HardDependency).await;
+    }
+
+    let tasks = store.list_tasks("ws-reopen", None).await.unwrap();
+    let edges = store.list_edges("ws-reopen").await.unwrap();
+    let plan = compile_workflow(&tasks, &edges, &["p-reopen".to_string()], &compile_opts(&["p-reopen"])).unwrap();
+    let (run, _, _) = store.start_run("ws-reopen", plan, "human_director").await.unwrap();
+
+    store.upsert_run_runtime_state(RunRuntimeState {
+        run_id: run.id.clone(), workspace_id: "ws-reopen".to_string(), dispatch_mode: RunDispatchMode::Live,
+        decomposing: false, override_provider: None, override_model: None, override_effort: None,
+        recovery_attempts: 2, last_error: Some("stalled".to_string()), updated_at: Utc::now(),
+    }).await.unwrap();
+
+    // Complete c1-reopen (resolving leaf approval gate), fail c2-reopen -> run transitions to Failed.
+    store.claim_task_atomic("ws-reopen", Some(&run.id), "c1-reopen", "ag-r1", Some(120)).await.unwrap();
+    let c1_h = store.submit_task_handoff("ws-reopen", Some(&run.id), "c1-reopen", "ag-r1", "c1 done", None, false).await.unwrap();
+    if let Some(aid) = c1_h.approval_id.as_deref() {
+        store.resolve_approval(aid, true, "human_director", Some("approved")).await.unwrap();
+    }
+    assert_eq!(store.get_task("c1-reopen").await.unwrap().status, TaskStatus::Done);
+
+    store.claim_task_atomic("ws-reopen", Some(&run.id), "c2-reopen", "ag-r2", Some(120)).await.unwrap();
+    store.create_runtime_job(RuntimeJob {
+        id: String::new(), workspace_id: "ws-reopen".to_string(), run_id: Some(run.id.clone()), task_id: "c2-reopen".to_string(),
+        job_kind: RuntimeJobKind::Step, status: RuntimeJobStatus::Running, provider: Some(AgentProvider::Antigravity),
+        transport: Some(AgentTransport::AntigravityConversation), agent_id: Some("ag-r2".to_string()),
+        conversation_id: None, model: None, effort: None, attempt_count: 1, last_error: None,
+        payload_json: json!({}), started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
+    }).await.unwrap();
+    store.release_or_fail_task("ws-reopen", Some(&run.id), "c2-reopen", "ag-r2", true, "worker stalled").await.unwrap();
+    let failed_run = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(failed_run.status, RunStatus::Failed);
+    assert!(failed_run.finished_at.is_some());
+
+    // Reopen Failed run -> status Running, finished_at NULL, recovery_attempts = 0, c1 stays Done, c2 becomes Ready, parent stays Blocked.
+    let reopened = store.reopen_run_for_resume(&run.id, "human_director").await.unwrap();
+    assert_eq!(reopened.status, RunStatus::Running);
+    assert!(reopened.finished_at.is_none());
+    assert_eq!(reopened.current_wave, 0);
+    assert_eq!(store.get_run_runtime_state(&run.id).await.unwrap().unwrap().recovery_attempts, 0);
+    assert!(!store.has_active_runtime_job_for_task("c2-reopen", RuntimeJobKind::Step).await.unwrap());
+
+    let steps = store.list_run_steps(&run.id).await.unwrap();
+    assert_eq!(steps.iter().find(|s| s.task_id == "c1-reopen").unwrap().status, TaskStatus::Done);
+    assert_eq!(steps.iter().find(|s| s.task_id == "c2-reopen").unwrap().status, TaskStatus::Ready);
+    assert_eq!(steps.iter().find(|s| s.task_id == "p-reopen").unwrap().status, TaskStatus::Blocked);
+
+    // Also test cancelling and reopening a Cancelled run.
+    let cancelled = store.update_run_status(&run.id, RunStatus::Cancelled, "human_director").await.unwrap();
+    assert_eq!(cancelled.status, RunStatus::Cancelled);
+    let reopened2 = store.reopen_run_for_resume(&run.id, "human_director").await.unwrap();
+    assert_eq!(reopened2.status, RunStatus::Running);
+    assert!(reopened2.finished_at.is_none());
+
+    // Complete c2 and parent -> run completes, and reopening a Completed run is rejected with Conflict.
+    store.claim_task_atomic("ws-reopen", Some(&run.id), "c2-reopen", "ag-r2", Some(120)).await.unwrap();
+    let c2_h = store.submit_task_handoff("ws-reopen", Some(&run.id), "c2-reopen", "ag-r2", "c2 done", None, false).await.unwrap();
+    if let Some(aid) = c2_h.approval_id.as_deref() {
+        store.resolve_approval(aid, true, "human_director", Some("approved")).await.unwrap();
+    }
+    store.advance_run_waves(&run.id).await.unwrap();
+    store.claim_task_atomic("ws-reopen", Some(&run.id), "p-reopen", "ag-r1", Some(120)).await.unwrap();
+    let p_h = store.submit_task_handoff("ws-reopen", Some(&run.id), "p-reopen", "ag-r1", "parent done", None, false).await.unwrap();
+    if let Some(aid) = p_h.approval_id.as_deref() {
+        store.resolve_approval(aid, true, "human_director", Some("approved")).await.unwrap();
+    }
+    let completed = store.advance_run_waves(&run.id).await.unwrap();
+    assert_eq!(completed.status, RunStatus::Completed);
+
+    let err = store.reopen_run_for_resume(&run.id, "human_director").await.unwrap_err();
+    assert!(matches!(err, LokiroError::Conflict(_)));
+}

@@ -451,6 +451,10 @@ pub(super) async fn build_live_task_prompt_parts(
     let is_compact_revision = prior_session.is_some_and(|s| s.seen_task_ids.iter().any(|id| id == &task.id))
         && !supplement_lines.is_empty();
 
+    let resume_checkpoint_section = build_resume_checkpoint_section(
+        state, workspace_id, workspace_root, run_id, task, working_dir, step_map.get(task.id.as_str()).copied(),
+    ).await;
+
     let full_delta_prompt = format!(
         "You are executing Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
          Working directory: `{workdir}`\n\
@@ -461,12 +465,12 @@ pub(super) async fn build_live_task_prompt_parts(
          Write Scope: {write_scope}\n\
          Visible Peers: {peers}\n\
          Visible Channels: {chans}{scoped_docs_section}\n\
-         {upstream_section}{parent_rollup_section}{recent_messages_section}{revision_section}\n\n\
+         {upstream_section}{parent_rollup_section}{recent_messages_section}{resume_checkpoint_section}{revision_section}\n\n\
          {instructions_section}",
         task_id = task.id, workdir = working_dir.display(), port = state.http_port, title = task.title, desc = task.description,
         write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") }, peers = if visible_peers.is_empty() { "none".to_string() } else { visible_peers.join(", ") },
         chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") }, scoped_docs_section = scoped_docs_full_section,
-        upstream_section = handoff_full_section, parent_rollup_section = parent_rollup_section, recent_messages_section = recent_messages_full_section, revision_section = full_revision_section, instructions_section = instructions_section,
+        upstream_section = handoff_full_section, parent_rollup_section = parent_rollup_section, recent_messages_section = recent_messages_full_section, resume_checkpoint_section = resume_checkpoint_section, revision_section = full_revision_section, instructions_section = instructions_section,
     );
 
     let delta_prompt = if is_compact_revision {
@@ -476,7 +480,7 @@ pub(super) async fn build_live_task_prompt_parts(
         format!(
             "Continue Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
              Working directory: `{workdir}`\
-             {updated_pinned_section}{scoped_docs_delta_section}{handoff_delta_section}{recent_messages_delta_section}{compact_revision_section}\n\n\
+             {updated_pinned_section}{scoped_docs_delta_section}{handoff_delta_section}{recent_messages_delta_section}{resume_checkpoint_section}{compact_revision_section}\n\n\
              ## Instructions\n\
              1. Update your changes inside `{workdir}` addressing the feedback above and verify them.\n\
              2. Call `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)` when finished.{confirm_note}",
@@ -493,7 +497,7 @@ pub(super) async fn build_live_task_prompt_parts(
              Write Scope: {write_scope}\n\
              Visible Peers: {peers}\n\
              Visible Channels: {chans}{updated_pinned_section}{scoped_docs_delta_section}\n\
-             {handoff_delta_section}{parent_rollup_section}{recent_messages_delta_section}{full_revision_section}\n\n\
+             {handoff_delta_section}{parent_rollup_section}{recent_messages_delta_section}{resume_checkpoint_section}{full_revision_section}\n\n\
              {instructions_section}",
             task_id = task.id, workdir = working_dir.display(), port = state.http_port, title = task.title, desc = task.description, write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") },
             peers = if visible_peers.is_empty() { "none".to_string() } else { visible_peers.join(", ") }, chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") },
@@ -507,6 +511,89 @@ pub(super) async fn build_live_task_prompt_parts(
         effective_system_prefix, prefix_sha256: effective_prefix_sha256, workspace_prefix_hash: effective_ws_prefix_hash, full_prompt, delta_prompt, fallback_full_prompt,
         delivered_doc_versions, delivered_message_ids, delivered_handoff_fingerprints, total_supplement_count,
     }
+}
+
+async fn build_resume_checkpoint_section(
+    state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, task: &TaskNode, working_dir: &Path, current_step: Option<&lokiro_core::RunStep>,
+) -> String {
+    let mut bullets: Vec<String> = Vec::new();
+
+    // 1. Inspect isolated worktree commits ahead & local edits vs base branch.
+    if working_dir != workspace_root && working_dir.join(".git").exists() {
+        let target_branch = current_git_branch(workspace_root).await.unwrap_or_else(|| "main".to_string());
+        let rev_range = format!("{target_branch}..HEAD");
+        if let Ok(out) = Command::new(resolve_git_binary()).args(["log", "-n", "5", "--format=%s", &rev_range]).current_dir(working_dir).output().await
+            && out.status.success()
+        {
+            let subjects: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect();
+            if !subjects.is_empty() {
+                bullets.push(format!("- Prior checkpoint commits ahead of `{target_branch}` ({}): {}", subjects.len(), subjects.join("; ")));
+            }
+        }
+        if let Ok(stat_out) = Command::new(resolve_git_binary()).args(["diff", "--stat", &target_branch]).current_dir(working_dir).output().await
+            && stat_out.status.success()
+        {
+            let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_string();
+            if !stat.is_empty() {
+                bullets.push(format!("- Existing worktree diff vs `{target_branch}`:\n```text\n{}\n```", truncate_text_bounded(&stat, 800)));
+            }
+        }
+        if let Ok(uncommitted) = state.worktree_mgr.capture_diff_summary(working_dir).await
+            && !uncommitted.changed_files.is_empty()
+        {
+            bullets.push(format!("- Uncommitted files in working directory: {}", uncommitted.changed_files.join(", ")));
+        }
+    }
+
+    // 2. Inspect prior failed/stalled error from step or recent audit events.
+    if let Some(err) = current_step.and_then(|s| s.error_message.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+        bullets.push(format!("- Prior step interruption/error: {}", truncate_text_bounded(err, 400)));
+    }
+
+    if let Ok(events) = state.store.list_latest_timeline(workspace_id, None, Some(0), None, Some(120)).await {
+        let mut prior_progress: Vec<String> = Vec::new();
+        let mut prior_error: Option<String> = None;
+        for ev in events.iter().filter(|e| e.task_id.as_deref() == Some(task.id.as_str())) {
+            match ev.event_type.as_str() {
+                "task.progress" => {
+                    if let Some(msg) = ev.payload.get("message").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        let is_generic_start = matches!(msg, "Worker started execution" | "Shared worker started execution" | "Parent rollup optimization started");
+                        if !is_generic_start && ev.run_id.as_deref() != Some(run_id) {
+                            prior_progress.push(truncate_text_bounded(msg, 200));
+                        }
+                    }
+                }
+                "task.failed" | "run.step_recovered" | "run.step_stalled" => {
+                    if let Some(err) = ev.payload.get("error").or_else(|| ev.payload.get("reason")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        prior_error = Some(truncate_text_bounded(err, 300));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(err) = prior_error
+            && !bullets.iter().any(|b| b.contains(&err))
+        {
+            bullets.push(format!("- Prior attempt diagnostic: {err}"));
+        }
+        if !prior_progress.is_empty() {
+            let tail: Vec<String> = prior_progress.into_iter().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
+            bullets.push(format!("- Recent progress from prior attempt: {}", tail.join(" -> ")));
+        }
+    }
+
+    if bullets.is_empty() {
+        return String::new();
+    }
+
+    let body = truncate_text_bounded(&bullets.join("\n"), 1_800);
+    format!(
+        "\n\n## Resume Checkpoint (Prior Interrupted Attempt)\n\
+         This task is resuming from an interrupted or stalled previous attempt.\n\
+         {body}\n\
+         IMPORTANT: Inspect existing files and git history inside `{}` first, and continue from this checkpoint without redoing already-completed work.",
+        working_dir.display()
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

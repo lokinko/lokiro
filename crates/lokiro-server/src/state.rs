@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use lokiro_runtime::{ AntigravityConversationAdapter, ApprovalDecision, ConversationTurn, LeaseManager, WorktreeInfo, WorktreeManager };
 use lokiro_store::Store;
@@ -73,6 +74,14 @@ pub struct AntigravitySessionOverride { pub ls_base_url: Option<String>, pub csr
 /// and synchronization primitives.
 pub type ParentSessionLocks = Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>;
 
+/// Process-local runtime handle and activity timestamps for an active in-flight step worker.
+#[derive(Debug, Clone)]
+pub struct InFlightStepEntry {
+    pub handle: AbortHandle,
+    pub started_at: Instant,
+    pub last_activity_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
@@ -85,6 +94,7 @@ pub struct AppState {
     pub antigravity_session_override: Arc<RwLock<Option<AntigravitySessionOverride>>>,
     pub parent_session_locks: ParentSessionLocks,
     pub in_flight_steps: Arc<Mutex<HashSet<(String, String)>>>,
+    pub in_flight_step_handles: Arc<Mutex<HashMap<(String, String), InFlightStepEntry>>>,
     pub deferred_redispatch_steps: Arc<Mutex<HashSet<(String, String)>>>,
     pub in_flight_conflicts: Arc<Mutex<HashSet<String>>>,
     pub conflict_resolution_semaphore: Arc<Semaphore>,
@@ -106,11 +116,105 @@ impl AppState {
         let (orchestrator_tx, orchestrator_rx) = mpsc::channel(256);
         let state = Self {
             store, worktree_mgr: Arc::new(WorktreeManager::new()), lease_mgr: Arc::new(LeaseManager::new()), http_port, orchestrator_tx, active_runs: Arc::new(RwLock::new(HashMap::new())), antigravity_conversation_override: Arc::new(RwLock::new(None)),
-            antigravity_session_override: Arc::new(RwLock::new(None)), parent_session_locks: Arc::new(Mutex::new(HashMap::new())), in_flight_steps: Arc::new(Mutex::new(HashSet::new())), deferred_redispatch_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),
+            antigravity_session_override: Arc::new(RwLock::new(None)), parent_session_locks: Arc::new(Mutex::new(HashMap::new())), in_flight_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_step_handles: Arc::new(Mutex::new(HashMap::new())), deferred_redispatch_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),
             conflict_resolution_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONFLICT_RESOLUTIONS)), handled_approvals: Arc::new(Mutex::new(HashSet::new())),
             handled_approval_order: Arc::new(Mutex::new(VecDeque::new())), pending_runtime_approvals: Arc::new(Mutex::new(HashMap::new())), git_repo_locks: Arc::new(Mutex::new(HashMap::new())),
         };
         (state, orchestrator_rx)
+    }
+
+    /// Registers an abortable worker handle and initial activity timestamp for `(run_id, task_id)`.
+    pub async fn register_in_flight_step_handle(&self, run_id: &str, task_id: &str, handle: AbortHandle) {
+        let key = (run_id.to_string(), task_id.to_string());
+        let in_flight = self.in_flight_steps.lock().await;
+        if !in_flight.contains(&key) || handle.is_finished() {
+            return;
+        }
+        let now = Instant::now();
+        self.in_flight_step_handles.lock().await.insert(key, InFlightStepEntry { handle, started_at: now, last_activity_at: now });
+    }
+
+    /// Updates `last_activity_at` for an active in-flight step so the stall watchdog knows it is making progress.
+    pub async fn touch_in_flight_step(&self, run_id: &str, task_id: &str) {
+        let key = (run_id.to_string(), task_id.to_string());
+        if let Some(entry) = self.in_flight_step_handles.lock().await.get_mut(&key) {
+            entry.last_activity_at = Instant::now();
+        }
+    }
+
+    /// Aborts all tracked in-flight step workers for `run_id`, removing them from `in_flight_steps`,
+    /// `in_flight_step_handles`, and `deferred_redispatch_steps`. Returns the aborted `task_id`s.
+    pub async fn abort_in_flight_run_steps(&self, run_id: &str) -> Vec<String> {
+        let mut aborted_tasks: Vec<String> = Vec::new();
+        {
+            let mut in_flight = self.in_flight_steps.lock().await;
+            let mut handles = self.in_flight_step_handles.lock().await;
+            let mut deferred = self.deferred_redispatch_steps.lock().await;
+
+            let matching_handle_keys: Vec<(String, String)> = handles.keys().filter(|(rid, _)| rid == run_id).cloned().collect();
+            for key in matching_handle_keys {
+                if let Some(entry) = handles.remove(&key) {
+                    entry.handle.abort();
+                }
+                in_flight.remove(&key);
+                deferred.remove(&key);
+                if !aborted_tasks.contains(&key.1) { aborted_tasks.push(key.1); }
+            }
+
+            let remaining_in_flight: Vec<(String, String)> = in_flight.iter().filter(|(rid, _)| rid == run_id).cloned().collect();
+            for key in remaining_in_flight {
+                in_flight.remove(&key);
+                deferred.remove(&key);
+                if !aborted_tasks.contains(&key.1) { aborted_tasks.push(key.1); }
+            }
+        }
+        aborted_tasks
+    }
+
+    /// Aborts a specific tracked in-flight step `(run_id, task_id)` and cleans up its in-memory tracking.
+    pub async fn abort_in_flight_step(&self, run_id: &str, task_id: &str) -> bool {
+        let key = (run_id.to_string(), task_id.to_string());
+        let mut in_flight = self.in_flight_steps.lock().await;
+        let mut handles = self.in_flight_step_handles.lock().await;
+        let mut deferred = self.deferred_redispatch_steps.lock().await;
+
+        let removed_handle = handles.remove(&key);
+        if let Some(entry) = removed_handle.as_ref() {
+            entry.handle.abort();
+        }
+        let removed_in_flight = in_flight.remove(&key);
+        deferred.remove(&key);
+        removed_handle.is_some() || removed_in_flight
+    }
+
+    /// Returns `(run_id, task_id, idle_duration)` for tracked in-flight steps that have shown zero
+    /// activity for at least `max_idle`. Also prunes any handles whose Tokio task already terminated.
+    pub async fn list_stalled_in_flight_steps(&self, max_idle: Duration) -> Vec<(String, String, Duration)> {
+        let mut stalled = Vec::new();
+        let mut finished_keys = Vec::new();
+        {
+            let mut handles = self.in_flight_step_handles.lock().await;
+            for (key, entry) in handles.iter() {
+                if entry.handle.is_finished() {
+                    finished_keys.push(key.clone());
+                    continue;
+                }
+                let idle = entry.last_activity_at.elapsed();
+                if idle >= max_idle {
+                    stalled.push((key.0.clone(), key.1.clone(), idle));
+                }
+            }
+            for key in &finished_keys {
+                handles.remove(key);
+            }
+        }
+        if !finished_keys.is_empty() {
+            let mut in_flight = self.in_flight_steps.lock().await;
+            for key in &finished_keys {
+                in_flight.remove(key);
+            }
+        }
+        stalled
     }
 
     /// Marks `(run_id, task_id)` for immediate re-dispatch if a worker is currently finishing it.
@@ -127,10 +231,12 @@ impl AppState {
     pub async fn finish_in_flight_steps(&self, keys: &[(String, String)]) {
         let deferred_runs: Vec<String> = {
             let mut in_flight = self.in_flight_steps.lock().await;
+            let mut handles = self.in_flight_step_handles.lock().await;
             let mut deferred = self.deferred_redispatch_steps.lock().await;
             let mut runs = Vec::new();
             for key in keys {
                 in_flight.remove(key);
+                handles.remove(key);
                 if deferred.remove(key) && !runs.contains(&key.0) { runs.push(key.0.clone()); }
             }
             runs

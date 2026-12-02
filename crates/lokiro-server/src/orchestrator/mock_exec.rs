@@ -22,7 +22,8 @@ pub(super) async fn dispatch_mock_wave(state: &AppState, run_id: &str) -> Lokiro
         let channels_cloned = channels.clone();
         let run_id_owned = run_id.to_string();
 
-        tokio::spawn(async move {
+        let task_id_for_register = step.task_id.clone();
+        let handle = tokio::spawn(async move {
             let res = execute_mock_step(&state_cloned, &workspace_cloned.id, Path::new(&workspace_cloned.root_path), &run_id_owned, &plan_cloned, &channels_cloned, &step.id, &step.task_id, step.lane_index).await;
 
             state_cloned.finish_in_flight_steps(std::slice::from_ref(&key)).await;
@@ -33,6 +34,7 @@ pub(super) async fn dispatch_mock_wave(state: &AppState, run_id: &str) -> Lokiro
                 handle_worker_step_error(&state_cloned, &workspace_cloned.id, &run_id_owned, &step.task_id, &agent_id, &err).await;
             }
         });
+        state.register_in_flight_step_handle(run_id, &task_id_for_register, handle.abort_handle()).await;
     }
 
     Ok(())
@@ -114,7 +116,7 @@ pub(super) async fn execute_mock_step(
         let task_status = state.store.get_task(task_id).await.ok().map(|t| t.status);
         if !matches!(task_status, Some(TaskStatus::InReview | TaskStatus::Done))
             && let Some(item) = take_pending_worktree_merge_item(&state.store, run_id, task_id).await
-        { let _ = cleanup_worktree_only(state, &item).await; }
+        { let _ = checkpoint_or_cleanup_worktree(state, &item, &task.title, "mock_step_failed").await; }
     }
     if let Ok(ref outcome) = exec_res {
         record_step_usage(state, workspace_id, Some(run_id), Some(task_id), Some(step_id), Some(&agent_id_for_usage), AgentProvider::Mock, AgentTransport::InProcess, model_hint.as_deref(), step_phase, &prompt, outcome).await;

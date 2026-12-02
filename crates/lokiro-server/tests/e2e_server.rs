@@ -2113,9 +2113,6 @@ async fn e2e_waiting_approval_cancel_cascade_and_manual_progress_sync() {
     let cancel_res = api_req(addr, "POST", &format!("/api/v1/runs/{run1_id}/cancel"), None, 200).await;
     assert_eq!(cancel_res["status"], "cancelled");
 
-    // Resuming cancelled run must be rejected with 409 Conflict
-    let _ = api_req(addr, "POST", &format!("/api/v1/runs/{run1_id}/resume"), None, 409).await;
-
     let pending_apps = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
     assert_eq!(pending_apps.as_array().unwrap().len(), 0);
 
@@ -2136,6 +2133,9 @@ async fn e2e_waiting_approval_cancel_cascade_and_manual_progress_sync() {
     assert_eq!(patch_res["kanban_column"], "done");
 
     wait_run_status(addr, &run2_id, Duration::from_secs(10), "completed").await;
+
+    // Resuming an already-completed run must still be rejected with 409 Conflict
+    let _ = api_req(addr, "POST", &format!("/api/v1/runs/{run2_id}/resume"), None, 409).await;
 
     let parent_done = api_get(addr, &format!("/api/v1/tasks/{parent_id}")).await;
     assert_eq!(parent_done["status"], "done");
@@ -4691,4 +4691,285 @@ async fn e2e_pause_while_in_flight_patch_ready_resume_defers_and_redispatches() 
     let _ = api_del(addr, &format!("/api/v1/tasks/{doomed_id}"), 204).await;
     assert!(!srv.state.in_flight_steps.lock().await.contains(&doomed_key));
     assert!(!srv.state.deferred_redispatch_steps.lock().await.contains(&doomed_key));
+}
+
+#[tokio::test]
+async fn e2e_stalled_run1_superseded_by_run2_adopts_worktree_checkpoint_and_session() {
+    use lokiro_core::{AgentProvider, AgentTransport};
+    use lokiro_runtime::AntigravityConversationAdapter;
+    use lokiro_store::{RuntimeJob, RuntimeJobKind, RuntimeJobStatus};
+
+    let tmp = TempDirGuard::new("lokiro-e2e-supersede-resume");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let phase = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let phase_srv = std::sync::Arc::clone(&phase);
+    let captured_prompts = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let captured_prompts_srv = std::sync::Arc::clone(&captured_prompts);
+    let create_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let create_counter_srv = std::sync::Arc::clone(&create_counter);
+
+    let (mock_ls_addr, ls_handle) = spawn_json_mock(move |headers, body| {
+        let phase_c = std::sync::Arc::clone(&phase_srv);
+        let prompts_c = std::sync::Arc::clone(&captured_prompts_srv);
+        let creates_c = std::sync::Arc::clone(&create_counter_srv);
+        async move {
+            let req_line = headers.lines().next().unwrap_or("");
+            if req_line.contains("CreateConversation") {
+                if let Some(p) = body.get("prompt").and_then(|arr| arr.get(0)).and_then(|o| o.get("text")).and_then(|t| t.as_str()) {
+                    prompts_c.lock().await.push(p.to_string());
+                }
+                let idx = creates_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let cid = format!("conv-sup-{idx}");
+                return json!({ "conversation": { "id": cid, "state": { "runState": "RUN_STATE_RUNNING", "summary": "Running" } } });
+            }
+            let cid = body["conversationId"].as_str().unwrap_or("");
+            if cid == "conv-sup-0" && phase_c.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return conv_json(cid, "RUN_STATE_RUNNING", "Stalled on first attempt");
+            }
+            conv_json(cid, "RUN_STATE_IDLE", "Completed cleanly after resume")
+        }
+    }).await;
+
+    let ag_adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{mock_ls_addr}"), "csrf-sup", None)
+        .with_poll_interval(Duration::from_millis(20));
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    *srv.state.antigravity_conversation_override.write().await = Some(ag_adapter);
+    let addr = srv.addr;
+
+    let ws_id = create_ws_body(addr, json!({ "name": "sup-resume-ws", "root_path": repo_dir.to_string_lossy(), "default_isolation": "git_worktree" })).await;
+    let parent_id = create_task_id(addr, &ws_id, json!({
+        "title": "Parent Feature", "status": "ready", "isolation_mode": "git_worktree",
+        "approval_policy": "none", "preferred_provider": "antigravity", "write_scope": ["**"]
+    })).await;
+    let leaf_id = jid(&ok_post(addr, &format!("/api/v1/tasks/{parent_id}/subtasks"), json!({
+        "title": "Leaf Implementation", "created_by_type": "agent", "created_by_id": "planner-1",
+        "isolation_mode": "git_worktree", "approval_policy": "on_complete", "preferred_provider": "antigravity", "write_scope": ["src/**"]
+    })).await["task"]);
+
+    // 1. Start Run #1 (stalls in RUN_STATE_RUNNING on conv-sup-0).
+    let run1_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "dispatch_live_agents": true }), 201).await;
+    let run1_id = jid(&run1_res["run"]);
+
+    // Wait until Run #1's leaf has persisted conv-sup-0 immediately AND provisioned its worktree.
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let wt1_path = loop {
+        let task_now = api_get(addr, &format!("/api/v1/tasks/{leaf_id}")).await;
+        let has_cid = task_now["metadata"]["shared_conversation_id"].as_str() == Some("conv-sup-0");
+        let wt_opt = srv.state.store.get_pending_worktree_merge(&run1_id, &leaf_id).await.ok().flatten();
+        if has_cid && let Some(rec) = wt_opt {
+            break PathBuf::from(rec.worktree_path);
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for immediate session persistence & worktree: task={task_now}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // Simulate uncommitted edits made in Run #1 before stalling, plus a stale active decompose job.
+    std::fs::create_dir_all(wt1_path.join("src")).unwrap();
+    std::fs::write(wt1_path.join("src").join("wip_run1.txt"), "preserved partial work from run 1\n").unwrap();
+    srv.state.store.create_runtime_job(RuntimeJob {
+        id: String::new(), workspace_id: ws_id.clone(), run_id: Some(run1_id.clone()), task_id: parent_id.clone(),
+        job_kind: RuntimeJobKind::Decompose, status: RuntimeJobStatus::Running, provider: Some(AgentProvider::Antigravity),
+        transport: Some(AgentTransport::AntigravityConversation), agent_id: None, conversation_id: Some("conv-dec-stale".to_string()),
+        model: None, effort: None, attempt_count: 1, last_error: None, payload_json: json!({}),
+        started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
+    }).await.unwrap();
+
+    // Flip mock LS so conv-sup-0 is no longer running and Run #2 completes cleanly.
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+
+    // 2. Start Run #2 without reset_done_tasks -> supersedes Run #1, aborts hung worker, adopts worktree & session!
+    let run2_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "dispatch_live_agents": true }), 201).await;
+    let run2_id = jid(&run2_res["run"]);
+
+    assert_eq!(api_get(addr, &format!("/api/v1/runs/{run1_id}")).await["run"]["status"], "cancelled");
+    assert!(!srv.state.store.has_active_runtime_job_for_task(&parent_id, RuntimeJobKind::Decompose).await.unwrap());
+
+    wait_run_status(addr, &run2_id, WORKTREE_TEST_TIMEOUT, "waiting_approval").await;
+
+    // Verify Run #2's prompt included the Resume Checkpoint section referencing the preserved edit.
+    {
+        let prompts = captured_prompts.lock().await;
+        assert!(prompts.iter().any(|p| p.contains("Resume Checkpoint") && p.contains("wip_run1.txt")), "expected Resume Checkpoint prompt with wip_run1.txt, got: {prompts:?}");
+    }
+
+    // Approve leaf in Run #2 -> merges preserved wip_run1.txt into main and completes Run #2!
+    let pending = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
+    let app_id = pending.as_array().unwrap().iter().find(|a| a["run_id"] == run2_id && a["task_id"] == leaf_id).map(jid).expect("run2 leaf approval");
+    let _ = api_post(addr, &format!("/api/v1/approvals/{app_id}/resolve"), json!({ "decision": "approved", "decision_note": "Resume LGTM" }), 200).await;
+
+    wait_run_status(addr, &run2_id, WORKTREE_TEST_TIMEOUT, "completed").await;
+    assert_eq!(std::fs::read_to_string(repo_dir.join("src").join("wip_run1.txt")).unwrap(), "preserved partial work from run 1\n");
+
+    ls_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_failed_run_resume_reopens_preserves_done_leaf_and_adopts_worktree() {
+    let tmp = TempDirGuard::new("lokiro-e2e-resume-failed");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = create_ws_body(addr, json!({ "name": "resume-failed-ws", "root_path": repo_dir.to_string_lossy(), "default_isolation": "git_worktree" })).await;
+    let parent_id = create_task_id(addr, &ws_id, json!({
+        "title": "Parent Rollup", "status": "ready", "isolation_mode": "git_worktree", "approval_policy": "none", "write_scope": ["**"]
+    })).await;
+    let leaf1_id = jid(&ok_post(addr, &format!("/api/v1/tasks/{parent_id}/subtasks"), json!({
+        "title": "Leaf 1 Succeeds", "created_by_type": "agent", "created_by_id": "planner-1",
+        "isolation_mode": "git_worktree", "approval_policy": "on_complete", "write_scope": ["leaf1/**"]
+    })).await["task"]);
+    let leaf2_id = jid(&ok_post(addr, &format!("/api/v1/tasks/{parent_id}/subtasks"), json!({
+        "title": "Leaf 2 Fails Once", "created_by_type": "agent", "created_by_id": "planner-1",
+        "isolation_mode": "git_worktree", "approval_policy": "on_complete", "write_scope": ["leaf2/**"]
+    })).await["task"]);
+
+    // Start Run #1 manually (without auto-mock) so we can complete leaf1 and simulate leaf2 failing with dirty worktree edits.
+    let run1_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "dispatch_mock_agents": false }), 201).await;
+    let run1_id = jid(&run1_res["run"]);
+
+    // Complete leaf1 -> Done.
+    let ag1 = "mock-ag-1";
+    srv.state.store.register_agent(lokiro_core::AgentInfo {
+        id: ag1.to_string(), workspace_id: ws_id.clone(), name: "Mock 1".to_string(),
+        provider: lokiro_core::AgentProvider::Mock, transport: lokiro_core::AgentTransport::InProcess,
+        status: lokiro_core::AgentStatus::Idle, capabilities: vec![], current_task_id: None,
+        last_heartbeat_at: Utc::now(), metadata: json!({}), registered_at: Utc::now(),
+    }).await.unwrap();
+    srv.state.store.claim_task_atomic(&ws_id, Some(&run1_id), &leaf1_id, ag1, Some(120)).await.unwrap();
+    let h1 = srv.state.store.submit_task_handoff(&ws_id, Some(&run1_id), &leaf1_id, ag1, "leaf 1 done", None, true).await.unwrap();
+    let app1_id = h1.approval_id.expect("leaf1 approval");
+    let _ = api_post(addr, &format!("/api/v1/approvals/{app1_id}/resolve"), json!({ "decision": "approved", "decision_note": "ok" }), 200).await;
+    assert_eq!(api_get(addr, &format!("/api/v1/tasks/{leaf1_id}")).await["status"], "done");
+
+    // Claim leaf2, provision its worktree, write partial edits, then fail leaf2 -> run transitions to failed while preserving worktree checkpoint!
+    let wt2 = srv.state.worktree_mgr.create_worktree(&repo_dir, &run1_id, &leaf2_id, None).await.unwrap();
+    std::fs::create_dir_all(wt2.worktree_path.join("leaf2")).unwrap();
+    std::fs::write(wt2.worktree_path.join("leaf2").join("partial.txt"), "leaf 2 partial progress\n").unwrap();
+    srv.state.store.upsert_pending_worktree_merge(lokiro_store::PendingWorktreeMergeRecord {
+        run_id: run1_id.clone(), task_id: leaf2_id.clone(), repo_root: repo_dir.to_string_lossy().to_string(),
+        worktree_path: wt2.worktree_path.to_string_lossy().to_string(), branch: wt2.branch.clone(),
+        target_branch: "main".to_string(), created_at: Utc::now(),
+    }).await.unwrap();
+    srv.state.store.claim_task_atomic(&ws_id, Some(&run1_id), &leaf2_id, ag1, Some(120)).await.unwrap();
+    srv.state.store.release_or_fail_task(&ws_id, Some(&run1_id), &leaf2_id, ag1, true, "simulated crash").await.unwrap();
+    srv.state.store.advance_run_waves(&run1_id).await.unwrap();
+    wait_run_status(addr, &run1_id, WORKTREE_TEST_TIMEOUT, "failed").await;
+
+    // Wait briefly for run.failed cleanup handler to checkpoint leaf2's worktree without deleting it.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(wt2.worktree_path.exists(), "dirty worktree must be checkpointed & preserved after run failure");
+
+    // Mark dispatch_mode = Mock so resuming auto-dispatches mock workers cleanly.
+    srv.state.store.upsert_run_runtime_state(lokiro_store::RunRuntimeState {
+        run_id: run1_id.clone(), workspace_id: ws_id.clone(), dispatch_mode: lokiro_store::RunDispatchMode::Mock,
+        decomposing: false, override_provider: None, override_model: None, override_effort: None,
+        recovery_attempts: 0, last_error: None, updated_at: Utc::now(),
+    }).await.unwrap();
+
+    // Resume the failed run via POST /api/v1/runs/{run1_id}/resume!
+    let resumed = api_post(addr, &format!("/api/v1/runs/{run1_id}/resume"), json!({}), 200).await;
+    assert_eq!(resumed["status"], "running");
+    assert!(resumed["finished_at"].is_null());
+
+    // leaf1 stays Done; leaf2 executes in its preserved worktree and waits for approval.
+    wait_run_status(addr, &run1_id, WORKTREE_TEST_TIMEOUT, "waiting_approval").await;
+    assert_eq!(api_get(addr, &format!("/api/v1/tasks/{leaf1_id}")).await["status"], "done");
+
+    let pending = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
+    let app2_id = pending.as_array().unwrap().iter().find(|a| a["run_id"] == run1_id && a["task_id"] == leaf2_id).map(jid).expect("leaf2 approval after resume");
+    let _ = api_post(addr, &format!("/api/v1/approvals/{app2_id}/resolve"), json!({ "decision": "approved", "decision_note": "Resumed leaf2 ok" }), 200).await;
+
+    wait_run_status(addr, &run1_id, WORKTREE_TEST_TIMEOUT, "completed").await;
+    assert_eq!(std::fs::read_to_string(repo_dir.join("leaf2").join("partial.txt")).unwrap(), "leaf 2 partial progress\n");
+}
+
+#[tokio::test]
+async fn e2e_force_recover_aborts_hung_step_checkpoints_worktree_and_redispatches() {
+    use lokiro_runtime::AntigravityConversationAdapter;
+
+    let tmp = TempDirGuard::new("lokiro-e2e-force-recover");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let force_released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let force_released_srv = std::sync::Arc::clone(&force_released);
+    let create_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let create_idx_srv = std::sync::Arc::clone(&create_idx);
+
+    let (mock_ls_addr, ls_handle) = spawn_json_mock(move |headers, body| {
+        let released = std::sync::Arc::clone(&force_released_srv);
+        let idx_c = std::sync::Arc::clone(&create_idx_srv);
+        async move {
+            let req_line = headers.lines().next().unwrap_or("");
+            if req_line.contains("CreateConversation") {
+                let n = idx_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let cid = format!("conv-force-{n}");
+                return json!({ "conversation": { "id": cid, "state": { "runState": "RUN_STATE_RUNNING", "summary": "Started" } } });
+            }
+            let cid = body["conversationId"].as_str().unwrap_or("");
+            if !released.load(std::sync::atomic::Ordering::SeqCst) {
+                return conv_json(cid, "RUN_STATE_RUNNING", "Hung worker");
+            }
+            conv_json(cid, "RUN_STATE_IDLE", "Recovered after force interrupt")
+        }
+    }).await;
+
+    let ag_adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{mock_ls_addr}"), "csrf-force", None)
+        .with_poll_interval(Duration::from_millis(20));
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    *srv.state.antigravity_conversation_override.write().await = Some(ag_adapter);
+    let addr = srv.addr;
+
+    let ws_id = create_ws_body(addr, json!({ "name": "force-rec-ws", "root_path": repo_dir.to_string_lossy(), "default_isolation": "git_worktree" })).await;
+    let parent_id = create_task_id(addr, &ws_id, json!({
+        "title": "Parent Force", "status": "ready", "isolation_mode": "git_worktree",
+        "approval_policy": "none", "preferred_provider": "antigravity", "write_scope": ["**"]
+    })).await;
+    let leaf_id = jid(&ok_post(addr, &format!("/api/v1/tasks/{parent_id}/subtasks"), json!({
+        "title": "Hung Leaf", "created_by_type": "agent", "created_by_id": "planner-1",
+        "isolation_mode": "git_worktree", "approval_policy": "on_complete", "preferred_provider": "antigravity", "write_scope": ["hung/**"]
+    })).await["task"]);
+
+    let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "dispatch_live_agents": true }), 201).await;
+    let run_id = jid(&run_res["run"]);
+
+    // Wait until the hung worker is actively tracked in `in_flight_step_handles` with a provisioned worktree.
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let wt_path = loop {
+        let has_handle = srv.state.in_flight_step_handles.lock().await.contains_key(&(run_id.clone(), leaf_id.clone()));
+        let wt_opt = srv.state.store.get_pending_worktree_merge(&run_id, &leaf_id).await.ok().flatten();
+        if has_handle && let Some(rec) = wt_opt {
+            break PathBuf::from(rec.worktree_path);
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for hung in-flight step handle & worktree");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // Write partial uncommitted edit inside the hung worker's worktree.
+    std::fs::create_dir_all(wt_path.join("hung")).unwrap();
+    std::fs::write(wt_path.join("hung").join("checkpoint.txt"), "saved before force recover\n").unwrap();
+
+    // Release mock LS for the re-dispatched attempt and invoke POST /runs/{run_id}/recover with {"force": true}.
+    force_released.store(true, std::sync::atomic::Ordering::SeqCst);
+    let rec = api_post(addr, &format!("/api/v1/runs/{run_id}/recover"), json!({ "force": true }), 200).await;
+    assert!(rec["aborted_stalled_steps"].as_u64().unwrap_or(0) >= 1, "expected aborted_stalled_steps >= 1: {rec}");
+    assert!(rec["reset_steps"].as_u64().unwrap_or(0) >= 1, "expected reset_steps >= 1: {rec}");
+
+    // Re-dispatched leaf completes into waiting_approval, approve -> merges checkpoint.txt to main and completes run!
+    wait_run_status(addr, &run_id, WORKTREE_TEST_TIMEOUT, "waiting_approval").await;
+    let pending = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
+    let app_id = pending.as_array().unwrap().iter().find(|a| a["run_id"] == run_id && a["task_id"] == leaf_id).map(jid).expect("recovered leaf approval");
+    let _ = api_post(addr, &format!("/api/v1/approvals/{app_id}/resolve"), json!({ "decision": "approved", "decision_note": "Force recover LGTM" }), 200).await;
+
+    wait_run_status(addr, &run_id, WORKTREE_TEST_TIMEOUT, "completed").await;
+    assert_eq!(std::fs::read_to_string(repo_dir.join("hung").join("checkpoint.txt")).unwrap(), "saved before force recover\n");
+
+    ls_handle.abort();
 }
