@@ -734,7 +734,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                         <select value={discMode} onChange={(e) => setDiscMode(e.target.value as DiscoveryMode)} className={fieldCls}>
                           {(
                             [
-                              "isolated", "up_down_only", "same_wave", "channel_scoped", "workspace_wide",
+                              "isolated", "up_down_only", "channel_scoped", "workspace_wide",
                             ] as DiscoveryMode[]
                           ).map((m) => (
                             <option key={m} value={m}>{discoveryModeLabel(m)}</option>
