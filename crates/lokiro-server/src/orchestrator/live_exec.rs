@@ -1,0 +1,1129 @@
+use super::*;
+
+pub(super) fn read_git_head_fast(dir: &Path) -> Option<(bool, Option<String>)> {
+    let git_dir = dir.join(".git");
+    if !git_dir.is_dir() { return None; }
+    let head_raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head_raw.trim();
+    if let Some(ref_part) = trimmed.strip_prefix("ref:") {
+        let ref_name = ref_part.trim();
+        let branch = ref_name.strip_prefix("refs/heads/").map(ToString::to_string);
+        let loose_ref = git_dir.join(ref_name);
+        if loose_ref.is_file() { return Some((true, branch)); }
+        if let Ok(packed) = std::fs::read_to_string(git_dir.join("packed-refs")) {
+            let found = packed.lines().any(|line| {
+                let l = line.trim();
+                !l.is_empty()
+                    && !l.starts_with('#')
+                    && !l.starts_with('^')
+                    && l.split_whitespace().nth(1) == Some(ref_name)
+            });
+            if found { return Some((true, branch)); }
+        }
+        return None;
+    }
+    if trimmed.len() >= 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) { return Some((true, None)); }
+    None
+}
+
+pub(super) async fn is_git_repo_with_head(dir: &Path) -> bool {
+    if !dir.join(".git").exists() { return false; }
+    if let Some((has_head, _)) = read_git_head_fast(dir) { return has_head; }
+    Command::new(resolve_git_binary()).args(["rev-parse", "--verify", "HEAD"]).current_dir(dir).output().await.map(|o| o.status.success()).unwrap_or(false)
+}
+
+pub(super) async fn current_git_branch(dir: &Path) -> Option<String> {
+    if let Ok(head_raw) = std::fs::read_to_string(dir.join(".git").join("HEAD"))
+        && let Some(ref_part) = head_raw.trim().strip_prefix("ref:")
+        && let Some(branch) = ref_part.trim().strip_prefix("refs/heads/")
+        && !branch.is_empty()
+    { return Some(branch.to_string()); }
+    let out = Command::new(resolve_git_binary()).args(["rev-parse", "--abbrev-ref", "HEAD"]).current_dir(dir).output().await.ok()?;
+    if !out.status.success() { return None; }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if name.is_empty() || name == "HEAD" { None } else { Some(name) }
+}
+
+pub(super) async fn resolve_git_branch_head_sha(repo_root: &Path, branch: &str) -> Option<String> {
+    let loose_ref = repo_root.join(".git").join("refs").join("heads").join(branch);
+    if let Ok(raw) = tokio::fs::read_to_string(&loose_ref).await {
+        let sha = raw.trim();
+        if (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) { return Some(sha.to_string()); }
+    }
+    let out = Command::new(resolve_git_binary()).args(["rev-parse", "--verify", branch]).current_dir(repo_root).output().await.ok()?;
+    if !out.status.success() { return None; }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+// =============================================================================
+// Live Compliant Runtime Auto-Dispatch (Antigravity ConversationService / Codex / API)
+// =============================================================================
+
+pub(super) fn is_resumable_transport(t: AgentTransport) -> bool {
+    matches!(t, AgentTransport::CodexExec | AgentTransport::CodexAppServer | AgentTransport::CodexApi | AgentTransport::GeminiApi)
+}
+
+pub(super) fn is_single_prompt_batch_transport(t: AgentTransport) -> bool {
+    matches!(t, AgentTransport::AntigravityConversation | AgentTransport::AntigravityCli)
+}
+
+pub(super) fn shared_conversation_enabled(task: &TaskNode) -> bool {
+    task.metadata.get("shared_conversation").and_then(Value::as_bool).unwrap_or(true)
+}
+
+pub(super) async fn dispatch_live_wave(state: &AppState, run_id: &str) -> LokiroResult<()> {
+    let run = state.store.get_run(run_id).await?;
+    if run.status != lokiro_core::RunStatus::Running { return Ok(()); }
+
+    let workspace = state.store.get_workspace(&run.workspace_id).await?;
+    let workspace_root = Path::new(&workspace.root_path);
+    let steps = state.store.list_run_steps(run_id).await?;
+    let decomposing_tasks_for_run = state.store.get_active_decomposing_task_ids(run_id).await.unwrap_or_default();
+
+    let ready_steps: Vec<_> = steps.into_iter().filter(|s| { s.wave_index == run.current_wave && s.status == TaskStatus::Ready && !decomposing_tasks_for_run.contains(&s.task_id) }).collect();
+
+    if ready_steps.is_empty() { return Ok(()); }
+
+    let run_override = run_model_override(&state.store, run_id).await;
+
+    struct Candidate { step: lokiro_core::RunStep, task: TaskNode, binding: ResolvedLiveBinding }
+
+    let mut candidates = Vec::new();
+    for step in ready_steps {
+        let key = (run_id.to_string(), step.task_id.clone());
+        if state.in_flight_steps.lock().await.contains(&key) { continue; }
+        let Ok(task) = state.store.get_task(&step.task_id).await else { continue; };
+        let binding = resolve_live_binding(state, &workspace.id, workspace_root, &task, run_override.as_ref()).await;
+        candidates.push(Candidate { step, task, binding });
+    }
+
+    #[derive(Hash, PartialEq, Eq, Clone)]
+    struct SiblingGroupKey { parent_id: String, provider: AgentProvider, transport: AgentTransport, model: Option<String>, effort: Option<ReasoningEffort> }
+
+    let mut batch_groups: HashMap<SiblingGroupKey, Vec<Candidate>> = HashMap::new();
+    let mut resumable_groups: HashMap<SiblingGroupKey, Vec<Candidate>> = HashMap::new();
+    let mut individuals: Vec<Candidate> = Vec::new();
+
+    for c in candidates {
+        if c.binding.adapter.is_some()
+            && c.task.created_by_type == TaskAuthorType::Agent
+            && shared_conversation_enabled(&c.task)
+            && let Some(ref pid) = c.task.parent_task_id
+        {
+            let gkey = SiblingGroupKey { parent_id: pid.clone(), provider: c.binding.provider, transport: c.binding.transport, model: c.binding.model.clone(), effort: c.binding.effort };
+            if is_single_prompt_batch_transport(c.binding.transport) { batch_groups.entry(gkey).or_default().push(c); continue; }
+            let serial_resume = c.task.metadata.get("shared_conversation_mode").and_then(Value::as_str).is_some_and(|m| m == "serial_resume");
+            if is_resumable_transport(c.binding.transport) && serial_resume { resumable_groups.entry(gkey).or_default().push(c); continue; }
+        }
+        individuals.push(c);
+    }
+
+    // Move singleton single-prompt groups to individuals; keep >=2 sibling batches together.
+    let mut active_batch_groups = Vec::new();
+    for (gkey, mut items) in batch_groups {
+        if items.len() >= 2 {
+            items.sort_by(|a, b| { a.step.lane_index.cmp(&b.step.lane_index).then_with(|| a.task.id.cmp(&b.task.id)) });
+            active_batch_groups.push((gkey, items));
+        } else if let Some(single) = items.pop() { individuals.push(single); }
+    }
+
+    // 1. Dispatch single-prompt shared sibling batches (AntigravityConversation / AntigravityCli)
+    for (gkey, items) in active_batch_groups {
+        let mut claimed_items = Vec::new();
+        {
+            let mut in_flight = state.in_flight_steps.lock().await;
+            for item in items { let key = (run_id.to_string(), item.step.task_id.clone()); if in_flight.insert(key) { claimed_items.push(item); } }
+        }
+        if claimed_items.is_empty() { continue; }
+        if claimed_items.len() == 1 {
+            let single = claimed_items.pop().unwrap();
+            state.in_flight_steps.lock().await.remove(&(run_id.to_string(), single.step.task_id.clone()));
+            individuals.push(single);
+            continue;
+        }
+
+        let state_c = state.clone();
+        let workspace_c = workspace.clone();
+        let plan_c = run.compiled_plan.clone();
+        let run_id_c = run_id.to_string();
+        let parent_id_c = gkey.parent_id;
+        let first_binding = claimed_items.remove(0);
+        let binding = first_binding.binding;
+        let mut steps_and_tasks = Vec::with_capacity(claimed_items.len() + 1);
+        steps_and_tasks.push((first_binding.step, first_binding.task));
+        for item in claimed_items { steps_and_tasks.push((item.step, item.task)); }
+        let keys: Vec<(String, String)> = steps_and_tasks.iter().map(|(s, _)| (run_id_c.clone(), s.task_id.clone())).collect();
+
+        tokio::spawn(async move {
+            let res = execute_live_shared_group(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &parent_id_c, &steps_and_tasks, binding).await;
+
+            state_c.finish_in_flight_steps(&keys).await;
+
+            if let Err(err) = res {
+                tracing::warn!(run_id = %run_id_c, parent_task_id = %parent_id_c, error = %err, "shared sibling conversation execution failed");
+                for (step, _) in &steps_and_tasks {
+                    let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
+                    handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
+                }
+            }
+        });
+    }
+
+    // 2. Dispatch multi-turn resumable sibling groups sequentially per parent lane (parallel across parents)
+    for (gkey, mut items) in resumable_groups {
+        items.sort_by(|a, b| { a.step.lane_index.cmp(&b.step.lane_index).then_with(|| a.task.id.cmp(&b.task.id)) });
+        let mut claimed_items = Vec::new();
+        {
+            let mut in_flight = state.in_flight_steps.lock().await;
+            for item in items { let key = (run_id.to_string(), item.step.task_id.clone()); if in_flight.insert(key) { claimed_items.push(item); } }
+        }
+        if claimed_items.is_empty() { continue; }
+
+        let state_c = state.clone();
+        let workspace_c = workspace.clone();
+        let plan_c = run.compiled_plan.clone();
+        let run_id_c = run_id.to_string();
+        let parent_id_c = gkey.parent_id;
+        let step_items: Vec<(lokiro_core::RunStep, TaskNode)> = claimed_items.into_iter().map(|c| (c.step, c.task)).collect();
+
+        tokio::spawn(async move {
+            let lock = state_c.workspace_parent_session_lock(&workspace_c.id, Some(&run_id_c), &parent_id_c).await;
+            let _guard = lock.lock().await;
+
+            for (step, _) in &step_items {
+                let res = execute_live_step_with_session(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &step.id, &step.task_id, step.lane_index, Some(&parent_id_c)).await;
+
+                let key = (run_id_c.clone(), step.task_id.clone());
+                state_c.finish_in_flight_steps(std::slice::from_ref(&key)).await;
+
+                if let Err(err) = res {
+                    tracing::warn!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step execution failed");
+                    let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
+                    handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
+                }
+            }
+        });
+    }
+
+    // 3. Dispatch remaining individual steps (singletons, parent roll-ups, MCP pull tasks)
+    for item in individuals {
+        let key = (run_id.to_string(), item.step.task_id.clone());
+        { let mut in_flight = state.in_flight_steps.lock().await; if !in_flight.insert(key.clone()) { continue; } }
+
+        let state_cloned = state.clone();
+        let workspace_cloned = workspace.clone();
+        let plan_cloned = run.compiled_plan.clone();
+        let run_id_owned = run_id.to_string();
+        let step = item.step;
+
+        tokio::spawn(async move {
+            let res = execute_live_step_with_session(&state_cloned, &workspace_cloned.id, Path::new(&workspace_cloned.root_path), &run_id_owned, &plan_cloned, &step.id, &step.task_id, step.lane_index, None).await;
+
+            state_cloned.finish_in_flight_steps(std::slice::from_ref(&key)).await;
+
+            if let Err(err) = res {
+                tracing::warn!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live runtime step execution failed");
+                let fallback_agent = format!("live-{}-{}", short_id(&run_id_owned), short_id(&step.task_id));
+                handle_worker_step_error(&state_cloned, &workspace_cloned.id, &run_id_owned, &step.task_id, &fallback_agent, &err).await;
+            }
+        });
+    }
+
+    Ok(())
+}
+
+pub(super) struct ResolvedLiveBinding {
+    pub(super) provider: AgentProvider,
+    pub(super) transport: AgentTransport,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<ReasoningEffort>,
+    pub(super) telemetry: ModelTelemetrySpec,
+    pub(super) adapter: Option<Box<dyn RuntimeAdapter>>,
+    pub(super) fallback_reason: Option<String>,
+}
+
+pub(super) async fn resolve_live_binding(
+    state: &AppState, workspace_id: &str, workspace_root: &Path, task: &TaskNode, override_cfg: Option<&OrchestratorModelOverride>,
+) -> ResolvedLiveBinding {
+    let profile = if let Some(pid) = task.metadata.get("connector_profile_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+    { state.store.get_connector_profile(pid).await.ok() } else { None };
+
+    let profiles = state.store.list_connector_profiles(workspace_id).await.unwrap_or_default();
+
+    let agy_conv_override = state.antigravity_conversation_override.read().await.clone();
+    let agy_conv = agy_conv_override.or_else(AntigravityConversationAdapter::from_env);
+
+    let override_provider = override_cfg.and_then(|o| o.provider);
+    let mut provider = task.preferred_provider.or_else(|| profile.as_ref().map(|p| p.provider)).or(override_provider).unwrap_or_else(|| {
+            if agy_conv.is_some() || AntigravityCliAdapter::default().is_available() {
+                AgentProvider::Antigravity
+            } else if find_binary_in_path("codex").is_some() { AgentProvider::Codex } else { AgentProvider::Antigravity }
+        });
+
+    let matching_profile = profile.or_else(|| { profiles.into_iter().find(|p| p.enabled && p.provider == provider) });
+
+    if task.preferred_provider.is_none()
+        && override_provider.is_none()
+        && let Some(ref mp) = matching_profile
+    { provider = mp.provider; }
+
+    let override_model = clean_non_empty_str(override_cfg.and_then(|o| o.model.as_deref()));
+    let raw_model = clean_non_empty_str(task.metadata.get("model").and_then(Value::as_str)).or(override_model).or_else(|| matching_profile.as_ref().and_then(|p| p.model.clone()));
+
+    let override_effort = override_cfg.and_then(|o| o.effort);
+    let raw_effort = task.metadata.get("effort").and_then(Value::as_str).and_then(|s| s.parse::<ReasoningEffort>().ok()).or(override_effort).or_else(|| matching_profile.as_ref().and_then(|p| p.effort));
+
+    let hint_transport = task.metadata.get("runtime_hint").and_then(Value::as_str).and_then(|s| s.trim().parse::<AgentTransport>().ok());
+
+    let preferred_transport = hint_transport.or_else(|| matching_profile.as_ref().map(|p| p.transport));
+
+    let (transport, adapter, fallback_reason): (
+        AgentTransport, Option<Box<dyn RuntimeAdapter>>, Option<String>,
+    ) = match provider {
+        AgentProvider::Antigravity => {
+            let _ = AntigravityConnector::write_mcp_config(workspace_root, state.http_port).await;
+            if preferred_transport == Some(AgentTransport::AntigravityCli)
+                && AntigravityCliAdapter::default().is_available()
+            {
+                (AgentTransport::AntigravityCli, Some(Box::new(AntigravityCliAdapter::default())), None)
+            } else if let Some(conv_adapter) = agy_conv {
+                (AgentTransport::AntigravityConversation, Some(Box::new(conv_adapter)), None)
+            } else if AntigravityCliAdapter::default().is_available() {
+                (AgentTransport::AntigravityCli, Some(Box::new(AntigravityCliAdapter::default())), None)
+            } else {
+                (AgentTransport::McpStreamableHttp, None, Some("Neither official Antigravity ConversationService env (ANTIGRAVITY_LS_ADDRESS/ANTIGRAVITY_CSRF_TOKEN) nor `agy` CLI is available; task remains Ready for manual MCP pull." .to_string()))
+            }
+        }
+        AgentProvider::Codex => {
+            if preferred_transport == Some(AgentTransport::CodexApi) {
+                let mut codex_api = CodexApiAdapter::new();
+                if let Some(ep) = matching_profile.as_ref().and_then(|p| p.extra_config.get("endpoint_url")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                { codex_api = codex_api.with_endpoint(ep); }
+                (AgentTransport::CodexApi, Some(Box::new(codex_api)), None)
+            } else if find_binary_in_path("codex").is_some() {
+                if preferred_transport == Some(AgentTransport::CodexAppServer) {
+                    (AgentTransport::CodexAppServer, Some(Box::new(CodexAppServerAdapter::default())), None)
+                } else { (AgentTransport::CodexExec, Some(Box::new(CodexExecAdapter::default())), None) }
+            } else {
+                (AgentTransport::McpStreamableHttp, None, Some("`codex` binary not found on PATH; task remains Ready for MCP client pull." .to_string()))
+            }
+        }
+        AgentProvider::Gemini => {
+            let mut gemini_api = GeminiApiAdapter::new();
+            if let Some(base) = matching_profile.as_ref().and_then(|p| p.extra_config.get("base_url")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            { gemini_api = gemini_api.with_base_url(base); }
+            (AgentTransport::GeminiApi, Some(Box::new(gemini_api)), None)
+        }
+        AgentProvider::Mock => (AgentTransport::InProcess, Some(Box::new(MockAgentAdapter::default())), None),
+        AgentProvider::Claude | AgentProvider::Custom => (AgentTransport::McpStreamableHttp, None, Some(format!("Provider {:?} uses MCP Pull mode; connect your client to http://127.0.0.1:{}/mcp and call task_claim_next.", provider, state.http_port))),
+    };
+
+    let telemetry = resolve_model_telemetry(provider, transport, raw_model, raw_effort);
+    ResolvedLiveBinding { provider, transport, model: telemetry.effective_model.clone(), effort: telemetry.effort, telemetry, adapter, fallback_reason }
+}
+
+async fn relay_conversation_state_updates(store: &lokiro_store::Store, ctx: &TelemetryRelayContext, agent_ids: &[&str], conversation_id: &str, model: Option<&str>) -> ModelTelemetrySpec {
+    let (snapshot, sync_payload) = {
+        let mut guard = ctx.shared.lock().await;
+        guard.conversation_id = Some(conversation_id.to_string());
+        guard.telemetry.apply_conversation_state(model);
+        let sync = ctx.sync_agent_metadata.then(|| guard.mark_sync_needed()).flatten();
+        (guard.telemetry.clone(), sync)
+    };
+    if let Some((sync_tel, sync_cid)) = sync_payload {
+        for aid in agent_ids { sync_agent_model_telemetry(store, aid, &sync_tel, sync_cid.as_deref()).await; }
+    }
+    for jid in &ctx.job_ids { let _ = store.update_runtime_job_conversation(jid, conversation_id, snapshot.effective_model.as_deref()).await; }
+    snapshot
+}
+
+async fn relay_completed_updates(store: &lokiro_store::Store, ctx: &TelemetryRelayContext, agent_ids: &[&str], raw_output: Option<&Value>, title_target_task_id: Option<(&str, &'static str)>) {
+    let (sync_payload, cid_opt, model_opt) = {
+        let mut guard = ctx.shared.lock().await;
+        if let Some(cid) = raw_output.and_then(|v| read_nonempty_json_str(v, "conversation_id")) { guard.conversation_id = Some(cid); }
+        guard.telemetry.merge_raw_output(raw_output, None);
+        let sync = ctx.sync_agent_metadata.then(|| guard.mark_sync_needed()).flatten();
+        (sync, guard.conversation_id.clone(), guard.telemetry.effective_model.clone())
+    };
+    if let Some((sync_tel, sync_cid)) = sync_payload {
+        for aid in agent_ids { sync_agent_model_telemetry(store, aid, &sync_tel, sync_cid.as_deref()).await; }
+    }
+    if let Some(cid) = cid_opt { for jid in &ctx.job_ids { let _ = store.update_runtime_job_conversation(jid, &cid, model_opt.as_deref()).await; } }
+    if let Some((title_task_id, source)) = title_target_task_id
+        && let Some(raw) = raw_output
+        && let Some(candidate) = extract_generated_title_from_raw_output(raw)
+    { maybe_sync_generated_task_title(store, title_task_id, &candidate, source).await; }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_adapter_event_relay(
+    store: lokiro_store::Store, workspace_id: String, run_id: Option<String>, task_id: String, agent_id: String, phase: &'static str, telemetry_ctx: TelemetryRelayContext, inherited_from_parent: bool, mut events_rx: mpsc::Receiver<AdapterEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let actor = format!("agent:{agent_id}");
+        let sync_title = matches!(phase, "decomposing" | "executing");
+        while let Some(evt) = events_rx.recv().await {
+            match evt {
+                AdapterEvent::Progress { percent, message, .. } => {
+                    let _ = store.report_task_progress(&workspace_id, run_id.as_deref(), &task_id, &agent_id, percent, &message).await;
+                }
+                AdapterEvent::ConversationState { conversation_id, provider, model, run_state, summary, .. } => {
+                    let snapshot = relay_conversation_state_updates(&store, &telemetry_ctx, &[agent_id.as_str()], &conversation_id, model.as_deref()).await;
+                    let mut payload = json!({ "phase": phase, "conversation_id": conversation_id, "provider": provider, "transport": telemetry_ctx.transport, "run_state": run_state, "summary": summary });
+                    if let Some(obj) = payload.as_object_mut() { snapshot.write_to_json_object(obj, None); }
+                    if inherited_from_parent { payload["inherited_from_parent"] = json!(true); }
+                    let _ = store.append_audit_event(&workspace_id, run_id.as_deref(), Some(&task_id), Some(&agent_id), "task.conversation_state", &actor, payload).await;
+                    if sync_title && run_state != "RUN_STATE_IDLE" && let Some(ref candidate) = summary {
+                        maybe_sync_generated_task_title(&store, &task_id, candidate, "conversation_state").await;
+                    }
+                }
+                AdapterEvent::Completed { raw_output, .. } => {
+                    let title_arg = sync_title.then_some((task_id.as_str(), "conversation_completed"));
+                    relay_completed_updates(&store, &telemetry_ctx, &[agent_id.as_str()], raw_output.as_ref(), title_arg).await;
+                }
+                AdapterEvent::ToolCall { tool_name, arguments, .. } => {
+                    let _ = store.append_audit_event(&workspace_id, run_id.as_deref(), Some(&task_id), Some(&agent_id), "runtime.tool_call", &actor, json!({ "phase": phase, "tool_name": tool_name, "arguments": arguments })).await;
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_shared_group_event_relay(
+    store: lokiro_store::Store, workspace_id: String, run_id: String, parent_task_id: String, targets: Vec<(String, String)>, telemetry_ctx: TelemetryRelayContext, mut events_rx: mpsc::Receiver<AdapterEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let sibling_count = targets.len();
+        let agent_ids: Vec<&str> = targets.iter().map(|(_, aid)| aid.as_str()).collect();
+        while let Some(evt) = events_rx.recv().await {
+            match evt {
+                AdapterEvent::Progress { percent, message, .. } => {
+                    for (tid, aid) in &targets {
+                        if is_task_actively_running(&store, tid).await {
+                            let _ = store.report_task_progress(&workspace_id, Some(&run_id), tid, aid, percent, &message).await;
+                        }
+                    }
+                }
+                AdapterEvent::ConversationState { conversation_id, provider, model, run_state, summary, .. } => {
+                    let snapshot = relay_conversation_state_updates(&store, &telemetry_ctx, &agent_ids, &conversation_id, model.as_deref()).await;
+                    let check_active = run_state == "RUN_STATE_RUNNING" || run_state == "starting";
+                    for (tid, aid) in &targets {
+                        if check_active && !is_task_actively_running(&store, tid).await { continue; }
+                        let actor = format!("agent:{aid}");
+                        let mut payload = json!({
+                            "phase": "executing", "conversation_id": conversation_id, "provider": provider, "transport": telemetry_ctx.transport, "run_state": run_state, "summary": summary,
+                            "shared_conversation": true, "shared_parent_task_id": parent_task_id, "shared_sibling_count": sibling_count,
+                        });
+                        if let Some(obj) = payload.as_object_mut() { snapshot.write_to_json_object(obj, None); }
+                        let _ = store.append_audit_event(&workspace_id, Some(&run_id), Some(tid), Some(aid), "task.conversation_state", &actor, payload).await;
+                    }
+                    if run_state != "RUN_STATE_IDLE" && let Some(ref candidate) = summary {
+                        maybe_sync_generated_task_title(&store, &parent_task_id, candidate, "shared_conversation_state").await;
+                    }
+                }
+                AdapterEvent::Completed { raw_output, .. } => {
+                    relay_completed_updates(&store, &telemetry_ctx, &agent_ids, raw_output.as_ref(), Some((&parent_task_id, "shared_conversation_completed"))).await;
+                }
+                AdapterEvent::ToolCall { tool_name, arguments, .. } => {
+                    if let Some((first_tid, first_aid)) = targets.first() {
+                        let actor = format!("agent:{first_aid}");
+                        let _ = store.append_audit_event(&workspace_id, Some(&run_id), Some(first_tid), Some(first_aid), "runtime.tool_call", &actor, json!({
+                            "phase": "executing", "tool_name": tool_name, "arguments": arguments, "shared_conversation": true, "shared_parent_task_id": parent_task_id,
+                        })).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+pub(super) async fn provision_step_worktree(
+    state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, task: &TaskNode, agent_id: &str,
+) -> LokiroResult<(std::path::PathBuf, Option<(WorktreeInfo, String)>)> {
+    if task.isolation_mode == IsolationMode::GitWorktree && is_git_repo_with_head(workspace_root).await
+    {
+        if let Some(pending) = take_pending_worktree_merge_item(&state.store, run_id, &task.id).await
+            && pending.worktree.worktree_path.exists()
+        {
+            // Keep `pending_worktree_merges` persisted immediately on reuse so a mid-turn MCP
+            // self-handoff cannot race ahead of worktree commit & merge.
+            let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+            let dir = pending.worktree.worktree_path.clone();
+            return Ok((dir, Some((pending.worktree, pending.target_branch))));
+        }
+
+        let lock = state.repo_lock(workspace_root.to_path_buf()).await;
+        let _guard = lock.lock().await;
+        let target_branch = current_git_branch(workspace_root).await.unwrap_or_else(|| "main".to_string());
+
+        let run_short = short_id(run_id);
+        let task_short = short_id(&task.id);
+        let existing_wt_path = workspace_root.join(".lokiro").join("worktrees").join(&run_short).join(&task_short);
+        if existing_wt_path.join(".git").exists() {
+            let wt_info = WorktreeInfo { repo_root: workspace_root.to_path_buf(), worktree_path: existing_wt_path.clone(), branch: format!("lokiro/{run_short}/{task_short}"), base_ref: target_branch.clone() };
+            let _ = state.store.update_run_step_worktree(run_id, &task.id, &existing_wt_path.to_string_lossy()).await;
+            let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
+            let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+            return Ok((existing_wt_path, Some((wt_info, target_branch))));
+        }
+
+        let wt_info = state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, None).await?;
+        state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await?;
+        let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
+        let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+        let _ = state.store.append_audit_event(
+                workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"), json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy() }),
+            ).await;
+        let dir = wt_info.worktree_path.clone();
+        Ok((dir, Some((wt_info, target_branch))))
+    } else { Ok((workspace_root.to_path_buf(), None)) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn reconcile_task_outcome(
+    state: &AppState, workspace_id: &str, run_id: &str, compiled_plan: &CompiledPlan, task: &TaskNode, agent_id: &str, outcome_summary: &str, worktree_pair: Option<(lokiro_runtime::WorktreeInfo, String)>,
+) -> LokiroResult<()> {
+    let task_id = task.id.as_str();
+    let current_task = state.store.get_task(task_id).await?;
+    match current_task.status {
+        TaskStatus::Claimed | TaskStatus::Running => {
+            let mut diff_summary = None;
+            let mut has_worktree_commits = false;
+            if let Some((ref wt_info, ref target_branch)) = worktree_pair {
+                let (diff_opt, has_commits) = commit_worktree_and_check_ahead(state, wt_info, target_branch, task_id, &task.title).await;
+                diff_summary = diff_opt;
+                has_worktree_commits = has_commits;
+            }
+
+            let in_confirm_gate = compiled_plan.human_confirm_task_ids.iter().any(|id| id == task_id);
+            let requires_approval = in_confirm_gate
+                || matches!(task.approval_policy, ApprovalPolicy::OnComplete | ApprovalPolicy::Always);
+            let pending_item = worktree_pair.map(|(wt_info, target_branch)| PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() });
+
+            if !requires_approval {
+                // Non-approval tasks (e.g. parent roll-up nodes): merge/cleanup FIRST, then
+                // submit handoff and advance waves so Wave N+1 / run completion always sees
+                // merged commits and never races ahead of conflict escalation.
+                let mut hold_wave_advancement = false;
+                if let Some(pending) = pending_item {
+                    if has_worktree_commits {
+                        let item = take_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
+                        match finalize_worktree_merge_or_resolve_conflict(state, &item, Some(agent_id), None, None).await
+                        {
+                            Ok(MergeFinalization::Merged { .. }) => {
+                                let _ = take_pending_worktree_merge_item(&state.store, run_id, task_id).await;
+                            }
+                            Ok(MergeFinalization::Escalated { .. }) => {
+                                // `finalize_worktree_merge_inner` keeps `pending_worktree_merge`
+                                // persisted; submit handoff so task is Done while holding waves
+                                // until FileConflictOverride resolves.
+                                hold_wave_advancement = true;
+                            }
+                            Err(err) => {
+                                if !is_merge_already_in_flight_err(&err) {
+                                    let _ = persist_pending_worktree_merge(&state.store, &item).await;
+                                    emit_worktree_merge_failed(state, workspace_id, &item, Some(agent_id), &err.to_string()).await;
+                                }
+                                tracing::warn!(run_id = %run_id, task_id = %task_id, error = %err, "worktree merge failed");
+                                return Err(err);
+                            }
+                        }
+                    } else { let _ = cleanup_worktree_only(state, &pending).await; }
+                }
+
+                let handoff = state.store.submit_task_handoff(workspace_id, Some(run_id), task_id, agent_id, outcome_summary, diff_summary.as_deref(), false).await?;
+                let _ = state.lease_mgr.release_for_task(task_id);
+                state.reconcile_workspace_leases(workspace_id).await;
+
+                if !hold_wave_advancement {
+                    if handoff.task_status == TaskStatus::Done {
+                        advance_and_dispatch_run(state, workspace_id, run_id).await;
+                    } else { advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await; }
+                }
+            } else {
+                // Approval-gated tasks (e.g. leaf cases): register pending worktree merge BEFORE
+                // `submit_task_handoff` so an immediate human approval cannot race ahead.
+                if has_worktree_commits
+                    && let Some(ref item) = pending_item
+                {
+                    let _ = persist_pending_worktree_merge(&state.store, item).await;
+                } else if !has_worktree_commits && pending_item.is_some() {
+                    let _ = take_pending_worktree_merge_item(&state.store, run_id, task_id).await;
+                }
+
+                let handoff = match state.store.submit_task_handoff(workspace_id, Some(run_id), task_id, agent_id, outcome_summary, diff_summary.as_deref(), true).await
+                {
+                    Ok(h) => h,
+                    Err(err) => {
+                        if has_worktree_commits && pending_item.is_some() {
+                            let _ =
+                                take_pending_worktree_merge_item(&state.store, run_id, task_id).await;
+                        }
+                        return Err(err);
+                    }
+                };
+                let _ = state.lease_mgr.release_for_task(task_id);
+                state.reconcile_workspace_leases(workspace_id).await;
+
+                if handoff.task_status == TaskStatus::InReview {
+                    if !has_worktree_commits
+                        && let Some(pending) = pending_item
+                    { let _ = cleanup_worktree_only(state, &pending).await; }
+                    advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await;
+                } else if let Some(pending) = pending_item {
+                    if has_worktree_commits {
+                        let item = take_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
+                        match finalize_worktree_merge_or_resolve_conflict(state, &item, Some(agent_id), None, None).await
+                        {
+                            Ok(MergeFinalization::Merged { .. }) => { advance_and_dispatch_run(state, workspace_id, run_id).await; }
+                            Ok(MergeFinalization::Escalated { .. }) => {}
+                            Err(err) => {
+                                if !is_merge_already_in_flight_err(&err) {
+                                    let _ = persist_pending_worktree_merge(&state.store, &item).await;
+                                    emit_worktree_merge_failed(state, workspace_id, &item, Some(agent_id), &err.to_string()).await;
+                                }
+                                tracing::warn!(run_id = %run_id, task_id = %task_id, error = %err, "worktree merge failed");
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        let _ = cleanup_worktree_only(state, &pending).await;
+                        advance_and_dispatch_run(state, workspace_id, run_id).await;
+                    }
+                } else { advance_and_dispatch_run(state, workspace_id, run_id).await; }
+            }
+        }
+        TaskStatus::Done => {
+            let _ = state.lease_mgr.release_for_task(task_id);
+            state.reconcile_workspace_leases(workspace_id).await;
+            if let Some((wt_info, target_branch)) = worktree_pair {
+                let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(state, &wt_info, &target_branch, task_id, &task.title).await;
+                let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
+                if has_commits {
+                    let item = take_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
+                    match finalize_worktree_merge_or_resolve_conflict(state, &item, Some(agent_id), None, None).await
+                    {
+                        Ok(MergeFinalization::Merged { .. }) => {
+                            let _ =
+                                take_pending_worktree_merge_item(&state.store, run_id, task_id).await;
+                            advance_and_dispatch_run(state, workspace_id, run_id).await;
+                        }
+                        Ok(MergeFinalization::Escalated { .. }) => {
+                            // Keep pending_worktree_merge persisted and hold wave advancement.
+                        }
+                        Err(err) => {
+                            if !is_merge_already_in_flight_err(&err) {
+                                let _ = persist_pending_worktree_merge(&state.store, &item).await;
+                                emit_worktree_merge_failed(state, workspace_id, &item, Some(agent_id), &err.to_string()).await;
+                            }
+                            tracing::warn!(run_id = %run_id, task_id = %task_id, error = %err, "self-handoff worktree merge failed");
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    let _ = cleanup_worktree_only(state, &pending).await;
+                    advance_and_dispatch_run(state, workspace_id, run_id).await;
+                }
+            } else { advance_and_dispatch_run(state, workspace_id, run_id).await; }
+        }
+        TaskStatus::InReview => {
+            let _ = state.lease_mgr.release_for_task(task_id);
+            state.reconcile_workspace_leases(workspace_id).await;
+            if let Some((wt_info, target_branch)) = worktree_pair {
+                let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(state, &wt_info, &target_branch, task_id, &task.title).await;
+                let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
+                if has_commits {
+                    let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+                    if let Ok(latest) = state.store.get_task(task_id).await
+                        && latest.status == TaskStatus::Done
+                        && let Some(item) =
+                            take_pending_worktree_merge_item(&state.store, run_id, task_id).await
+                    {
+                        match finalize_worktree_merge_or_resolve_conflict(state, &item, Some(agent_id), None, None).await
+                        {
+                            Ok(MergeFinalization::Merged { .. }) => { advance_and_dispatch_run(state, workspace_id, run_id).await; }
+                            Ok(MergeFinalization::Escalated { .. }) => {}
+                            Err(err) => {
+                                if !is_merge_already_in_flight_err(&err) {
+                                    let _ =
+                                        persist_pending_worktree_merge(&state.store, &item).await;
+                                    emit_worktree_merge_failed(state, workspace_id, &item, Some(agent_id), &err.to_string()).await;
+                                }
+                                tracing::warn!(run_id = %run_id, task_id = %task_id, error = %err, "late-approval self-handoff worktree merge failed");
+                                return Err(err);
+                            }
+                        }
+                    } else { advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await; }
+                } else {
+                    let _ = cleanup_worktree_only(state, &pending).await;
+                    advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await;
+                }
+            } else { advance_run_waves_for_in_review_task(state, workspace_id, run_id, task_id).await; }
+        }
+        TaskStatus::Failed
+        | TaskStatus::Ready
+        | TaskStatus::Backlog
+        | TaskStatus::Blocked
+        | TaskStatus::Cancelled => {
+            if let Some((wt_info, target_branch)) = worktree_pair {
+                let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
+                let _ = cleanup_worktree_only(state, &pending).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn merge_task_metadata(state: &AppState, task_id: &str, patch_entries: &[(&str, Value)]) {
+    let Ok(task) = state.store.get_task(task_id).await else { return; };
+    let mut map = match task.metadata { Value::Object(m) => m, _ => serde_json::Map::new() };
+    for (k, v) in patch_entries { map.insert((*k).to_string(), v.clone()); }
+    let _ = state.store.update_task(task_id, TaskUpdatePatch { metadata: Some(Value::Object(map)), expected_version: Some(task.version),..Default::default() }).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_live_step_with_session(
+    state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, compiled_plan: &CompiledPlan, step_id: &str, task_id: &str, lane_index: usize, session_parent_override: Option<&str>,
+) -> LokiroResult<()> {
+    let task = state.store.get_task(task_id).await?;
+    let run_override = run_model_override(&state.store, run_id).await;
+    let binding =
+        resolve_live_binding(state, workspace_id, workspace_root, &task, run_override.as_ref()).await;
+
+    let Some(adapter) = binding.adapter else {
+        let _ = state.store.append_audit_event(
+                workspace_id, Some(run_id), Some(task_id), None, "orchestrator.awaiting_mcp_agent", "system",
+                json!({ "provider": binding.provider, "transport": binding.transport, "reason": binding.fallback_reason, "mcp_url": format!("http://127.0.0.1:{}/mcp", state.http_port) }),
+            ).await;
+        return Ok(());
+    };
+
+    let task_session_key = format!("task:{}", task.id);
+    let is_compatible_session = |s: &SharedConversationSession| -> bool {
+        s.provider == binding.provider
+            && is_resumable_transport(s.transport)
+            && (s.transport == binding.transport
+                || matches!(
+                    (s.transport, binding.transport),
+                    (AgentTransport::CodexExec, AgentTransport::CodexExec)
+                        | (AgentTransport::CodexAppServer, AgentTransport::CodexAppServer)
+                        | (AgentTransport::CodexApi, AgentTransport::CodexApi)
+                        | (AgentTransport::GeminiApi, AgentTransport::GeminiApi)
+                ))
+    };
+
+    let load_compatible_meta_session = || -> Option<SharedConversationSession> {
+        let meta_conv_id = task.metadata.get("shared_conversation_id").or_else(|| task.metadata.get("parent_conversation_id")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+        let meta_provider_ok = task.metadata.get("shared_conversation_provider").and_then(Value::as_str).is_none_or(|p| p == binding.provider.as_str());
+        let meta_transport_ok = task.metadata.get("shared_conversation_transport").and_then(Value::as_str).is_none_or(|t| t == binding.transport.as_str());
+        if !(meta_provider_ok && meta_transport_ok) { return None; }
+        Some(SharedConversationSession {
+            conversation_id: meta_conv_id.to_string(), provider: binding.provider, transport: binding.transport, model: binding.model.clone(), turns: Vec::new(),
+            frozen_system_prompt: None, prefix_sha256: None, seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(), seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: Vec::new(),
+        })
+    };
+
+    let mut compatible_session: Option<SharedConversationSession> = None;
+    let mut session_continuation: Option<SessionContinuation> = None;
+    let mut session_strategy = "fresh_shared_prefix";
+    let mut lock_key: Option<String> = None;
+    let mut session_key: Option<String> = None;
+
+    if is_resumable_transport(binding.transport) && shared_conversation_enabled(&task) {
+        // Priority 1: Own task revision resume (task:<task_id>).
+        if let Some(own_sess) =
+            load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key).await.filter(is_compatible_session)
+        {
+            session_continuation = Some(SessionContinuation::Resume { session_id: own_sess.conversation_id.clone() });
+            compatible_session = Some(own_sess);
+            session_strategy = "task_resume";
+            lock_key = Some(task_session_key.clone());
+            session_key = Some(task_session_key.clone());
+        } else if let Some(pid) = session_parent_override {
+            // Priority 2: Explicit serial sibling resume (when shared_conversation_mode == "serial_resume").
+            let loaded =
+                load_workspace_shared_session(&state.store, workspace_id, Some(run_id), pid).await.or_else(load_compatible_meta_session).filter(is_compatible_session);
+            if let Some(s) = loaded {
+                session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
+                compatible_session = Some(s);
+                session_strategy = "serial_sibling_resume";
+                session_key = Some(pid.to_string());
+            }
+        } else if task.created_by_type == TaskAuthorType::Agent {
+            // Priority 3: Parallel Fork from immutable parent decompose anchor (no parent lock!).
+            if let Some(ref pid) = task.parent_task_id {
+                let loaded =
+                    load_workspace_shared_session(&state.store, workspace_id, Some(run_id), pid).await.or_else(load_compatible_meta_session).filter(is_compatible_session);
+                if let Some(s) = loaded {
+                    session_continuation = Some(SessionContinuation::Fork { session_id: s.conversation_id.clone() });
+                    compatible_session = Some(s);
+                    session_strategy = "parent_fork";
+                    session_key = Some(pid.clone());
+                }
+            }
+        } else {
+            // Priority 4: Human parent roll-up resuming its own decompose anchor session.
+            let loaded =
+                load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task.id).await.or_else(load_compatible_meta_session).filter(is_compatible_session);
+            if let Some(s) = loaded {
+                session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
+                compatible_session = Some(s);
+                session_strategy = "parent_rollup_resume";
+                lock_key = Some(task.id.clone());
+                session_key = Some(task.id.clone());
+            }
+        }
+    }
+
+    // Acquire per-workspace session lock only when resuming a mutable session (not for parallel parent_fork).
+    let _session_guard = if session_parent_override.is_none()
+        && let Some(ref lk) = lock_key
+    { let lock = state.workspace_parent_session_lock(workspace_id, Some(run_id), lk).await; Some(lock.lock_owned().await) } else { None };
+
+    let inherited_from_parent = session_continuation.is_some();
+
+    let agent_id = format!("live-{}-{}-{}", binding.provider.as_str(), short_id(run_id), short_id(task_id));
+    let mut agent_meta = json!({ "lane": lane_index });
+    if let Some(obj) = agent_meta.as_object_mut() { binding.telemetry.write_to_json_object(obj, None); }
+
+    state.store.register_agent(AgentInfo {
+            id: agent_id.clone(), workspace_id: workspace_id.to_string(), name: format!("{} Worker ({})", binding.provider.as_str(), task.title), provider: binding.provider,
+            transport: binding.transport, status: AgentStatus::Idle, capabilities: task.metadata.get("role_tag").and_then(Value::as_str).map(|r| vec![r.to_string()]).unwrap_or_default(), current_task_id: None,
+            last_heartbeat_at: Utc::now(), metadata: agent_meta, registered_at: Utc::now(),
+        }).await?;
+
+    let claimed = state.store.claim_task_atomic(workspace_id, Some(run_id), task_id, &agent_id, Some(600)).await?;
+    state.track_leases(&claimed.leases);
+
+    let all_tasks = state.store.list_tasks(workspace_id, None).await.unwrap_or_default();
+    let is_parent_rollup = is_parent_rollup_task(compiled_plan, &task, &all_tasks);
+    let step_phase: &'static str = if is_parent_rollup { "optimizing" } else { "executing" };
+    let step_role: &'static str = if is_parent_rollup { "parent_rollup" } else { "leaf" };
+    let child_task_ids = if is_parent_rollup { collect_rollup_child_task_ids(compiled_plan, &task, &all_tasks) } else { Vec::new() };
+
+    let step_job = state.store.create_runtime_job(RuntimeJob {
+            id: String::new(), workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), task_id: task_id.to_string(), job_kind: RuntimeJobKind::Step,
+            status: RuntimeJobStatus::Running, provider: Some(binding.provider), transport: Some(binding.transport), agent_id: Some(agent_id.clone()), conversation_id: None,
+            model: binding.telemetry.effective_model.clone(), effort: binding.effort, attempt_count: 1, last_error: None,
+            payload_json: json!({ "step_id": step_id, "lane_index": lane_index, "session_key": session_key, "phase": step_phase, "step_role": step_role, "child_task_ids": child_task_ids, "session_strategy": session_strategy }),
+            started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
+        }).await?;
+
+    let (working_dir, worktree_pair) = match provision_step_worktree(state, workspace_id, workspace_root, run_id, &task, &agent_id).await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Failed, Some(&err.to_string())).await;
+            return Err(err);
+        }
+    };
+
+    let prompt_bundle = build_live_task_prompt_parts(state, workspace_id, workspace_root, run_id, &agent_id, &task, compiled_plan, &working_dir, compatible_session.as_ref()).await;
+
+    let mut dispatch_payload = json!({
+        "provider": binding.provider, "transport": binding.transport, "agent_id": agent_id, "phase": step_phase, "step_role": step_role, "child_task_ids": child_task_ids,
+        "inherited_from_parent": inherited_from_parent, "session_strategy": session_strategy, "prefix_sha256": prompt_bundle.prefix_sha256,
+        "parent_session_id": session_continuation.as_ref().map(|c| match c { SessionContinuation::Resume { session_id } | SessionContinuation::Fork { session_id } => session_id.as_str() }),
+    });
+    if let Some(obj) = dispatch_payload.as_object_mut() {
+        binding.telemetry.write_to_json_object(obj, None);
+        obj.insert("workspace_id".to_string(), json!(workspace_id));
+        obj.insert("workspace_root".to_string(), json!(crate::workspace_path::normalize_workspace_root_path(&workspace_root.to_string_lossy())));
+    }
+    let _ = state.store.append_audit_event(workspace_id, Some(run_id), Some(task_id), Some(&agent_id), "orchestrator.step_dispatched", "system", dispatch_payload).await;
+    let start_msg = if is_parent_rollup { "Parent rollup optimization started" } else { "Worker started execution" };
+    let _ = state.store.report_task_progress(workspace_id, Some(run_id), task_id, &agent_id, Some(5), start_msg).await;
+
+    let (effective_prompt, effective_sys_prompt, conversation_history) = match binding.transport {
+        AgentTransport::CodexApi | AgentTransport::GeminiApi => (prompt_bundle.delta_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), compatible_session.as_ref().map(|s| s.turns.clone()).unwrap_or_default()),
+        AgentTransport::AntigravityConversation => (prompt_bundle.delta_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), Vec::new()),
+        AgentTransport::CodexExec | AgentTransport::CodexAppServer => {
+            if session_continuation.is_some() {
+                (prompt_bundle.delta_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), Vec::new())
+            } else { (prompt_bundle.full_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), Vec::new()) }
+        }
+        _ => (prompt_bundle.full_prompt.clone(), None, Vec::new()),
+    };
+
+    let mut exec_metadata = task.metadata.clone();
+    let resolved_ws_root =
+        enrich_workspace_exec_metadata(state, &mut exec_metadata, workspace_id, workspace_root).await;
+    if let Some(obj) = exec_metadata.as_object_mut() { obj.insert("fallback_full_prompt".to_string(), json!(prompt_bundle.fallback_full_prompt)); }
+
+    let cache_key = Some(format!("lokiro:{}:ctx:{}", workspace_id, prompt_bundle.workspace_prefix_hash));
+
+    let approval_callback = if binding.transport == AgentTransport::CodexAppServer {
+        Some(spawn_approval_bridge_relay( state.clone(), workspace_id.to_string(), Some(run_id.to_string()), Some(task_id.to_string()), Some(agent_id.clone()), ).into_callback())
+    } else { None };
+
+    let (events_tx, events_rx) = mpsc::channel(64);
+    let runtime_telemetry = Arc::new(tokio::sync::Mutex::new(RuntimeTelemetryState::new(binding.telemetry.clone())));
+    let events_handle = spawn_adapter_event_relay(
+        state.store.clone(), workspace_id.to_string(), Some(run_id.to_string()), task_id.to_string(), agent_id.clone(), step_phase,
+        TelemetryRelayContext { transport: binding.transport, shared: runtime_telemetry.clone(), sync_agent_metadata: true, job_ids: vec![step_job.id.clone()] }, inherited_from_parent, events_rx,
+    );
+
+    let ctx = ExecutionContext {
+        workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), step_id: step_id.to_string(), agent_id: agent_id.clone(), task: task.clone(),
+        workspace_root: resolved_ws_root, working_dir: working_dir.clone(), mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
+        prompt: effective_prompt.clone(), system_prompt: effective_sys_prompt, session_continuation, cache_key, conversation_history,
+        model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: approval_callback, metadata: exec_metadata,
+    };
+
+    let outcome = match adapter.execute(ctx, events_tx).await {
+        Ok(outcome) => { let _ = events_handle.await; outcome }
+        Err(err) => {
+            let _ = events_handle.await;
+            let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Failed, Some(&err.to_string())).await;
+            if let Some((wt_info, target_branch)) = worktree_pair {
+                let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
+                let _ = cleanup_worktree_only(state, &pending).await;
+            }
+            return Err(err);
+        }
+    };
+
+    let (final_telemetry, conv_id) = finalize_live_execution_telemetry(state, workspace_id, run_id, task_id, step_id, &[&agent_id], &agent_id, binding.provider, binding.transport, step_phase, &effective_prompt, &runtime_telemetry, &outcome).await;
+
+    if let Some(ref cid) = conv_id {
+        let mut next_turns = compatible_session.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
+        append_session_turn_bounded(&mut next_turns, effective_prompt, outcome.summary.clone());
+
+        let mut seen_task_ids = compatible_session.as_ref().map(|s| s.seen_task_ids.clone()).unwrap_or_default();
+        if !seen_task_ids.iter().any(|id| id == &task.id) { seen_task_ids.push(task.id.clone()); }
+
+        let session = SharedConversationSession {
+            conversation_id: cid.clone(), provider: binding.provider, transport: binding.transport, model: final_telemetry.effective_model.clone(), turns: next_turns,
+            frozen_system_prompt: Some(prompt_bundle.effective_system_prefix), prefix_sha256: Some(prompt_bundle.prefix_sha256), seen_doc_versions: prompt_bundle.delivered_doc_versions, seen_message_ids: prompt_bundle.delivered_message_ids,
+            seen_handoff_fingerprints: prompt_bundle.delivered_handoff_fingerprints, seen_supplement_count: prompt_bundle.total_supplement_count, seen_task_ids,
+        };
+        // Always persist under task's own session key (`task:<id>`) for revision retries & conflict forks.
+        save_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key, &session).await;
+        // Only update the shared/parent key for explicit serial resume or parent roll-up;
+        // NEVER overwrite the immutable parent decompose anchor on `parent_fork`.
+        if matches!(session_strategy, "serial_sibling_resume" | "parent_rollup_resume")
+            && let Some(ref sk) = session_key
+        { save_workspace_shared_session(&state.store, workspace_id, Some(run_id), sk, &session).await; }
+        sync_shared_conv_meta(state, task_id, cid, binding.provider, binding.transport, Some(workspace_id)).await;
+    }
+
+    if let Some(candidate) = extract_generated_title_from_outcome(&outcome) {
+        maybe_sync_generated_task_title(&state.store, task_id, &candidate, "execution_outcome").await;
+    }
+
+    if let Err(err) = reconcile_task_outcome(state, workspace_id, run_id, compiled_plan, &task, &agent_id, &outcome.summary, worktree_pair).await
+    { let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Failed, Some(&err.to_string())).await; return Err(err); }
+
+    let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Completed, None).await;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_live_execution_telemetry(
+    state: &AppState, workspace_id: &str, run_id: &str, task_id: &str, step_id: &str, agent_ids: &[&str], primary_agent_id: &str, provider: AgentProvider,
+    transport: AgentTransport, step_phase: &str, prompt_for_usage: &str, runtime_telemetry: &Arc<tokio::sync::Mutex<RuntimeTelemetryState>>, outcome: &lokiro_runtime::ExecutionOutcome,
+) -> (ModelTelemetrySpec, Option<String>) {
+    let (final_telemetry, conv_id) = {
+        let mut guard = runtime_telemetry.lock().await;
+        guard.merge_outcome(outcome);
+        let needs_sync = guard.mark_sync_needed();
+        let (tel, cid) = (guard.telemetry.clone(), guard.conversation_id.clone());
+        drop(guard);
+        if let Some((sync_tel, sync_cid)) = needs_sync {
+            for aid in agent_ids { sync_agent_model_telemetry(&state.store, aid, &sync_tel, sync_cid.as_deref()).await; }
+        }
+        (tel, cid)
+    };
+    record_antigravity_project_outcome(state, workspace_id, Some(run_id), Some(task_id), Some(primary_agent_id), step_phase, outcome).await;
+    record_step_usage(state, workspace_id, Some(run_id), Some(task_id), Some(step_id), Some(primary_agent_id), provider, transport, final_telemetry.effective_model.as_deref(), step_phase, prompt_for_usage, outcome).await;
+    (final_telemetry, conv_id)
+}
+
+async fn sync_shared_conv_meta(state: &AppState, task_id: &str, cid: &str, provider: AgentProvider, transport: AgentTransport, workspace_id: Option<&str>) {
+    let mut kvs = vec![("shared_conversation_id", json!(cid)), ("shared_conversation_provider", json!(provider.as_str())), ("shared_conversation_transport", json!(transport.as_str()))];
+    if let Some(ws_id) = workspace_id { kvs.push(("workspace_id", json!(ws_id))); }
+    merge_task_metadata(state, task_id, &kvs).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_live_shared_group(
+    state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, compiled_plan: &CompiledPlan, parent_task_id: &str, steps_and_tasks: &[(lokiro_core::RunStep, TaskNode)], binding: ResolvedLiveBinding,
+) -> LokiroResult<()> {
+    let Some(adapter) = binding.adapter else { return Ok(()); };
+
+    let parent_task = state.store.get_task(parent_task_id).await.ok();
+    let parent_title = parent_task.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| parent_task_id.to_string());
+
+    struct PreparedSibling { task: TaskNode, agent_id: String, job_id: String, working_dir: std::path::PathBuf, worktree_pair: Option<(lokiro_runtime::WorktreeInfo, String)> }
+
+    let mut prepared: Vec<PreparedSibling> = Vec::with_capacity(steps_and_tasks.len());
+    let sibling_count = steps_and_tasks.len();
+
+    let cleanup_prepared = |items: Vec<PreparedSibling>, fail_err: LokiroError| {
+        let state = state.clone();
+        let workspace_id = workspace_id.to_string();
+        let run_id = run_id.to_string();
+        async move {
+            let err_msg = fail_err.to_string();
+            for p in items {
+                let _ = state.store.finish_runtime_job(&p.job_id, RuntimeJobStatus::Failed, Some(&err_msg)).await;
+                if let Some((wt_info, target_branch)) = p.worktree_pair {
+                    let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.clone(), task_id: p.task.id.clone() };
+                    let _ = cleanup_worktree_only(&state, &pending).await;
+                }
+                handle_worker_step_error(&state, &workspace_id, &run_id, &p.task.id, &p.agent_id, &fail_err).await;
+            }
+        }
+    };
+
+    for (step, task) in steps_and_tasks {
+        let agent_id = format!("live-{}-{}-{}", binding.provider.as_str(), short_id(run_id), short_id(&task.id));
+
+        let mut agent_meta = json!({ "lane": step.lane_index, "shared_conversation": true, "shared_parent_task_id": parent_task_id });
+        if let Some(obj) = agent_meta.as_object_mut() { binding.telemetry.write_to_json_object(obj, None); }
+
+        if let Err(err) = state.store.register_agent(AgentInfo {
+                id: agent_id.clone(), workspace_id: workspace_id.to_string(), name: format!("{} Shared Worker ({})", binding.provider.as_str(), task.title), provider: binding.provider, transport: binding.transport, status: AgentStatus::Idle,
+                capabilities: task.metadata.get("role_tag").and_then(Value::as_str).map(|r| vec![r.to_string()]).unwrap_or_default(), current_task_id: None, last_heartbeat_at: Utc::now(), metadata: agent_meta, registered_at: Utc::now(),
+            }).await
+        { cleanup_prepared(prepared, LokiroError::Runtime(err.to_string())).await; return Err(err); }
+
+        match state.store.claim_task_atomic(workspace_id, Some(run_id), &task.id, &agent_id, Some(600)).await
+        {
+            Ok(claimed) => state.track_leases(&claimed.leases),
+            Err(err) => {
+                let err_copy = match &err { LokiroError::Conflict(msg) => LokiroError::Conflict(msg.clone()), other => LokiroError::Runtime(other.to_string()) };
+                cleanup_prepared(prepared, err_copy).await;
+                return Err(err);
+            }
+        }
+
+        let job = match state.store.create_runtime_job(RuntimeJob {
+                id: String::new(), workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), task_id: task.id.clone(), job_kind: RuntimeJobKind::SharedGroup,
+                status: RuntimeJobStatus::Running, provider: Some(binding.provider), transport: Some(binding.transport), agent_id: Some(agent_id.clone()),
+                conversation_id: None, model: binding.telemetry.effective_model.clone(), effort: binding.effort, attempt_count: 1, last_error: None,
+                payload_json: json!({ "parent_task_id": parent_task_id, "step_id": step.id, "lane_index": step.lane_index }), started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
+            }).await
+        {
+            Ok(j) => j,
+            Err(err) => { let err_copy = LokiroError::Runtime(err.to_string()); cleanup_prepared(prepared, err_copy).await; return Err(err); }
+        };
+
+        let mut dispatch_payload = json!({
+            "provider": binding.provider, "transport": binding.transport, "agent_id": agent_id, "phase": "executing", "step_role": "leaf", "shared_conversation": true, "shared_parent_task_id": parent_task_id, "shared_sibling_count": sibling_count,
+        });
+        if let Some(obj) = dispatch_payload.as_object_mut() {
+            binding.telemetry.write_to_json_object(obj, None);
+            obj.insert("workspace_id".to_string(), json!(workspace_id));
+            obj.insert("workspace_root".to_string(), json!(crate::workspace_path::normalize_workspace_root_path(&workspace_root.to_string_lossy())));
+        }
+        let _ = state.store.append_audit_event(workspace_id, Some(run_id), Some(&task.id), Some(&agent_id), "orchestrator.step_dispatched", "system", dispatch_payload).await;
+        let _ = state.store.report_task_progress(workspace_id, Some(run_id), &task.id, &agent_id, Some(5), "Shared worker started execution").await;
+
+        match provision_step_worktree(state, workspace_id, workspace_root, run_id, task, &agent_id).await
+        {
+            Ok((working_dir, worktree_pair)) => {
+                prepared.push(PreparedSibling { task: task.clone(), agent_id, job_id: job.id, working_dir, worktree_pair });
+            }
+            Err(err) => {
+                let _ = state.store.finish_runtime_job(&job.id, RuntimeJobStatus::Failed, Some(&err.to_string())).await;
+                handle_worker_step_error(state, workspace_id, run_id, &task.id, &agent_id, &err).await;
+                cleanup_prepared(prepared, LokiroError::Runtime(err.to_string())).await;
+                return Err(err);
+            }
+        }
+    }
+
+    let prompt_entries: Vec<(&TaskNode, &str, &Path)> = prepared.iter().map(|p| (&p.task, p.agent_id.as_str(), p.working_dir.as_path())).collect();
+    let (static_system_prefix, dynamic_batch_body, workspace_prefix_hash) = build_shared_group_prompt(state, workspace_id, workspace_root, run_id, parent_task_id, &parent_title, compiled_plan, &prompt_entries).await;
+
+    let lead = &prepared[0];
+    let targets: Vec<(String, String)> = prepared.iter().map(|p| (p.task.id.clone(), p.agent_id.clone())).collect();
+    let job_ids: Vec<String> = prepared.iter().map(|p| p.job_id.clone()).collect();
+
+    let (events_tx, events_rx) = mpsc::channel(64);
+    let runtime_telemetry = Arc::new(tokio::sync::Mutex::new(RuntimeTelemetryState::new(binding.telemetry.clone())));
+    let events_handle = spawn_shared_group_event_relay(
+        state.store.clone(), workspace_id.to_string(), run_id.to_string(), parent_task_id.to_string(), targets, TelemetryRelayContext { transport: binding.transport, shared: runtime_telemetry.clone(), sync_agent_metadata: true, job_ids }, events_rx,
+    );
+
+    let full_group_prompt = format!("{static_system_prefix}\n\n{dynamic_batch_body}");
+    let mut group_meta = lead.task.metadata.clone();
+    clear_exec_conversation_title_override(&mut group_meta);
+    if let Some(obj) = group_meta.as_object_mut() {
+        obj.insert("conversation_tags".to_string(), json!(["shared-context", format!("parent:{parent_task_id}")]));
+        obj.insert("fallback_full_prompt".to_string(), json!(full_group_prompt));
+    }
+    let resolved_ws_root =
+        enrich_workspace_exec_metadata(state, &mut group_meta, workspace_id, workspace_root).await;
+
+    let mut group_anchor_task = parent_task.unwrap_or_else(|| lead.task.clone());
+    if group_anchor_task.isolation_mode == IsolationMode::ReadOnly { group_anchor_task.isolation_mode = lead.task.isolation_mode; }
+
+    let (effective_group_prompt, effective_group_sys_prompt) = match binding.transport {
+        AgentTransport::CodexApi
+        | AgentTransport::GeminiApi
+        | AgentTransport::AntigravityConversation => (dynamic_batch_body.clone(), Some(static_system_prefix.clone())), _ => (full_group_prompt.clone(), None),
+    };
+
+    let prompt_for_usage = full_group_prompt;
+    let step_id_for_usage = format!("shared-{}", short_id(parent_task_id));
+    let ctx = ExecutionContext {
+        workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), step_id: step_id_for_usage.clone(), agent_id: lead.agent_id.clone(), task: group_anchor_task,
+        workspace_root: resolved_ws_root.clone(), working_dir: resolved_ws_root, mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
+        prompt: effective_group_prompt, system_prompt: effective_group_sys_prompt, session_continuation: None,
+        cache_key: Some(format!("lokiro:{workspace_id}:ctx:{workspace_prefix_hash}")), conversation_history: Vec::new(), model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: None, metadata: group_meta,
+    };
+
+    let outcome = match adapter.execute(ctx, events_tx).await {
+        Ok(outcome) => { let _ = events_handle.await; outcome }
+        Err(err) => { let _ = events_handle.await; cleanup_prepared(prepared, LokiroError::Runtime(err.to_string())).await; return Err(err); }
+    };
+
+    let agent_refs: Vec<&str> = prepared.iter().map(|p| p.agent_id.as_str()).collect();
+    let (final_telemetry, conv_id) = finalize_live_execution_telemetry(
+        state, workspace_id, run_id, parent_task_id, &step_id_for_usage, &agent_refs, &lead.agent_id, binding.provider, binding.transport, "executing", &prompt_for_usage, &runtime_telemetry, &outcome,
+    ).await;
+
+    if let Some(ref cid) = conv_id {
+        let prefix_sha = short_sha256(&static_system_prefix);
+        let session = SharedConversationSession {
+            conversation_id: cid.clone(), provider: binding.provider, transport: binding.transport, model: final_telemetry.effective_model.clone(), turns: Vec::new(),
+            frozen_system_prompt: Some(static_system_prefix), prefix_sha256: Some(prefix_sha), seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(),
+            seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: prepared.iter().map(|p| p.task.id.clone()).collect(),
+        };
+        save_workspace_shared_session(&state.store, workspace_id, Some(run_id), parent_task_id, &session).await;
+        merge_task_metadata(state, parent_task_id, &[("shared_conversation_id", json!(cid)), ("workspace_id", json!(workspace_id))]).await;
+    }
+
+    if let Some(candidate) = extract_generated_title_from_outcome(&outcome) {
+        maybe_sync_generated_task_title(&state.store, parent_task_id, &candidate, "shared_execution_outcome").await;
+    }
+
+    for p in prepared {
+        if let Some(ref cid) = conv_id { sync_shared_conv_meta(state, &p.task.id, cid, binding.provider, binding.transport, None).await; }
+        if let Err(err) = reconcile_task_outcome(state, workspace_id, run_id, compiled_plan, &p.task, &p.agent_id, &outcome.summary, p.worktree_pair).await
+        { let _ = state.store.finish_runtime_job(&p.job_id, RuntimeJobStatus::Failed, Some(&err.to_string())).await; return Err(err); }
+        let _ = state.store.finish_runtime_job(&p.job_id, RuntimeJobStatus::Completed, None).await;
+    }
+
+    Ok(())
+}
+
+pub(super) async fn commit_worktree_and_check_ahead(state: &AppState, wt_info: &lokiro_runtime::WorktreeInfo, target_branch: &str, task_id: &str, task_title: &str) -> (Option<String>, bool) {
+    let diff_summary = match state.worktree_mgr.capture_diff_summary(&wt_info.worktree_path).await
+    { Ok(diff) if !diff.changed_files.is_empty() => { Some(format!("{} files: {}", diff.changed_files.len(), diff.stat)) } _ => None };
+    let committed = {
+        let lock = state.repo_lock(wt_info.repo_root.clone()).await;
+        let _guard = lock.lock().await;
+        state.worktree_mgr.commit_worktree_changes(&wt_info.worktree_path, &format!("lokiro({}): {}", short_id(task_id), task_title)).await.ok().flatten()
+    };
+    let has_commits = committed.is_some()
+        || state.worktree_mgr.has_commits_ahead(&wt_info.repo_root, &wt_info.branch, target_branch).await;
+    (diff_summary, has_commits)
+}

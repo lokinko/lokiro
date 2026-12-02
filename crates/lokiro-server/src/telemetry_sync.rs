@@ -12,10 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use lokiro_core::{
-    AgentProvider, AgentTransport, AuditEvent, LlmUsageRecord, default_context_window,
-    estimate_tokens,
-};
+use lokiro_core::{ AgentProvider, AgentTransport, AuditEvent, LlmUsageRecord, default_context_window, estimate_tokens };
 use lokiro_store::Store;
 
 type TranscriptCacheKey = (String, PathBuf, Option<String>, usize, Option<String>, String);
@@ -29,41 +26,24 @@ fn transcript_fingerprint_cache() -> &'static Mutex<HashMap<TranscriptCacheKey, 
 }
 
 #[derive(Debug, Deserialize)]
-struct MinimalToolCall {
-    #[serde(default)]
-    name: Option<String>,
-}
+struct MinimalToolCall { #[serde(default)] name: Option<String> }
 
 #[derive(Debug, Deserialize)]
 struct MinimalTranscriptLine {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-    #[serde(default)]
-    created_at: Option<String>,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    step_index: Option<u64>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    input_tokens: Option<u64>,
-    #[serde(default)]
-    cache_read_tokens: Option<u64>,
-    #[serde(default)]
-    cache_write_tokens: Option<u64>,
-    #[serde(default)]
-    cache_creation_input_tokens: Option<u64>,
-    #[serde(default)]
-    output_tokens: Option<u64>,
-    #[serde(default)]
-    thinking_tokens: Option<u64>,
-    #[serde(default)]
-    thinking_output_tokens: Option<u64>,
-    #[serde(default)]
-    thinking: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<MinimalToolCall>>,
+    #[serde(rename = "type", default)] kind: Option<String>,
+    #[serde(default)] created_at: Option<String>,
+    #[serde(default)] content: Option<String>,
+    #[serde(default)] step_index: Option<u64>,
+    #[serde(default)] model: Option<String>,
+    #[serde(default)] input_tokens: Option<u64>,
+    #[serde(default)] cache_read_tokens: Option<u64>,
+    #[serde(default)] cache_write_tokens: Option<u64>,
+    #[serde(default)] cache_creation_input_tokens: Option<u64>,
+    #[serde(default)] output_tokens: Option<u64>,
+    #[serde(default)] thinking_tokens: Option<u64>,
+    #[serde(default)] thinking_output_tokens: Option<u64>,
+    #[serde(default)] thinking: Option<String>,
+    #[serde(default)] tool_calls: Option<Vec<MinimalToolCall>>,
 }
 
 /// Resolves the local Antigravity `brain` root directory, respecting `ANTIGRAVITY_BRAIN_DIR`
@@ -72,14 +52,10 @@ struct MinimalTranscriptLine {
 pub fn resolve_antigravity_brain_dir() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("ANTIGRAVITY_BRAIN_DIR") {
         let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+        if !trimmed.is_empty() { return Some(PathBuf::from(trimmed)); }
     }
 
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)?;
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)?;
     let candidate = home.join(".gemini").join("antigravity").join("brain");
     candidate.is_dir().then_some(candidate)
 }
@@ -97,87 +73,37 @@ pub struct ConversationBinding {
 
 /// Scans `audit_events` for Antigravity `conversation_id`s, parses their local `transcript.jsonl`
 /// turns, and idempotently upserts them into SQLite (`llm_usage_records`).
-pub async fn sync_workspace_antigravity_telemetry(
-    store: &Store,
-    workspace_id: &str,
-    audit_events: &[AuditEvent],
-) -> usize {
-    let Some(brain_dir) = resolve_antigravity_brain_dir() else {
-        return 0;
-    };
+pub async fn sync_workspace_antigravity_telemetry(store: &Store, workspace_id: &str, audit_events: &[AuditEvent]) -> usize {
+    let Some(brain_dir) = resolve_antigravity_brain_dir() else { return 0; };
 
     let mut bindings: BTreeMap<String, ConversationBinding> = BTreeMap::new();
     for ev in audit_events {
-        let Some(conv_id) = ev
-            .payload
-            .get("conversation_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
+        let Some(conv_id) = ev.payload.get("conversation_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        else { continue; };
 
         // Ignore non-Antigravity providers if explicitly specified.
         if let Some(prov) = ev.payload.get("provider").and_then(Value::as_str)
             && !prov.eq_ignore_ascii_case("antigravity")
-        {
-            continue;
-        }
+        { continue; }
 
-        let phase = ev
-            .payload
-            .get("phase")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("executing")
-            .to_string();
+        let phase = ev.payload.get("phase").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("executing").to_string();
 
-        let model = ev
-            .payload
-            .get("effective_model")
-            .or_else(|| ev.payload.get("actual_model"))
-            .or_else(|| ev.payload.get("model"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let model = ev.payload.get("effective_model").or_else(|| ev.payload.get("actual_model")).or_else(|| ev.payload.get("model")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
 
-        let entry = bindings
-            .entry(conv_id.to_string())
-            .or_insert_with(|| ConversationBinding {
-                workspace_id: workspace_id.to_string(),
-                primary_task_id: ev.task_id.clone(),
-                candidate_task_ids: Vec::new(),
-                run_id: ev.run_id.clone(),
-                agent_id: ev.agent_id.clone(),
-                phase: phase.clone(),
-                fallback_model: model.clone(),
+        let entry = bindings.entry(conv_id.to_string()).or_insert_with(|| ConversationBinding {
+                workspace_id: workspace_id.to_string(), primary_task_id: ev.task_id.clone(), candidate_task_ids: Vec::new(), run_id: ev.run_id.clone(), agent_id: ev.agent_id.clone(), phase: phase.clone(), fallback_model: model.clone(),
             });
 
-        if entry.primary_task_id.is_none() {
-            entry.primary_task_id = ev.task_id.clone();
-        }
+        if entry.primary_task_id.is_none() { entry.primary_task_id = ev.task_id.clone(); }
         if let Some(ref tid) = ev.task_id
             && !entry.candidate_task_ids.contains(tid)
-        {
-            entry.candidate_task_ids.push(tid.clone());
-        }
-        if entry.run_id.is_none() {
-            entry.run_id = ev.run_id.clone();
-        }
-        if entry.agent_id.is_none() {
-            entry.agent_id = ev.agent_id.clone();
-        }
-        if model.is_some() {
-            entry.fallback_model = model;
-        }
+        { entry.candidate_task_ids.push(tid.clone()); }
+        if entry.run_id.is_none() { entry.run_id = ev.run_id.clone(); }
+        if entry.agent_id.is_none() { entry.agent_id = ev.agent_id.clone(); }
+        if model.is_some() { entry.fallback_model = model; }
     }
 
-    if bindings.is_empty() {
-        return 0;
-    }
+    if bindings.is_empty() { return 0; }
 
     let mut all_records = Vec::new();
     for (conv_id, binding) in &bindings {
@@ -185,85 +111,40 @@ pub async fn sync_workspace_antigravity_telemetry(
         all_records.append(&mut parsed);
     }
 
-    if all_records.is_empty() {
-        return 0;
-    }
+    if all_records.is_empty() { return 0; }
 
     match store.upsert_llm_usage_batch(all_records).await {
         Ok(n) => n,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to upsert Antigravity transcript telemetry batch");
-            0
-        }
+        Err(err) => { tracing::warn!(error = %err, "failed to upsert Antigravity transcript telemetry batch"); 0 }
     }
 }
 
 /// Syncs a single Antigravity conversation's transcript turns right after execution finishes.
-pub async fn sync_single_antigravity_conversation(
-    store: &Store,
-    conv_id: &str,
-    binding: &ConversationBinding,
-) -> usize {
-    let Some(brain_dir) = resolve_antigravity_brain_dir() else {
-        return 0;
-    };
+pub async fn sync_single_antigravity_conversation(store: &Store, conv_id: &str, binding: &ConversationBinding) -> usize {
+    let Some(brain_dir) = resolve_antigravity_brain_dir() else { return 0; };
     let records = parse_conversation_transcript_if_changed(&brain_dir, conv_id, binding).await;
-    if records.is_empty() {
-        return 0;
-    }
+    if records.is_empty() { return 0; }
     match store.upsert_llm_usage_batch(records).await {
         Ok(n) => n,
-        Err(err) => {
-            tracing::warn!(error = %err, conv_id = %conv_id, "failed to sync single Antigravity conversation telemetry");
-            0
-        }
+        Err(err) => { tracing::warn!(error = %err, conv_id = %conv_id, "failed to sync single Antigravity conversation telemetry"); 0 }
     }
 }
 
-async fn parse_conversation_transcript_if_changed(
-    brain_dir: &Path,
-    conv_id: &str,
-    binding: &ConversationBinding,
-) -> Vec<LlmUsageRecord> {
-    let transcript_path = brain_dir
-        .join(conv_id)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
+async fn parse_conversation_transcript_if_changed(brain_dir: &Path, conv_id: &str, binding: &ConversationBinding) -> Vec<LlmUsageRecord> {
+    let transcript_path = brain_dir.join(conv_id).join(".system_generated").join("logs").join("transcript.jsonl");
 
-    let Ok(meta) = tokio::fs::metadata(&transcript_path).await else {
-        return Vec::new();
-    };
-    let modified_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let Ok(meta) = tokio::fs::metadata(&transcript_path).await else { return Vec::new(); };
+    let modified_nanos = meta.modified().ok().and_then(|ts| ts.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
     let fingerprint: TranscriptFingerprint = (meta.len(), modified_nanos);
-    let cache_key: TranscriptCacheKey = (
-        binding.workspace_id.clone(),
-        transcript_path.clone(),
-        binding.primary_task_id.clone(),
-        binding.candidate_task_ids.len(),
-        binding.fallback_model.clone(),
-        binding.phase.clone(),
-    );
+    let cache_key: TranscriptCacheKey = (binding.workspace_id.clone(), transcript_path.clone(), binding.primary_task_id.clone(), binding.candidate_task_ids.len(), binding.fallback_model.clone(), binding.phase.clone());
 
     if let Ok(guard) = transcript_fingerprint_cache().lock()
         && guard.get(&cache_key) == Some(&fingerprint)
-    {
-        return Vec::new();
-    }
+    { return Vec::new(); }
 
     let records = parse_conversation_transcript(&transcript_path, conv_id, binding).await;
 
-    if let Ok(mut guard) = transcript_fingerprint_cache().lock() {
-        if guard.len() >= 512 {
-            guard.clear();
-        }
-        guard.insert(cache_key, fingerprint);
-    }
+    if let Ok(mut guard) = transcript_fingerprint_cache().lock() { if guard.len() >= 512 { guard.clear(); } guard.insert(cache_key, fingerprint); }
 
     records
 }
@@ -272,16 +153,11 @@ async fn parse_conversation_transcript_if_changed(
 /// as `idle_ttl_gap` in `LlmUsageRecord.metadata`.
 pub const TRANSCRIPT_IDLE_TTL_GAP_SECONDS: i64 = 240;
 
-pub async fn parse_conversation_transcript(
-    transcript_path: &Path,
-    conv_id: &str,
-    binding: &ConversationBinding,
-) -> Vec<LlmUsageRecord> {
-    let Ok(file) = tokio::fs::File::open(transcript_path).await else {
-        return Vec::new();
-    };
+pub async fn parse_conversation_transcript(transcript_path: &Path, conv_id: &str, binding: &ConversationBinding) -> Vec<LlmUsageRecord> {
+    let Ok(file) = tokio::fs::File::open(transcript_path).await else { return Vec::new(); };
 
-    let mut lines = BufReader::with_capacity(16 * 1024, file).lines();
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut line = String::with_capacity(4096);
     let mut current_task_id = binding.primary_task_id.clone();
     let mut records = Vec::new();
     let mut seen_steps = HashSet::new();
@@ -291,30 +167,20 @@ pub async fn parse_conversation_transcript(
     let mut prev_turn_ts: Option<DateTime<Utc>> = None;
     let mut prev_turn_total_input: u64 = 0;
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<MinimalTranscriptLine>(trimmed) else {
-            continue;
-        };
+        if trimmed.is_empty() { continue; }
+        let Ok(entry) = serde_json::from_str::<MinimalTranscriptLine>(trimmed) else { continue; };
 
-        let line_ts = entry
-            .created_at
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
+        let line_ts = entry.created_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|dt| dt.with_timezone(&Utc));
 
         if let Some((mut prev_rec, prev_ts)) = pending_record.take() {
             let duration_ms: u64 = match (prev_ts, line_ts) {
                 (Some(t0), Some(t1)) if t1 > t0 => {
                     let delta = (t1 - t0).num_milliseconds();
-                    if delta > 0 {
-                        (delta as u64).clamp(200, 180_000)
-                    } else {
-                        0
-                    }
+                    if delta > 0 { (delta as u64).clamp(200, 180_000) } else { 0 }
                 }
                 _ => 0,
             };
@@ -328,118 +194,51 @@ pub async fn parse_conversation_transcript(
 
         if entry.kind.as_deref() == Some("USER_INPUT")
             && let Some(content) = entry.content.as_deref()
-        {
-            for tid in &binding.candidate_task_ids {
-                if content.contains(tid.as_str()) {
-                    current_task_id = Some(tid.clone());
-                    break;
-                }
-            }
-        }
+        { for tid in &binding.candidate_task_ids { if content.contains(tid.as_str()) { current_task_id = Some(tid.clone()); break; } } }
 
         let has_token_fields = entry.input_tokens.is_some()
             || entry.cache_read_tokens.is_some()
             || entry.output_tokens.is_some();
-        if !has_token_fields {
-            continue;
-        }
+        if !has_token_fields { continue; }
 
         let input_tokens = entry.input_tokens.unwrap_or(0);
         let cache_read_tokens = entry.cache_read_tokens.unwrap_or(0);
-        let cache_write_tokens = entry
-            .cache_write_tokens
-            .or(entry.cache_creation_input_tokens)
-            .unwrap_or(0);
+        let cache_write_tokens = entry.cache_write_tokens.or(entry.cache_creation_input_tokens).unwrap_or(0);
         let output_tokens = entry.output_tokens.unwrap_or(0);
 
-        let total_tokens = input_tokens
-            .saturating_add(cache_read_tokens)
-            .saturating_add(cache_write_tokens)
-            .saturating_add(output_tokens);
-        if total_tokens == 0 {
-            continue;
-        }
+        let total_tokens = input_tokens.saturating_add(cache_read_tokens).saturating_add(cache_write_tokens).saturating_add(output_tokens);
+        if total_tokens == 0 { continue; }
 
         let step_index = entry.step_index.unwrap_or(current_idx);
-        if !seen_steps.insert(step_index) {
-            continue;
-        }
+        if !seen_steps.insert(step_index) { continue; }
 
-        let model = entry
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| binding.fallback_model.clone())
-            .unwrap_or_else(|| "antigravity".to_string());
+        let model = entry.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).or_else(|| binding.fallback_model.clone()).unwrap_or_else(|| "antigravity".to_string());
 
-        let thinking_tokens = entry
-            .thinking_tokens
-            .or(entry.thinking_output_tokens)
-            .unwrap_or_else(|| {
-                entry
-                    .thinking
-                    .as_deref()
-                    .filter(|t| !t.trim().is_empty())
-                    .map(|t| (estimate_tokens(t) as u64).min(output_tokens))
-                    .unwrap_or(0)
-            });
+        let thinking_tokens = entry.thinking_tokens.or(entry.thinking_output_tokens).unwrap_or_else(|| { entry.thinking.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (estimate_tokens(t) as u64).min(output_tokens)).unwrap_or(0) });
 
-        let tool_names: Vec<String> = entry
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|tc| tc.name)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let tool_names: Vec<String> = entry.tool_calls.unwrap_or_default().into_iter().filter_map(|tc| tc.name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
 
         let created_at = line_ts.unwrap_or_else(Utc::now);
-        let total_input = input_tokens
-            .saturating_add(cache_read_tokens)
-            .saturating_add(cache_write_tokens);
+        let total_input = input_tokens.saturating_add(cache_read_tokens).saturating_add(cache_write_tokens);
         let context_window = Some(default_context_window(&model));
         let context_used_tokens = Some(total_input.saturating_add(output_tokens));
 
-        let prev_turn_gap_sec = match (prev_turn_ts, line_ts) {
-            (Some(t0), Some(t1)) => Some((t1 - t0).num_seconds().max(0)),
-            _ => None,
-        };
-        let model_switched = prev_turn_model
-            .as_deref()
-            .is_some_and(|pm| !pm.eq_ignore_ascii_case(&model));
+        let prev_turn_gap_sec = match (prev_turn_ts, line_ts) { (Some(t0), Some(t1)) => Some((t1 - t0).num_seconds().max(0)), _ => None };
+        let model_switched = prev_turn_model.as_deref().is_some_and(|pm| !pm.eq_ignore_ascii_case(&model));
         let delta_in = total_input.saturating_sub(prev_turn_total_input);
         let recomputed_prefix = input_tokens.saturating_sub(delta_in);
         let is_cache_drop = prev_turn_total_input > 0
             && recomputed_prefix >= 500
-            && (cache_read_tokens == 0
-                || recomputed_prefix.saturating_mul(5) >= prev_turn_total_input);
+            && (cache_read_tokens == 0 || recomputed_prefix.saturating_mul(5) >= prev_turn_total_input);
         let cache_drop_reason = if is_cache_drop {
-            if model_switched {
-                Some("model_switch")
-            } else if prev_turn_gap_sec.is_some_and(|gap| gap > TRANSCRIPT_IDLE_TTL_GAP_SECONDS) {
+            if model_switched { Some("model_switch") } else if prev_turn_gap_sec.is_some_and(|gap| gap > TRANSCRIPT_IDLE_TTL_GAP_SECONDS) {
                 Some("idle_ttl_gap")
-            } else {
-                Some("prefix_invalidation")
-            }
-        } else {
-            None
-        };
+            } else { Some("prefix_invalidation") }
+        } else { None };
 
-        let mut metadata = json!({
-            "source": "antigravity_transcript",
-            "conversation_id": conv_id,
-            "step_index": step_index,
-            "tool_names": tool_names,
-            "model_switched": model_switched,
-        });
-        if let Some(gap) = prev_turn_gap_sec {
-            metadata["prev_turn_gap_sec"] = json!(gap);
-        }
-        if let Some(reason) = cache_drop_reason {
-            metadata["cache_drop_reason"] = json!(reason);
-        }
+        let mut metadata = json!({ "source": "antigravity_transcript", "conversation_id": conv_id, "step_index": step_index, "tool_names": tool_names, "model_switched": model_switched });
+        if let Some(gap) = prev_turn_gap_sec { metadata["prev_turn_gap_sec"] = json!(gap); }
+        if let Some(reason) = cache_drop_reason { metadata["cache_drop_reason"] = json!(reason); }
 
         prev_turn_model = Some(model.clone());
         prev_turn_ts = line_ts;
@@ -447,41 +246,17 @@ pub async fn parse_conversation_transcript(
 
         pending_record = Some((
             LlmUsageRecord {
-                id: format!("agy-transcript:{conv_id}:{step_index}"),
-                workspace_id: binding.workspace_id.clone(),
-                run_id: binding.run_id.clone(),
-                task_id: current_task_id.clone(),
-                step_id: Some(format!("turn-{step_index}")),
-                agent_id: binding.agent_id.clone(),
-                provider: AgentProvider::Antigravity,
-                transport: AgentTransport::AntigravityConversation,
-                model,
-                phase: binding.phase.clone(),
-                input_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                output_tokens,
-                thinking_tokens,
-                context_window,
-                context_used_tokens,
-                ttft_ms: None,
-                streaming_ms: None,
-                duration_ms: 0,
-                tool_calls_count: tool_names.len() as u64,
-                tool_exec_ms: 0,
-                cost_usd: None,
-                cache_savings_usd: None,
-                estimated: false,
-                metadata,
-                created_at,
+                id: format!("agy-transcript:{conv_id}:{step_index}"), workspace_id: binding.workspace_id.clone(), run_id: binding.run_id.clone(),
+                task_id: current_task_id.clone(), step_id: Some(format!("turn-{step_index}")), agent_id: binding.agent_id.clone(), provider: AgentProvider::Antigravity,
+                transport: AgentTransport::AntigravityConversation, model, phase: binding.phase.clone(), input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+                thinking_tokens, context_window, context_used_tokens, ttft_ms: None, streaming_ms: None, duration_ms: 0, tool_calls_count: tool_names.len() as u64,
+                tool_exec_ms: 0, cost_usd: None, cache_savings_usd: None, estimated: false, metadata, created_at,
             },
             line_ts,
         ));
     }
 
-    if let Some((prev_rec, _)) = pending_record {
-        records.push(prev_rec);
-    }
+    if let Some((prev_rec, _)) = pending_record { records.push(prev_rec); }
 
     records
 }

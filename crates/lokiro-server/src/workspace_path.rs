@@ -1,155 +1,22 @@
 //! Workspace root path normalization and resolution helpers for `lokiro-server`.
 //!
-//! Mirrors the canonical path rules in `lokiro-core` while additionally resolving
-//! relative local paths (such as `.` or `./subproject`) against the server's current
-//! working directory, without mangling POSIX-style test paths (such as `/tmp/repo-crud`)
-//! on Windows.
+//! Re-exports canonical lexical path helpers from `lokiro-core` and `lokiro-runtime` while
+//! additionally resolving relative local paths (such as `.` or `./subproject`) against the
+//! server's current working directory, without mangling POSIX-style test paths (such as
+//! `/tmp/repo-crud`) on Windows.
 
 use chrono::Utc;
 use uuid::Uuid;
 
+pub use lokiro_core::{
+    default_workspace_name_from_path, normalize_workspace_root_path, workspace_path_key,
+};
 use lokiro_core::{
     AntigravityProjectDescriptor, IsolationMode, LokiroError, LokiroResult, Workspace,
     WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus,
 };
+pub use lokiro_runtime::normalize_antigravity_project_path;
 use lokiro_store::Store;
-
-/// Pure lexical normalization for a workspace `root_path`.
-pub fn normalize_workspace_root_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    let mut s = trimmed.replace('\\', "/");
-    let mut is_unc = false;
-
-    if let Some(rest) = s.strip_prefix("//?/") {
-        if rest.len() >= 4
-            && rest[..3].eq_ignore_ascii_case("unc")
-            && rest.as_bytes()[3] == b'/'
-        {
-            is_unc = true;
-            s = rest[4..].to_string();
-        } else {
-            s = rest.to_string();
-        }
-    } else if s.starts_with("//") && !s.starts_with("///") {
-        is_unc = true;
-        s = s[2..].to_string();
-    }
-
-    enum RootKind {
-        Unc,
-        Posix,
-        WindowsDriveRooted(char),
-        WindowsDriveRelative(char),
-        Relative,
-    }
-
-    let (root_kind, remainder): (RootKind, &str) = if is_unc {
-        (RootKind::Unc, s.trim_start_matches('/'))
-    } else if s.starts_with('/') {
-        (RootKind::Posix, s.trim_start_matches('/'))
-    } else {
-        let bytes = s.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            let drive = (bytes[0] as char).to_ascii_uppercase();
-            if bytes.len() == 2 {
-                (RootKind::WindowsDriveRooted(drive), "")
-            } else if bytes[2] == b'/' {
-                (
-                    RootKind::WindowsDriveRooted(drive),
-                    s[3..].trim_start_matches('/'),
-                )
-            } else {
-                (RootKind::WindowsDriveRelative(drive), &s[2..])
-            }
-        } else {
-            (RootKind::Relative, s.as_str())
-        }
-    };
-
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in remainder.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            match root_kind {
-                RootKind::Relative | RootKind::WindowsDriveRelative(_) => {
-                    if let Some(&last) = segments.last() {
-                        if last != ".." {
-                            segments.pop();
-                        } else {
-                            segments.push("..");
-                        }
-                    } else {
-                        segments.push("..");
-                    }
-                }
-                RootKind::Unc => {
-                    if segments.len() > 2 {
-                        segments.pop();
-                    }
-                }
-                RootKind::Posix | RootKind::WindowsDriveRooted(_) => {
-                    segments.pop();
-                }
-            }
-        } else {
-            segments.push(seg);
-        }
-    }
-
-    match root_kind {
-        RootKind::Unc => format!("//{}", segments.join("/")),
-        RootKind::Posix => {
-            if segments.is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{}", segments.join("/"))
-            }
-        }
-        RootKind::WindowsDriveRooted(drive) => {
-            if segments.is_empty() {
-                format!("{drive}:/")
-            } else {
-                format!("{drive}:/{}", segments.join("/"))
-            }
-        }
-        RootKind::WindowsDriveRelative(drive) => {
-            if segments.is_empty() {
-                format!("{drive}:")
-            } else {
-                format!("{drive}:{}", segments.join("/"))
-            }
-        }
-        RootKind::Relative => {
-            if segments.is_empty() {
-                ".".to_string()
-            } else {
-                segments.join("/")
-            }
-        }
-    }
-}
-
-fn is_windows_case_insensitive_path(normalized: &str) -> bool {
-    let bytes = normalized.as_bytes();
-    normalized.starts_with("//")
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-}
-
-/// Computes a canonical comparison key for grouping tasks into the same Workspace.
-pub fn workspace_path_key(raw: &str) -> String {
-    let normalized = normalize_workspace_root_path(raw);
-    if is_windows_case_insensitive_path(&normalized) {
-        normalized.to_lowercase()
-    } else {
-        normalized
-    }
-}
 
 /// Returns `true` if `trimmed` is already rooted (POSIX `/...`, UNC `\\...` / `//...`,
 /// extended `\\?\...`, or Windows drive `C:...`).
@@ -180,38 +47,6 @@ pub fn resolve_local_workspace_root_path(raw: &str) -> String {
     normalize_workspace_root_path(trimmed)
 }
 
-/// Derives a default Workspace display name from a path basename.
-pub fn default_workspace_name_from_path(normalized: &str) -> String {
-    let norm = normalize_workspace_root_path(normalized);
-    if norm.is_empty() || norm == "/" || norm == "." || norm == ".." {
-        return "workspace".to_string();
-    }
-
-    let trimmed = norm.trim_end_matches('/');
-    let bytes = trimmed.as_bytes();
-    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return (bytes[0] as char).to_ascii_uppercase().to_string();
-    }
-
-    let candidate = trimmed
-        .rsplit('/')
-        .find(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
-        .unwrap_or("");
-
-    if candidate.is_empty() {
-        "workspace".to_string()
-    } else if candidate.len() == 2
-        && candidate.as_bytes()[0].is_ascii_alphabetic()
-        && candidate.as_bytes()[1] == b':'
-    {
-        (candidate.as_bytes()[0] as char)
-            .to_ascii_uppercase()
-            .to_string()
-    } else {
-        candidate.to_string()
-    }
-}
-
 /// Resolves the host Antigravity session workspace root from official env vars
 /// (`ANTIGRAVITY_WORKSPACE_ROOT`, `ANTIGRAVITY_PROJECT_ROOT`) or falls back to
 /// `std::env::current_dir()`, normalized via [`normalize_workspace_root_path`].
@@ -239,74 +74,6 @@ pub fn host_antigravity_project_id() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-fn percent_decode_utf8(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Normalizes an Antigravity project path or `file://` / `file:///` URI into canonical form.
-pub fn normalize_antigravity_project_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    let candidate = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        let after_scheme = &trimmed[7..];
-        let (is_unc_host, body) = if after_scheme.starts_with('/') {
-            (false, after_scheme)
-        } else if after_scheme.len() >= 10
-            && after_scheme[..10].eq_ignore_ascii_case("localhost/")
-        {
-            (false, &after_scheme[9..])
-        } else if after_scheme.eq_ignore_ascii_case("localhost") {
-            (false, "/")
-        } else {
-            (true, after_scheme)
-        };
-
-        let decoded = percent_decode_utf8(body).replace('\\', "/");
-        if is_unc_host {
-            format!("//{}", decoded.trim_start_matches('/'))
-        } else {
-            let without_leading = decoded.trim_start_matches('/');
-            let bytes = without_leading.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                without_leading.to_string()
-            } else {
-                decoded
-            }
-        }
-    } else {
-        trimmed.to_string()
-    };
-
-    normalize_workspace_root_path(&candidate)
 }
 
 /// Evaluates how a Lokiro [`Workspace`] corresponds to the active host Antigravity session
@@ -353,31 +120,36 @@ pub fn evaluate_workspace_antigravity_binding(
         .is_some_and(|hk| !hk.is_empty() && !ws_key.is_empty() && hk != ws_key);
 
     let (status, warning) = if let Some(ref pid) = bound_pid {
-        let bound_project_obj = projects.iter().find(|p| p.id == *pid);
-        let bound_path_conflicts = bound_project_obj.is_some_and(|p| {
-            !p.workspace_paths.is_empty()
-                && !p.workspace_paths.iter().any(|candidate| {
-                    let ckey = workspace_path_key(&normalize_antigravity_project_path(candidate));
-                    !ckey.is_empty() && ckey == ws_key
-                })
-        });
-        let bound_to_mismatched_host = is_cross_host
-            && host_pid.as_deref() == Some(pid.as_str())
-            && matched_project.is_none_or(|m| m.id != *pid);
-
-        if bound_path_conflicts || bound_to_mismatched_host {
-            let suggestion = matched_project
-                .map(|m| format!(" Discovered matching project '{}' ({}).", m.name, m.id))
-                .unwrap_or_default();
-            (
-                WorkspaceProjectBindingStatus::Mismatch,
-                Some(format!(
-                    "Workspace '{}' ({normalized_root_path}) is bound to Antigravity project '{pid}', which belongs to a different path.{suggestion}",
-                    ws.name
-                )),
-            )
-        } else {
+        if lokiro_runtime::is_standalone_antigravity_project_id(pid) {
             (WorkspaceProjectBindingStatus::Bound, None)
+        } else {
+            let bound_project_obj = projects.iter().find(|p| p.id == *pid);
+            let bound_path_conflicts = bound_project_obj.is_some_and(|p| {
+                !p.workspace_paths.is_empty()
+                    && !p.workspace_paths.iter().any(|candidate| {
+                        let ckey =
+                            workspace_path_key(&normalize_antigravity_project_path(candidate));
+                        !ckey.is_empty() && ckey == ws_key
+                    })
+            });
+            let bound_to_mismatched_host = is_cross_host
+                && host_pid.as_deref() == Some(pid.as_str())
+                && matched_project.is_none_or(|m| m.id != *pid);
+
+            if bound_path_conflicts || bound_to_mismatched_host {
+                let suggestion = matched_project
+                    .map(|m| format!(" Discovered matching project '{}' ({}).", m.name, m.id))
+                    .unwrap_or_default();
+                (
+                    WorkspaceProjectBindingStatus::Mismatch,
+                    Some(format!(
+                        "Workspace '{}' ({normalized_root_path}) is bound to Antigravity project '{pid}', which belongs to a different path.{suggestion}",
+                        ws.name
+                    )),
+                )
+            } else {
+                (WorkspaceProjectBindingStatus::Bound, None)
+            }
         }
     } else if is_host_same {
         if host_pid.is_some() {
@@ -396,7 +168,7 @@ pub fn evaluate_workspace_antigravity_binding(
                     )
                 })
                 .unwrap_or_else(|| {
-                    " Open this repository in Antigravity or bind `antigravity_project_id` to prevent conversations landing in the host project.".to_string()
+                    " Open this repository in Antigravity, click Sync/Bind to use standalone (`outside-of-project`) conversations, or bind `antigravity_project_id` manually.".to_string()
                 });
             (
                 WorkspaceProjectBindingStatus::Mismatch,

@@ -7,10 +7,7 @@ use clap::{Parser, Subcommand};
 /// Lokiro multi-agent control plane, MCP hub, and CLI tools.
 #[derive(Debug, Parser)]
 #[command(name = "lokiro", version, about = "Lokiro multi-agent orchestration control plane")]
-pub struct Cli {
-    #[command(subcommand)]
-    pub command: Commands,
-}
+pub struct Cli { #[command(subcommand)] pub command: Commands }
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
