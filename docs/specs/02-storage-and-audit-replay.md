@@ -143,7 +143,6 @@ CREATE TABLE workflow_runs (
     plan_hash           TEXT NOT NULL,
     compiled_plan_json  TEXT NOT NULL,
     status              TEXT NOT NULL CHECK (status IN ('pending', 'running', 'paused', 'waiting_approval', 'completed', 'failed', 'cancelled')),
-    current_wave        INTEGER NOT NULL DEFAULT 0,
     triggered_by        TEXT NOT NULL,
     started_at          TEXT,
     finished_at         TEXT,
@@ -155,8 +154,6 @@ CREATE TABLE run_steps (
     id              TEXT PRIMARY KEY,
     run_id          TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
     task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    wave_index      INTEGER NOT NULL,
-    lane_index      INTEGER NOT NULL,
     agent_id        TEXT REFERENCES agents(id) ON DELETE SET NULL,
     status          TEXT NOT NULL CHECK (status IN (
                         'backlog', 'ready', 'claimed', 'running',
@@ -285,7 +282,7 @@ CREATE TABLE connector_profiles (
 
 CREATE INDEX idx_tasks_ws_status ON tasks(workspace_id, status);
 CREATE INDEX idx_edges_ws_from_to ON task_edges(workspace_id, from_task_id, to_task_id);
-CREATE INDEX idx_steps_run_wave ON run_steps(run_id, wave_index, status);
+CREATE INDEX idx_steps_run_status ON run_steps(run_id, status);
 CREATE INDEX idx_leases_active ON file_leases(workspace_id, released_at, expires_at);
 CREATE INDEX idx_messages_channel ON discussion_messages(channel_id, created_at);
 CREATE INDEX idx_approvals_ws_status ON approvals(workspace_id, status);
@@ -293,6 +290,8 @@ CREATE INDEX idx_audit_ws_seq ON audit_events(workspace_id, seq);
 CREATE INDEX idx_audit_run_seq ON audit_events(run_id, seq);
 CREATE INDEX idx_connector_profiles_ws ON connector_profiles(workspace_id, name);
 ```
+
+> **Migration History (`0010_remove_waves.sql`)**: Drops legacy `idx_steps_run_wave`, `workflow_runs.current_wave`, `run_steps.wave_index`, and `run_steps.lane_index`; creates `idx_steps_run_status ON run_steps(run_id, status)`; and migrates legacy `"same_wave"` entries in `tasks.discovery_policy_json` to `"up_down_only"`.
 
 ---
 
@@ -317,6 +316,8 @@ Concurrent agents polling `task_claim` or `task_claim_next` must never double-cl
    - Append `audit_events` (`event_type = 'task.claimed'`).
 6. **Commit** and push the committed `AuditEvent` onto the in-process `tokio::sync::broadcast::Sender<AuditEvent>`.
 
+**Pure Bottom-Up DAG Dependency Unlocking**: When a step transitions to `done` (after mandatory leaf human confirmation when applicable), the store evaluates waiting parent steps in the compiled plan and immediately transitions any parent whose direct `depends_on_task_ids` are all `done` to `ready`, emitting an unlock audit event (`reason: "prerequisites_unlocked"`) so independent branches advance without waiting for unrelated tasks.
+
 ---
 
 ## 4. Optimistic Locking via `base_version`
@@ -339,4 +340,4 @@ Concurrent agents polling `task_claim` or `task_claim_next` must never double-cl
    - On connect, the server first queries `SELECT * FROM audit_events WHERE workspace_id = ? AND seq > ? ORDER BY seq ASC` to catch up missed events without gaps, then streams live `broadcast` events with `seq > last_sent_seq`.
 4. **Timeline Replay**:
    - `GET /api/v1/workspaces/{id}/audit?run_id=<run_id>&after_seq=<seq>&limit=200` returns ordered events.
-   - The frontend Timeline Scrubber steps forward/backward across `seq` indices to reconstruct task statuses, active wave lanes, file leases, discussion messages, and approvals at any point in a run's history.
+   - The frontend Timeline Scrubber steps forward/backward across `seq` indices to reconstruct task statuses, active DAG `run_steps`, file leases, discussion messages, and approvals at any point in a run's history.
