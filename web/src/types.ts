@@ -159,6 +159,18 @@ export interface ResolveWorkspaceProjectResponse { workspace: Workspace; binding
 
 export interface ResolveWorkspaceResult { workspace: Workspace; created: boolean; normalized_root_path: string; }
 
+export type FsRootKind = "host" | "home" | "drive" | "root";
+
+export interface FsRootEntry { label: string; path: string; kind: FsRootKind; }
+
+export interface FsDirectoryEntry { name: string; path: string; is_git_repo: boolean; is_hidden: boolean; }
+
+export interface ListDirectoriesResponse { current_path: string; parent_path?: string | null; is_git_repo: boolean; roots: FsRootEntry[]; entries: FsDirectoryEntry[]; }
+
+export interface PickDirectoryRequest { initial_path?: string; title?: string; }
+
+export interface PickDirectoryResponse { supported: boolean; cancelled: boolean; path?: string | null; message?: string | null; }
+
 export interface WorkspaceTaskCounts { total: number; active: number; in_review: number; done: number; blocked: number; }
 
 export interface TaskSessionSummary { task: TaskNode; conversation_id?: string | null; conversation_state?: ConversationRunState | string | null;

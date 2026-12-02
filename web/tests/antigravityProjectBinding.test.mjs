@@ -103,12 +103,31 @@ test("deriveWorkspaceAntigravityBinding accurately derives bound, host_matched, 
   assert.equal(unbound.status, "unbound");
   assert.equal(unbound.matchedProject, null);
 
-  // 5. standalone outside-of-project binding treats custom workspace as cleanly bound
+  // 5. standalone outside-of-project binding treats custom workspace as cleanly bound (including aliases/casing)
   assert.equal(isStandaloneAntigravityProjectId("outside-of-project"), true);
+  assert.equal(isStandaloneAntigravityProjectId("OUTSIDE-OF-PROJECT"), true);
   assert.equal(isStandaloneAntigravityProjectId("standalone"), true);
+  assert.equal(isStandaloneAntigravityProjectId("Standalone"), true);
   assert.equal(isStandaloneAntigravityProjectId("proj-beluga"), false);
   const standaloneBound = deriveWorkspaceAntigravityBinding({ name: "beluga-claw", root_path: "D:\\Users\\Desktop\\home\\code\\coding_space\\beluga-claw", antigravity_project_id: ANTIGRAVITY_STANDALONE_PROJECT_ID }, projects, hostProjectId, hostRoot);
   assert.equal(standaloneBound.status, "bound");
   assert.equal(standaloneBound.warningEn, null);
   assert.equal(standaloneBound.warningZh, null);
+  const standaloneAliasBound = deriveWorkspaceAntigravityBinding({ name: "beluga-claw", root_path: "D:\\Users\\Desktop\\home\\code\\coding_space\\beluga-claw", antigravity_project_id: "Standalone" }, projects, hostProjectId, hostRoot);
+  assert.equal(standaloneAliasBound.status, "bound");
+  assert.equal(standaloneAliasBound.warningEn, null);
+
+  // 6. non-host workspace bound to a different non-host LS project detects mismatch and suggests matching project
+  const extraProjects = [
+    ...projects,
+    { id: "proj-gamma", name: "gamma", workspace_paths: ["D:/repos/gamma"] },
+  ];
+  const nonHostConflict = deriveWorkspaceAntigravityBinding(
+    { name: "gamma", root_path: "D:\\repos\\gamma", antigravity_project_id: "proj-beluga" },
+    extraProjects,
+    hostProjectId,
+    hostRoot
+  );
+  assert.equal(nonHostConflict.status, "mismatch");
+  assert.equal(nonHostConflict.matchedProject?.id, "proj-gamma");
 });
