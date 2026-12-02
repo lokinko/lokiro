@@ -2933,54 +2933,7 @@ async fn antigravity_conversation_resume_reattaches_running_continues_idle_and_f
         assert!(paths.iter().all(|p| p.ends_with("/GetConversation")), "must only call GetConversation, got: {paths:?}");
     }
 
-    // 2. SessionContinuation::Resume on RUN_STATE_IDLE sends follow-up turn when SendMessage is supported.
-    {
-        let (listener, addr) = bind_mock().await;
-        let srv = tokio::spawn(async move {
-            let mut paths = Vec::new();
-            let mut send_body = None;
-            for i in 0..3 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let (path, body) = read_http_request(&mut sock).await;
-                paths.push(path);
-                match i {
-                    0 => {
-                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-idle-prev", "state": { "runState": "RUN_STATE_IDLE", "updateTime": "2026-12-01T00:00:01Z", "summary": "Turn 1 done" } } })).await;
-                    }
-                    1 => {
-                        send_body = serde_json::from_str::<serde_json::Value>(&body).ok();
-                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-idle-prev", "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-01T00:00:02Z", "summary": "Turn 2 running" } } })).await;
-                    }
-                    _ => {
-                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-idle-prev", "state": { "runState": "RUN_STATE_IDLE", "updateTime": "2026-12-01T00:00:03Z", "summary": "Turn 2 completed" } } })).await;
-                    }
-                }
-            }
-            (paths, send_body)
-        });
-
-        let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-resume-2", None)
-            .with_poll_interval(Duration::from_millis(10));
-        let task = sample_task("t-resume-idle", vec!["src/**"], IsolationMode::GitWorktree);
-        let mut ctx = sample_ctx(PathBuf::from("."), task);
-        ctx.prompt = "Continue from checkpoint and run tests".to_string();
-        ctx.session_continuation = Some(SessionContinuation::Resume { session_id: "conv-idle-prev".to_string() });
-        let (tx, _rx) = mpsc::channel(32);
-
-        let outcome = adapter.execute(ctx, tx).await.expect("followup turn on idle conversation");
-        assert_eq!(outcome.summary, "Turn 2 completed");
-        assert_eq!(outcome.raw_output.as_ref().unwrap()["conversation_id"], "conv-idle-prev");
-
-        let (paths, send_body) = srv.await.unwrap();
-        assert!(paths[0].ends_with("/GetConversation"));
-        assert!(paths[1].ends_with("/SendMessage"));
-        assert!(paths[2].ends_with("/GetConversation"));
-        let sent = send_body.expect("SendMessage body");
-        assert_eq!(sent["conversationId"], "conv-idle-prev");
-        assert_eq!(sent["prompt"][0]["text"], "Continue from checkpoint and run tests");
-    }
-
-    // 3. SessionContinuation::Resume falls back to CreateConversation enriched with fallback_full_prompt + prior transcript excerpt on UNIMPLEMENTED.
+    // 2. SessionContinuation::Resume on RUN_STATE_IDLE starts a continuation via CreateConversation enriched with fallback_full_prompt + prior transcript excerpt (never probing undocumented RPCs).
     {
         let brain = TempDirGuard::new("lokiro-brain-resume");
         let log_dir = brain.path.join("conv-unimpl-prev").join(".system_generated").join("logs");
@@ -2994,19 +2947,16 @@ async fn antigravity_conversation_resume_reattaches_running_continues_idle_and_f
         let srv = tokio::spawn(async move {
             let mut paths = Vec::new();
             let mut create_prompt = None;
-            // GetConversation -> SendMessage (404) -> SendUserMessage (404) -> ContinueConversation (404) -> CreateConversation -> GetConversation
-            for i in 0..6 {
+            // GetConversation -> CreateConversation -> GetConversation
+            for i in 0..3 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let (path, body) = read_http_request(&mut sock).await;
                 paths.push(path);
                 match i {
                     0 => {
-                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-unimpl-prev", "state": { "runState": "RUN_STATE_IDLE", "summary": "idle" } } })).await;
+                        write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-unimpl-prev", "state": { "runState": "RUN_STATE_IDLE", "summary": "Turn 1 done" } } })).await;
                     }
-                    1..=3 => {
-                        write_http_json(&mut sock, "404 Not Found", &json!({ "code": "unimplemented", "message": "method not implemented" })).await;
-                    }
-                    4 => {
+                    1 => {
                         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
                         create_prompt = parsed["prompt"][0]["text"].as_str().map(ToString::to_string);
                         write_http_json(&mut sock, "200 OK", &json!({ "conversation": { "id": "conv-fallback-new", "state": { "runState": "RUN_STATE_RUNNING", "summary": "" } } })).await;
@@ -3034,7 +2984,11 @@ async fn antigravity_conversation_resume_reattaches_running_continues_idle_and_f
         assert_eq!(outcome.raw_output.as_ref().unwrap()["conversation_id"], "conv-fallback-new");
 
         let (paths, create_prompt) = srv.await.unwrap();
-        assert!(paths[4].ends_with("/CreateConversation"));
+        assert_eq!(paths.len(), 3, "expected GetConversation -> CreateConversation -> GetConversation, got: {paths:?}");
+        assert!(paths[0].ends_with("/GetConversation"));
+        assert!(paths[1].ends_with("/CreateConversation"));
+        assert!(paths[2].ends_with("/GetConversation"));
+        assert!(!paths.iter().any(|p| p.ends_with("/SendMessage")), "must not probe undocumented SendMessage: {paths:?}");
         let prompt_str = create_prompt.expect("CreateConversation prompt");
         assert!(prompt_str.contains("Full task specification for fallback execution"), "prompt={prompt_str}");
         assert!(prompt_str.contains("Implemented step A and verified module X; remaining: step B."), "prompt={prompt_str}");

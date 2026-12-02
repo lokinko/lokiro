@@ -139,50 +139,15 @@ impl WorktreeManager {
     /// Returns `Ok(None)` if `worktree_path` does not exist, is not a Git worktree, has unresolved
     /// merge conflicts, or has no uncommitted/untracked changes.
     pub async fn checkpoint_worktree_changes(&self, worktree_path: &Path, message: &str) -> LokiroResult<Option<String>> {
-        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
-        if !clean_wt.exists() || !clean_wt.join(".git").exists() {
-            return Ok(None);
-        }
-
-        if !list_unmerged_paths(&clean_wt).await.is_empty() {
-            return Ok(None);
-        }
-
-        let status_out = run_git_uncached(&clean_wt, &["status", "--porcelain", "-uall"]).await?;
-        let has_status_changes = !String::from_utf8_lossy(&status_out.stdout).trim().is_empty();
-        if !has_status_changes {
-            let has_tracked_diff = !git_succeeds(&clean_wt, &["diff", "--quiet", "HEAD"]).await;
-            let has_untracked = !has_tracked_diff
-                && run_git_uncached(&clean_wt, &["ls-files", "--others", "--exclude-standard"])
-                    .await
-                    .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-                    .unwrap_or(false);
-            if !has_tracked_diff && !has_untracked {
-                return Ok(None);
-            }
-        }
-
-        run_git(&clean_wt, &["add", "-A"]).await?;
-        let has_staged = !git_succeeds(&clean_wt, &["diff", "--cached", "--quiet"]).await;
-        if !has_staged {
-            return Ok(None);
-        }
-
-        let commit_msg = {
-            let trimmed = message.trim();
-            if trimmed.is_empty() { "lokiro(checkpoint): save partial worktree progress" } else { trimmed }
-        };
-
-        let has_user_name = run_git_optional_stdout(&clean_wt, &["config", "--get", "user.name"]).await.is_some();
-        let has_user_email = run_git_optional_stdout(&clean_wt, &["config", "--get", "user.email"]).await.is_some();
-        let mut args: Vec<&str> = Vec::new();
-        if !has_user_name { args.extend(["-c", "user.name=Lokiro Checkpoint"]); }
-        if !has_user_email { args.extend(["-c", "user.email=lokiro-checkpoint@local"]); }
-        args.extend(["commit", "--no-verify", "-m", commit_msg]);
-
-        run_git(&clean_wt, &args).await?;
-        let sha = run_git_non_empty_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await?;
-        Ok(Some(sha))
+        stage_and_commit_worktree(
+            worktree_path,
+            message,
+            "lokiro(checkpoint): save partial worktree progress",
+            "Lokiro Checkpoint",
+            "lokiro-checkpoint@local",
+            true,
+        )
+        .await
     }
 
     /// Adopts preserved worktree/branch progress from a prior stalled/interrupted run when
@@ -284,10 +249,11 @@ impl WorktreeManager {
             return Ok(WorktreeResumeState { target_branch: target.to_string(), ..WorktreeResumeState::default() });
         }
 
-        let branch = run_git_optional_stdout(&clean_wt, &["rev-parse", "--abbrev-ref", "HEAD"])
+        let branch = run_git_non_empty_stdout(&clean_wt, &["rev-parse", "--abbrev-ref", "HEAD"])
             .await
+            .ok()
             .filter(|b| b != "HEAD");
-        let head_sha = run_git_optional_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await;
+        let head_sha = run_git_non_empty_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await.ok();
         let target_valid = git_succeeds(&clean_wt, &["rev-parse", "--verify", "--quiet", target]).await;
 
         let mut commits_ahead: u64 = 0;
@@ -340,14 +306,13 @@ impl WorktreeManager {
         let mut diff_stat = String::new();
         if target_valid {
             let rev_range = format!("{target}..HEAD");
-            if let Some(count_text) = run_git_optional_stdout(&clean_wt, &["rev-list", "--count", &rev_range]).await {
+            if let Ok(count_text) = run_git_non_empty_stdout(&clean_wt, &["rev-list", "--count", &rev_range]).await {
                 commits_ahead = count_text.parse::<u64>().unwrap_or(0);
             }
             if commits_ahead > 0
-                && let Ok(log_out) = exec_git_uncached(&clean_wt, &["log", "-n", "10", "--format=%s", &rev_range]).await
-                && log_out.status.success()
+                && let Ok(subjects_raw) = run_git_non_empty_stdout(&clean_wt, &["-c", "core.fscache=false", "-c", "core.quotepath=false", "log", "-n", "10", "--format=%s", &rev_range]).await
             {
-                for line in String::from_utf8_lossy(&log_out.stdout).lines() {
+                for line in subjects_raw.lines() {
                     let s = line.trim();
                     if !s.is_empty() { recent_commit_subjects.push(s.to_string()); }
                 }
@@ -476,22 +441,15 @@ impl WorktreeManager {
 
     /// Stages and commits all pending changes in `worktree_path`. Returns `None` if working tree is clean.
     pub async fn commit_worktree_changes(&self, worktree_path: &Path, message: &str) -> LokiroResult<Option<String>> {
-        let clean_wt = strip_windows_verbatim_prefix(worktree_path);
-        let status_out = run_git_uncached(&clean_wt, &["status", "--porcelain", "-uall"]).await?;
-        let has_status_changes = !String::from_utf8_lossy(&status_out.stdout).trim().is_empty();
-        if !has_status_changes {
-            let has_tracked_diff = !git_succeeds(&clean_wt, &["diff", "--quiet", "HEAD"]).await;
-            let has_untracked = !has_tracked_diff
-                && run_git_uncached(&clean_wt, &["ls-files", "--others", "--exclude-standard"])
-                    .await.map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty()).unwrap_or(false);
-
-            if !has_tracked_diff && !has_untracked { return Ok(None); }
-        }
-
-        run_git(&clean_wt, &["add", "-A"]).await?;
-        run_git(&clean_wt, &["commit", "-m", message]).await?;
-        let sha = run_git_non_empty_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await?;
-        Ok(Some(sha))
+        stage_and_commit_worktree(
+            worktree_path,
+            message,
+            "lokiro: commit worktree changes",
+            "Lokiro Worker",
+            "lokiro-worker@local",
+            false,
+        )
+        .await
     }
 
     /// Returns workspace-relative paths with uncommitted modifications or untracked files in
@@ -533,8 +491,9 @@ impl WorktreeManager {
     /// Returns `true` if `branch` has at least one commit ahead of `target_branch`.
     pub async fn has_commits_ahead(&self, repo_root: &Path, branch: &str, target_branch: &str) -> bool {
         let clean_root = strip_windows_verbatim_prefix(repo_root);
-        let rev_range = format!("{target_branch}..{branch}");
-        match run_git_non_empty_stdout(&clean_root, &["rev-list", "--count", &rev_range]).await { Ok(text) => text.parse::<u64>().unwrap_or(0) > 0, Err(_) => false }
+        exec_git(&clean_root, &["merge-base", "--is-ancestor", branch, target_branch])
+            .await
+            .is_ok_and(|out| out.status.code() == Some(1))
     }
 
     /// Returns `true` if `branch` is already an ancestor of (i.e. merged into) `target_branch`.
@@ -720,9 +679,33 @@ impl WorktreeManager {
             exec_git(&clean_root, &["worktree", "remove", "--force", &wt_str]).await?;
 
         if !remove_res.status.success() && clean_wt.exists() {
-            // Windows can occasionally fail `git worktree remove` on nested directories or
-            // stale locks; fall back to filesystem removal followed by `git worktree prune`.
-            tokio::fs::remove_dir_all(&clean_wt).await.map_err(|err| { LokiroError::Runtime(format!("failed to remove worktree directory {}: {err}", clean_wt.display())) })?;
+            // Windows can occasionally fail `git worktree remove` or hold transient file handles
+            // (`os error 32`); retry briefly before falling back to an error.
+            let mut last_err = None;
+            for attempt in 0..5 {
+                match tokio::fs::remove_dir_all(&clean_wt).await {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        if !clean_wt.exists() {
+                            last_err = None;
+                            break;
+                        }
+                        if attempt < 4 {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(LokiroError::Runtime(format!(
+                    "failed to remove worktree directory {}: {err}",
+                    clean_wt.display()
+                )));
+            }
         }
 
         let _ = run_git(&clean_root, &["worktree", "prune"]).await;
@@ -776,6 +759,61 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
 fn path_for_git(path: &Path) -> LokiroResult<String> {
     let clean = strip_windows_verbatim_prefix(path);
     clean.to_str().map(|s| s.replace('\\', "/")).ok_or_else(|| LokiroError::Runtime(format!("non-UTF-8 path: {}", path.display())))
+}
+
+async fn stage_and_commit_worktree(
+    worktree_path: &Path,
+    message: &str,
+    default_msg: &str,
+    fallback_user_name: &str,
+    fallback_user_email: &str,
+    skip_if_unmerged: bool,
+) -> LokiroResult<Option<String>> {
+    let clean_wt = strip_windows_verbatim_prefix(worktree_path);
+    if !clean_wt.exists() || !clean_wt.join(".git").exists() {
+        return Ok(None);
+    }
+    if skip_if_unmerged && !list_unmerged_paths(&clean_wt).await.is_empty() {
+        return Ok(None);
+    }
+
+    run_git_uncached(&clean_wt, &["add", "-A"]).await?;
+    let staged_status = exec_git(&clean_wt, &["diff", "--cached", "--quiet"]).await?;
+    match staged_status.status.code() {
+        Some(0) => return Ok(None),
+        Some(1) => {}
+        other => {
+            let stderr = String::from_utf8_lossy(&staged_status.stderr);
+            let stdout = String::from_utf8_lossy(&staged_status.stdout);
+            return Err(LokiroError::Runtime(format!(
+                "git diff --cached --quiet failed (status {other:?}): {} {}",
+                stdout.trim(),
+                stderr.trim()
+            )));
+        }
+    }
+
+    let commit_msg = {
+        let trimmed = message.trim();
+        if trimmed.is_empty() { default_msg } else { trimmed }
+    };
+
+    let has_user_name = run_git_optional_stdout(&clean_wt, &["config", "--get", "user.name"]).await.is_some();
+    let has_user_email = run_git_optional_stdout(&clean_wt, &["config", "--get", "user.email"]).await.is_some();
+    let name_override = format!("user.name={fallback_user_name}");
+    let email_override = format!("user.email={fallback_user_email}");
+    let mut args: Vec<&str> = Vec::new();
+    if !has_user_name {
+        args.extend(["-c", name_override.as_str()]);
+    }
+    if !has_user_email {
+        args.extend(["-c", email_override.as_str()]);
+    }
+    args.extend(["commit", "--no-verify", "-m", commit_msg]);
+
+    run_git(&clean_wt, &args).await?;
+    let sha = run_git_non_empty_stdout(&clean_wt, &["rev-parse", "--verify", "HEAD"]).await?;
+    Ok(Some(sha))
 }
 
 pub fn resolve_git_binary() -> &'static Path {

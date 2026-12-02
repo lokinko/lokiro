@@ -22,7 +22,7 @@ use lokiro_core::{
     normalize_workspace_root_path, read_first_nonempty_json_str, read_nonempty_json_str, truncate_utf8_bytes as core_truncate_utf8_bytes, workspace_path_key,
 };
 
-use crate::adapter::{ AdapterEvent, BoxFuture, ExecutionContext, ExecutionOutcome, RuntimeAdapter, RuntimeHealth, SessionContinuation, detect_local_runtimes, finalize_usage_stats, find_binary_in_path, strip_system_prefix };
+use crate::adapter::{ AdapterEvent, BoxFuture, ExecutionContext, ExecutionOutcome, RuntimeAdapter, RuntimeHealth, SessionContinuation, detect_local_runtimes, finalize_usage_stats, find_binary_in_path };
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AntigravityConnector;
@@ -1248,80 +1248,11 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                                     host_workspace_root: project_resolution.host_workspace_root,
                                 };
                                 return Ok(adapter.finalize_conversation_outcome(step_id, &ctx.task.id, prior_conv_id.to_string(), final_conv, meta, resume_started_at, &events).await);
-                            } else if prior_run_state == "RUN_STATE_IDLE" || is_waiting_for_user_run_state(prior_run_state) {
-                                let turn_prompt = {
-                                    let stripped = strip_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt).trim();
-                                    if stripped.is_empty() { ctx.prompt.as_str() } else { stripped }
-                                };
-                                match adapter.try_send_followup_turn(prior_conv_id, turn_prompt).await {
-                                    Ok((method, send_resp)) => {
-                                        let send_conv = send_resp.get("conversation").unwrap_or(&send_resp);
-                                        let send_state = send_conv.get("state");
-                                        let send_run_state = send_state.and_then(|s| s.get("runState")).and_then(Value::as_str).unwrap_or("starting");
-                                        let send_summary = send_state.and_then(|s| read_nonempty_json_str(s, "summary")).or_else(|| prior_summary.clone());
-
-                                        let _ = events.send(AdapterEvent::Progress {
-                                            step_id: step_id.clone(),
-                                            percent: Some(35),
-                                            message: format!("Continued Antigravity conversation {prior_conv_id} via {method}"),
-                                        }).await;
-                                        let _ = events.send(AdapterEvent::ConversationState {
-                                            step_id: step_id.clone(),
-                                            conversation_id: prior_conv_id.to_string(),
-                                            provider: AgentProvider::Antigravity,
-                                            model: Some(effective_model.clone()),
-                                            run_state: if send_run_state == "RUN_STATE_RUNNING" { "RUN_STATE_RUNNING" } else { "starting" }.to_string(),
-                                            summary: send_summary,
-                                        }).await;
-
-                                        let final_conv = adapter.poll_conversation_until_done(
-                                            &step_id,
-                                            prior_conv_id,
-                                            &requested_model,
-                                            &mut effective_model,
-                                            &mut resolved_model,
-                                            prior_update_time,
-                                            prior_summary,
-                                            send_run_state == "RUN_STATE_RUNNING",
-                                            &events,
-                                        ).await?;
-
-                                        let returned_project_id = Self::extract_conversation_project_id(&final_conv).or(returned_project_id_initial);
-                                        let meta = ConversationOutcomeMeta {
-                                            configured_model: resolution.configured_model,
-                                            requested_model,
-                                            effective_model,
-                                            resolved_model,
-                                            fallback_tier: Some(fallback_tier),
-                                            fallback_used: false,
-                                            prompt_for_estimate: turn_prompt,
-                                            project_id: project_resolution.project_id,
-                                            project_resolution_source: Some(project_resolution.source),
-                                            returned_project_id,
-                                            project_mismatch: false,
-                                            workspace_root: (!project_resolution.workspace_root.is_empty()).then_some(project_resolution.workspace_root),
-                                            host_workspace_root: project_resolution.host_workspace_root,
-                                        };
-                                        return Ok(adapter.finalize_conversation_outcome(step_id, &ctx.task.id, prior_conv_id.to_string(), final_conv, meta, resume_started_at, &events).await);
-                                    }
-                                    Err(err_msg) => {
-                                        let _ = events.send(AdapterEvent::Progress {
-                                            step_id: step_id.clone(),
-                                            percent: Some(20),
-                                            message: format!("In-place continuation of Antigravity conversation {prior_conv_id} unavailable ({err_msg}); falling back to CreateConversation with prior transcript context"),
-                                        }).await;
-                                        fallback_prompt_enrichment = build_prior_conversation_fallback_context(
-                                            adapter.brain_dir.clone(),
-                                            prior_conv_id,
-                                            prior_summary.as_deref(),
-                                        ).await;
-                                    }
-                                }
                             } else {
                                 let _ = events.send(AdapterEvent::Progress {
                                     step_id: step_id.clone(),
                                     percent: Some(20),
-                                    message: format!("Prior Antigravity conversation {prior_conv_id} is in state {prior_run_state}; falling back to CreateConversation with prior transcript context"),
+                                    message: format!("Prior Antigravity conversation {prior_conv_id} is in state {prior_run_state}; starting continuation conversation with prior context"),
                                 }).await;
                                 fallback_prompt_enrichment = build_prior_conversation_fallback_context(
                                     adapter.brain_dir.clone(),
@@ -1468,25 +1399,6 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
 }
 
 impl AntigravityConversationAdapter {
-    async fn try_send_followup_turn(&self, conversation_id: &str, turn_prompt: &str) -> Result<(&'static str, Value), String> {
-        let body = json!({ "conversationId": conversation_id, "prompt": [{ "text": turn_prompt }] });
-        let mut last_err = "no continuation RPC succeeded".to_string();
-        for method in ["SendMessage", "SendUserMessage", "ContinueConversation"] {
-            match self.call_service(method, &body).await {
-                Ok(val) => return Ok((method, val)),
-                Err((status, msg)) if is_connect_unimplemented_error(status, &msg) => {
-                    last_err = msg;
-                    continue;
-                }
-                Err((_, msg)) => {
-                    last_err = msg;
-                    continue;
-                }
-            }
-        }
-        Err(last_err)
-    }
-
     async fn create_with_title_retry(&self, create_body: &mut Value, fallback_title_source: &str) -> Result<Value, (StatusCode, String)> {
         match self.call_service("CreateConversation", create_body).await {
             Ok(v) => Ok(v),
