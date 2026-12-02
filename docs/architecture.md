@@ -2,11 +2,11 @@
 
 ## 1. Executive Summary
 
-**Lokiro** is a local-first multi-agent collaborative Working Space that unifies **Master Context governance**, a **Kanban + DAG task compiler**, **wave-based execution**, **bounded peer communication**, **file/worktree conflict prevention**, **human-in-the-loop (HITL) approvals**, and **append-only audit replay**.
+**Lokiro** is a local-first multi-agent collaborative Working Space that unifies **Master Context governance**, a **Kanban + DAG task compiler**, **Bottom-Up DAG execution**, **bounded peer communication**, **file/worktree conflict prevention**, **human-in-the-loop (HITL) approvals**, and **append-only audit replay**.
 
 Unlike chat-only orchestrators or fragile prompt wrappers, Lokiro treats multi-agent software engineering as a **compiled, transactional workflow**:
 
-1. **Deterministic Compilation**: Selecting any task node in the DAG compiles an immutable `CompiledPlan` (with a SHA-256 `plan_hash`) containing execution waves, serial/parallel lanes, bounded peer visibility rules, and context packet slices.
+1. **Deterministic Compilation**: Selecting any task node in the DAG compiles an immutable `CompiledPlan` (with a SHA-256 `plan_hash`) containing deterministically ordered Bottom-Up `PlannedTask` entries (`depends_on_task_ids`), conflict/scope diagnostics, bounded peer visibility rules, and context packet slices.
 2. **Atomic Execution State**: SQLite in WAL mode with foreign keys enforces atomic task claims, optimistic revision checks, TTL file leases, and an append-only audit log.
 3. **Strict Protocol & ToS Compliance**: Agents connect exclusively via the official `rmcp` MCP server, official vendor CLIs (`codex app-server`, `codex exec`, `agy`), or user-supplied API keys.
 
@@ -85,16 +85,16 @@ sequenceDiagram
     Human->>Server: POST /api/v1/workspaces/{id}/compile (entry_task_ids)
     Server->>Store: Load tasks, edges, context docs
     Server->>Compiler: compile_workflow_with_docs(tasks, edges, docs, options)
-    Compiler-->>Server: CompiledPlan (bottom-up waves, leaf gates, visibility, plan_hash)
+    Compiler-->>Server: CompiledPlan (bottom-up PlannedTask DAG, leaf gates, visibility, plan_hash)
     Server-->>Human: Return preview plan & diagnostics
 
     Human->>Server: POST /api/v1/workspaces/{id}/runs (entry_task_ids, dispatch mode)
     Server->>Store: Persist workflow_runs + run_steps + compiled channels + audit_event
     opt Stage 1: Top-Down Understanding & Leaf Decomposition
         Server->>Runtime: BFS unexpanded Human leaves -> create <=3 Agent leaf cases/layer
-        Server->>Store: replan_run_after_decomposition(new bottom-up waves)
+        Server->>Store: replan_run_after_decomposition(updated bottom-up PlannedTask DAG)
     end
-    Server->>Runtime: Dispatch Wave 0 Ready leaf cases (bottom-up -> human confirm -> parent)
+    Server->>Runtime: Dispatch Ready leaf cases (bottom-up -> human confirm -> parent)
 
     Agent->>Server: MCP task_claim_next / Adapter turn/start
     Server->>Store: claim_task_atomic(task_id, agent_id)
@@ -114,7 +114,7 @@ sequenceDiagram
     end
 
     Agent->>Server: MCP task_submit_handoff(summary, artifacts)
-    Server->>Store: Mark step Completed, unlock downstream Wave steps, emit audit_event
+    Server->>Store: Mark step Completed, unlock ready parent steps (prerequisites_unlocked), emit audit_event
     Server-->>Human: WS broadcast run.step_completed
 ```
 
@@ -129,7 +129,7 @@ sequenceDiagram
 | **HTTP & WebSocket Server** | **Axum 0.8** (`ws`, `macros`) + **tower-http** | Tower-native middleware ecosystem, seamless mounting of `rmcp`'s `StreamableHttpService` alongside `/api/v1/*` REST routes and `/ws/events` WebSocket fan-out. |
 | **Persistence** | **SQLite** via **`sqlx 0.8`** (`sqlite`, `runtime-tokio`, `migrate`) | Zero-config single-file local database (`.lokiro/lokiro.db`). WAL mode enables concurrent reads during writes; `BEGIN IMMEDIATE` transactions guarantee atomic task claims and conflict-free file lease checks without an external Postgres daemon. |
 | **Scope Matching & Hashing** | **`globset`** + **`sha2`** | Fast compiled glob automata for `write_scope` conflict analysis and lease overlap checks; SHA-256 for deterministic `plan_hash` and content-addressable context revisions. |
-| **Web Console** | **React 19** + **TypeScript** + **Vite** + **Tailwind CSS** + **`lucide-react`** | Responsive dual Kanban + hierarchical `TaskTreeView` DAG workbench with custom Wave badges, parallel/serial lane overlays, inline diff viewers, and timeline scrubbing. |
+| **Web Console** | **React 19** + **TypeScript** + **Vite** + **Tailwind CSS** + **`lucide-react`** | Responsive dual Kanban + hierarchical `TaskTreeView` DAG workbench with Bottom-Up run preview (`RunConfirmModal`), live run/session controls, inline diff viewers, and timeline scrubbing. |
 
 ---
 
@@ -152,7 +152,7 @@ flowchart LR
 
 | Crate | Responsibility | Allowed Dependencies | Must NOT Contain |
 | :--- | :--- | :--- | :--- |
-| **`lokiro-core`** | Pure domain DTOs & enums (`model.rs`), DAG-to-Wave Workflow Compiler (`compiler.rs`), Bounded Discovery compiler, Context Packet builder (`context.rs`), `LokiroError`. | `serde`, `serde_json`, `globset`, `sha2`, `chrono`, `uuid`, `thiserror`, `schemars` | Database pools, filesystem I/O, network clients, Tokio tasks, Axum/rmcp types. |
+| **`lokiro-core`** | Pure domain DTOs & enums (`model.rs`), DAG Workflow Compiler (`compiler.rs`), Bounded Discovery compiler, Context Packet builder (`context.rs`), `LokiroError`. | `serde`, `serde_json`, `globset`, `sha2`, `chrono`, `uuid`, `thiserror`, `schemars` | Database pools, filesystem I/O, network clients, Tokio tasks, Axum/rmcp types. |
 | **`lokiro-store`** | SQLite schema migrations, `Store` repository, `claim_task_atomic`, optimistic `base_version` locking, TTL lease sweeper queries, append-only `audit_events`, broadcast event bus. | `lokiro-core`, `sqlx`, `tokio`, `serde_json`, `chrono`, `uuid`, `tracing` | HTTP handlers, MCP tool routing, external CLI spawning. |
 | **`lokiro-runtime`** | `RuntimeAdapter` trait (`ExecutionContext`/`StepExecutionContext`, `ExecutionOutcome`), `LeaseManager`, `WorktreeManager` (`.lokiro/worktrees/`), compliant adapters (`CodexAppServerAdapter`, `CodexExecAdapter`, `AntigravityConnector`, `AntigravityCliAdapter`, `CodexApiAdapter`, `GeminiApiAdapter`, `MockAgentAdapter`). | `lokiro-core`, `tokio`, `reqwest`, `globset`, `serde_json`, `chrono`, `uuid`, `futures` | Axum routes, WebSocket state, SQL DDL strings. |
 | **`lokiro-mcp`** | Official `rmcp` server (`LokiroMcpServer`), 18 `#[tool]` handlers, 3 MCP Resource handlers (`lokiro://...`), Streamable HTTP service factory & stdio server/HTTP proxy (`proxy.rs`). | `lokiro-core`, `lokiro-store`, `lokiro-runtime`, `rmcp`, `schemars`, `serde`, `serde_json`, `tokio`, `anyhow` | Direct CLI spawning, React asset serving, REST `/api/v1` routes. |

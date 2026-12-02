@@ -1,4 +1,4 @@
-# Spec 01: Master Context Governance & DAG-to-Wave Compiler
+# Spec 01: Master Context Governance & DAG Workflow Compiler
 
 **Crate Owner**: `crates/lokiro-core` (`model.rs`, `context.rs`, `compiler.rs`, `policy.rs`)
 
@@ -63,7 +63,7 @@ Agents **never** overwrite Master Context documents directly.
 
 ---
 
-## 2. DAG-to-Wave Workflow Compiler (`compiler.rs`)
+## 2. DAG Workflow Compiler (`compiler.rs`)
 
 Lokiro allows a Human Director to click **"Compile & Run from Here"** on **any node** in the Kanban/DAG graph—not just root nodes.
 
@@ -74,7 +74,6 @@ Entrypoints: `compile_workflow(tasks, edges, pinned_doc_ids, options)` and `comp
 ```rust
 pub struct CompileOptions {
     pub entry_task_ids: Vec<String>, // 1+ arbitrary starting top/root nodes
-    pub max_parallel_per_wave: Option<usize>,
     pub include_pinned_context: bool,
 }
 
@@ -85,8 +84,8 @@ pub enum TaskAuthorType {
 ```
 
 **Unified Two-Stage Execution Policy**:
-1. **Stage 1 (Top-Down Understanding & Decomposition)**: When a run starts, `lokiro-server` walks downward from `entry_task_ids` across `Human`-created tasks, automatically decomposes unexpanded human leaf nodes into `<= 3` `Agent` leaf cases (strictly max 1 layer under human nodes), and atomically replans the run before Wave 0 starts.
-2. **Stage 2 (Bottom-Up Leaf Implementation, Human Acceptance & Upward Roll-up)**: `compile_workflow_with_docs` ALWAYS schedules Bottom-Up (`edge.to_task_id -> edge.from_task_id`), places bottom leaf cases in **Wave 0** (`leaf_task_ids`), enforces explicit human confirmation (`ApprovalKind::TaskCompletion`) on every leaf (`human_confirm_task_ids`), and advances completed child handoffs (`upstream_handoff_task_ids`) upward to parent waves.
+1. **Stage 1 (Top-Down Understanding & Decomposition)**: When a run starts, `lokiro-server` walks downward from `entry_task_ids` across `Human`-created tasks, automatically decomposes unexpanded human leaf nodes into `<= 3` `Agent` leaf cases (strictly max 1 layer under human nodes), and atomically replans the run before leaf execution starts.
+2. **Stage 2 (Bottom-Up Leaf Implementation, Human Acceptance & Upward Roll-up)**: `compile_workflow_with_docs` ALWAYS schedules pure Bottom-Up DAG dependencies (`edge.to_task_id -> edge.from_task_id`), marks bottom leaf cases (`leaf_task_ids`, with empty `depends_on_task_ids`) as immediately ready, enforces explicit human confirmation (`ApprovalKind::TaskCompletion`) on every leaf (`human_confirm_task_ids`), and unlocks each parent task immediately as soon as its direct prerequisites (`depends_on_task_ids`) complete—rolling child handoffs (`upstream_handoff_task_ids`) upward without waiting on unrelated branches.
 
 **Output (`CompiledPlan`)**:
 - `plan_hash: String` — SHA-256 hex digest of canonical plan JSON
@@ -96,11 +95,11 @@ pub enum TaskAuthorType {
 - `execution_order: ExecutionOrder` (always `bottom_up`)
 - `leaf_task_ids: Vec<String>`
 - `human_confirm_task_ids: Vec<String>`
-- `waves: Vec<ExecutionWave>`
+- `tasks: Vec<PlannedTask>` (ordered deterministically by Bottom-Up topological depth ascending, then `priority DESC, created_at ASC, id ASC`)
 - `channels: Vec<CompiledChannelSpec>`
 - `visibility_matrix: Vec<VisibilityEntry>`
 - `context_plan: Vec<ContextPlanEntry>`
-- `diagnostics: Vec<CompilerDiagnostic>` (includes `HIERARCHY_MAX_CHILDREN_EXCEEDED`, `AGENT_SUBTASK_DEPTH_EXCEEDED`, `LEAF_HUMAN_CONFIRMATION_ENABLED`)
+- `diagnostics: Vec<CompilerDiagnostic>` (includes `HIERARCHY_MAX_CHILDREN_EXCEEDED`, `AGENT_SUBTASK_DEPTH_EXCEEDED`, `LEAF_HUMAN_CONFIRMATION_ENABLED`, `WORKTREE_MERGE_OVERLAP`, `EMPTY_WRITE_SCOPE_WILDCARD`, `DAG_CYCLE_DETECTED`)
 - `has_errors: bool`
 - `compiled_at: DateTime<Utc>`
 
@@ -112,8 +111,8 @@ pub enum TaskAuthorType {
 
 ### 2.3 Step 2: Bottom-Up Dependency Reversal & Mandatory Leaf Confirmation
 
-1. Invert internal edges `(from -> to) ∈ S` into execution order `to -> from` so all bottom leaf nodes (`leaf_task_ids`, nodes with 0 non-cancelled children in `S`) sit at topological depth 0 (**Wave 0+**).
-2. Mark every leaf node in `leaf_task_ids` (plus any task with `ApprovalPolicy::OnComplete | Always`) in `human_confirm_task_ids`, emitting `LEAF_HUMAN_CONFIRMATION_ENABLED`. Parent tasks wait until all child leaves are `Done` (human-confirmed when applicable) and receive child handoffs via `ContextPlanEntry.upstream_handoff_task_ids`.
+1. Invert internal edges `(from -> to) ∈ S` into Bottom-Up execution dependencies `to -> from` so all bottom leaf nodes (`leaf_task_ids`, nodes with 0 non-cancelled children in `S`) sit at topological depth 0 with empty `depends_on_task_ids`.
+2. Mark every leaf node in `leaf_task_ids` (plus any task with `ApprovalPolicy::OnComplete | Always`) in `human_confirm_task_ids`, emitting `LEAF_HUMAN_CONFIRMATION_ENABLED`. Parent tasks wait only for their own child tasks (`depends_on_task_ids`) to reach `Done` (human-confirmed when applicable) and receive child handoffs via `ContextPlanEntry.upstream_handoff_task_ids`.
 
 ### 2.4 Step 3: Kahn Topological Sort & Exact Cycle Extraction
 
@@ -127,13 +126,14 @@ Using Bottom-Up edges `(child -> parent)` where `child ∈ S ∧ parent ∈ S`:
 
 ### 2.5 Step 4: `globset` + Prefix `write_scope` Conflict Analysis
 
-Two tasks `A` and `B` in the same topological layer can share a parallel wave **if and only if** they have no write-conflict hazard:
+The compiler analyzes `write_scope` globs and `IsolationMode` across tasks that may execute concurrently (pairs without a DAG ancestor/descendant ordering):
 
 1. **Isolation Mode Rules**:
    - If `A.isolation_mode == IsolationMode::ReadOnly` or `B.isolation_mode == IsolationMode::ReadOnly`: **No write conflict**.
    - If `A.isolation_mode == IsolationMode::GitWorktree` and `B.isolation_mode == IsolationMode::GitWorktree`: **No runtime file conflict** (each executes in `.lokiro/worktrees/<run_id>/<task_id>`). If their `write_scope` globs overlap, the compiler emits `DiagnosticSeverity::Warning` (`WORKTREE_MERGE_OVERLAP`) so the human anticipates merge reconciliation.
-   - If **at least one** task uses `IsolationMode::SharedLock` and both tasks mutate files: **Check `write_scope` overlap**.
+   - If **at least one** task uses `IsolationMode::SharedLock` and both tasks mutate files:
      - An empty `write_scope` on a `SharedLock` task is treated conservatively as `["**/*"]` with `DiagnosticSeverity::Warning` (`EMPTY_WRITE_SCOPE_WILDCARD`).
+     - The compiler does **not** serialize overlapping `SharedLock` tasks with static barriers; instead, concurrent `SharedLock` overlap is protected dynamically at execution time via TTL-backed `file_leases` (`claim_task_atomic` and `lease_acquire` overlap checks using `scopes_overlap`).
 
 2. **Glob Overlap Predicate `scopes_overlap(patterns_a, patterns_b)`**:
    For each pair `(pa, pb)` normalized with forward slashes and trimmed `./`:
@@ -141,19 +141,36 @@ Two tasks `A` and `B` in the same topological layer can share a parallel wave **
    - **Rule B (Anchor Path Matching via `globset`)**: Generate probe paths from each pattern's literal prefix/segments, compile `globset::GlobSet` for `patterns_a` and test `patterns_b` probes (and vice versa).
    - **Rule C (Structural Prefix Overlap)**: Extract literal directory prefixes before the first glob metacharacter (`*`, `?`, `[`, `{`). If `prefix_a == prefix_b`, or one is a directory prefix of the other, overlap is `true`.
 
-### 2.6 Step 5: Wave & Serial Barrier Splitting
+### 2.6 Step 5: Deterministic Bottom-Up `PlannedTask` Materialization
 
-Within each topological depth `d = 0, 1, ...`:
-1. Group tasks at depth `d` into **Execution Waves** using deterministic bin-packing:
-   - Iterate tasks in deterministic order `(Reverse(priority), id)`.
-   - Place task `t` into the earliest wave `w` at depth `d` where `t` has **no `SharedLock` conflict** with any task already in `w` and `w.lanes.len() < max_parallel_per_wave.unwrap_or(usize::MAX)`.
-   - If `t` conflicts with every existing wave at depth `d`, allocate a **new serial barrier wave** `w + 1` with `is_serial_barrier = true` and `barrier_reason = Some(...)`, emitting `DiagnosticSeverity::Info` (`SERIAL_BARRIER_INSERTED`).
-2. Each wave contains `lanes: Vec<WaveLane>` (`lane_index: 0..k`, `task_id`, `isolation_mode`, `write_scope`, `assigned_agent_id`, `worktree_branch`).
+Instead of grouping tasks into synchronous execution batches or static barriers, the compiler materializes a flat, deterministically ordered `CompiledPlan.tasks: Vec<PlannedTask>` that preserves the exact Bottom-Up DAG dependency graph:
+
+```rust
+pub struct PlannedTask {
+    pub task_id: String,
+    pub isolation_mode: IsolationMode,
+    pub write_scope: Vec<String>,
+    pub assigned_agent_id: Option<String>,
+    pub worktree_branch: Option<String>, // preview format: lokiro/task/{short_id}
+    pub is_leaf: bool,
+    pub requires_human_confirmation: bool,
+    pub created_by_type: TaskAuthorType,
+    pub depends_on_task_ids: Vec<String>, // sorted Bottom-Up prerequisite child task IDs; empty for leaves
+}
+```
+
+1. **Deterministic Ordering**: `CompiledPlan.tasks` is ordered by `(topo_depth ASC, priority DESC, created_at ASC, id ASC)`.
+2. **Branch-Independent Unlocking**: Each `PlannedTask` records its direct Bottom-Up prerequisites in `depends_on_task_ids` (sorted ascending by task ID; empty for leaf tasks). At runtime, independent branches unlock their parent immediately when all tasks in `depends_on_task_ids` finish—without waiting for unrelated tasks.
+3. **Worktree Preview Branch**: For tasks with `IsolationMode::GitWorktree`, `worktree_branch` is populated with the deterministic preview format `lokiro/task/{short_id}`.
 
 ```
-Topo Depth 1: [T2 (SharedLock: crates/core/**), T3 (SharedLock: crates/core/model.rs), T4 (GitWorktree: web/**)]
-  ├─ Wave 1 (is_serial_barrier=false): Lane 0 = T2, Lane 1 = T4
-  └─ Wave 2 (is_serial_barrier=true):  Lane 0 = T3   <-- barrier_reason: "write_scope overlap on crates/core/**"
+Bottom-Up DAG Schedule (ordered by topo_depth ASC, priority DESC, created_at ASC, id ASC):
+  Depth 0 (leaves, Ready immediately):
+    - T2 (SharedLock: crates/core/**, depends_on: [])
+    - T3 (SharedLock: crates/core/model.rs, depends_on: [])  <-- guarded dynamically by file_leases
+    - T4 (GitWorktree: web/**, branch: lokiro/task/<short_id>, depends_on: [])
+  Depth 1 (unlocks per-branch as direct prerequisites complete):
+    - T1 (SharedLock: crates/**, depends_on: [T2, T3])       <-- unlocks once T2 & T3 are Done (does not wait on T4)
 ```
 
 ### 2.7 Step 6: Compiled Bounded Discovery Matrix & Message Budgets
@@ -164,15 +181,15 @@ To prevent $O(N^2)$ agent chatter, the compiler materializes explicit `Visibilit
 | :--- | :--- | :--- |
 | **`Isolated`** | None (`[]`) | Task-local channel only (`task:<id>`) |
 | **`UpDownOnly`** | Immediate upstream (`u -> t`) and downstream (`t -> v`) tasks in `S` | `task:<id>` + adjacent handoff channels (`handoff:<u>-><t>`) |
-| **`SameWave`** | Tasks in the same `ExecutionWave` + immediate DAG neighbors | `wave:<wave_index>` + `task:<id>` + neighbor handoffs |
 | **`ChannelScoped`** | Tasks sharing any `allowed_channels` or `allowed_peer_ids` | Named channels from `allowed_channels` intersected with `S` |
-| **`WorkspaceWide`** | All tasks in `S` | `workspace:run` + `wave:<wave_index>` + `task:<id>` |
+| **`WorkspaceWide`** | All tasks in `S` | `workspace:run` + `task:<id>` |
 
+- `UpDownOnly` retains a backward-compatible serde deserialization alias so legacy SQLite `discovery_policy_json` records continue to deserialize cleanly.
 - Every `CompiledChannelSpec` sets `message_budget` (derived from `DiscoveryPolicy.max_messages_per_run`, default `20`) and `participant_task_ids`.
 - `SenderType::HumanDirector` messages bypass message budgets and are always visible in every channel.
 
 ### 2.8 Step 7: Deterministic `plan_hash`
 
-`CompiledPlan` (excluding volatile `compiled_at`) is serialized using deterministic canonical ordering (all lists sorted by `id`/`slug`/`wave_index`) and hashed with `sha2::Sha256`:
+`CompiledPlan` (excluding volatile `compiled_at`) is serialized using deterministic canonical ordering (`tasks` sorted by `(topo_depth ASC, priority DESC, created_at ASC, id ASC)` and all remaining lists sorted by `id`/`slug`/`name`) and hashed with `sha2::Sha256`:
 `plan_hash = "sha256:" + hex(sha256(canonical_plan_bytes))`.
 Identical task graph + context state + compile options **always** yield the exact same `plan_hash`.

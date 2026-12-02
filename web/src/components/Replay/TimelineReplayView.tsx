@@ -214,7 +214,7 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
           <div className="rounded-2xl border border-zinc-200/80 bg-white p-4 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
             <div className="mb-3 flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{t(`事件 #${snapshot.seq} 状态快照`, `State at #${snapshot.seq}`)}</h3>
-              <div className="flex items-center gap-2"><RunStatusPill status={snapshot.runStatus} /> <span className="font-mono text-[11px] text-zinc-400">{t(`波次 ${snapshot.currentWave + 1}`, `Wave ${snapshot.currentWave + 1}`)}</span></div>
+              <div className="flex items-center gap-2"><RunStatusPill status={snapshot.runStatus} /></div>
             </div>
 
             <div className="mb-4 grid grid-cols-3 gap-2 text-center">

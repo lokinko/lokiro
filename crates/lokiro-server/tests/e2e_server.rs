@@ -70,22 +70,22 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
 
     let t2_id = create_task_id(addr, &ws_id, json!({ "title": "T2 Contract Design", "status": "ready", "isolation_mode": "shared_lock", "approval_policy": "none", "write_scope": ["specs/**"] })).await;
 
-    // T3: GitWorktree + SameWave (WavePeers) + OnComplete (BeforeHandoff approval)
+    // T3: GitWorktree + ChannelScoped + OnComplete (BeforeHandoff approval)
     let t3_id = create_task_id(addr, &ws_id, json!({
             "title": "T3 Backend Worktree", "status": "backlog", "isolation_mode": "git_worktree", "approval_policy": "on_complete",
-            "discovery_policy": { "mode": "same_wave", "allowed_peer_ids": [], "allowed_channels": [], "max_messages_per_run": 10, "allow_direct_peer_messaging": false }, "write_scope": ["src/backend/**"],
+            "discovery_policy": { "mode": "channel_scoped", "allowed_peer_ids": [], "allowed_channels": ["parallel-sync"], "max_messages_per_run": 10, "allow_direct_peer_messaging": false }, "write_scope": ["src/backend/**"],
             "metadata": { "mock_write_file": { "relative_path": "src/backend/mod.rs", "content": "pub fn backend_ready() -> bool { true }\n" } }
         })).await;
 
-    // T4: parallel GitWorktree + SameWave + proposes Master Context patch
+    // T4: parallel GitWorktree + ChannelScoped + proposes Master Context patch
     let t4_id = create_task_id(addr, &ws_id, json!({
             "title": "T4 Client Worktree", "status": "backlog", "isolation_mode": "git_worktree", "approval_policy": "none",
-            "discovery_policy": { "mode": "same_wave", "allowed_peer_ids": [], "allowed_channels": [], "max_messages_per_run": 10, "allow_direct_peer_messaging": false }, "write_scope": ["src/client/**"],
+            "discovery_policy": { "mode": "channel_scoped", "allowed_peer_ids": [], "allowed_channels": ["parallel-sync"], "max_messages_per_run": 10, "allow_direct_peer_messaging": false }, "write_scope": ["src/client/**"],
             "metadata": {
                 "mock_write_file": { "relative_path": "src/client/mod.rs", "content": "pub fn client_ready() -> bool { true }\n" },
                 "mock_propose_context_patch": {
                     "doc_id": doc_id, "proposed_content": "# Charter v2\nInitial rules.\n- Verified client + backend parallel worktrees.",
-                    "diff_summary": "Add verified parallel worktree note", "rationale": "Record Wave 1 client lane architectural decision"
+                    "diff_summary": "Add verified parallel worktree note", "rationale": "Record parallel client architectural decision"
                 }
             }
         })).await;
@@ -102,47 +102,47 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
     let plan = compile_res;
     assert_eq!(plan["has_errors"], false);
     assert_eq!(plan["execution_order"], "bottom_up");
-    let waves = plan["waves"].as_array().unwrap();
-    assert_eq!(waves.len(), 3, "expected 3 Bottom-Up waves: T5 -> (T3||T4) -> T2");
-    assert_eq!(waves[0]["lanes"].as_array().unwrap().len(), 1);
-    assert_eq!(waves[0]["lanes"][0]["task_id"], t5_id);
-    assert_eq!(waves[1]["lanes"].as_array().unwrap().len(), 2);
-    assert_eq!(waves[2]["lanes"].as_array().unwrap().len(), 1);
-    assert_eq!(waves[2]["lanes"][0]["task_id"], t2_id);
-    // Verify WavePeers visibility between T3 and T4
+    let planned_tasks = plan["tasks"].as_array().unwrap();
+    assert_eq!(planned_tasks.len(), 4, "expected 4 Bottom-Up planned tasks: T5 -> (T3||T4) -> T2");
+    assert_eq!(planned_tasks[0]["task_id"], t5_id);
+    assert!(planned_tasks[0]["depends_on_task_ids"].as_array().unwrap().is_empty());
+    assert_eq!(planned_tasks[3]["task_id"], t2_id);
+    // Verify ChannelScoped sibling visibility between T3 and T4
     let vis = plan["visibility_matrix"].as_array().unwrap();
     let t3_vis = vis.iter().find(|v| v["task_id"] == t3_id).unwrap();
-    assert!(t3_vis["visible_peer_task_ids"].as_array().unwrap().iter().any(|p| p == &t4_id), "T3 should discover same-wave peer T4");
+    assert!(t3_vis["visible_peer_task_ids"].as_array().unwrap().iter().any(|p| p == &t4_id), "T3 should discover channel-scoped peer T4");
 
     // 6. Start workflow run & dispatch mock workers
     // Stage 1 automatically decomposes unexpanded human leaf T5 into 2 Agent leaf cases,
-    // replans Bottom-Up (Wave 0 = 2 T5 leaves -> Wave 1 = T5 -> Wave 2 = T3||T4 -> Wave 3 = T2),
-    // and enforces human confirmation on Wave 0 leaves before rolling upward.
+    // replans Bottom-Up (2 T5 leaves -> T5 -> T3||T4 -> T2),
+    // and enforces human confirmation on leaves before rolling upward.
     let start_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [t2_id], "include_pinned_context": true, "dispatch_mock_agents": true }), 201).await;
     let run_id = jid(&start_res["run"]);
 
-    // Wait for Stage 1 auto-decomposed Wave 0 leaves (under T5) to reach in_review
+    // Wait for Stage 1 auto-decomposed leaves (under T5) to reach in_review
     let deadline_w0 = Instant::now() + WORKTREE_TEST_TIMEOUT;
     loop {
         let detail = api_get(addr, &format!("/api/v1/runs/{run_id}")).await;
         let steps = detail["steps"].as_array().unwrap();
-        let w0_in_review = steps.iter().filter(|s| s["wave_index"] == 0 && s["status"] == "in_review").count();
-        if steps.len() == 6 && w0_in_review == 2 {
+        let leaf_ids: std::collections::HashSet<&str> = detail["run"]["compiled_plan"]["leaf_task_ids"]
+            .as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let leaves_in_review = steps.iter().filter(|s| s["task_id"].as_str().is_some_and(|id| leaf_ids.contains(id)) && s["status"] == "in_review").count();
+        if steps.len() == 6 && leaves_in_review == 2 {
             let t5_step = steps.iter().find(|s| s["task_id"] == t5_id).unwrap();
             assert_eq!(t5_step["status"], "blocked");
             break;
         }
-        assert!(Instant::now() < deadline_w0, "timed out waiting for auto-decomposed Wave 0 leaves in_review: {detail}");
+        assert!(Instant::now() < deadline_w0, "timed out waiting for auto-decomposed leaves in_review: {detail}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Approve both Wave 0 leaf human confirmation gates so Bottom-Up execution advances through T5 to (T3 || T4)
+    // Approve both leaf human confirmation gates so Bottom-Up execution advances through T5 to (T3 || T4)
     let leaf_approvals = api_get(addr, &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending")).await;
     let leaf_pending = leaf_approvals.as_array().unwrap();
     assert_eq!(leaf_pending.len(), 2, "expected 2 leaf confirmation approvals: {leaf_approvals}");
     for appr in leaf_pending { let aid = appr["id"].as_str().unwrap(); resolve_approval(addr, aid, "approved", "Leaf case confirmed").await; }
 
-    // Wait until T3 reaches InReview and T4 reaches Done (waiting for T3 handoff approval before Wave 3 T2)
+    // Wait until T3 reaches InReview and T4 reaches Done (waiting for T3 handoff approval before T2)
     let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
     loop {
         let detail = api_get(addr, &format!("/api/v1/runs/{run_id}")).await;
@@ -150,7 +150,7 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
         let t3_step = steps.iter().find(|s| s["task_id"] == t3_id).unwrap();
         let t4_step = steps.iter().find(|s| s["task_id"] == t4_id).unwrap();
         if t3_step["status"] == "in_review" && t4_step["status"] == "done" {
-            // Confirm T2 (top wave) is still blocked behind Wave 2 approval barrier
+            // Confirm T2 (root) is still blocked behind T3 approval gate
             let t2_step = steps.iter().find(|s| s["task_id"] == t2_id).unwrap();
             assert_eq!(t2_step["status"], "blocked");
             break;
@@ -187,7 +187,7 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
     let revisions = api_get(addr, &format!("/api/v1/context/docs/{doc_id}/revisions")).await;
     assert_eq!(revisions.as_array().unwrap().len(), 2);
 
-    // 9. Approve T3's TaskCompletion handoff & wait for Wave 3 (T2) + Run completion
+    // 9. Approve T3's TaskCompletion handoff & wait for T2 + Run completion
     let approvals = api_get(addr, &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending")).await;
     let t3_approval = approvals.as_array().unwrap().iter().find(|a| a["task_id"] == t3_id && a["kind"] == "task_completion").expect("pending T3 task_completion approval");
     let t3_approval_id = jid(t3_approval);
@@ -195,7 +195,7 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
     let approve_t3 = resolve_approval(addr, t3_approval_id, "approved", "Backend worktree diff approved").await;
     assert_eq!(approve_t3["status"], "approved");
 
-    // Wait for T2 (top wave) and the WorkflowRun to reach Completed
+    // Wait for T2 (root) and the WorkflowRun to reach Completed
     let detail = wait_run_status(addr, &run_id, WORKTREE_TEST_TIMEOUT, "completed").await;
     let steps = detail["steps"].as_array().unwrap(); let t2_step = steps.iter().find(|s| s["task_id"] == t2_id).unwrap(); assert_eq!(t2_step["status"], "done");
 
@@ -213,7 +213,7 @@ async fn e2e_diamond_dag_worktrees_hitl_ws_and_context_revisions() {
     let timeline: Vec<AuditEvent> = serde_json::from_slice(&timeline_res.body).unwrap();
     let event_types: Vec<&str> = timeline.iter().map(|e| e.event_type.as_str()).collect();
     for expected in [
-        "run.started", "run.wave_started", "worktree.created", "task.claimed", "discussion.message_posted", "task.handoff", "approval.requested", "approval.resolved", "worktree.merged", "run.completed",
+        "run.started", "worktree.created", "task.claimed", "discussion.message_posted", "task.handoff", "approval.requested", "approval.resolved", "worktree.merged", "run.completed",
     ] {
         assert!(event_types.contains(&expected), "timeline missing expected event '{expected}'; got: {event_types:?}");
     }
@@ -311,7 +311,7 @@ async fn e2e_runtime_approval_bridge_connectors_and_static_spa() {
 
     let _ = api_req(addr, "POST", &format!("/api/v1/runs/{rid}/dispatch-mock"), None, 200).await;
 
-    // Wait for auto-decomposed Wave 0+ leaf approvals and complete bottom-up roll-up to tid
+    // Wait for auto-decomposed leaf approvals and complete bottom-up roll-up to tid
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut approved_ids = std::collections::HashSet::new();
     loop {
@@ -500,7 +500,7 @@ async fn e2e_mcp_streamable_http_and_stdio_proxy_handshake() {
 }
 
 #[tokio::test]
-async fn e2e_wave0_to_two_wave1_antigravity_live_dispatch() {
+async fn e2e_root_to_two_branches_antigravity_live_dispatch() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -564,10 +564,10 @@ async fn e2e_wave0_to_two_wave1_antigravity_live_dispatch() {
 
     let ws_id = create_ws_body(addr, json!({ "name": "agy-live-ws", "root_path": temp_ws.path.to_string_lossy(), "default_isolation": "shared_lock" })).await;
 
-    // Create Wave 0 root task -> Wave 1 Task A & Wave 1 Task B (disjoint write scopes)
+    // Create root task -> Branch A & Branch B (disjoint write scopes)
     let mut task_ids = Vec::new();
     for (title, scope) in [
-        ("Main Wave 0 Task", "crates/core/**"), ("Wave 1 Branch A", "crates/a/**"), ("Wave 1 Branch B", "crates/b/**"),
+        ("Main Root Task", "crates/core/**"), ("Branch A Task", "crates/a/**"), ("Branch B Task", "crates/b/**"),
     ] {
         let t = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/tasks"), json!({
                 "title": title, "description": format!("Execute {title}"), "status": "ready", "isolation_mode": "shared_lock", "preferred_provider": "antigravity", "write_scope": [scope], "metadata": { "model": "pro", "effort": "high" }
@@ -580,7 +580,7 @@ async fn e2e_wave0_to_two_wave1_antigravity_live_dispatch() {
 
     // Start run from top-level task with dispatch_live_agents = true
     // Stage 1: visits t0 (2 existing human children -> returns subtasks: []), expands t1a (2 leaves) & t1b (2 leaves)
-    // Stage 2: executes Bottom-Up: Wave 0 (4 leaves -> human confirm) -> Wave 1 (t1a || t1b) -> Wave 2 (t0)
+    // Stage 2: executes Bottom-Up DAG: 4 leaves (human confirm) -> (t1a || t1b) -> t0
     let start = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [t0], "include_pinned_context": true, "dispatch_live_agents": true }), 201).await;
     let run_id = jid(&start["run"]);
 
@@ -589,9 +589,11 @@ async fn e2e_wave0_to_two_wave1_antigravity_live_dispatch() {
     loop {
         let detail = api_get(addr, &format!("/api/v1/runs/{run_id}")).await;
         let steps = detail["steps"].as_array().unwrap();
-        let w0_in_review = steps.iter().filter(|s| s["wave_index"] == 0 && s["status"] == "in_review").count();
-        if steps.len() == 7 && w0_in_review == 4 { break; }
-        assert!(Instant::now() < deadline_w0, "timed out waiting for 4 Wave 0 live leaves in_review: {detail}");
+        let leaf_ids: std::collections::HashSet<&str> = detail["run"]["compiled_plan"]["leaf_task_ids"]
+            .as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let leaves_in_review = steps.iter().filter(|s| s["task_id"].as_str().is_some_and(|id| leaf_ids.contains(id)) && s["status"] == "in_review").count();
+        if steps.len() == 7 && leaves_in_review == 4 { break; }
+        assert!(Instant::now() < deadline_w0, "timed out waiting for 4 live leaves in_review: {detail}");
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
@@ -603,15 +605,15 @@ async fn e2e_wave0_to_two_wave1_antigravity_live_dispatch() {
         resolve_approval(addr, aid, "approved", "Live Antigravity leaf verified").await;
     }
 
-    // Wait for Bottom-Up Wave 1 (t1a || t1b) and Wave 2 (t0) to complete
+    // Wait for Bottom-Up (t1a || t1b) and root (t0) to complete
     let detail = wait_run_status(addr, &run_id, Duration::from_secs(15), "completed").await;
     let steps = detail["steps"].as_array().unwrap(); assert_eq!(steps.len(), 7); assert!(steps.iter().all(|s| s["status"] == "done"));
 
     // Stage 1: 3 Top-Down conversations (t0, t1a, t1b)
-    // Stage 2: 2 shared Wave-0 sibling conversations (t1a leaves + t1b leaves) + 2 Wave-1 (t1a, t1b) + 1 Wave-2 (t0) = 8
+    // Stage 2: 2 shared sibling leaf conversations (t1a leaves + t1b leaves) + 2 branches (t1a, t1b) + 1 root (t0) = 8
     assert_eq!(create_count.load(Ordering::SeqCst), 8);
 
-    // Verify Wave 0 sibling leaves under t1a & t1b shared one conversation per parent
+    // Verify sibling leaves under t1a & t1b shared one conversation per parent
     let timeline = api_get(addr, &format!("/api/v1/runs/{run_id}/timeline")).await;
     let events = timeline.as_array().unwrap();
     let mut convs_by_parent: std::collections::HashMap<String, std::collections::BTreeSet<String>> = std::collections::HashMap::new();
@@ -628,7 +630,7 @@ async fn e2e_wave0_to_two_wave1_antigravity_live_dispatch() {
             shared_tasks.insert(tid.to_string());
         }
     }
-    assert_eq!(shared_tasks.len(), 4, "expected all 4 Wave 0 leaves in shared sibling conversations: {timeline}");
+    assert_eq!(shared_tasks.len(), 4, "expected all 4 leaves in shared sibling conversations: {timeline}");
     assert_eq!(convs_by_parent.get(t1a).map(|s| s.len()), Some(1));
     assert_eq!(convs_by_parent.get(t1b).map(|s| s.len()), Some(1));
     assert_ne!(convs_by_parent.get(t1a), convs_by_parent.get(t1b), "different parents should still use separate shared conversations");
@@ -682,23 +684,25 @@ async fn e2e_top_down_agent_subtasks_bottom_up_human_confirm() {
     // 3. Compile & Start unified run (Top-Down -> Bottom-Up -> Leaf Human Confirm)
     let start_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_mock_agents": true }), 201).await;
     let run_id = jid(&start_res["run"]);
-    let waves = start_res["run"]["compiled_plan"]["waves"].as_array().unwrap().clone();
-    assert_eq!(waves.len(), 2);
-    assert_eq!(waves[0]["lanes"].as_array().unwrap().len(), 3);
-    assert_eq!(waves[1]["lanes"][0]["task_id"], root_id);
+    let planned_tasks = start_res["run"]["compiled_plan"]["tasks"].as_array().unwrap().clone();
+    assert_eq!(planned_tasks.len(), 4);
+    assert_eq!(planned_tasks.iter().filter(|t| t["is_leaf"] == true).count(), 3);
+    assert_eq!(planned_tasks[3]["task_id"], root_id);
 
-    // 4. Wait for Wave 0 leaves to reach `in_review` while Wave 1 root remains `blocked`
+    // 4. Wait for leaves to reach `in_review` while root remains `blocked`
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let detail = api_get(addr, &format!("/api/v1/runs/{run_id}")).await;
         let steps = detail["steps"].as_array().unwrap();
-        let w0_in_review = steps.iter().filter(|s| s["wave_index"] == 0 && s["status"] == "in_review").count();
-        if w0_in_review == 3 {
+        let leaf_ids: std::collections::HashSet<&str> = detail["run"]["compiled_plan"]["leaf_task_ids"]
+            .as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let leaves_in_review = steps.iter().filter(|s| s["task_id"].as_str().is_some_and(|id| leaf_ids.contains(id)) && s["status"] == "in_review").count();
+        if leaves_in_review == 3 {
             let root_step = steps.iter().find(|s| s["task_id"] == root_id).unwrap();
             assert_eq!(root_step["status"], "blocked");
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for Wave 0 leaves in_review: {detail}");
+        assert!(Instant::now() < deadline, "timed out waiting for leaves in_review: {detail}");
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
@@ -712,7 +716,7 @@ async fn e2e_top_down_agent_subtasks_bottom_up_human_confirm() {
         let _ = api_post(addr, &format!("/api/v1/approvals/{aid}/resolve"), json!({ "approve": true, "decided_by": "human_director", "decision_note": "Leaf case verified by human" }), 200).await;
     }
 
-    // 6. Wait for Wave 1 root to automatically unlock, run, and complete the workflow
+    // 6. Wait for root to automatically unlock, run, and complete the workflow
     let detail = wait_run_status(addr, &run_id, Duration::from_secs(10), "completed").await;
     let steps = detail["steps"].as_array().unwrap(); assert_eq!(steps.len(), 4); assert!(steps.iter().all(|s| s["status"] == "done"));
 
@@ -727,11 +731,13 @@ async fn e2e_top_down_agent_subtasks_bottom_up_human_confirm() {
     loop {
         let detail = api_get(addr, &format!("/api/v1/runs/{auto_run_id}")).await;
         let steps = detail["steps"].as_array().unwrap();
+        let leaf_ids: std::collections::HashSet<&str> = detail["run"]["compiled_plan"]["leaf_task_ids"]
+            .as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         if steps.len() == 3
-            && steps.iter().filter(|s| s["wave_index"] == 0 && s["status"] == "in_review").count()
+            && steps.iter().filter(|s| s["task_id"].as_str().is_some_and(|id| leaf_ids.contains(id)) && s["status"] == "in_review").count()
                 == 2
         { let root_step = steps.iter().find(|s| s["task_id"] == auto_root_id).unwrap(); assert_eq!(root_step["status"], "blocked"); break; }
-        assert!(Instant::now() < deadline_auto, "timed out waiting for auto-decomposed Wave 0 leaves: {detail}");
+        assert!(Instant::now() < deadline_auto, "timed out waiting for auto-decomposed leaves: {detail}");
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
@@ -917,10 +923,10 @@ async fn e2e_compile_dirty_repo_warning_and_reset_done_tasks_rerun() {
     assert!(diags.iter().any(|d| d["code"] == "DIRTY_WORKSPACE_REPO"), "expected DIRTY_WORKSPACE_REPO warning, got: {plan}");
     assert!(diags.iter().any(|d| d["code"] == "DONE_TASK_SATISFIED"), "expected DONE_TASK_SATISFIED before reset, got: {plan}");
 
-    // Start a run with reset_done_tasks = true -> Wave 0 children must be Ready (not skipped as Done!)
+    // Start a run with reset_done_tasks = true -> leaf children must be Ready (not skipped as Done!)
     let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "reset_done_tasks": true, "dispatch_mock_agents": false, "dispatch_live_agents": false }), 201).await;
     let detail = run_res;
-    assert_eq!(detail["run"]["current_wave"], 0);
+    assert_eq!(detail["run"]["status"], "running");
     let steps = detail["steps"].as_array().unwrap();
     let c1_step = steps.iter().find(|s| s["task_id"] == child1_id).unwrap();
     let c2_step = steps.iter().find(|s| s["task_id"] == child2_id).unwrap();
@@ -947,7 +953,7 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
 
     // Human root task without task-level preferred_provider so run default_provider/model/effort applies.
     let root_id = create_task_id(addr, &ws_id, json!({
-            "title": "Root Rollup Task", "description": "Integrate Wave 0 leaf outputs", "status": "ready", "isolation_mode": "shared_lock", "write_scope": ["crates/app/**"],
+            "title": "Root Rollup Task", "description": "Integrate leaf outputs", "status": "ready", "isolation_mode": "shared_lock", "write_scope": ["crates/app/**"],
             "discovery_policy": { "mode": "workspace_wide", "allowed_peer_ids": [], "allowed_channels": ["global"], "max_messages_per_run": 30, "allow_direct_peer_messaging": true }
         })).await;
 
@@ -1020,7 +1026,7 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
                         if let Ok(chs) = store.list_channels(&ws, Some(&run_id)).await
                             && let Some(ch) = chs.into_iter().find(|c| c.name == "workspace:run")
                         {
-                            let _ = store.post_discussion_message(&ch.id, &l1_agent_id, "Leaf 1 Worker", lokiro_core::SenderType::Agent, Some(&l1), "Wave 0 Leaf 1 contract ready: WAL header v2", None).await;
+                            let _ = store.post_discussion_message(&ch.id, &l1_agent_id, "Leaf 1 Worker", lokiro_core::SenderType::Agent, Some(&l1), "Leaf 1 contract ready: WAL header v2", None).await;
                         }
                         store.submit_task_handoff(&ws, Some(&run_id), &l1, &l1_agent_id, "Leaf 1 completed storage engine", Some("crates/storage/lib.rs (+45)"), true).await.unwrap();
                         store.submit_task_handoff(&ws, Some(&run_id), &l2, &l2_agent_id, "Leaf 2 completed API routes", Some("crates/api/routes.rs (+30)"), true).await.unwrap();
@@ -1032,7 +1038,7 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
                         if let Ok(chs) = store.list_channels(&ws, Some(&run_id)).await
                             && let Some(ch) = chs.into_iter().find(|c| c.name == "workspace:run")
                         {
-                            let _ = store.post_discussion_message(&ch.id, &agent_id, "Leaf 1 Worker", lokiro_core::SenderType::Agent, Some(&l1), "Wave 0 Leaf 1 contract ready: WAL header v2", None).await;
+                            let _ = store.post_discussion_message(&ch.id, &agent_id, "Leaf 1 Worker", lokiro_core::SenderType::Agent, Some(&l1), "Leaf 1 contract ready: WAL header v2", None).await;
                         }
                         store.submit_task_handoff(&ws, Some(&run_id), &l1, &agent_id, "Leaf 1 completed storage engine", Some("crates/storage/lib.rs (+45)"), true).await.unwrap();
                         "Leaf 1 submitted".to_string()
@@ -1041,7 +1047,7 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
                         let agent_id = extract_backtick_after(&prompt_text, ", Agent `").unwrap_or_default();
                         store.submit_task_handoff(&ws, Some(&run_id), &l2, &agent_id, "Leaf 2 completed API routes", Some("crates/api/routes.rs (+30)"), true).await.unwrap();
                         "Leaf 2 submitted".to_string()
-                    } else if current_tid == root { "Root integrated Wave 0 context".to_string() } else { "Completed".to_string() };
+                    } else if current_tid == root { "Root integrated leaf context".to_string() } else { "Completed".to_string() };
 
                     sum_ref.lock().unwrap().insert(cid.clone(), summary);
                     json!({ "conversation": { "id": cid, "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-11-30T00:00:00Z", "summary": "" } } })
@@ -1068,18 +1074,20 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
         }), 201).await;
     let run_id = jid(&run_res["run"]);
 
-    // Wait for both Wave 0 leaves to reach in_review
+    // Wait for both leaves to reach in_review
     let deadline_w0 = Instant::now() + Duration::from_secs(15);
     loop {
         let d = api_get(addr, &format!("/api/v1/runs/{run_id}")).await;
         let steps = d["steps"].as_array().unwrap();
-        let w0_in_review = steps.iter().filter(|s| s["wave_index"] == 0 && s["status"] == "in_review").count();
-        if w0_in_review == 2 { break; }
-        assert!(Instant::now() < deadline_w0, "timed out waiting for Wave 0 in_review: {d}");
+        let leaf_ids: std::collections::HashSet<&str> = d["run"]["compiled_plan"]["leaf_task_ids"]
+            .as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let leaves_in_review = steps.iter().filter(|s| s["task_id"].as_str().is_some_and(|id| leaf_ids.contains(id)) && s["status"] == "in_review").count();
+        if leaves_in_review == 2 { break; }
+        assert!(Instant::now() < deadline_w0, "timed out waiting for leaves in_review: {d}");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    // Approve both Wave 0 leaves -> unlocks Wave 1 Root
+    // Approve both leaves -> unlocks Root
     let pending = api_get(addr, &format!("/api/v1/approvals?workspace_id={ws_id}&status=pending")).await;
     let pending_arr = pending.as_array().unwrap();
     assert_eq!(pending_arr.len(), 2, "{pending}");
@@ -1094,16 +1102,16 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
     // Verify CreateConversation calls for the run all received model="flash" and Root prompt got full context
     {
         let calls = recorded_creates.lock().unwrap();
-        assert_eq!(calls.len(), 2, "expected 2 CreateConversation calls (1 Wave 0 shared sibling batch + 1 Wave 1 Root), got {}", calls.len());
+        assert_eq!(calls.len(), 2, "expected 2 CreateConversation calls (1 shared sibling leaf batch + 1 Root), got {}", calls.len());
         for c in calls.iter() { assert_eq!(c["model"], "flash", "expected run-level flash override: {c}"); }
         let root_call = calls.iter().find(|c| {
                 c["prompt"][0]["text"].as_str().is_some_and(|p| p.contains(&format!("You are executing Lokiro workflow task `{root_id}`")))
-            }).expect("expected Wave 1 Root execution call");
+            }).expect("expected Root execution call");
         let root_prompt = root_call["prompt"][0]["text"].as_str().unwrap();
         assert!(root_prompt.contains("Contract Baseline v2 (Updated by Leaf 1)"), "expected updated Master Context v2 in Root prompt:\n{root_prompt}");
         assert!(root_prompt.contains("Leaf 1 completed storage engine") && root_prompt.contains("crates/storage/lib.rs (+45)"), "expected Leaf 1 handoff & diff in Root prompt:\n{root_prompt}");
         assert!(root_prompt.contains("Leaf 2 completed API routes") && root_prompt.contains("crates/api/routes.rs (+30)"), "expected Leaf 2 handoff & diff in Root prompt:\n{root_prompt}");
-        assert!(root_prompt.contains("Recent Visible Channel Messages") && root_prompt.contains("Wave 0 Leaf 1 contract ready: WAL header v2"), "expected Wave 0 discussion message in Root prompt:\n{root_prompt}");
+        assert!(root_prompt.contains("Recent Visible Channel Messages") && root_prompt.contains("Leaf 1 contract ready: WAL header v2"), "expected leaf discussion message in Root prompt:\n{root_prompt}");
     }
 
     // Check orchestrator.step_dispatched audit events recorded model="flash"
@@ -1123,7 +1131,7 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
         .and_then(|e| e["payload"]["conversation_id"].as_str()).expect("expected leaf1 shared_conversation event");
     let l2_conv = exec_conv_states.iter().find(|e| e["task_id"] == leaf2_id && e["payload"]["shared_conversation"] == true)
         .and_then(|e| e["payload"]["conversation_id"].as_str()).expect("expected leaf2 shared_conversation event");
-    assert_eq!(l1_conv, l2_conv, "expected Wave 0 sibling leaves l1 & l2 to share one conversation_id");
+    assert_eq!(l1_conv, l2_conv, "expected sibling leaves l1 & l2 to share one conversation_id");
 
     // 2. Test DecomposeTaskRequest provider/model override ("antigravity" / "pro")
     let fresh_id = create_task_id(addr, &ws_id, json!({ "title": "Fresh Human Feature", "description": "Needs Antigravity Pro decomposition", "status": "ready" })).await;
@@ -2125,7 +2133,7 @@ async fn e2e_waiting_approval_cancel_cascade_and_manual_progress_sync() {
     assert!(leaf_after_cancel["assigned_agent_id"].is_null());
 
     // 3. Start run2 (with mock workers) -> wait for leaf waiting_approval ->
-    //    manually PATCH leaf to "done" -> expires approval, unlocks Wave 1 parent, mock completes run2!
+    //    manually PATCH leaf to "done" -> expires approval, unlocks parent, mock completes run2!
     let run2_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "dispatch_mock_agents": true }), 201).await;
     let run2_id = jid(&run2_res["run"]);
 
@@ -2191,7 +2199,7 @@ async fn restart_recovers_interrupted_decomposition_reattaches_conversation_and_
         parent.description = "Decompose cleanly".into(); parent.approval_policy = lokiro_core::ApprovalPolicy::None;
         parent.write_scope = vec!["src/**".into()]; parent.preferred_provider = Some(AgentProvider::Antigravity);
         let parent = store.create_task(parent).await.unwrap();
-        let plan = compile_workflow(std::slice::from_ref(&parent), &[], &[parent_id.to_string()], &CompileOptions { entry_task_ids: vec![parent_id.to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+        let plan = compile_workflow(std::slice::from_ref(&parent), &[], &[parent_id.to_string()], &CompileOptions { entry_task_ids: vec![parent_id.to_string()], include_pinned_context: true }).unwrap();
         let (run, _, _) = store.start_run(ws_id, plan, "human_director").await.unwrap();
         run_id = run.id.clone();
 
@@ -2230,10 +2238,10 @@ async fn restart_recovers_interrupted_decomposition_reattaches_conversation_and_
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    // Also verify run compiled child waves and progressed past decomposing!
+    // Also verify run compiled child tasks and progressed past decomposing!
     let detail = api_get(addr, &format!("/api/v1/runs/{run_id}")).await;
-    let waves = detail["run"]["compiled_plan"]["waves"].as_array().unwrap();
-    assert!(waves.len() >= 2, "expected leaf wave + parent wave after recovery replan: {detail}");
+    let planned_tasks = detail["run"]["compiled_plan"]["tasks"].as_array().unwrap();
+    assert!(planned_tasks.len() >= 3, "expected leaf tasks + parent task after recovery replan: {detail}");
 }
 
 #[tokio::test]
@@ -2265,7 +2273,7 @@ async fn restart_preserves_pending_worktree_merge_across_approval() {
         let mut task = mk_task_node(task_id, ws_id, "WT Task", TaskStatus::Ready, IsolationMode::GitWorktree);
         task.description = "Worktree merge test".into(); task.write_scope = vec!["recovered_merge.txt".into()]; task.preferred_provider = Some(AgentProvider::Mock);
         let task = store.create_task(task).await.unwrap();
-        let plan = compile_workflow(std::slice::from_ref(&task), &[], &[task_id.to_string()], &CompileOptions { entry_task_ids: vec![task_id.to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+        let plan = compile_workflow(std::slice::from_ref(&task), &[], &[task_id.to_string()], &CompileOptions { entry_task_ids: vec![task_id.to_string()], include_pinned_context: true }).unwrap();
         let (run, _, _) = store.start_run(ws_id, plan, "human_director").await.unwrap();
         let wt_info = wt_mgr.create_worktree(&repo_dir, &run.id, task_id, Some(&base_branch)).await.unwrap();
         std::fs::write(wt_info.worktree_path.join("recovered_merge.txt"), "merged ok\n").unwrap();
@@ -2334,7 +2342,7 @@ async fn restart_recovers_interrupted_step_and_respects_retry_cap() {
     task.description = "Should reset once then fail on cap".into(); task.approval_policy = lokiro_core::ApprovalPolicy::None;
     task.write_scope = vec!["src/**".into()]; task.preferred_provider = Some(AgentProvider::Claude);
     let task = srv.state.store.create_task(task).await.unwrap();
-    let plan = compile_workflow(std::slice::from_ref(&task), &[], &[task_id.to_string()], &CompileOptions { entry_task_ids: vec![task_id.to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(std::slice::from_ref(&task), &[], &[task_id.to_string()], &CompileOptions { entry_task_ids: vec![task_id.to_string()], include_pinned_context: true }).unwrap();
     let (run, _, _) = srv.state.store.start_run(ws_id, plan, "human_director").await.unwrap();
     srv.state.store.upsert_run_runtime_state(RunRuntimeState {
             run_id: run.id.clone(), workspace_id: ws_id.to_string(), dispatch_mode: RunDispatchMode::None, decomposing: false, override_provider: None, override_model: None, override_effort: None, recovery_attempts: 0, last_error: None, updated_at: now,
@@ -2417,7 +2425,7 @@ async fn e2e_multi_leaf_waiting_approval_manual_ready_redispatches_and_delete_ad
     assert_eq!(pending_after_del.as_array().unwrap().len(), 1);
     assert_eq!(pending_after_del[0]["id"], new_leaf1_app_id);
 
-    // 4. Approve Leaf 1 -> advances to Wave 1 parent and completes run!
+    // 4. Approve Leaf 1 -> unlocks parent and completes run!
     let _ = api_post(addr, &format!("/api/v1/approvals/{new_leaf1_app_id}/resolve"), json!({ "decision": "approved", "decision_note": "LGTM" }), 200).await;
 
     wait_run_status(addr, &run_id, Duration::from_secs(10), "completed").await;
@@ -2861,7 +2869,7 @@ async fn seed_and_trigger_live_conflict(
     tb.write_scope = scope_vec.clone(); tb.assigned_agent_id = Some(ag_b.into()); tb.preferred_provider = Some(AgentProvider::Antigravity);
     let (t_a, t_b) = (srv.state.store.create_task(ta).await.unwrap(), srv.state.store.create_task(tb).await.unwrap());
     let plan = lokiro_core::compile_workflow(&[t_a.clone(), t_b.clone()], &[], &[t_a.id.clone(), t_b.id.clone()], &lokiro_core::CompileOptions {
-        entry_task_ids: vec![t_a.id.clone(), t_b.id.clone()], max_parallel_per_wave: None, include_pinned_context: true,
+        entry_task_ids: vec![t_a.id.clone(), t_b.id.clone()], include_pinned_context: true,
     }).unwrap();
     let (run, _, _) = srv.state.store.start_run(ws_id, plan, "human_director").await.unwrap();
     if let Some((sum, diff)) = handoff_a {
@@ -3251,7 +3259,7 @@ async fn delete_parent_task_cascades_children_and_cleans_runtime_resources() {
 
     let all_tasks = store.list_tasks(ws_id, None).await.unwrap();
     let all_edges = store.list_edges(ws_id).await.unwrap();
-    let plan = compile_workflow(&all_tasks, &all_edges, &["e2e-parent".to_string()], &CompileOptions { entry_task_ids: vec!["e2e-parent".to_string()], max_parallel_per_wave: None, include_pinned_context: false }).unwrap();
+    let plan = compile_workflow(&all_tasks, &all_edges, &["e2e-parent".to_string()], &CompileOptions { entry_task_ids: vec!["e2e-parent".to_string()], include_pinned_context: false }).unwrap();
     let (run, _, _) = store.start_run(ws_id, plan, "human_director").await.unwrap();
 
     // 1. Claim grandchild and mirror its active lease into AppState's in-memory LeaseManager.
@@ -3436,7 +3444,7 @@ async fn e2e_parent_rollup_after_child_conflict_auto_completes_both_handoff_path
 
     let run1_id = jid(&ok_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent1_id], "dispatch_live_agents": true })).await["run"]);
 
-    // Wait until both Wave 0 children reach pending task_completion approvals.
+    // Wait until both leaf children reach pending task_completion approvals.
     let deadline_w0 = Instant::now() + WORKTREE_TEST_TIMEOUT;
     let leaf_apps: Vec<Value> = loop {
         let apps = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
@@ -3672,7 +3680,7 @@ async fn parent_worktree_merge_lifecycle_and_rollup_optimizing_sessions_e2e() {
     let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "dispatch_mock_agents": true }), 201).await;
     let run_id = jid(&run_res["run"]);
 
-    // Wait for both children to reach in_review with pending approvals, for Wave 0 to settle
+    // Wait for both children to reach in_review with pending approvals, for leaf workers to settle
     // into `waiting_approval`, AND for both empty mock worktrees to be removed by `cleanup_worktree_only`.
     let run_short: String = run_id.chars().take(8).collect();
     let wt_base = repo_dir.join(".lokiro").join("worktrees").join(&run_short);
@@ -3691,7 +3699,7 @@ async fn parent_worktree_merge_lifecycle_and_rollup_optimizing_sessions_e2e() {
                 && !c2_old_wt.exists()
             { break (jid(a1), jid(a2)); }
         }
-        assert!(Instant::now() < deadline, "timed out waiting for child approvals & Wave 0 cleanup: {apps}");
+        assert!(Instant::now() < deadline, "timed out waiting for child approvals & leaf cleanup: {apps}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
 
@@ -3717,7 +3725,7 @@ async fn parent_worktree_merge_lifecycle_and_rollup_optimizing_sessions_e2e() {
             }).await.unwrap();
     }
 
-    // Approve C1 and C2 -> merges run, then Wave 1 parent rollup runs and completes
+    // Approve C1 and C2 -> merges run, then parent rollup runs and completes
     let _ = api_post(addr, &format!("/api/v1/approvals/{app_c1}/resolve"), json!({ "decision": "approved", "decided_by": "human_director" }), 200).await;
 
     let _ = api_post(addr, &format!("/api/v1/approvals/{app_c2}/resolve"), json!({ "decision": "approved", "decided_by": "human_director" }), 200).await;
@@ -3746,8 +3754,8 @@ async fn parent_worktree_merge_lifecycle_and_rollup_optimizing_sessions_e2e() {
     assert!(merged_events.iter().any(|ev| ev.payload["merged_child_count"].as_u64() == Some(2)), "final worktree.merged should report merged_child_count=2; got: {merged_events:?}");
 
     assert!(
-        timeline.iter().any(|ev| { ev.event_type == "task.updated" && ev.task_id.as_deref() == Some(parent_id.as_str()) && ev.payload["status"] == "ready" && ev.payload["reason"] == "wave_unlocked" }),
-        "expected task.updated wave_unlocked for parent"
+        timeline.iter().any(|ev| { ev.event_type == "task.updated" && ev.task_id.as_deref() == Some(parent_id.as_str()) && ev.payload["status"] == "ready" && ev.payload["reason"] == "prerequisites_unlocked" }),
+        "expected task.updated prerequisites_unlocked for parent"
     );
 
     let parent_dispatch = timeline.iter().find(|ev| {
@@ -3925,7 +3933,7 @@ async fn e2e_resumable_fork_frozen_prefix_and_compact_revision_delta() {
     let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "include_pinned_context": true, "dispatch_live_agents": true }), 201).await;
     let run_id = jid(&run_res["run"]);
 
-    // Wait for both Wave 0 siblings ("Leaf One" and "Leaf Two") to reach pending approval
+    // Wait for both leaf siblings ("Leaf One" and "Leaf Two") to reach pending approval
     let deadline_w0 = Instant::now() + WORKTREE_TEST_TIMEOUT;
     let w0_approvals = loop {
         let list = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
@@ -4101,22 +4109,19 @@ async fn e2e_compile_preview_worktree_branches_readable_diagnostics_and_dirty_re
     let compile_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/compile"), json!({ "entry_task_ids": [parent_id], "include_pinned_context": true }), 200).await;
     let plan = compile_res;
 
-    // 1. Verify preview worktree_branch populated on git_worktree lanes and null on others
-    let waves = plan["waves"].as_array().unwrap();
+    // 1. Verify preview worktree_branch populated on git_worktree tasks and null on others
+    let planned_tasks = plan["tasks"].as_array().unwrap();
     let mut found_wt = false;
     let mut found_sl = false;
-    for wave in waves {
-        let w_idx = wave["wave_index"].as_u64().unwrap();
-        for lane in wave["lanes"].as_array().unwrap() {
-            let tid = lane["task_id"].as_str().unwrap();
-            if tid == wt_child_id {
-                found_wt = true;
-                let expected = format!("lokiro/w{w_idx}/{}", &wt_child_id[..8]);
-                assert_eq!(lane["worktree_branch"].as_str(), Some(expected.as_str()));
-            } else if tid == sl_child_id {
-                found_sl = true;
-                assert!(lane["worktree_branch"].is_null());
-            }
+    for planned in planned_tasks {
+        let tid = planned["task_id"].as_str().unwrap();
+        if tid == wt_child_id {
+            found_wt = true;
+            let expected = format!("lokiro/task/{}", &wt_child_id[..8]);
+            assert_eq!(planned["worktree_branch"].as_str(), Some(expected.as_str()));
+        } else if tid == sl_child_id {
+            found_sl = true;
+            assert!(planned["worktree_branch"].is_null());
         }
     }
     assert!(found_wt && found_sl);
@@ -4909,4 +4914,125 @@ async fn workspace_path_change_clears_stale_binding_normalizes_standalone_and_ev
 
     srv_handle.abort();
     ls_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_dag_independent_branches_and_shared_lock_lease_serialization() {
+    let temp_ws = TempDirGuard::new("lokiro-e2e-dag-pure");
+    let db_path = temp_ws.path.join("test.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+
+    let ws_id = create_ws_body(addr, json!({
+        "name": "dag-pure-ws",
+        "root_path": temp_ws.path.to_string_lossy(),
+        "default_isolation": "shared_lock"
+    })).await;
+
+    // 1. Overlapping SharedLock leaves under a single parent must serialize via file_leases without failing the run.
+    let sl_parent_id = create_task_id(addr, &ws_id, json!({
+        "title": "SharedLock Rollup", "status": "ready", "isolation_mode": "shared_lock",
+        "approval_policy": "none", "write_scope": ["crates/shared/**"]
+    })).await;
+    let mut sl_leaf_ids = Vec::new();
+    for i in 1..=2 {
+        let sub = api_post(addr, &format!("/api/v1/tasks/{sl_parent_id}/subtasks"), json!({
+            "title": format!("SharedLock Leaf {i}"), "description": "Overlapping shared write scope",
+            "created_by_type": "agent", "created_by_id": "planner",
+            "isolation_mode": "shared_lock", "approval_policy": "on_complete",
+            "write_scope": ["crates/shared/core.rs"]
+        }), 201).await;
+        sl_leaf_ids.push(jid(&sub["task"]));
+    }
+
+    let sl_run = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({
+        "entry_task_ids": [sl_parent_id], "include_pinned_context": false, "dispatch_mock_agents": true
+    }), 201).await;
+    let sl_run_id = jid(&sl_run["run"]);
+
+    // Both overlapping SharedLock leaves must reach in_review cleanly (serialized by file_leases, never Failed).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let detail = api_get(addr, &format!("/api/v1/runs/{sl_run_id}")).await;
+        assert_ne!(detail["run"]["status"], "failed", "SharedLock lease contention must not fail run: {detail}");
+        let steps = detail["steps"].as_array().unwrap();
+        let leaves_review = sl_leaf_ids.iter().filter(|lid| {
+            steps.iter().any(|s| s["task_id"] == **lid && s["status"] == "in_review")
+        }).count();
+        if leaves_review == 2 { break; }
+        assert!(Instant::now() < deadline, "timed out waiting for overlapping SharedLock leaves: {detail}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let sl_apps = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
+    for appr in sl_apps.as_array().unwrap() {
+        resolve_approval(addr, appr["id"].as_str().unwrap(), "approved", "SharedLock leaf verified").await;
+    }
+    wait_run_status(addr, &sl_run_id, Duration::from_secs(10), "completed").await;
+
+    // 2. Independent DAG branches: approving leaf_a unlocks & finishes branch_a immediately while leaf_b is still in_review!
+    let root_id = create_task_id(addr, &ws_id, json!({
+        "title": "Top Root", "status": "ready", "isolation_mode": "read_only", "approval_policy": "none"
+    })).await;
+    let branch_a_id = create_task_id(addr, &ws_id, json!({
+        "title": "Branch A", "status": "backlog", "isolation_mode": "read_only", "approval_policy": "none"
+    })).await;
+    let branch_b_id = create_task_id(addr, &ws_id, json!({
+        "title": "Branch B", "status": "backlog", "isolation_mode": "read_only", "approval_policy": "none"
+    })).await;
+    create_edge(addr, &ws_id, &root_id, &branch_a_id, "hard_dependency").await;
+    create_edge(addr, &ws_id, &root_id, &branch_b_id, "hard_dependency").await;
+
+    let leaf_a = api_post(addr, &format!("/api/v1/tasks/{branch_a_id}/subtasks"), json!({
+        "title": "Leaf A", "created_by_type": "agent", "created_by_id": "planner",
+        "isolation_mode": "shared_lock", "approval_policy": "on_complete", "write_scope": ["a/**"]
+    }), 201).await;
+    let leaf_a_id = jid(&leaf_a["task"]);
+    let leaf_b = api_post(addr, &format!("/api/v1/tasks/{branch_b_id}/subtasks"), json!({
+        "title": "Leaf B", "created_by_type": "agent", "created_by_id": "planner",
+        "isolation_mode": "shared_lock", "approval_policy": "on_complete", "write_scope": ["b/**"]
+    }), 201).await;
+    let leaf_b_id = jid(&leaf_b["task"]);
+
+    let br_run = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({
+        "entry_task_ids": [root_id], "include_pinned_context": false, "dispatch_mock_agents": true
+    }), 201).await;
+    let br_run_id = jid(&br_run["run"]);
+
+    // Wait for both leaf_a and leaf_b to reach in_review
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let detail = api_get(addr, &format!("/api/v1/runs/{br_run_id}")).await;
+        let steps = detail["steps"].as_array().unwrap();
+        let a_rev = steps.iter().any(|s| s["task_id"] == leaf_a_id && s["status"] == "in_review");
+        let b_rev = steps.iter().any(|s| s["task_id"] == leaf_b_id && s["status"] == "in_review");
+        if a_rev && b_rev { break; }
+        assert!(Instant::now() < deadline2, "timed out waiting for leaf_a & leaf_b in_review: {detail}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Approve ONLY leaf_a (leave leaf_b in_review!) -> branch_a must unlock & complete while branch_b and root remain blocked!
+    let pending_br = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
+    let leaf_a_app = pending_br.as_array().unwrap().iter().find(|a| a["task_id"] == leaf_a_id).expect("leaf_a pending approval");
+    let leaf_b_app = pending_br.as_array().unwrap().iter().find(|a| a["task_id"] == leaf_b_id).expect("leaf_b pending approval");
+    resolve_approval(addr, leaf_a_app["id"].as_str().unwrap(), "approved", "Approve branch A leaf only").await;
+
+    let deadline3 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let detail = api_get(addr, &format!("/api/v1/runs/{br_run_id}")).await;
+        let steps = detail["steps"].as_array().unwrap();
+        let ba_done = steps.iter().any(|s| s["task_id"] == branch_a_id && s["status"] == "done");
+        if ba_done {
+            assert!(steps.iter().any(|s| s["task_id"] == leaf_b_id && s["status"] == "in_review"));
+            assert!(steps.iter().any(|s| s["task_id"] == branch_b_id && s["status"] == "blocked"));
+            assert!(steps.iter().any(|s| s["task_id"] == root_id && s["status"] == "blocked"));
+            break;
+        }
+        assert!(Instant::now() < deadline3, "timed out waiting for independent branch_a to complete while leaf_b is still in_review: {detail}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Now approve leaf_b -> branch_b and root complete!
+    resolve_approval(addr, leaf_b_app["id"].as_str().unwrap(), "approved", "Approve branch B leaf").await;
+    wait_run_status(addr, &br_run_id, Duration::from_secs(10), "completed").await;
 }

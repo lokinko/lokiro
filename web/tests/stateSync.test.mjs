@@ -215,7 +215,7 @@ test("auditReducer: worktree conflict lifecycle events update task progress clea
   assert.equal(snap.tasks["task-b"].last_progress, "Conflict markers remained after 2 rounds");
 });
 
-test("applyAuditEventToTasks & applyAuditEventToRunSteps: immediate child completion, approval, and wave unlock sync", () => {
+test("applyAuditEventToTasks & applyAuditEventToRunSteps: immediate child completion, approval, and prerequisite unlock sync", () => {
   let tasks = [
     {
       id: "p-1", workspace_id: "ws-1", title: "Parent", description: "", status: "blocked", priority: 10, isolation_mode: "shared_lock", approval_policy: "none", write_scope: [],
@@ -226,7 +226,7 @@ test("applyAuditEventToTasks & applyAuditEventToRunSteps: immediate child comple
       write_scope: ["a.ts"], read_scope: [], context_doc_ids: [], assigned_agent_id: "ag-1", parent_task_id: "p-1", kanban_column: "running", position_x: 0, position_y: 0, version: 1, metadata: {}, created_at: "2026-11-30T10:00:00Z", updated_at: "2026-11-30T10:00:00Z",
     },
   ];
-  let steps = [{ id: "s-c1", run_id: "run-1", task_id: "c-1", wave_index: 0, lane_index: 0, status: "running", agent_id: "ag-1" }, { id: "s-p1", run_id: "run-1", task_id: "p-1", wave_index: 1, lane_index: 0, status: "blocked", agent_id: null }];
+  let steps = [{ id: "s-c1", run_id: "run-1", task_id: "c-1", status: "running", agent_id: "ag-1" }, { id: "s-p1", run_id: "run-1", task_id: "p-1", status: "blocked", agent_id: null }];
 
   // 1. Child submits handoff into in_review
   const handoffEv = makeEvent(10, "task.handoff", {
@@ -251,9 +251,9 @@ test("applyAuditEventToTasks & applyAuditEventToRunSteps: immediate child comple
   assert.equal(tasks.find((t) => t.id === "c-1").status, "done");
   assert.equal(steps.find((s) => s.task_id === "c-1").status, "done");
 
-  // 4. Parent wave unlocked via task.updated -> parent flips to ready immediately
+  // 4. Parent prerequisites unlocked via task.updated -> parent flips to ready immediately
   const unlockEv = makeEvent(13, "task.updated", {
-    run_id: "run-1", task_id: "p-1", payload: { status: "ready", previous_status: "blocked", wave_index: 1, reason: "wave_unlocked" },
+    run_id: "run-1", task_id: "p-1", payload: { status: "ready", previous_status: "blocked", reason: "prerequisites_unlocked" },
   });
   tasks = applyAuditEventToTasks(tasks, unlockEv);
   steps = applyAuditEventToRunSteps(steps, unlockEv, "run-1");
