@@ -150,7 +150,7 @@ test("buildFallbackWorkspaceSessionGroups & summaryToLiveActivity preserve mergi
   const groups = buildFallbackWorkspaceSessionGroups([
     {
       workspace: ws, tasks: [parentMerging, childMerging, parentOpt, childOpt],
-      runs: [{ id: "run-1", workspace_id: ws.id, plan_hash: "h", compiled_plan: { plan_hash: "h", workspace_id: ws.id, entry_task_ids: [], included_task_ids: [], waves: [], channels: [], visibility_matrix: [], context_plan: [], diagnostics: [], has_errors: false, compiled_at: "2026-11-30T10:00:00Z" }, status: "running", current_wave: 0, triggered_by: "human", created_at: "2026-11-30T10:00:00Z" }],
+      runs: [{ id: "run-1", workspace_id: ws.id, plan_hash: "h", compiled_plan: { plan_hash: "h", workspace_id: ws.id, entry_task_ids: [], included_task_ids: [], tasks: [], channels: [], visibility_matrix: [], context_plan: [], diagnostics: [], has_errors: false, compiled_at: "2026-11-30T10:00:00Z" }, status: "running", triggered_by: "human", created_at: "2026-11-30T10:00:00Z" }],
       approvals: [],
       auditEvents: [
         {

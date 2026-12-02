@@ -126,7 +126,7 @@ fn earlier() -> Result<(), ()> {
 
         let plan = compile_workflow(
             &[t_old.clone(), t_latest.clone(), t_inc.clone()], &[], &[t_old.id.clone(), t_latest.id.clone(), t_inc.id.clone()],
-            &CompileOptions { entry_task_ids: vec![t_old.id.clone(), t_latest.id.clone(), t_inc.id.clone()], max_parallel_per_wave: None, include_pinned_context: true },
+            &CompileOptions { entry_task_ids: vec![t_old.id.clone(), t_latest.id.clone(), t_inc.id.clone()], include_pinned_context: true },
         ).unwrap();
         let (run, _, _) = store.start_run("ws-tl", plan, "human_director").await.unwrap();
 
@@ -165,7 +165,7 @@ fn earlier() -> Result<(), ()> {
                 id: "ws-rec".to_string(), name: "Recovery WS".to_string(), root_path: "/tmp/ws-rec".to_string(), description: None, default_isolation: IsolationMode::GitWorktree, antigravity_project_id: None, created_at: now, updated_at: now,
             }).await.unwrap();
         let task = state.store.create_task(sample_task_node("t-rec", "ws-rec", "Conflict Task")).await.unwrap();
-        let plan = compile_workflow(std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id), &CompileOptions { entry_task_ids: vec![task.id.clone()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+        let plan = compile_workflow(std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id), &CompileOptions { entry_task_ids: vec![task.id.clone()], include_pinned_context: true }).unwrap();
         let (run, _, _) = state.store.start_run("ws-rec", plan, "human_director").await.unwrap();
 
         let conflict_id = "conf-active-1".to_string();
@@ -240,7 +240,7 @@ fn earlier() -> Result<(), ()> {
             TaskEdge { id: "e-p-running".to_string(), workspace_id: "ws-shared-relay".to_string(), from_task_id: parent.id.clone(), to_task_id: c_running.id.clone(), kind: EdgeKind::HardDependency, condition: None, created_at: now },
         ];
         let plan = lokiro_core::compile_workflow(
-            &[parent.clone(), c_done.clone(), c_review.clone(), c_running.clone()], &edges, &[], &CompileOptions { entry_task_ids: vec![parent.id.clone()], max_parallel_per_wave: None, include_pinned_context: false },
+            &[parent.clone(), c_done.clone(), c_review.clone(), c_running.clone()], &edges, &[], &CompileOptions { entry_task_ids: vec![parent.id.clone()], include_pinned_context: false },
         ).unwrap();
         assert!(is_parent_rollup_task(&plan, &parent, &[parent.clone(), c_done.clone(), c_review.clone(), c_running.clone()]));
         assert!(!is_parent_rollup_task(&plan, &c_running, &[parent.clone(), c_done.clone(), c_review.clone(), c_running.clone()]));
@@ -355,7 +355,7 @@ fn earlier() -> Result<(), ()> {
 
         let task = state.store.create_task(sample_task_node("t-defer", "ws-defer", "Defer Task")).await.unwrap();
         let plan = compile_workflow(std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id), &CompileOptions {
-            entry_task_ids: vec![task.id.clone()], max_parallel_per_wave: None, include_pinned_context: true,
+            entry_task_ids: vec![task.id.clone()], include_pinned_context: true,
         }).unwrap();
         let (run, _, _) = state.store.start_run("ws-defer", plan, "human_director").await.unwrap();
         ensure_run_runtime_state(&state.store, &run.id, "ws-defer", RunDispatchMode::Mock).await.unwrap();
@@ -438,7 +438,7 @@ fn earlier() -> Result<(), ()> {
 
         let task = state.store.create_task(sample_task_node("t-cmd-res", "ws-cmd-res", "Resume Task")).await.unwrap();
         let plan = compile_workflow(std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id), &CompileOptions {
-            entry_task_ids: vec![task.id.clone()], max_parallel_per_wave: None, include_pinned_context: true,
+            entry_task_ids: vec![task.id.clone()], include_pinned_context: true,
         }).unwrap();
         let (run, _, _) = state.store.start_run("ws-cmd-res", plan, "human_director").await.unwrap();
         ensure_run_runtime_state(&state.store, &run.id, "ws-cmd-res", RunDispatchMode::Mock).await.unwrap();

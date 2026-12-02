@@ -497,7 +497,7 @@ async fn run_approval_summary_benchmark() -> Value {
         let appr = srv.state.store.create_approval(ApprovalRequest {
                 id: Uuid::new_v4().to_string(), workspace_id: ws_id.clone(), run_id: None, task_id: None, agent_id: None, kind: ApprovalKind::TaskCompletion,
                 title: format!("Leaf Task #{i}"), description: make_realistic_doc(&format!("desc-{i}"), "Task Summary", "leaf", 400),
-                payload: json!({ "handoff_summary": make_realistic_assistant_output(&format!("Leaf {i}"), 500), "diff_summary": format!("crates/mod_{i}/lib.rs | 120 +++--\n{}", "+line\n".repeat(120)), "extra_meta": { "wave": 0, "lane": i } }),
+                payload: json!({ "handoff_summary": make_realistic_assistant_output(&format!("Leaf {i}"), 500), "diff_summary": format!("crates/mod_{i}/lib.rs | 120 +++--\n{}", "+line\n".repeat(120)), "extra_meta": { "stage": 0, "slot": i } }),
                 status: ApprovalStatus::Pending, decided_by: None, decision_note: None, created_at: chrono::Utc::now(), decided_at: None,
             }).await.unwrap();
 

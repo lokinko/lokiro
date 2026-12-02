@@ -13,6 +13,7 @@ import { isOverlyLongTaskTitle, resolveReadableTaskTitle } from "../../utils/tas
 import { TaskInspectorDrawer } from "../BoardAndDag/TaskInspectorDrawer";
 import { AuthorBadge, IsolationBadge, ProviderBadge, TASK_STATUS_META, TaskStatusPill } from "../shared/StatusBadges";
 import { TaskConversationBadge } from "../shared/TaskConversationBadge";
+import { WorkspacePathPicker } from "../shared/WorkspacePathPicker";
 
 interface WorkspaceSessionsViewProps { store: LokiroStore; }
 
@@ -242,6 +243,21 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
   const matchedExistingWorkspace = useMemo(() => findWorkspaceByWorkingPath(store.workspaces, workingPathInput), [store.workspaces, workingPathInput]);
   const normalizedPathPreview = useMemo(() => normalizeWorkingPath(workingPathInput), [workingPathInput]);
   const derivedNewWsName = useMemo(() => deriveWorkspaceNameFromPath(normalizedPathPreview), [normalizedPathPreview]);
+  const createByPathDraftBinding = useMemo(() => {
+    if (!normalizedPathPreview) return null;
+    const effectiveProjectId =
+      workspaceProjectIdInput.trim() || matchedExistingWorkspace?.antigravity_project_id || null;
+    return deriveWorkspaceAntigravityBinding(
+      {
+        name: matchedExistingWorkspace?.name || workspaceNameInput.trim() || derivedNewWsName || "workspace",
+        root_path: normalizedPathPreview,
+        antigravity_project_id: effectiveProjectId,
+      },
+      store.antigravityProjects,
+      store.hostAntigravityProjectId,
+      store.hostWorkspaceRoot
+    );
+  }, [normalizedPathPreview, workspaceProjectIdInput, matchedExistingWorkspace, workspaceNameInput, derivedNewWsName, store.antigravityProjects, store.hostAntigravityProjectId, store.hostWorkspaceRoot]);
 
   const handleCreateTaskByPath = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -943,13 +959,15 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
             <div className="space-y-3.5 text-xs">
               <div>
                 <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("工作路径 (Workspace Root Path)", "Working Path (Workspace Root)")}</label>
-                <input
+                <WorkspacePathPicker
                   required
-                  list="lokiro-known-workspace-paths"
+                  listId="lokiro-known-workspace-paths"
                   value={workingPathInput}
-                  onChange={(e) => setWorkingPathInput(e.target.value)}
+                  onChange={setWorkingPathInput}
+                  backendMode={store.backendMode}
                   placeholder="e.g. D:/workspace/lokiro"
-                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 outline-none transition focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                  dialogTitle={t("选择任务工作路径", "Select Task Working Directory")}
+                  notify={store.notify}
                 />
                 <datalist id="lokiro-known-workspace-paths">{store.workspaces.map((ws) => (<option key={ws.id} value={normalizeWorkingPath(ws.root_path)}>{ws.name}</option>))}</datalist>
 
@@ -1014,30 +1032,58 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
               )}
 
               {normalizedPathPreview &&
-                (!matchedExistingWorkspace || !matchedExistingWorkspace.antigravity_project_id) && (
+                (!matchedExistingWorkspace || !matchedExistingWorkspace.antigravity_project_id ? (
                   <div className="space-y-1.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/60">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="block font-medium text-zinc-700 dark:text-zinc-300">{t("Antigravity 对话项目 ID（可选）", "Antigravity Project ID (optional)")}</label>
-                      {!isStandaloneAntigravityProjectId(workspaceProjectIdInput) && (
-                        <button
-                          type="button"
-                          onClick={ () => setWorkspaceProjectIdInput(ANTIGRAVITY_STANDALONE_PROJECT_ID) }
-                          className="rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                        >
-                          {t("独立工作区会话 (outside-of-project)", "Standalone (outside-of-project)")}
-                        </button>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <label className="block font-medium text-zinc-700 dark:text-zinc-300">{t("Antigravity 对话项目 ID（可选）", "Antigravity Project ID (optional)")}</label>
+                        {createByPathDraftBinding && (
+                          <span
+                            className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                              createByPathDraftBinding.status === "bound" || createByPathDraftBinding.status === "host_matched"
+                                ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                                : createByPathDraftBinding.status === "mismatch"
+                                ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                : "bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
+                            }`}
+                          >
+                            {t(createByPathDraftBinding.labelZh, createByPathDraftBinding.labelEn)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {createByPathDraftBinding?.matchedProject &&
+                          workspaceProjectIdInput.trim() !== createByPathDraftBinding.matchedProject.id && (
+                            <button
+                              type="button"
+                              onClick={() => setWorkspaceProjectIdInput(createByPathDraftBinding.matchedProject?.id ?? "")}
+                              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                            >
+                              <Sparkles className="h-2.5 w-2.5" />
+                              {t(`填充匹配项: ${createByPathDraftBinding.matchedProject.name}`, `Use match: ${createByPathDraftBinding.matchedProject.name}`)}
+                            </button>
+                          )}
+                        {!isStandaloneAntigravityProjectId(workspaceProjectIdInput) && (
+                          <button
+                            type="button"
+                            onClick={() => setWorkspaceProjectIdInput(ANTIGRAVITY_STANDALONE_PROJECT_ID)}
+                            className="rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                          >
+                            {t("独立工作区会话 (outside-of-project)", "Standalone (outside-of-project)")}
+                          </button>
+                        )}
+                      </div>
                     </div>
                     {store.antigravityProjects.length > 0 && (
                       <select
-                        value={ store.antigravityProjects.some((p) => p.id === workspaceProjectIdInput) ? workspaceProjectIdInput : "" }
+                        value={store.antigravityProjects.some((p) => p.id === workspaceProjectIdInput) ? workspaceProjectIdInput : ""}
                         onChange={(e) => setWorkspaceProjectIdInput(e.target.value)}
                         className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
                       >
                         <option value="">{t("— 选择已发现的 Antigravity 项目 —", "— Select discovered project —")}</option>
                         {store.antigravityProjects.map((proj) => {
                           const exact = proj.workspace_paths.some((p) => antigravityProjectPathMatches(normalizedPathPreview, p));
-                          return (<option key={proj.id} value={proj.id}> {exact ? "★ " : ""} {proj.name} ({proj.id}) </option>);
+                          return (<option key={proj.id} value={proj.id}>{exact ? "★ " : ""}{proj.name} ({proj.id})</option>);
                         })}
                       </select>
                     )}
@@ -1047,8 +1093,38 @@ export function WorkspaceSessionsView({ store }: WorkspaceSessionsViewProps) {
                       placeholder={t("或手动输入 antigravity_project_id 绑定对应对话空间...", "Or enter antigravity_project_id to bind conversation project...")}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
                     />
+                    {createByPathDraftBinding?.status === "mismatch" && (
+                      <p className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{t(createByPathDraftBinding.warningZh ?? "", createByPathDraftBinding.warningEn ?? "")}</span>
+                      </p>
+                    )}
                   </div>
-                )}
+                ) : createByPathDraftBinding ? (
+                  <div
+                    className={`rounded-xl border px-3 py-2 text-[11px] ${
+                      createByPathDraftBinding.status === "mismatch"
+                        ? "border-amber-300/80 bg-amber-50/80 text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200"
+                        : "border-emerald-200/80 bg-emerald-50/60 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-200"
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 font-medium">
+                      {createByPathDraftBinding.status === "mismatch" ? (
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <Link2 className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {t("Antigravity 绑定状态", "Antigravity Binding")}: {t(createByPathDraftBinding.labelZh, createByPathDraftBinding.labelEn)}
+                      </span>
+                    </div>
+                    {(createByPathDraftBinding.warningZh || createByPathDraftBinding.warningEn) && (
+                      <div className="mt-0.5 text-[10px] opacity-90">
+                        {t(createByPathDraftBinding.warningZh ?? "", createByPathDraftBinding.warningEn ?? "")}
+                      </div>
+                    )}
+                  </div>
+                ) : null)}
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">

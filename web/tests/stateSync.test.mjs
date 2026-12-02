@@ -215,7 +215,7 @@ test("auditReducer: worktree conflict lifecycle events update task progress clea
   assert.equal(snap.tasks["task-b"].last_progress, "Conflict markers remained after 2 rounds");
 });
 
-test("applyAuditEventToTasks & applyAuditEventToRunSteps: immediate child completion, approval, and wave unlock sync", () => {
+test("applyAuditEventToTasks & applyAuditEventToRunSteps: immediate child completion, approval, and prerequisite unlock sync", () => {
   let tasks = [
     {
       id: "p-1", workspace_id: "ws-1", title: "Parent", description: "", status: "blocked", priority: 10, isolation_mode: "shared_lock", approval_policy: "none", write_scope: [],
@@ -226,7 +226,7 @@ test("applyAuditEventToTasks & applyAuditEventToRunSteps: immediate child comple
       write_scope: ["a.ts"], read_scope: [], context_doc_ids: [], assigned_agent_id: "ag-1", parent_task_id: "p-1", kanban_column: "running", position_x: 0, position_y: 0, version: 1, metadata: {}, created_at: "2026-11-30T10:00:00Z", updated_at: "2026-11-30T10:00:00Z",
     },
   ];
-  let steps = [{ id: "s-c1", run_id: "run-1", task_id: "c-1", wave_index: 0, lane_index: 0, status: "running", agent_id: "ag-1" }, { id: "s-p1", run_id: "run-1", task_id: "p-1", wave_index: 1, lane_index: 0, status: "blocked", agent_id: null }];
+  let steps = [{ id: "s-c1", run_id: "run-1", task_id: "c-1", status: "running", agent_id: "ag-1" }, { id: "s-p1", run_id: "run-1", task_id: "p-1", status: "blocked", agent_id: null }];
 
   // 1. Child submits handoff into in_review
   const handoffEv = makeEvent(10, "task.handoff", {
@@ -251,9 +251,9 @@ test("applyAuditEventToTasks & applyAuditEventToRunSteps: immediate child comple
   assert.equal(tasks.find((t) => t.id === "c-1").status, "done");
   assert.equal(steps.find((s) => s.task_id === "c-1").status, "done");
 
-  // 4. Parent wave unlocked via task.updated -> parent flips to ready immediately
+  // 4. Parent prerequisites unlocked via task.updated -> parent flips to ready immediately
   const unlockEv = makeEvent(13, "task.updated", {
-    run_id: "run-1", task_id: "p-1", payload: { status: "ready", previous_status: "blocked", wave_index: 1, reason: "wave_unlocked" },
+    run_id: "run-1", task_id: "p-1", payload: { status: "ready", previous_status: "blocked", reason: "prerequisites_unlocked" },
   });
   tasks = applyAuditEventToTasks(tasks, unlockEv);
   steps = applyAuditEventToRunSteps(steps, unlockEv, "run-1");
@@ -491,7 +491,7 @@ test("run.step_stalled syncs task, run step, and live activity immediately witho
       write_scope: ["src/**"], read_scope: [], context_doc_ids: [], assigned_agent_id: "ag-hung", parent_task_id: null, kanban_column: "running", position_x: 0, position_y: 0, version: 1, metadata: {}, created_at: "2026-12-02T10:00:00Z", updated_at: "2026-12-02T10:00:00Z",
     },
   ];
-  const steps = [{ id: "s-1", run_id: "run-1", task_id: "t-stalled", wave_index: 0, lane_index: 0, status: "running", agent_id: "ag-hung" }];
+  const steps = [{ id: "s-1", run_id: "run-1", task_id: "t-stalled", status: "running", agent_id: "ag-hung" }];
   const stallEv = makeEvent(20, "run.step_stalled", {
     run_id: "run-1", task_id: "t-stalled", payload: { reason: "No activity for 1200s; aborted and checkpointed" },
   });
@@ -532,36 +532,77 @@ test("sumRecoveryReportActions counts aborted_stalled_steps alongside standard r
   );
 });
 
-test("applyOfflineResumeRunState reopens failed and cancelled runs while preserving done steps and tasks", () => {
+test("applyOfflineResumeRunState reopens failed and cancelled runs in DAG mode while preserving done and in_review steps/tasks", () => {
   const runs = [
-    { id: "run-fail", workspace_id: "ws-1", plan_hash: "h1", compiled_plan: { waves: [] }, status: "failed", current_wave: 0, triggered_by: "human_director", started_at: "2026-12-02T10:00:00Z", finished_at: "2026-12-02T10:05:00Z", created_at: "2026-12-02T10:00:00Z" },
-    { id: "run-cancel", workspace_id: "ws-1", plan_hash: "h2", compiled_plan: { waves: [] }, status: "cancelled", current_wave: 1, triggered_by: "human_director", started_at: "2026-12-02T10:00:00Z", finished_at: "2026-12-02T10:06:00Z", created_at: "2026-12-02T10:00:00Z" },
+    {
+      id: "run-fail",
+      workspace_id: "ws-1",
+      plan_hash: "h1",
+      compiled_plan: {
+        tasks: [
+          { task_id: "t-done", isolation_mode: "git_worktree", write_scope: [], is_leaf: true, depends_on_task_ids: [] },
+          { task_id: "t-failed", isolation_mode: "git_worktree", write_scope: [], is_leaf: true, depends_on_task_ids: [] },
+          { task_id: "t-review", isolation_mode: "git_worktree", write_scope: [], is_leaf: true, depends_on_task_ids: [] },
+          { task_id: "t-parent", isolation_mode: "git_worktree", write_scope: [], is_leaf: false, depends_on_task_ids: ["t-done", "t-failed"] },
+          { task_id: "t-ready-rollup", isolation_mode: "git_worktree", write_scope: [], is_leaf: false, depends_on_task_ids: ["t-done"] },
+          { task_id: "t-review-parent", isolation_mode: "git_worktree", write_scope: [], is_leaf: false, depends_on_task_ids: ["t-review"] },
+        ],
+      },
+      status: "failed",
+      triggered_by: "human_director",
+      started_at: "2026-12-02T10:00:00Z",
+      finished_at: "2026-12-02T10:05:00Z",
+      created_at: "2026-12-02T10:00:00Z",
+    },
+    {
+      id: "run-cancel",
+      workspace_id: "ws-1",
+      plan_hash: "h2",
+      compiled_plan: { tasks: [] },
+      status: "cancelled",
+      triggered_by: "human_director",
+      started_at: "2026-12-02T10:00:00Z",
+      finished_at: "2026-12-02T10:06:00Z",
+      created_at: "2026-12-02T10:00:00Z",
+    },
   ];
   const steps = [
-    { id: "s1", run_id: "run-fail", task_id: "t-done", wave_index: 0, lane_index: 0, status: "done", agent_id: "ag-1", finished_at: "2026-12-02T10:01:00Z" },
-    { id: "s2", run_id: "run-fail", task_id: "t-failed", wave_index: 0, lane_index: 1, status: "failed", agent_id: "ag-2", error_message: "timeout", finished_at: "2026-12-02T10:05:00Z" },
-    { id: "s3", run_id: "run-fail", task_id: "t-parent", wave_index: 1, lane_index: 0, status: "cancelled", agent_id: null, finished_at: "2026-12-02T10:05:00Z" },
+    { id: "s1", run_id: "run-fail", task_id: "t-done", status: "done", agent_id: "ag-1", finished_at: "2026-12-02T10:01:00Z" },
+    { id: "s2", run_id: "run-fail", task_id: "t-failed", status: "failed", agent_id: "ag-2", error_message: "timeout", finished_at: "2026-12-02T10:05:00Z" },
+    { id: "s3", run_id: "run-fail", task_id: "t-review", status: "in_review", agent_id: "ag-3", finished_at: null },
+    { id: "s4", run_id: "run-fail", task_id: "t-parent", status: "cancelled", agent_id: null, finished_at: "2026-12-02T10:05:00Z" },
+    { id: "s5", run_id: "run-fail", task_id: "t-ready-rollup", status: "cancelled", agent_id: null, finished_at: "2026-12-02T10:05:00Z" },
+    { id: "s6", run_id: "run-fail", task_id: "t-review-parent", status: "cancelled", agent_id: null, finished_at: "2026-12-02T10:05:00Z" },
   ];
   const tasks = [
     { id: "t-done", status: "done", kanban_column: "done", assigned_agent_id: "ag-1" },
     { id: "t-failed", status: "failed", kanban_column: "failed", assigned_agent_id: "ag-2" },
+    { id: "t-review", status: "in_review", kanban_column: "in_review", assigned_agent_id: "ag-3" },
     { id: "t-parent", status: "blocked", kanban_column: "blocked", assigned_agent_id: null },
+    { id: "t-ready-rollup", status: "blocked", kanban_column: "blocked", assigned_agent_id: null },
+    { id: "t-review-parent", status: "blocked", kanban_column: "blocked", assigned_agent_id: null },
   ];
 
   const resumed = applyOfflineResumeRunState("run-fail", runs, steps, tasks);
   const targetRun = resumed.runs.find((r) => r.id === "run-fail");
   assert.equal(targetRun.status, "running");
-  assert.equal(targetRun.current_wave, 0);
+  assert.equal("current_wave" in targetRun, false);
   assert.equal(targetRun.finished_at, undefined);
   assert.equal(resumed.runs.find((r) => r.id === "run-cancel").status, "cancelled");
 
   assert.equal(resumed.runSteps.find((s) => s.task_id === "t-done").status, "done");
   assert.equal(resumed.runSteps.find((s) => s.task_id === "t-failed").status, "ready");
   assert.equal(resumed.runSteps.find((s) => s.task_id === "t-failed").error_message, null);
+  assert.equal(resumed.runSteps.find((s) => s.task_id === "t-review").status, "in_review");
   assert.equal(resumed.runSteps.find((s) => s.task_id === "t-parent").status, "blocked");
+  assert.equal(resumed.runSteps.find((s) => s.task_id === "t-ready-rollup").status, "ready");
+  assert.equal(resumed.runSteps.find((s) => s.task_id === "t-review-parent").status, "blocked");
 
   assert.equal(resumed.tasks.find((t) => t.id === "t-done").status, "done");
   assert.equal(resumed.tasks.find((t) => t.id === "t-failed").status, "ready");
   assert.equal(resumed.tasks.find((t) => t.id === "t-failed").assigned_agent_id, null);
+  assert.equal(resumed.tasks.find((t) => t.id === "t-review").status, "in_review");
   assert.equal(resumed.tasks.find((t) => t.id === "t-parent").status, "blocked");
+  assert.equal(resumed.tasks.find((t) => t.id === "t-ready-rollup").status, "ready");
+  assert.equal(resumed.tasks.find((t) => t.id === "t-review-parent").status, "blocked");
 });

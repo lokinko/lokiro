@@ -1,10 +1,9 @@
 import { CheckCircle2, Info, XCircle } from "lucide-react";
 import { BoardAndDagWorkbench } from "./components/BoardAndDag/BoardAndDagWorkbench";
+import { RunConfirmModal } from "./components/BoardAndDag/RunConfirmModal";
 import { WorkspaceSessionsView } from "./components/Sessions/WorkspaceSessionsView";
 import { DashboardView } from "./components/Dashboard/DashboardView";
 import { Header } from "./components/Layout/Header";
-import { CompiledPlanModal } from "./components/Waves/CompiledPlanModal";
-import { WavesView } from "./components/Waves/WavesView";
 import { MasterContextView } from "./components/Context/MasterContextView";
 import { DiscussionView } from "./components/Discussion/DiscussionView";
 import { ApprovalsView } from "./components/Approvals/ApprovalsView";
@@ -23,7 +22,6 @@ export default function App() {
         {store.activeTab === "board" && <BoardAndDagWorkbench store={store} />}
         {store.activeTab === "sessions" && <WorkspaceSessionsView store={store} />}
         {store.activeTab === "dashboard" && <DashboardView store={store} />}
-        {store.activeTab === "waves" && <WavesView store={store} />}
         {store.activeTab === "context" && <MasterContextView store={store} />}
         {store.activeTab === "discussions" && <DiscussionView store={store} />}
         {store.activeTab === "approvals" && <ApprovalsView store={store} />}
@@ -51,7 +49,7 @@ export default function App() {
       </main>
 
       {/* Compile & Run from Here Modal */}
-      {store.compileModalEntryIds && ( <CompiledPlanModal store={store} entryTaskIds={store.compileModalEntryIds} onClose={() => store.setCompileModalEntryIds(null)}/> )}
+      {store.compileModalEntryIds && ( <RunConfirmModal store={store} entryTaskIds={store.compileModalEntryIds} onClose={() => store.setCompileModalEntryIds(null)}/> )}
     </div>
   );
 }

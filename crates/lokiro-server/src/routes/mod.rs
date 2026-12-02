@@ -28,17 +28,19 @@ pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntim
 pub(super) use crate::orchestrator;
 pub(super) use crate::state::{AppState, OrchestratorCommand, OrchestratorModelOverride};
 pub(super) use crate::workspace_path::{
-    default_workspace_name_from_path, evaluate_workspace_antigravity_binding, find_workspace_by_path_key, host_antigravity_project_id, normalize_antigravity_project_path,
+    default_workspace_name_from_path, evaluate_workspace_antigravity_binding, find_workspace_by_path_key, host_antigravity_project_id, normalize_antigravity_project_id, normalize_antigravity_project_path,
     resolve_host_workspace_root, resolve_local_workspace_root_path, resolve_or_create_workspace_in_store, workspace_path_key,
 };
 
 mod collab_context;
 mod connectors;
+pub mod fs;
 mod tasks_runs;
 mod workspaces;
 
 use collab_context::*;
 use connectors::*;
+use fs::*;
 use tasks_runs::*;
 use workspaces::*;
 
@@ -53,6 +55,8 @@ async fn sync_and_enrich_workspace_audit(state: &AppState, workspace_id: &str, r
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
+        .route("/api/v1/fs/directories", get(list_directories))
+        .route("/api/v1/fs/pick-directory", post(pick_directory))
         .route("/api/v1/workspaces", get(list_workspaces).post(create_workspace))
         .route("/api/v1/workspaces/resolve", post(resolve_workspace))
         .route("/api/v1/workspaces/sessions", get(list_workspace_sessions))

@@ -36,7 +36,7 @@ For `IsolationMode::GitWorktree`, `WorktreeManager` isolates all filesystem edit
    - Path: `<workspace_root>/.lokiro/worktrees/<run_id>/<task_id>`
    - Branch: `lokiro/<run_id_8>/<task_id_8>` branched from the repository default branch (or specified base commit).
    - Command: `git worktree add -b <branch> <worktree_path> <base_ref>`
-   - Records `worktree_path` on `run_steps` (and `worktree_branch` in `WaveLane`) and emits `worktree.created`.
+   - Records `worktree_path` on `run_steps` (with `PlannedTask.worktree_branch` previewed as `lokiro/task/{short_id}` at compile time) and emits `worktree.created`.
 2. **Diff & Patch Capture**:
    - On `task_submit_handoff` (or step completion), runtime captures:
      - `git status --porcelain`
@@ -110,7 +110,7 @@ sequenceDiagram
     CLI-->>RT: notification: turn/completed
 ```
 
-- Every `item/commandExecution/requestApproval` and file-change approval request from `codex app-server` is translated into a Lokiro `ApprovalRequest` (`ApprovalKind::CommandExecution`), pausing only that turn while other parallel wave lanes keep running.
+- Every `item/commandExecution/requestApproval` and file-change approval request from `codex app-server` is translated into a Lokiro `ApprovalRequest` (`ApprovalKind::CommandExecution`), pausing only that turn while other independent ready DAG tasks keep running.
 - Respects `TaskNode.approval_policy`: `None` auto-approves within `write_scope`, `BeforeExecute`/`Always` always routes to the Human Director queue.
 
 ### 3.2 `CodexExecAdapter` (Official Non-Interactive JSONL CLI)
@@ -131,7 +131,7 @@ codex exec --json --cd <working_dir> "<rendered_context_packet_and_task_prompt>"
    - Allows interactive Antigravity IDE sessions to register via `agent_register`, discover ready tasks via `task_list_ready` / `task_claim_next`, acquire file leases, and collaborate with Codex or API agents on the same DAG.
 2. **`AntigravityConversationAdapter`** (`AgentTransport::AntigravityConversation`):
    - Uses ONLY the official environment variables injected inside an active Antigravity session (`ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, optional `ANTIGRAVITY_PROJECT_ID`) to call the local Connect HTTP+JSON `product.v1.ConversationService` (`CreateConversation` + `GetConversation`).
-   - Automatically ensures `.agents/mcp_config.json` is written for the workspace so spawned Antigravity conversations can call Lokiro MCP tools directly, then tracks `RUN_STATE_RUNNING -> RUN_STATE_IDLE` to advance downstream waves.
+   - Automatically ensures `.agents/mcp_config.json` is written for the workspace so spawned Antigravity conversations can call Lokiro MCP tools directly, then tracks `RUN_STATE_RUNNING -> RUN_STATE_IDLE` to unlock ready parent tasks in the Bottom-Up DAG.
 3. **`AntigravityCliAdapter`**:
    - Invokes the official Antigravity CLI when installed (`agy` on `PATH`):
      ```bash
@@ -154,4 +154,4 @@ codex exec --json --cd <working_dir> "<rendered_context_packet_and_task_prompt>"
 ### 3.6 `MockAgentAdapter` (CI & Deterministic E2E)
 
 - In-process adapter (`AgentTransport::InProcess`, `AgentProvider::Mock`).
-- Executes deterministic scripted behaviors per task title/tag (e.g., claim → acquire lease → sleep `N`ms → post bounded discussion message → propose context patch or submit handoff), enabling fast CI tests for DAG compilation, wave barriers, lease conflicts, approvals, and audit replay without external API calls or CLIs.
+- Executes deterministic scripted behaviors per task title/tag (e.g., claim → acquire lease → sleep `N`ms → post bounded discussion message → propose context patch or submit handoff), enabling fast CI tests for Bottom-Up DAG compilation, dependency unlocking, lease conflicts, approvals, and audit replay without external API calls or CLIs.

@@ -117,7 +117,7 @@ impl CodexExecAdapter {
         let args = Self::build_args(ctx);
         let started_at = Instant::now();
 
-        let mut child = Command::new(&self.codex_bin).args(&args).current_dir(&ctx.working_dir).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|err| { LokiroError::Runtime(format!("failed to spawn '{}': {err}", self.codex_bin)) })?;
+        let mut child = Command::new(&self.codex_bin).args(&args).current_dir(&ctx.working_dir).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(|err| { LokiroError::Runtime(format!("failed to spawn '{}': {err}", self.codex_bin)) })?;
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         self.cancellations.lock().await.insert(step_id.clone(), cancel_tx);
@@ -340,7 +340,7 @@ impl CodexAppServerAdapter {
 
     async fn execute_once(&self, ctx: &ExecutionContext, events: &mpsc::Sender<AdapterEvent>) -> LokiroResult<ExecutionOutcome> {
         let step_id = ctx.step_id.clone();
-        let mut child = Command::new(&self.codex_bin).args(["app-server", "--stdio"]).current_dir(&ctx.working_dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|err| {
+        let mut child = Command::new(&self.codex_bin).args(["app-server", "--stdio"]).current_dir(&ctx.working_dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(|err| {
                 LokiroError::Runtime(format!("failed to spawn '{} app-server --stdio': {err}", self.codex_bin))
             })?;
 

@@ -375,8 +375,8 @@ export function sumRecoveryReportActions(report: Record<string, number> | null |
 /**
  * Pure offline-demo state transition for resuming a paused, failed, or cancelled run:
  * reopens the run to `running` (clearing `finished_at`), preserves `done` and `in_review`
- * steps/tasks, and resets incomplete steps in the earliest incomplete wave to `ready`
- * (and subsequent incomplete waves to `blocked`).
+ * steps/tasks, and recomputes incomplete steps to `ready` vs `blocked` from the run's
+ * DAG `compiled_plan.tasks` and `depends_on_task_ids`.
  */
 export function applyOfflineResumeRunState(
   runId: string,
@@ -384,14 +384,31 @@ export function applyOfflineResumeRunState(
   runSteps: RunStep[],
   tasks: TaskNode[]
 ): { runs: WorkflowRun[]; runSteps: RunStep[]; tasks: TaskNode[] } {
+  const targetRun = runs.find((r) => r.id === runId);
   const targetSteps = runSteps.filter((s) => s.run_id === runId);
-  const incompleteWaves = targetSteps
-    .filter((s) => s.status !== "done" && s.status !== "in_review")
-    .map((s) => s.wave_index);
-  const resumeWave = incompleteWaves.length > 0 ? Math.min(...incompleteWaves) : 0;
+  const plannedTasks = Array.isArray(targetRun?.compiled_plan?.tasks)
+    ? targetRun.compiled_plan.tasks
+    : [];
+  const plannedByTaskId = new Map(plannedTasks.map((pt) => [pt.task_id, pt]));
+  const runTaskIdSet = new Set<string>([
+    ...plannedTasks.map((pt) => pt.task_id),
+    ...targetSteps.map((s) => s.task_id),
+  ]);
+  const doneTaskIds = new Set<string>();
+  for (const s of targetSteps) {
+    if (s.status === "done") doneTaskIds.add(s.task_id);
+  }
+  for (const t of tasks) {
+    if (t.status === "done") doneTaskIds.add(t.id);
+  }
+
+  const isDepsSatisfied = (taskId: string): boolean => {
+    const deps = plannedByTaskId.get(taskId)?.depends_on_task_ids ?? [];
+    return deps.every((depId) => doneTaskIds.has(depId) || !runTaskIdSet.has(depId));
+  };
 
   const nextRuns = runs.map((r) =>
-    r.id === runId ? { ...r, status: "running" as const, current_wave: resumeWave, finished_at: undefined } : r
+    r.id === runId ? { ...r, status: "running" as const, finished_at: undefined } : r
   );
 
   const taskStatusOverride = new Map<string, TaskStatus>();
@@ -399,7 +416,7 @@ export function applyOfflineResumeRunState(
     if (s.run_id !== runId || s.status === "done" || s.status === "in_review") {
       return s;
     }
-    const nextStatus: TaskStatus = s.wave_index <= resumeWave ? "ready" : "blocked";
+    const nextStatus: TaskStatus = isDepsSatisfied(s.task_id) ? "ready" : "blocked";
     taskStatusOverride.set(s.task_id, nextStatus);
     return { ...s, status: nextStatus, agent_id: null, finished_at: null, error_message: null };
   });

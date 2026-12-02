@@ -49,7 +49,7 @@ fn make_approval(id: impl Into<String>, ws_id: impl Into<String>, run_id: Option
     lokiro_core::ApprovalRequest { id: id.into(), workspace_id: ws_id.into(), run_id: run_id.map(Into::into), task_id: task_id.map(Into::into), agent_id: agent_id.map(Into::into), kind, title: title.into(), description: "".into(), payload: json!({}), status: ApprovalStatus::Pending, decided_by: None, decision_note: None, created_at: Utc::now(), decided_at: None }
 }
 fn compile_opts(entries: &[&str]) -> CompileOptions {
-    CompileOptions { entry_task_ids: entries.iter().map(|s| (*s).to_string()).collect(), max_parallel_per_wave: None, include_pinned_context: true }
+    CompileOptions { entry_task_ids: entries.iter().map(|s| (*s).to_string()).collect(), include_pinned_context: true }
 }
 async fn add_task(store: &Store, id: &str, ws_id: &str, status: TaskStatus, iso: IsolationMode, scope: &[&str]) -> TaskNode {
     store.create_task(make_task(id, ws_id, status, iso, scope)).await.unwrap()
@@ -188,7 +188,7 @@ async fn optimistic_context_version_conflict_supersedes_stale_proposal() {
 }
 
 #[tokio::test]
-async fn run_wave_progression_approvals_human_interjection_and_audit_ordering() {
+async fn run_dag_progression_approvals_human_interjection_and_audit_ordering() {
     let store = Store::in_memory().await.unwrap();
     let mut rx = store.subscribe_audit();
 
@@ -208,8 +208,7 @@ async fn run_wave_progression_approvals_human_interjection_and_audit_ordering() 
 
     let (run, steps, channels) = store.start_run("ws-run", plan, "human-director").await.unwrap();
     assert_eq!(run.status, RunStatus::Running);
-    assert_eq!(run.current_wave, 0);
-    // Unified Bottom-Up: Wave 0 = leaf t2 (Ready), Wave 1 = parent t1 (Blocked)
+    // Unified Bottom-Up DAG: leaf t2 (Ready), parent t1 (Blocked)
     assert_eq!(steps[0].task_id, "t2");
     assert_eq!(steps[0].status, TaskStatus::Ready);
     assert_eq!(steps[1].task_id, "t1");
@@ -221,7 +220,7 @@ async fn run_wave_progression_approvals_human_interjection_and_audit_ordering() 
     let msg = store.post_human_interjection(&ch.id, "Director", "Prioritize safety.", None).await.unwrap();
     assert_eq!(msg.content, "Prioritize safety.");
 
-    // Worker claims Wave 0 leaf (t2) and hands off -> InReview + ApprovalRequest
+    // Worker claims leaf (t2) and hands off -> InReview + ApprovalRequest
     let claimed0 = store.claim_next_ready_task("ws-run", Some(&run.id), "worker", None, Some(120)).await.unwrap().expect("t2 should be claimed");
     assert_eq!(claimed0.task.id, "t2");
 
@@ -229,14 +228,15 @@ async fn run_wave_progression_approvals_human_interjection_and_audit_ordering() 
     assert_eq!(handoff2.task_status, TaskStatus::InReview);
     let approval_id = handoff2.approval_id.expect("approval should be created");
 
-    // Human confirms leaf t2 -> Wave 1 parent t1 unlocks to Ready!
+    // Human confirms leaf t2 -> parent t1 unlocks to Ready!
     let resolved = store.resolve_approval(&approval_id, true, "Director", Some("LGTM")).await.unwrap();
     assert_eq!(resolved.status, ApprovalStatus::Approved);
 
     let run_mid = store.get_run(&run.id).await.unwrap();
-    assert_eq!(run_mid.current_wave, 1);
+    assert_eq!(run_mid.status, RunStatus::Running);
+    assert_eq!(store.get_task("t1").await.unwrap().status, TaskStatus::Ready);
 
-    // Worker claims and finishes Wave 1 parent t1 -> workflow run completes
+    // Worker claims and finishes parent t1 -> workflow run completes
     let claimed1 = store.claim_task_atomic("ws-run", Some(&run.id), "t1", "worker", Some(120)).await.unwrap();
     assert_eq!(claimed1.task.id, "t1");
 
@@ -347,14 +347,14 @@ async fn bottom_up_run_requires_human_confirmation_on_every_leaf_before_parent_u
     let tasks = store.list_tasks("ws-bu", None).await.unwrap();
     let edges = store.list_edges("ws-bu").await.unwrap();
     let plan = compile_workflow(&tasks, &edges, &["root".to_string()], &compile_opts(&["root"])).unwrap();
-    assert_eq!(plan.waves.len(), 2);
-    assert_eq!(plan.waves[0].lanes.len(), 2);
-    assert_eq!(plan.waves[1].lanes[0].task_id, "root");
+    assert_eq!(plan.tasks.len(), 3);
+    assert_eq!(plan.leaf_task_ids.len(), 2);
+    assert_eq!(plan.tasks[2].task_id, "root");
 
     let (run, _, _) = store.start_run("ws-bu", plan, "human_director").await.unwrap();
     assert_eq!(store.get_task("root").await.unwrap().status, TaskStatus::Blocked);
 
-    // Complete Wave 0 leaves (passing requires_approval = false); gate must still force InReview!
+    // Complete leaves (passing requires_approval = false); gate must still force InReview!
     let mut approval_ids = Vec::new();
     for leaf_id in [&c1.task.id, &c2.task.id] {
         store.claim_task_atomic("ws-bu", Some(&run.id), leaf_id, "w-bu", Some(120)).await.unwrap();
@@ -370,21 +370,21 @@ async fn bottom_up_run_requires_human_confirmation_on_every_leaf_before_parent_u
 
     store.resolve_approval(&approval_ids[1], true, "human_director", Some("L2 verified")).await.unwrap();
 
-    // Now Wave 1 parent unlocks to Ready!
+    // Now parent unlocks to Ready!
     let run_after = store.get_run(&run.id).await.unwrap();
-    assert_eq!(run_after.current_wave, 1);
+    assert_eq!(run_after.status, RunStatus::Running);
     assert_eq!(store.get_task("root").await.unwrap().status, TaskStatus::Ready);
 
     // Complete root
     store.claim_task_atomic("ws-bu", Some(&run.id), "root", "w-bu", Some(120)).await.unwrap();
     let root_handoff = store.submit_task_handoff("ws-bu", Some(&run.id), "root", "w-bu", "Rollup complete", None, false).await.unwrap();
     assert_eq!(root_handoff.task_status, TaskStatus::Done);
-    let done_run = store.advance_run_waves(&run.id).await.unwrap();
+    let done_run = store.advance_run(&run.id).await.unwrap();
     assert_eq!(done_run.status, RunStatus::Completed);
 }
 
 #[tokio::test]
-async fn replan_run_after_decomposition_replaces_waves_with_new_leaves_at_wave0() {
+async fn replan_run_after_decomposition_replaces_plan_with_new_ready_leaves() {
     let store = seed_ws("ws-replan", "/tmp/replan", &[]).await;
     let root = make_task("root-human", "ws-replan", TaskStatus::Ready, IsolationMode::SharedLock, &["src/**"]);
     store.create_task(root.clone()).await.unwrap();
@@ -410,7 +410,7 @@ async fn replan_run_after_decomposition_replaces_waves_with_new_leaves_at_wave0(
     let expanded_plan = compile_workflow(&tasks, &edges, &["root-human".to_string()], &compile_opts(&["root-human"])).unwrap();
 
     let (replanned, new_steps, _) = store.replan_run_after_decomposition(&run.id, expanded_plan).await.unwrap();
-    assert_eq!(replanned.compiled_plan.waves.len(), 2);
+    assert_eq!(replanned.compiled_plan.tasks.len(), 3);
     assert_eq!(new_steps.len(), 3);
     assert_eq!(store.get_task(&c1.task.id).await.unwrap().status, TaskStatus::Ready);
     assert_eq!(store.get_task(&c2.task.id).await.unwrap().status, TaskStatus::Ready);
@@ -677,7 +677,7 @@ async fn approval_ai_summary_and_continue_with_supplement_lifecycle() {
 }
 
 #[tokio::test]
-async fn manual_task_update_syncs_kanban_run_step_leases_agents_approvals_and_waves() {
+async fn manual_task_update_syncs_kanban_run_step_leases_agents_approvals_and_dag() {
     let store = seed_ws("ws-sync", "/tmp/ws-sync", &[]).await;
     reg_agent(&store, "agent-sync", "ws-sync").await;
 
@@ -696,7 +696,7 @@ async fn manual_task_update_syncs_kanban_run_step_leases_agents_approvals_and_wa
     let plan = compile_workflow(&tasks, &edges, &["p-sync".to_string()], &compile_opts(&["p-sync"])).unwrap();
     let (run, _, _) = store.start_run("ws-sync", plan, "human_director").await.unwrap();
 
-    // Parent in Wave 1 should have kanban_column synced to "blocked"
+    // Parent should have kanban_column synced to "blocked"
     let p_start = store.get_task("p-sync").await.unwrap();
     assert_eq!(p_start.status, TaskStatus::Blocked);
     assert_eq!(p_start.kanban_column, "blocked");
@@ -731,7 +731,7 @@ async fn manual_task_update_syncs_kanban_run_step_leases_agents_approvals_and_wa
     assert_eq!(store.get_run(&run.id).await.unwrap().status, RunStatus::Running);
 
     // Re-claim child, then manually mark child Done via update_task ->
-    // releases leases, frees busy agent, syncs run_step to Done, and unlocks Wave 1 parent!
+    // releases leases, frees busy agent, syncs run_step to Done, and unlocks parent!
     store.claim_task_atomic("ws-sync", Some(&run.id), "c-sync", "agent-sync", Some(120)).await.unwrap();
     let c_reclaimed = store.get_task("c-sync").await.unwrap();
     let c_done = store.update_task("c-sync", TaskUpdatePatch { status: Some(TaskStatus::Done), expected_version: Some(c_reclaimed.version), ..Default::default() }).await.unwrap();
@@ -743,7 +743,6 @@ async fn manual_task_update_syncs_kanban_run_step_leases_agents_approvals_and_wa
     assert_eq!(agent_after.current_task_id, None);
 
     let run_after = store.get_run(&run.id).await.unwrap();
-    assert_eq!(run_after.current_wave, 1);
     assert_eq!(run_after.status, RunStatus::Running);
     let p_unlocked = store.get_task("p-sync").await.unwrap();
     assert_eq!(p_unlocked.status, TaskStatus::Ready);
@@ -764,7 +763,7 @@ async fn run_waiting_approval_and_cancellation_cascade_guards() {
     store.create_task(leaf2).await.unwrap();
 
     let tasks = store.list_tasks("ws-cancel", None).await.unwrap();
-    let plan = compile_workflow(&tasks, &[], &["leaf-1".to_string(), "leaf-2".to_string()], &CompileOptions { entry_task_ids: vec!["leaf-1".to_string(), "leaf-2".to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(&tasks, &[], &["leaf-1".to_string(), "leaf-2".to_string()], &CompileOptions { entry_task_ids: vec!["leaf-1".to_string(), "leaf-2".to_string()], include_pinned_context: true }).unwrap();
     let (run, _, _) = store.start_run("ws-cancel", plan, "human_director").await.unwrap();
 
     // Claim both; handoff leaf-1 into InReview while leaf-2 is still active -> run stays Running
@@ -808,7 +807,7 @@ async fn run_waiting_approval_and_cancellation_cascade_guards() {
 }
 
 #[tokio::test]
-async fn cancelled_step_unblocks_wave_and_rejected_approval_clears_assignment() {
+async fn cancelled_step_unblocks_parent_and_rejected_approval_clears_assignment() {
     let store = seed_ws("ws-edge", "/tmp/ws-edge", &[]).await;
     reg_agent(&store, "ag-e", "ws-edge").await;
 
@@ -834,7 +833,7 @@ async fn cancelled_step_unblocks_wave_and_rejected_approval_clears_assignment() 
     let (run, _, _) = store.start_run("ws-edge", plan, "human_director").await.unwrap();
 
     // Handoff c1-e (bottom-up leaf -> InReview with human confirmation), cancel c2-e manually ->
-    // Wave 0 has [InReview, Cancelled] so run enters WaitingApproval; approving c1-e then unlocks Wave 1!
+    // leaves are [InReview, Cancelled] so run enters WaitingApproval; approving c1-e then unlocks parent!
     store.claim_task_atomic("ws-edge", Some(&run.id), "c1-e", "ag-e", Some(60)).await.unwrap();
     let h_c1 = store.submit_task_handoff("ws-edge", Some(&run.id), "c1-e", "ag-e", "c1 done", None, false).await.unwrap();
     assert_eq!(h_c1.task_status, TaskStatus::InReview);
@@ -846,12 +845,11 @@ async fn cancelled_step_unblocks_wave_and_rejected_approval_clears_assignment() 
 
     store.resolve_approval(&c1_app_id, true, "human_director", Some("LGTM")).await.unwrap();
 
-    let run_w1 = store.get_run(&run.id).await.unwrap();
-    assert_eq!(run_w1.current_wave, 1);
-    assert_eq!(run_w1.status, RunStatus::Running);
+    let run_unlocked = store.get_run(&run.id).await.unwrap();
+    assert_eq!(run_unlocked.status, RunStatus::Running);
     assert_eq!(store.get_task("p-e").await.unwrap().status, TaskStatus::Ready);
 
-    // Cancelled prerequisite c2-e must NOT block claiming unlocked Wave 1 parent p-e!
+    // Cancelled prerequisite c2-e must NOT block claiming unlocked parent p-e!
     store.claim_task_atomic("ws-edge", Some(&run.id), "p-e", "ag-e", Some(60)).await.unwrap();
     let hp = store.submit_task_handoff("ws-edge", Some(&run.id), "p-e", "ag-e", "p review", None, true).await.unwrap();
     let app_id = hp.approval_id.expect("approval for p-e");
@@ -889,7 +887,7 @@ async fn orchestrator_durability_tables_and_cancel_recovery_work() {
     let t_blocked = add_task(&store, "t-dur-blocked", "ws-dur", TaskStatus::Blocked, IsolationMode::SharedLock, &["src/b.rs"],).await;
 
     let plan = compile_workflow(
-        &[t_ready.clone(), t_blocked.clone()], &[], &[t_ready.id.clone(), t_blocked.id.clone()], &CompileOptions { entry_task_ids: vec![t_ready.id.clone(), t_blocked.id.clone()], max_parallel_per_wave: None, include_pinned_context: true },
+        &[t_ready.clone(), t_blocked.clone()], &[], &[t_ready.id.clone(), t_blocked.id.clone()], &CompileOptions { entry_task_ids: vec![t_ready.id.clone(), t_blocked.id.clone()], include_pinned_context: true },
     ).unwrap();
     let (run, _, _) = store.start_run("ws-dur", plan.clone(), "human_director").await.unwrap();
     let blocked_set = std::collections::HashSet::from([t_blocked.id.clone()]);
@@ -983,7 +981,7 @@ async fn multi_task_waiting_approval_unblocks_and_failed_run_cleans_up_siblings_
     store.create_task(t2).await.unwrap();
 
     let tasks = store.list_tasks("ws-multi-wa", None).await.unwrap();
-    let plan = compile_workflow(&tasks, &[], &["t1".to_string(), "t2".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string(), "t2".to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(&tasks, &[], &["t1".to_string(), "t2".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string(), "t2".to_string()], include_pinned_context: true }).unwrap();
     let (run, _, _) = store.start_run("ws-multi-wa", plan, "human_director").await.unwrap();
 
     // Claim & handoff both tasks into InReview -> run enters WaitingApproval
@@ -1074,7 +1072,7 @@ async fn delete_task_frees_agent_expires_approvals_and_advances_active_run() {
     store.claim_task_atomic("ws-del-sync", Some(&run.id), "c-del", "ag-del", Some(120)).await.unwrap();
     let app = add_approval(&store, "app-del-1", "ws-del-sync", Some(&run.id), Some("c-del"), Some("ag-del"), lokiro_core::ApprovalKind::CommandExecution, "Run command").await;
 
-    // Delete child while it is running -> agent must become Idle, approval Expired, run advances to Wave 1 & unlocks p-del!
+    // Delete child while it is running -> agent must become Idle, approval Expired, run advances & unlocks p-del!
     store.delete_task("c-del").await.unwrap();
 
     let agent = store.get_agent("ag-del").await.unwrap();
@@ -1084,7 +1082,6 @@ async fn delete_task_frees_agent_expires_approvals_and_advances_active_run() {
     assert!(store.list_active_leases("ws-del-sync").await.unwrap().is_empty());
 
     let run_after = store.get_run(&run.id).await.unwrap();
-    assert_eq!(run_after.current_wave, 1);
     assert_eq!(run_after.status, RunStatus::Running);
     assert_eq!(store.get_task("p-del").await.unwrap().status, TaskStatus::Ready);
 }
@@ -1132,7 +1129,7 @@ async fn cleanup_terminated_run_expires_null_run_id_task_approvals_but_preserves
     store.create_task(t2).await.unwrap();
 
     let tasks = store.list_tasks("ws-null-app", None).await.unwrap();
-    let plan = compile_workflow(&tasks, &[], &["t1".to_string(), "t2".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string(), "t2".to_string()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(&tasks, &[], &["t1".to_string(), "t2".to_string()], &CompileOptions { entry_task_ids: vec!["t1".to_string(), "t2".to_string()], include_pinned_context: true }).unwrap();
     let (run, _, _) = store.start_run("ws-null-app", plan, "human_director").await.unwrap();
 
     store.claim_task_atomic("ws-null-app", Some(&run.id), "t1", "ag-1", Some(120)).await.unwrap();
@@ -1320,7 +1317,7 @@ async fn worktree_conflict_single_update_utf8_truncation_and_list_limit() {
 
     let store = seed_ws("ws-copt", "/tmp/ws-copt", &[]).await;
     let task = add_task(&store, "t-inc", "ws-copt", TaskStatus::Ready, IsolationMode::GitWorktree, &["src/**"]).await;
-    let plan = compile_workflow(std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id), &CompileOptions { entry_task_ids: vec![task.id.clone()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id), &CompileOptions { entry_task_ids: vec![task.id.clone()], include_pinned_context: true }).unwrap();
     let (run, _, _) = store.start_run("ws-copt", plan, "human_director").await.unwrap();
 
     // Updating a missing conflict must return NotFound.
@@ -1399,7 +1396,7 @@ async fn targeted_conflict_projection_queries_work() {
     let store = seed_ws("ws-proj", "/tmp/ws-proj", &[]).await;
     let t1 = add_task(&store, "t-p1", "ws-proj", TaskStatus::Ready, IsolationMode::GitWorktree, &["a/**"]).await;
     let t2 = add_task(&store, "t-p2", "ws-proj", TaskStatus::Ready, IsolationMode::GitWorktree, &["b/**"]).await;
-    let plan = compile_workflow(&[t1.clone(), t2.clone()], &[], &[t1.id.clone(), t2.id.clone()], &CompileOptions { entry_task_ids: vec![t1.id.clone(), t2.id.clone()], max_parallel_per_wave: None, include_pinned_context: true }).unwrap();
+    let plan = compile_workflow(&[t1.clone(), t2.clone()], &[], &[t1.id.clone(), t2.id.clone()], &CompileOptions { entry_task_ids: vec![t1.id.clone(), t2.id.clone()], include_pinned_context: true }).unwrap();
     let (run, _, _) = store.start_run("ws-proj", plan, "human_director").await.unwrap();
 
     // 1. find_active_worktree_merge_conflict ignores Resolved and returns latest unresolved record.
@@ -1574,10 +1571,10 @@ async fn shared_sessions_queries_filter_strictly_by_scope_and_workspace() {
     let t1 = add_task(&store, "t-s1", &ws1.id, TaskStatus::Ready, IsolationMode::GitWorktree, &[]).await;
     let t2 = add_task(&store, "t-s2", &ws2.id, TaskStatus::Ready, IsolationMode::GitWorktree, &[]).await;
 
-    let plan1 = compile_workflow(std::slice::from_ref(&t1), &[], &[], &CompileOptions { entry_task_ids: vec![t1.id.clone()], max_parallel_per_wave: None, include_pinned_context: false }).unwrap();
+    let plan1 = compile_workflow(std::slice::from_ref(&t1), &[], &[], &CompileOptions { entry_task_ids: vec![t1.id.clone()], include_pinned_context: false }).unwrap();
     let (run1, _, _) = store.start_run(&ws1.id, plan1, "tester").await.unwrap();
 
-    let plan2 = compile_workflow(std::slice::from_ref(&t2), &[], &[], &CompileOptions { entry_task_ids: vec![t2.id.clone()], max_parallel_per_wave: None, include_pinned_context: false }).unwrap();
+    let plan2 = compile_workflow(std::slice::from_ref(&t2), &[], &[], &CompileOptions { entry_task_ids: vec![t2.id.clone()], include_pinned_context: false }).unwrap();
     let (run2, _, _) = store.start_run(&ws2.id, plan2, "tester").await.unwrap();
 
     let now = Utc::now();
@@ -1611,7 +1608,7 @@ async fn shared_sessions_queries_filter_strictly_by_scope_and_workspace() {
 }
 
 #[tokio::test]
-async fn advance_run_waves_gates_wave_advancement_on_pending_merges_and_conflicts() {
+async fn advance_run_gates_parent_unlock_on_pending_merges_and_conflicts() {
     use lokiro_core::{ApprovalKind, ApprovalRequest};
     use lokiro_store::{ PendingWorktreeMergeRecord, WorktreeConflictStatus, WorktreeMergeConflictRecord };
 
@@ -1630,8 +1627,8 @@ async fn advance_run_waves_gates_wave_advancement_on_pending_merges_and_conflict
 
     let tasks = store.list_tasks("ws-gate", None).await.unwrap();
     let edges = store.list_edges("ws-gate",).await.unwrap();
-    let plan = compile_workflow(&tasks, &edges, &["p-gate".to_string()], &CompileOptions { entry_task_ids: vec!["p-gate".to_string()], max_parallel_per_wave: None, include_pinned_context: false }).unwrap();
-    assert_eq!(plan.waves.len(), 2);
+    let plan = compile_workflow(&tasks, &edges, &["p-gate".to_string()], &CompileOptions { entry_task_ids: vec!["p-gate".to_string()], include_pinned_context: false }).unwrap();
+    assert_eq!(plan.tasks.len(), 2);
 
     let (run, _, _) = store.start_run("ws-gate", plan, "human_director").await.unwrap();
 
@@ -1646,14 +1643,13 @@ async fn advance_run_waves_gates_wave_advancement_on_pending_merges_and_conflict
     assert_eq!(handoff.task_status, TaskStatus::InReview);
     let approval_id = handoff.approval_id.unwrap();
 
-    // Approve child -> child becomes Done, but pending_worktree_merges must hold Wave 0!
+    // Approve child -> child becomes Done, but pending_worktree_merges must hold parent blocked!
     store.resolve_approval(&approval_id, true, "human_director", Some("looks good")).await.unwrap();
-    let held_pending = store.advance_run_waves(&run.id).await.unwrap();
-    assert_eq!(held_pending.current_wave, 0);
+    let held_pending = store.advance_run(&run.id).await.unwrap();
     assert_eq!(held_pending.status, RunStatus::Running);
     assert_eq!(store.get_task("p-gate").await.unwrap().status, TaskStatus::Blocked);
 
-    // Even if pending_worktree_merges is taken while conflict is resolving, Wave 0 stays held in Running.
+    // Even if pending_worktree_merges is taken while conflict is resolving, parent stays held in Running.
     let _ = store.take_pending_worktree_merge(&run.id, &child.task.id).await.unwrap();
     store.upsert_worktree_merge_conflict(WorktreeMergeConflictRecord {
             id: "conf-gate-1".to_string(), workspace_id: "ws-gate".to_string(), run_id: run.id.clone(), incoming_task_id: child.task.id.clone(),
@@ -1662,8 +1658,7 @@ async fn advance_run_waves_gates_wave_advancement_on_pending_merges_and_conflict
             conflict_channel_id: None, status: WorktreeConflictStatus::Resolving, rounds_attempted: 1, resolved_merge_sha: None, resolution_summary: None, last_error: None, created_at: now, updated_at: now, resolved_at: None,
         }).await.unwrap();
 
-    let held_resolving = store.advance_run_waves(&run.id).await.unwrap();
-    assert_eq!(held_resolving.current_wave, 0);
+    let held_resolving = store.advance_run(&run.id).await.unwrap();
     assert_eq!(held_resolving.status, RunStatus::Running);
     assert_eq!(store.get_task("p-gate").await.unwrap().status, TaskStatus::Blocked);
 
@@ -1675,8 +1670,7 @@ async fn advance_run_waves_gates_wave_advancement_on_pending_merges_and_conflict
             description: "Resolve merge conflict".to_string(), payload: json!({ "conflict_id": "conf-gate-1" }), status: ApprovalStatus::Pending, decided_by: None, decision_note: None, created_at: Utc::now(), decided_at: None,
         }).await.unwrap();
 
-    let held_escalated = store.advance_run_waves(&run.id).await.unwrap();
-    assert_eq!(held_escalated.current_wave, 0);
+    let held_escalated = store.advance_run(&run.id).await.unwrap();
     assert_eq!(held_escalated.status, RunStatus::WaitingApproval);
     assert_eq!(store.get_task("p-gate").await.unwrap().status, TaskStatus::Blocked);
     let audit = store.list_timeline("ws-gate", Some(&run.id), None, None, Some(50)).await.unwrap();
@@ -1685,20 +1679,18 @@ async fn advance_run_waves_gates_wave_advancement_on_pending_merges_and_conflict
     // Resolving only the conflict record while FileConflictOverride approval is still pending
     // must STILL hold WaitingApproval until the pending override approval is cleared.
     store.update_worktree_merge_conflict_status("conf-gate-1", WorktreeConflictStatus::Resolved, Some(3), Some("abc1234"), Some("Merged cleanly"), None).await.unwrap();
-    let held_override = store.advance_run_waves(&run.id).await.unwrap();
-    assert_eq!(held_override.current_wave, 0);
+    let held_override = store.advance_run(&run.id).await.unwrap();
     assert_eq!(held_override.status, RunStatus::WaitingApproval);
 
-    // Clear FileConflictOverride approval -> Wave 1 parent unlocks immediately!
+    // Clear FileConflictOverride approval -> parent unlocks immediately!
     store.resolve_approval_with_options(&override_app.id, true, "human_director", Some("approved"), false).await.unwrap();
-    let unlocked = store.advance_run_waves(&run.id).await.unwrap();
-    assert_eq!(unlocked.current_wave, 1);
+    let unlocked = store.advance_run(&run.id).await.unwrap();
     assert_eq!(unlocked.status, RunStatus::Running);
     assert_eq!(store.get_task("p-gate").await.unwrap().status, TaskStatus::Ready);
 }
 
 #[tokio::test]
-async fn advance_run_waves_holds_final_wave_completion_until_parent_pending_merge_cleared() {
+async fn advance_run_holds_completion_until_parent_pending_merge_cleared() {
     use lokiro_store::PendingWorktreeMergeRecord;
 
     let store = seed_ws("ws-final-gate", "/tmp/final-gate", &[]).await;
@@ -1716,14 +1708,14 @@ async fn advance_run_waves_holds_final_wave_completion_until_parent_pending_merg
 
     let tasks = store.list_tasks("ws-final-gate", None).await.unwrap();
     let edges = store.list_edges("ws-final-gate").await.unwrap();
-    let plan = compile_workflow(&tasks, &edges, &["p-final".to_string()], &CompileOptions { entry_task_ids: vec!["p-final".to_string()], max_parallel_per_wave: None, include_pinned_context: false }).unwrap();
+    let plan = compile_workflow(&tasks, &edges, &["p-final".to_string()], &CompileOptions { entry_task_ids: vec!["p-final".to_string()], include_pinned_context: false }).unwrap();
     let (run, _, _) = store.start_run("ws-final-gate", plan, "human_director").await.unwrap();
 
-    // Complete & approve child so Wave 1 parent unlocks.
+    // Complete & approve child so parent unlocks.
     store.claim_task_atomic("ws-final-gate", Some(&run.id), &child.task.id, "w-final", Some(120)).await.unwrap();
     let leaf_h = store.submit_task_handoff("ws-final-gate", Some(&run.id), &child.task.id, "w-final", "leaf done", None, false).await.unwrap();
     store.resolve_approval(&leaf_h.approval_id.unwrap(), true, "human_director", None).await.unwrap();
-    assert_eq!(store.get_run(&run.id).await.unwrap().current_wave, 1);
+    assert_eq!(store.get_task("p-final").await.unwrap().status, TaskStatus::Ready);
 
     // Parent starts with a persisted pending worktree merge and self-submits handoff -> Done.
     store.upsert_pending_worktree_merge(PendingWorktreeMergeRecord {
@@ -1735,14 +1727,14 @@ async fn advance_run_waves_holds_final_wave_completion_until_parent_pending_merg
     assert_eq!(parent_h.task_status, TaskStatus::Done);
 
     // Run must NOT complete while parent merge is still pending.
-    let held = store.advance_run_waves(&run.id).await.unwrap();
+    let held = store.advance_run(&run.id).await.unwrap();
     assert_eq!(held.status, RunStatus::Running);
     assert!(held.finished_at.is_none());
 
     // Once pending merge is cleared, run immediately completes.
     let taken = store.take_pending_worktree_merge(&run.id, "p-final").await.unwrap();
     assert!(taken.is_some());
-    let done = store.advance_run_waves(&run.id).await.unwrap();
+    let done = store.advance_run(&run.id).await.unwrap();
     assert_eq!(done.status, RunStatus::Completed);
     assert!(done.finished_at.is_some());
 }
@@ -1783,7 +1775,7 @@ async fn create_subtask_defaults_human_to_none_and_agent_to_on_complete() {
     // while agent_leaf (leaf) still goes through Human Acceptance Gate (InReview).
     let tasks = store.list_tasks("ws-sub-pol", None).await.unwrap();
     let edges = store.list_edges("ws-sub-pol").await.unwrap();
-    let plan = compile_workflow(&tasks, &edges, std::slice::from_ref(&human_branch.task.id), &CompileOptions { entry_task_ids: vec![human_branch.task.id.clone()], max_parallel_per_wave: None, include_pinned_context: false }).unwrap();
+    let plan = compile_workflow(&tasks, &edges, std::slice::from_ref(&human_branch.task.id), &CompileOptions { entry_task_ids: vec![human_branch.task.id.clone()], include_pinned_context: false }).unwrap();
     assert!(plan.human_confirm_task_ids.contains(&agent_leaf.task.id));
     assert!(!plan.human_confirm_task_ids.contains(&human_branch.task.id));
 
@@ -1793,12 +1785,12 @@ async fn create_subtask_defaults_human_to_none_and_agent_to_on_complete() {
     assert_eq!(leaf_h.task_status, TaskStatus::InReview);
     store.resolve_approval(&leaf_h.approval_id.unwrap(), true, "human_director", None).await.unwrap();
 
-    // Now human_branch unlocks on Wave 1 and auto-completes to Done!
+    // Now human_branch unlocks and auto-completes to Done!
     store.claim_task_atomic("ws-sub-pol", Some(&run.id), &human_branch.task.id, "w-pol", Some(120)).await.unwrap();
     let branch_h = store.submit_task_handoff("ws-sub-pol", Some(&run.id), &human_branch.task.id, "w-pol", "branch rollup done", None, false).await.unwrap();
     assert_eq!(branch_h.task_status, TaskStatus::Done);
     assert!(branch_h.approval_id.is_none());
-    let done_run = store.advance_run_waves(&run.id).await.unwrap();
+    let done_run = store.advance_run(&run.id).await.unwrap();
     assert_eq!(done_run.status, RunStatus::Completed);
 }
 
@@ -1928,10 +1920,10 @@ async fn delete_parent_cascades_child_resources_and_advances_active_run() {
 
     let tasks = store.list_tasks("ws-res-1", None).await.unwrap();
     let edges = store.list_edges("ws-res-1").await.unwrap();
-    let plan = compile_workflow(&tasks, &edges, &["ext-parent".to_string()], &CompileOptions { entry_task_ids: vec!["ext-parent".to_string()], max_parallel_per_wave: None, include_pinned_context: false }).unwrap();
+    let plan = compile_workflow(&tasks, &edges, &["ext-parent".to_string()], &CompileOptions { entry_task_ids: vec!["ext-parent".to_string()], include_pinned_context: false }).unwrap();
     let (run, _, _) = store.start_run("ws-res-1", plan, "human_director").await.unwrap();
 
-    // Claim sub-child (Wave 0): makes ag-child busy and creates an active file lease.
+    // Claim sub-child (leaf): makes ag-child busy and creates an active file lease.
     store.claim_task_atomic("ws-res-1", Some(&run.id), "sub-child", "ag-child", Some(120)).await.unwrap();
 
     // Create pending approval on sub-child.
@@ -1978,14 +1970,14 @@ async fn delete_parent_cascades_child_resources_and_advances_active_run() {
     assert_eq!(ws2_sessions.len(), 1);
     assert_eq!(ws2_sessions[0].conversation_id, "conv-ws2-keep");
 
-    // Active run advanced cleanly past deleted Wave 0 (sub-child) and Wave 1 (sub-parent) to Wave 2 (ext-parent).
+    // Active run advanced cleanly past deleted sub-child and sub-parent to unlock ext-parent.
     let run_after = store.get_run(&run.id).await.unwrap();
     assert_eq!(run_after.status, RunStatus::Running);
-    assert_eq!(run_after.current_wave, 2);
+    assert_eq!(store.get_task("ext-parent").await.unwrap().status, TaskStatus::Ready);
 }
 
 #[tokio::test]
-async fn wave_unlock_and_run_transitions_emit_task_updated_and_progress_guards_terminal_tasks() {
+async fn dag_unlock_and_run_transitions_emit_task_updated_and_progress_guards_terminal_tasks() {
     let store = seed_ws("ws-sync-ev", "/tmp/ws-sync-ev", &[]).await;
 
     let parent = make_task("p-ev", "ws-sync-ev", TaskStatus::Backlog, IsolationMode::SharedLock, &[]);
@@ -2002,7 +1994,7 @@ async fn wave_unlock_and_run_transitions_emit_task_updated_and_progress_guards_t
 
     let edge = add_edge(&store, "e-p-c".to_string(), "ws-sync-ev".to_string(), p.id.clone(), c.id.clone(), EdgeKind::HardDependency).await;
 
-    let plan = compile_workflow(&[p.clone(), c.clone()], &[edge], &[], &CompileOptions { entry_task_ids: vec![p.id.clone()], max_parallel_per_wave: None, include_pinned_context: false }).unwrap();
+    let plan = compile_workflow(&[p.clone(), c.clone()], &[edge], &[], &CompileOptions { entry_task_ids: vec![p.id.clone()], include_pinned_context: false }).unwrap();
 
     let (run, _, _) = store.start_run("ws-sync-ev", plan.clone(), "human_director").await.unwrap();
 
@@ -2011,8 +2003,8 @@ async fn wave_unlock_and_run_transitions_emit_task_updated_and_progress_guards_t
     let start_events = store.list_timeline("ws-sync-ev", Some(&run.id), None, Some("task.updated"), Some(50)).await.unwrap();
     assert!(
         start_events.iter().any(|ev| { ev.task_id.as_deref() == Some("c-ev") && ev.payload["status"] == "ready" && ev.payload["previous_status"] == "backlog" }),
-        "expected task.updated ready for child on start_run; got: {start_events:?}; all={all_start_events:?}; waves={:?}",
-        plan.waves
+        "expected task.updated ready for child on start_run; got: {start_events:?}; all={all_start_events:?}; tasks={:?}",
+        plan.tasks
     );
     assert!(start_events.iter().any(|ev| { ev.task_id.as_deref() == Some("p-ev") && ev.payload["status"] == "blocked" && ev.payload["previous_status"] == "backlog" }), "expected task.updated blocked for parent on start_run; got: {start_events:?}");
 
@@ -2026,7 +2018,7 @@ async fn wave_unlock_and_run_transitions_emit_task_updated_and_progress_guards_t
     let err_in_review = store.report_task_progress("ws-sync-ev", Some(&run.id), "c-ev", "ag-ev", Some(90), "stale progress").await.expect_err("report_task_progress must reject in_review tasks");
     assert!(matches!(err_in_review, LokiroError::Conflict(_)));
 
-    // 3. Approve child -> advance_run_waves unlocks parent wave 1 and emits task.updated (reason=wave_unlocked)
+    // 3. Approve child -> advance_run unlocks parent and emits task.updated (reason=prerequisites_unlocked)
     let app_id = handoff.approval_id.expect("approval id");
     store.resolve_approval(&app_id, true, "human_director", Some("LGTM")).await.unwrap();
 
@@ -2036,9 +2028,49 @@ async fn wave_unlock_and_run_transitions_emit_task_updated_and_progress_guards_t
 
     let all_updates = store.list_timeline("ws-sync-ev", Some(&run.id), None, Some("task.updated"), Some(100)).await.unwrap();
     assert!(
-        all_updates.iter().any(|ev| { ev.task_id.as_deref() == Some("p-ev") && ev.payload["status"] == "ready" && ev.payload["previous_status"] == "blocked" && ev.payload["wave_index"] == 1 && ev.payload["reason"] == "wave_unlocked" }),
-        "expected task.updated wave_unlocked for parent; got: {all_updates:?}"
+        all_updates.iter().any(|ev| { ev.task_id.as_deref() == Some("p-ev") && ev.payload["status"] == "ready" && ev.payload["previous_status"] == "blocked" && ev.payload["reason"] == "prerequisites_unlocked" }),
+        "expected task.updated prerequisites_unlocked for parent; got: {all_updates:?}"
     );
+}
+
+#[tokio::test]
+async fn dag_independent_branches_unlock_without_waiting_for_other_branches() {
+    let store = seed_ws("ws-dag-ind", "/tmp/ws-dag-ind", &[]).await;
+    reg_agent(&store, "ag-a", "ws-dag-ind").await;
+    reg_agent(&store, "ag-b", "ws-dag-ind").await;
+
+    // Two independent branches: root -> branch_a -> leaf_a, and root -> branch_b -> leaf_b
+    let root = make_task("root-ind", "ws-dag-ind", TaskStatus::Ready, IsolationMode::SharedLock, &["root/**"]);
+    let mut branch_a = make_task("branch-a", "ws-dag-ind", TaskStatus::Backlog, IsolationMode::SharedLock, &["a/**"]);
+    branch_a.parent_task_id = Some("root-ind".to_string());
+    let mut leaf_a = make_task("leaf-a", "ws-dag-ind", TaskStatus::Backlog, IsolationMode::GitWorktree, &["a/leaf.rs"]);
+    leaf_a.parent_task_id = Some("branch-a".to_string());
+    let mut branch_b = make_task("branch-b", "ws-dag-ind", TaskStatus::Backlog, IsolationMode::SharedLock, &["b/**"]);
+    branch_b.parent_task_id = Some("root-ind".to_string());
+    let mut leaf_b = make_task("leaf-b", "ws-dag-ind", TaskStatus::Backlog, IsolationMode::GitWorktree, &["b/leaf.rs"]);
+    leaf_b.parent_task_id = Some("branch-b".to_string());
+
+    for t in [root, branch_a, leaf_a, branch_b, leaf_b] { store.create_task(t).await.unwrap(); }
+    for (id, from, to) in [
+        ("e-ra", "root-ind", "branch-a"), ("e-ab", "branch-a", "leaf-a"),
+        ("e-rb", "root-ind", "branch-b"), ("e-bb", "branch-b", "leaf-b"),
+    ] { add_edge(&store, id.to_string(), "ws-dag-ind".to_string(), from.to_string(), to.to_string(), EdgeKind::HardDependency).await; }
+
+    let tasks = store.list_tasks("ws-dag-ind", None).await.unwrap();
+    let edges = store.list_edges("ws-dag-ind").await.unwrap();
+    let plan = compile_workflow(&tasks, &edges, &["root-ind".to_string()], &compile_opts(&["root-ind"])).unwrap();
+    let (run, _, _) = store.start_run("ws-dag-ind", plan, "human_director").await.unwrap();
+
+    // Claim both leaves; finish & approve leaf-a while leaf-b is still running
+    store.claim_task_atomic("ws-dag-ind", Some(&run.id), "leaf-a", "ag-a", Some(120)).await.unwrap();
+    store.claim_task_atomic("ws-dag-ind", Some(&run.id), "leaf-b", "ag-b", Some(120)).await.unwrap();
+    let h_a = store.submit_task_handoff("ws-dag-ind", Some(&run.id), "leaf-a", "ag-a", "leaf-a done", None, false).await.unwrap();
+    store.resolve_approval(&h_a.approval_id.unwrap(), true, "human_director", Some("LGTM")).await.unwrap();
+
+    // branch-a MUST unlock to Ready immediately even while leaf-b is still running!
+    assert_eq!(store.get_task("branch-a").await.unwrap().status, TaskStatus::Ready);
+    assert_eq!(store.get_task("branch-b").await.unwrap().status, TaskStatus::Blocked);
+    assert_eq!(store.get_task("root-ind").await.unwrap().status, TaskStatus::Blocked);
 }
 
 #[tokio::test]
