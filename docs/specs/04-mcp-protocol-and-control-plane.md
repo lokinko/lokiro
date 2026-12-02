@@ -69,7 +69,7 @@ All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schem
 | Resource URI Template | MIME Type | Contents |
 | :--- | :--- | :--- |
 | **`lokiro://workspaces/{id}/master-context`** | `application/json` | Index of all `MasterContextDoc` records (`id`, `slug`, `title`, `version`, `pinned`, `tags`) plus full content of `pinned == true` docs. |
-| **`lokiro://runs/{id}/plan`** | `application/json` | Immutable `CompiledPlan` JSON (`plan_hash`, `waves`, `channels`, `visibility_matrix`, `context_plan`, `diagnostics`) and live `RunStep` statuses. |
+| **`lokiro://runs/{id}/plan`** | `application/json` | Immutable `CompiledPlan` JSON (`plan_hash`, `tasks` as `PlannedTask[]`, `channels`, `visibility_matrix`, `context_plan`, `diagnostics`) and live `RunStep` statuses. |
 | **`lokiro://tasks/{task_id}/packet`** | `application/json` | Live `ContextPacket` rendered for `task_id` (pinned + scoped docs, upstream handoffs, active file leases, visible channels). |
 
 ---
@@ -84,7 +84,7 @@ All tool parameters derive `serde::Deserialize` + `schemars::JsonSchema` (`schem
 | **Workspaces** | `GET /api/v1/workspaces`<br>`POST /api/v1/workspaces`<br>`GET /api/v1/workspaces/{id}` | List, register/open, or inspect workspaces |
 | **Master Context** | `GET /api/v1/workspaces/{id}/context`<br>`POST /api/v1/workspaces/{id}/context/docs`<br>`GET /api/v1/context/docs/{doc_id}`<br>`PUT /api/v1/context/docs/{doc_id}`<br>`GET /api/v1/context/docs/{doc_id}/revisions`<br>`GET /api/v1/workspaces/{id}/context/proposals`<br>`POST /api/v1/workspaces/{id}/context/proposals`<br>`POST /api/v1/context/proposals/{proposal_id}/resolve` | Manage Master Context docs, view revision history, inspect, submit & approve/reject patch proposals |
 | **Kanban & DAG** | `GET /api/v1/workspaces/{id}/tasks`<br>`POST /api/v1/workspaces/{id}/tasks`<br>`GET /api/v1/tasks/{task_id}`<br>`PATCH /api/v1/tasks/{task_id}`<br>`DELETE /api/v1/tasks/{task_id}`<br>`POST /api/v1/tasks/{parent_task_id}/subtasks`<br>`POST /api/v1/tasks/{task_id}/decompose`<br>`GET /api/v1/workspaces/{id}/edges`<br>`POST /api/v1/workspaces/{id}/edges`<br>`DELETE /api/v1/edges/{edge_id}` | CRUD for `TaskNode` (`created_by_type`: `human`/`agent`), bounded subtask creation (`<= 3` per layer, max 1 agent layer), Top-Down AI `/decompose`, and `TaskEdge` |
-| **Compiler & Runs** | `POST /api/v1/workspaces/{id}/compile`<br>`POST /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/runs/{run_id}`<br>`POST /api/v1/runs/{run_id}/pause`<br>`POST /api/v1/runs/{run_id}/resume`<br>`POST /api/v1/runs/{run_id}/cancel`<br>`POST /api/v1/runs/{run_id}/dispatch-mock`<br>`POST /api/v1/runs/{run_id}/dispatch-live`<br>`GET /api/v1/runs/{run_id}/timeline`<br>`GET /api/v1/runs/{run_id}/channels` | Unified Bottom-Up dry-run compile from `entry_task_ids`, start `WorkflowRun` (runs Stage 1 Top-Down auto-decomposition on unexpanded Human leaves -> replans Bottom-Up -> runs Stage 2 leaves + human confirmation -> rolls upward), runtime wave dispatch, timeline & run channels |
+| **Compiler & Runs** | `POST /api/v1/workspaces/{id}/compile`<br>`POST /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/workspaces/{id}/runs`<br>`GET /api/v1/runs/{run_id}`<br>`POST /api/v1/runs/{run_id}/pause`<br>`POST /api/v1/runs/{run_id}/resume`<br>`POST /api/v1/runs/{run_id}/cancel`<br>`POST /api/v1/runs/{run_id}/dispatch-mock`<br>`POST /api/v1/runs/{run_id}/dispatch-live`<br>`GET /api/v1/runs/{run_id}/timeline`<br>`GET /api/v1/runs/{run_id}/channels` | Unified Bottom-Up dry-run compile from `entry_task_ids` (`CompileOptions` / `StartRunRequest` with `entry_task_ids`, `include_pinned_context`, and run dispatch options), start `WorkflowRun` (runs Stage 1 Top-Down auto-decomposition on unexpanded Human leaves -> replans Bottom-Up `PlannedTask` DAG -> runs Stage 2 leaves + human confirmation -> unlocks independent parent branches via `depends_on_task_ids`), runtime dispatch, timeline & run channels |
 | **Agents & Leases** | `GET /api/v1/workspaces/{id}/agents`<br>`GET /api/v1/agents`<br>`GET /api/v1/workspaces/{id}/leases`<br>`GET /api/v1/leases`<br>`DELETE /api/v1/leases/{lease_id}` | Live agent registry, heartbeat status, active leases, admin force-release |
 | **Discussions** | `GET /api/v1/workspaces/{id}/channels`<br>`GET /api/v1/channels/{channel_id}/messages`<br>`POST /api/v1/channels/{channel_id}/messages` | Read bounded channels and post `[HUMAN DIRECTOR]` interjections |
 | **Approvals** | `GET /api/v1/workspaces/{id}/approvals`<br>`GET /api/v1/approvals`<br>`POST /api/v1/approvals/{approval_id}/resolve` | Unified HITL queue resolution (`approved` \| `rejected`) |
@@ -107,8 +107,6 @@ Matches `lokiro_core::AuditEvent`:
   "event_type": "run.step_completed",
   "actor": "agent:codex-app-1",
   "payload": {
-    "wave_index": 0,
-    "lane_index": 1,
     "diff_summary": "crates/lokiro-core/src/compiler.rs | 120 +++"
   },
   "created_at": "2026-11-30T03:00:00Z"
@@ -118,9 +116,11 @@ Matches `lokiro_core::AuditEvent`:
 Standard `event_type` taxonomy:
 - `context.doc_updated`, `context.patch_proposed`, `context.patch_resolved`
 - `task.created`, `task.updated`, `task.claimed`, `task.progress`, `task.handoff`, `task.failed`
-- `run.compiled`, `run.started`, `run.wave_started`, `run.step_started`, `run.step_completed`, `run.paused`, `run.resumed`, `run.completed`, `run.failed`, `run.cancelled`
+- `run.compiled`, `run.started`, `run.step_started`, `run.step_completed`, `run.paused`, `run.resumed`, `run.completed`, `run.failed`, `run.cancelled`
 - `lease.acquired`, `lease.released`, `lease.expired`
 - `worktree.created`, `worktree.merged`, `worktree.removed`
 - `discussion.message_posted`
 - `approval.requested`, `approval.resolved`
 - `agent.registered`, `agent.heartbeat`, `agent.offline`
+
+> When all direct Bottom-Up prerequisites (`depends_on_task_ids`) of a waiting parent task complete, the unlock event records `payload.reason = "prerequisites_unlocked"`. Run and step event payloads expose task/plan metadata directly without batch or lane indices.
