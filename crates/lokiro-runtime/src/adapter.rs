@@ -198,15 +198,66 @@ pub async fn detect_local_runtimes() -> RuntimeHealth {
     RuntimeHealth { git, codex, agy, antigravity_conversation, openai_api_key_present, gemini_api_key_present, checked_at: Utc::now() }
 }
 
+const FIND_BINARY_CACHE_TTL: Duration = Duration::from_secs(30);
+const FIND_BINARY_CACHE_MAX_ENTRIES: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryLookupCacheKey {
+    path_env: std::ffi::OsString,
+    pathext_env: std::ffi::OsString,
+    binary_name: String,
+}
+
+type BinaryLookupCache = std::collections::HashMap<BinaryLookupCacheKey, (std::time::Instant, Option<PathBuf>)>;
+
+fn find_binary_cache() -> &'static std::sync::RwLock<BinaryLookupCache> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<BinaryLookupCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
 /// Searches `PATH` for `binary_name` (respecting `PATHEXT` on Windows) without touching credential files.
+///
+/// Results are cached per `(PATH, PATHEXT, binary_name)` for a short TTL (30s) so high-frequency
+/// scheduling checks do not repeatedly scan `PATH` directories on Tokio worker threads.
 pub fn find_binary_in_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    let candidates = binary_candidates(binary_name);
+    let pathext_var = std::env::var_os("PATHEXT").unwrap_or_default();
+    let key = BinaryLookupCacheKey {
+        path_env: path_var.clone(),
+        pathext_env: pathext_var,
+        binary_name: binary_name.to_string(),
+    };
 
-    for dir in std::env::split_paths(&path_var) {
-        for candidate in &candidates { let full = dir.join(candidate); if full.is_file() { return Some(full); } }
+    if let Ok(guard) = find_binary_cache().read()
+        && let Some((cached_at, cached_path)) = guard.get(&key)
+        && cached_at.elapsed() < FIND_BINARY_CACHE_TTL
+    {
+        return cached_path.clone();
     }
-    None
+
+    let candidates = binary_candidates(binary_name);
+    let mut found = None;
+    'outer: for dir in std::env::split_paths(&path_var) {
+        for candidate in &candidates {
+            let full = dir.join(candidate);
+            if full.is_file() {
+                found = Some(full);
+                break 'outer;
+            }
+        }
+    }
+
+    if let Ok(mut guard) = find_binary_cache().write() {
+        if guard.len() >= FIND_BINARY_CACHE_MAX_ENTRIES {
+            guard.retain(|_, (ts, _)| ts.elapsed() < FIND_BINARY_CACHE_TTL);
+            if guard.len() >= FIND_BINARY_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(key, (std::time::Instant::now(), found.clone()));
+    }
+
+    found
 }
 
 async fn probe_binary(binary_name: &str, version_args: &[&str]) -> RuntimeBinaryStatus {

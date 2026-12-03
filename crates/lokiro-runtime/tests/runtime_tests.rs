@@ -3197,3 +3197,503 @@ trust_level = "trusted"
     assert_eq!(res.source, "codex_binding_standalone");
     assert!(res.project_id.is_none());
 }
+
+#[tokio::test]
+async fn worktree_fast_lifecycle_packed_refs_resume_idempotent_merge_and_cleanup() {
+    use lokiro_runtime::{MergeWorktreeOutcome, WorktreeManager};
+
+    let tmp = TempDirGuard::new("lokiro-wt-fast-lifecycle");
+    let repo = &tmp.path;
+
+    // Initialize repo with explicit user config and main branch.
+    let run_git_sync = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new(lokiro_runtime::resolve_git_binary())
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {} {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git_sync(repo, &["init", "-b", "main"]);
+    run_git_sync(repo, &["config", "user.name", "Test Author"]);
+    run_git_sync(repo, &["config", "user.email", "test@lokiro.local"]);
+    std::fs::write(repo.join("base.txt"), "hello\n").unwrap();
+    run_git_sync(repo, &["add", "-A"]);
+    run_git_sync(repo, &["commit", "-m", "init"]);
+
+    let mgr = WorktreeManager::new();
+    let wt1 = mgr.create_worktree(repo, "run-fast-0001", "task-fast-0001", Some("main")).await.unwrap();
+    assert!(wt1.worktree_path.exists());
+
+    // Modify tracked file + add untracked file -> parallel capture_diff_summary sees both.
+    std::fs::write(wt1.worktree_path.join("base.txt"), "hello\nworld\n").unwrap();
+    std::fs::write(wt1.worktree_path.join("added.txt"), "new content\n").unwrap();
+    let diff = mgr.capture_diff_summary(&wt1.worktree_path).await.unwrap();
+    assert!(diff.changed_files.contains(&"base.txt".to_string()));
+    assert!(diff.changed_files.contains(&"added.txt".to_string()));
+    assert!(diff.stat.contains("base.txt"));
+    assert!(diff.stat.contains("added.txt"));
+    assert!(diff.patch.contains("+world"));
+    assert!(diff.patch.contains("+new content"));
+
+    // Commit uses single `git config --get-regexp` + fast local HEAD SHA resolution.
+    let committed_sha = mgr
+        .commit_worktree_changes(&wt1.worktree_path, "feat: fast commit")
+        .await
+        .unwrap()
+        .expect("commit sha");
+    let git_head_sha = run_git_sync(&wt1.worktree_path, &["rev-parse", "--verify", "HEAD"]);
+    assert_eq!(committed_sha, git_head_sha);
+
+    // Add an uncommitted untracked file and verify describe_resume_state captures both committed & uncommitted work.
+    std::fs::write(wt1.worktree_path.join("scratch.txt"), "wip\n").unwrap();
+    let resume_state = mgr.describe_resume_state(&wt1.worktree_path, "main").await.unwrap();
+    assert_eq!(resume_state.branch.as_deref(), Some(wt1.branch.as_str()));
+    assert_eq!(resume_state.head_sha.as_deref(), Some(committed_sha.as_str()));
+    assert_eq!(resume_state.commits_ahead, 1);
+    assert_eq!(resume_state.recent_commit_subjects, vec!["feat: fast commit"]);
+    assert!(resume_state.has_uncommitted_changes);
+    assert!(resume_state.changed_files.contains(&"scratch.txt".to_string()));
+    assert!(resume_state.changed_files.contains(&"added.txt".to_string()));
+    std::fs::remove_file(wt1.worktree_path.join("scratch.txt")).unwrap();
+
+    // Pack refs to exercise packed-refs detection in local_branch_ref_exists & cleanup_worktree.
+    run_git_sync(repo, &["pack-refs", "--all"]);
+
+    // Merge once -> Merged with merged_files; merge a second time -> idempotent fast path via single merge-base.
+    let first_merge = mgr.merge_worktree_to_base_detailed(repo, &wt1.branch, "main").await.unwrap();
+    let first_merge_sha = match first_merge {
+        MergeWorktreeOutcome::Merged { merge_sha, merged_files, branch_head_sha } => {
+            assert!(merged_files.contains(&"base.txt".to_string()));
+            assert!(merged_files.contains(&"added.txt".to_string()));
+            assert_eq!(branch_head_sha.as_deref(), Some(committed_sha.as_str()));
+            merge_sha
+        }
+        MergeWorktreeOutcome::Conflict(c) => panic!("unexpected merge conflict: {c:?}"),
+    };
+    let second_merge = mgr.merge_worktree_to_base_detailed(repo, &wt1.branch, "main").await.unwrap();
+    match second_merge {
+        MergeWorktreeOutcome::Merged { merge_sha, merged_files, branch_head_sha } => {
+            assert_eq!(merge_sha, first_merge_sha);
+            assert!(merged_files.is_empty());
+            assert_eq!(branch_head_sha.as_deref(), Some(committed_sha.as_str()));
+        }
+        MergeWorktreeOutcome::Conflict(c) => panic!("unexpected idempotent merge conflict: {c:?}"),
+    }
+
+    // Cleanup removes worktree and packed branch cleanly.
+    mgr.cleanup_worktree(repo, &wt1.worktree_path, Some(&wt1.branch)).await.unwrap();
+    assert!(!wt1.worktree_path.exists());
+    let branch_list = run_git_sync(repo, &["branch", "--list", &wt1.branch]);
+    assert!(branch_list.is_empty(), "expected branch deleted, got: {branch_list}");
+
+    // Verify on-demand prune fallback: create a worktree, delete its directory manually leaving a stale
+    // .git/worktrees registration, then recreate with the same run/task IDs.
+    let wt2 = mgr.create_worktree(repo, "run-stale-0002", "task-stale-0002", Some("main")).await.unwrap();
+    std::fs::remove_dir_all(&wt2.worktree_path).unwrap();
+    let wt2_recreated = mgr.create_worktree(repo, "run-stale-0002", "task-stale-0002", Some("main")).await.unwrap();
+    assert!(wt2_recreated.worktree_path.exists());
+    mgr.cleanup_worktree(repo, &wt2_recreated.worktree_path, Some(&wt2_recreated.branch)).await.unwrap();
+}
+
+#[tokio::test]
+async fn write_mcp_config_is_idempotent_and_skips_overwrite_when_unchanged() {
+    let tmp = TempDirGuard::new("lokiro-mcp-idempotent");
+    let agents_dir = tmp.path.join(".agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    let config_path = agents_dir.join("mcp_config.json");
+
+    // Pre-populate compact JSON with matching lokiro.serverUrl and a sibling server.
+    let compact = r#"{"mcpServers":{"lokiro":{"serverUrl":"http://127.0.0.1:7420/mcp"},"sibling":{"serverUrl":"http://127.0.0.1:9999/mcp"}}}"#;
+    std::fs::write(&config_path, compact).unwrap();
+    let mtime_before = std::fs::metadata(&config_path).unwrap().modified().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let returned = AntigravityConnector::write_mcp_config(&tmp.path, 7420).await.unwrap();
+    assert_eq!(returned, config_path);
+
+    // Compact formatting and mtime must remain untouched, proving disk overwrite was skipped.
+    let after_same = std::fs::read_to_string(&config_path).unwrap();
+    let mtime_after_same = std::fs::metadata(&config_path).unwrap().modified().unwrap();
+    assert_eq!(after_same, compact);
+    assert_eq!(mtime_after_same, mtime_before);
+
+    // Changing port must rewrite and preserve sibling server.
+    AntigravityConnector::write_mcp_config(&tmp.path, 7421).await.unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(parsed["mcpServers"]["lokiro"]["serverUrl"], "http://127.0.0.1:7421/mcp");
+    assert_eq!(parsed["mcpServers"]["sibling"]["serverUrl"], "http://127.0.0.1:9999/mcp");
+}
+
+#[test]
+fn find_binary_in_path_caches_and_invalidates_on_path_change() {
+    use lokiro_runtime::find_binary_in_path;
+
+    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PATH_LOCK.lock().unwrap();
+
+    struct PathRestoreGuard(Option<std::ffi::OsString>);
+    impl Drop for PathRestoreGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.as_ref() {
+                    Some(prev) => std::env::set_var("PATH", prev),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+
+    let orig_path = std::env::var_os("PATH");
+    let _restore = PathRestoreGuard(orig_path.clone());
+
+    let tmp = TempDirGuard::new("lokiro-path-cache");
+    let dir1 = tmp.path.join("bin1");
+    let dir2 = tmp.path.join("bin2");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+
+    let bin_stem = format!("lokiro_cache_probe_{}", uuid::Uuid::new_v4().simple());
+    #[cfg(windows)]
+    let bin_file_name = format!("{bin_stem}.exe");
+    #[cfg(not(windows))]
+    let bin_file_name = bin_stem.clone();
+
+    let bin1 = dir1.join(&bin_file_name);
+    let bin2 = dir2.join(&bin_file_name);
+    std::fs::write(&bin1, b"stub1").unwrap();
+    std::fs::write(&bin2, b"stub2").unwrap();
+
+    let join_with_orig = |prefix: &std::path::Path| -> std::ffi::OsString {
+        let mut paths = vec![prefix.to_path_buf()];
+        if let Some(ref orig) = orig_path {
+            paths.extend(std::env::split_paths(orig));
+        }
+        std::env::join_paths(paths).unwrap()
+    };
+
+    // 1. Prepend dir1 -> found at bin1, then delete bin1 while keeping PATH identical -> TTL cache hit!
+    unsafe { std::env::set_var("PATH", join_with_orig(&dir1)); }
+    assert_eq!(find_binary_in_path(&bin_stem), Some(bin1.clone()));
+    std::fs::remove_file(&bin1).unwrap();
+    assert_eq!(find_binary_in_path(&bin_stem), Some(bin1), "expected cached lookup within TTL when PATH is unchanged");
+
+    // 2. Change PATH to prepend dir2 -> cache key changes immediately and resolves bin2!
+    unsafe { std::env::set_var("PATH", join_with_orig(&dir2)); }
+    assert_eq!(find_binary_in_path(&bin_stem), Some(bin2));
+
+    // 3. Restore original PATH -> cache key changes and binary is no longer found.
+    unsafe {
+        match orig_path.as_ref() {
+            Some(prev) => std::env::set_var("PATH", prev),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+    assert_eq!(find_binary_in_path(&bin_stem), None);
+}
+
+#[tokio::test]
+async fn antigravity_resolved_model_skips_full_transcript_scan_adaptive_poll_and_list_projects_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Part 1: Once resolved_model is known, appending non-model data to a large transcript (>64 KiB)
+    // must NOT trigger a full-file scan back to byte 0, while still detecting transcript activity.
+    {
+        let tmp_brain = TempDirGuard::new("lokiro-agy-no-full-rescan");
+        let conv_id = "conv-no-full-rescan";
+        let logs_dir = tmp_brain.path.join(conv_id).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+
+        // Place a different model ONLY at byte 0 followed by >80 KiB of padding with no "model" field.
+        let mut content = String::from("{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"early-byte0-model\"}\n");
+        let pad_line = format!("{{\"step_index\":1,\"type\":\"TOOL_OUTPUT\",\"content\":\"{}\"}}\n", "z".repeat(2048));
+        for _ in 0..45 { content.push_str(&pad_line); }
+        std::fs::write(&transcript_path, &content).unwrap();
+
+        let (listener, addr) = bind_mock().await;
+        let transcript_for_srv = transcript_path.clone();
+        let srv = tokio::spawn(async move {
+            for req_idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut sock).await;
+                let resp_body = match req_idx {
+                    0 => json!({ "conversation": { "id": conv_id, "model": "resolved-from-create", "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-01T10:00:00Z", "summary": "" } } }),
+                    1 => {
+                        // Append a non-model entry so transcript fingerprint changes while GetConversation omits model.
+                        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript_for_srv).unwrap();
+                        use std::io::Write;
+                        writeln!(f, "{{\"step_index\":2,\"type\":\"TOOL_OUTPUT\",\"content\":\"more progress\"}}").unwrap();
+                        json!({ "conversation": { "id": conv_id, "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-01T10:00:00Z", "summary": "" } } })
+                    }
+                    _ => json!({ "conversation": { "id": conv_id, "state": { "runState": "RUN_STATE_IDLE", "updateTime": "2026-12-01T10:00:05Z", "summary": "Done" } } }),
+                };
+                write_http_json(&mut sock, "200 OK", &resp_body).await;
+            }
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-nfr", None)
+            .with_poll_interval(Duration::from_millis(20))
+            .with_brain_dir(&tmp_brain.path);
+        let task = sample_task("t-nfr", vec!["src/**"], IsolationMode::SharedLock);
+        let ctx = sample_ctx(PathBuf::from("."), task);
+        let (tx, mut rx) = mpsc::channel(32);
+        let outcome = adapter.execute(ctx, tx).await.unwrap();
+        let raw = outcome.raw_output.unwrap();
+
+        assert_eq!(
+            raw["resolved_model"], "resolved-from-create",
+            "full-file fallback must not overwrite an already-resolved model from byte 0"
+        );
+        let mut saw_activity_progress = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AdapterEvent::Progress { message, .. } = ev
+                && message.contains("active progress detected")
+            {
+                saw_activity_progress = true;
+            }
+        }
+        assert!(saw_activity_progress, "expected lightweight metadata fingerprint to still report transcript activity");
+        srv.await.unwrap();
+    }
+
+    // Part 2: Default poll configuration (without with_poll_interval) uses adaptive 500ms early polling
+    // and converges well below the legacy 2000ms fixed interval.
+    {
+        let (listener, addr) = bind_mock().await;
+        let srv = tokio::spawn(async move {
+            for req_idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut sock).await;
+                let resp = if req_idx == 0 {
+                    json!({ "conversation": { "id": "conv-adaptive-fast", "state": { "runState": "RUN_STATE_RUNNING", "summary": "" } } })
+                } else {
+                    json!({ "conversation": { "id": "conv-adaptive-fast", "state": { "runState": "RUN_STATE_IDLE", "summary": "Fast done" } } })
+                };
+                write_http_json(&mut sock, "200 OK", &resp).await;
+            }
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-adapt", None);
+        let task = sample_task("t-adapt", vec!["src/**"], IsolationMode::SharedLock);
+        let ctx = sample_ctx(PathBuf::from("."), task);
+        let (tx, _rx) = mpsc::channel(16);
+        let started = std::time::Instant::now();
+        let outcome = adapter.execute(ctx, tx).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.summary, "Fast done");
+        assert!(
+            elapsed < Duration::from_millis(1600),
+            "expected adaptive early polling (~500ms) to finish well under 2000ms, took {elapsed:?}"
+        );
+        srv.await.unwrap();
+    }
+
+    // Part 3: list_projects() caches per endpoint (30s TTL) across adapter instances and invalidates on create_project().
+    {
+        let (listener, addr) = bind_mock().await;
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let list_hits_srv = Arc::clone(&list_hits);
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, _) = read_http_request(&mut sock).await;
+                if path.ends_with("/product.v1.ProjectService/ListProjects") {
+                    let count = list_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let projects = if count == 1 {
+                        json!([{ "id": "proj-1", "name": "one", "workspacePaths": ["/tmp/one"] }])
+                    } else {
+                        json!([
+                            { "id": "proj-1", "name": "one", "workspacePaths": ["/tmp/one"] },
+                            { "id": "proj-2", "name": "two", "workspacePaths": ["/tmp/two"] }
+                        ])
+                    };
+                    write_http_json(&mut sock, "200 OK", &json!({ "projects": projects })).await;
+                } else if path.ends_with("/product.v1.ProjectService/CreateProject") {
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({ "project": { "id": "proj-2", "name": "two", "workspacePaths": ["/tmp/two"] } }),
+                    ).await;
+                } else {
+                    panic!("unexpected RPC path: {path}");
+                }
+            }
+        });
+
+        let endpoint = format!("http://{addr}");
+        let adapter1 = AntigravityConversationAdapter::with_endpoint(endpoint.clone(), "csrf-cache", None);
+        let adapter2 = AntigravityConversationAdapter::with_endpoint(endpoint, "csrf-cache", None);
+
+        let first = adapter1.list_projects().await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(list_hits.load(Ordering::SeqCst), 1);
+
+        // Second call (even on a separate instance targeting the same endpoint) hits the 30s cache.
+        let second = adapter2.list_projects().await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(list_hits.load(Ordering::SeqCst), 1);
+
+        // create_project invalidates the endpoint cache so the next list_projects refreshes.
+        let created = adapter1.create_project("two", std::path::Path::new("/tmp/two")).await.unwrap();
+        assert_eq!(created.as_ref().map(|p| p.id.as_str()), Some("proj-2"));
+
+        let third = adapter2.list_projects().await.unwrap();
+        assert_eq!(third.len(), 2);
+        assert_eq!(list_hits.load(Ordering::SeqCst), 2);
+        srv.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cleanup_worktree_removes_empty_parent_run_dir_without_affecting_sibling() {
+    let temp = TempDirGuard::new("lokiro-wt-parent-cleanup");
+    let repo = &temp.path;
+
+    run_git_cmd(repo, &["init", "-b", "main"]).await;
+    run_git_cmd(repo, &["config", "user.name", "Lokiro Test"]).await;
+    run_git_cmd(repo, &["config", "user.email", "lokiro-test@example.com"]).await;
+    std::fs::write(repo.join("README.md"), "# Base\n").unwrap();
+    run_git_cmd(repo, &["add", "README.md"]).await;
+    run_git_cmd(repo, &["commit", "-m", "initial"]).await;
+
+    let mgr = WorktreeManager::new();
+    let wt_a = mgr.create_worktree(repo, "run-parent1111", "task-aaaa1111", Some("main")).await.expect("create wt_a");
+    let wt_b = mgr.create_worktree(repo, "run-parent1111", "task-bbbb2222", Some("main")).await.expect("create wt_b");
+    let run_dir = wt_a.worktree_path.parent().unwrap().to_path_buf();
+    assert_eq!(Some(run_dir.as_path()), wt_b.worktree_path.parent());
+    assert!(run_dir.is_dir());
+
+    std::fs::write(wt_b.worktree_path.join("sibling.txt"), "keep me\n").unwrap();
+
+    // Cleaning up only task A must keep `<run_short>` and active sibling task B intact.
+    mgr.cleanup_worktree(repo, &wt_a.worktree_path, Some(&wt_a.branch)).await.expect("cleanup wt_a");
+    assert!(!wt_a.worktree_path.exists());
+    assert!(run_dir.is_dir(), "parent run dir must remain while sibling worktree exists");
+    assert!(wt_b.worktree_path.is_dir());
+    assert_eq!(std::fs::read_to_string(wt_b.worktree_path.join("sibling.txt")).unwrap(), "keep me\n");
+
+    // Cleaning up the final task B must automatically remove the now-empty `<run_short>` dir.
+    mgr.cleanup_worktree(repo, &wt_b.worktree_path, Some(&wt_b.branch)).await.expect("cleanup wt_b");
+    assert!(!wt_b.worktree_path.exists());
+    assert!(!run_dir.exists(), "empty parent <run_short> directory should be automatically removed");
+}
+
+#[tokio::test]
+async fn list_and_prune_stale_worktrees_respects_protection_and_dry_run() {
+    use std::collections::HashSet;
+
+    let temp = TempDirGuard::new("lokiro-wt-prune");
+    let repo = temp.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    run_git_cmd(&repo, &["init", "-b", "main"]).await;
+    run_git_cmd(&repo, &["config", "user.name", "Lokiro Test"]).await;
+    run_git_cmd(&repo, &["config", "user.email", "lokiro-test@example.com"]).await;
+    std::fs::write(repo.join("README.md"), "# Base\n").unwrap();
+    run_git_cmd(&repo, &["add", "README.md"]).await;
+    run_git_cmd(&repo, &["commit", "-m", "initial"]).await;
+
+    let mgr = WorktreeManager::new();
+
+    // 1. Protected by path
+    let wt_prot_path = mgr.create_worktree(&repo, "run-prot1111", "task-path1111", Some("main")).await.unwrap();
+    // 2. Protected by branch
+    let wt_prot_branch = mgr.create_worktree(&repo, "run-prot2222", "task-brnc2222", Some("main")).await.unwrap();
+    // 3. Stale registered worktree
+    let wt_stale = mgr.create_worktree(&repo, "run-stal3333", "task-reg03333", Some("main")).await.unwrap();
+    // 4. Unregistered orphan directory under `.lokiro/worktrees/`
+    let orphan_dir = repo.join(".lokiro").join("worktrees").join("run-orph").join("task-dir0");
+    std::fs::create_dir_all(&orphan_dir).unwrap();
+    std::fs::write(orphan_dir.join("stray.txt"), "orphan\n").unwrap();
+    // 5. Pre-existing empty run directory
+    let empty_run_dir = repo.join(".lokiro").join("worktrees").join("run-empt");
+    std::fs::create_dir_all(&empty_run_dir).unwrap();
+    // 6. Orphan branch-only `lokiro/*` ref
+    run_git_cmd(&repo, &["branch", "lokiro/run-brnc/task-only", "HEAD"]).await;
+    // 7. External non-Lokiro worktree that must never be listed or touched
+    let external_wt = temp.path.join("external-wt");
+    let ext_str = external_wt.to_string_lossy().replace('\\', "/");
+    run_git_cmd(&repo, &["worktree", "add", "-b", "feature/external-work", &ext_str, "HEAD"]).await;
+
+    let listed = mgr.list_lokiro_worktrees(&repo).await.expect("list lokiro worktrees");
+    assert_eq!(listed.len(), 5, "expected 3 registered + 1 orphan dir + 1 orphan branch: {listed:?}");
+    assert!(!listed.iter().any(|e| e.branch.as_deref() == Some("feature/external-work")));
+
+    let orphan_branch_entry = listed.iter().find(|e| e.branch.as_deref() == Some("lokiro/run-brnc/task-only")).unwrap();
+    assert!(!orphan_branch_entry.registered);
+    assert!(!orphan_branch_entry.path_exists);
+    assert!(orphan_branch_entry.branch_exists);
+
+    let orphan_dir_entry = listed.iter().find(|e| e.run_short.as_deref() == Some("run-orph")).unwrap();
+    assert!(!orphan_dir_entry.registered);
+    assert!(orphan_dir_entry.path_exists);
+    assert!(!orphan_dir_entry.branch_exists);
+
+    let mut protected_paths = HashSet::new();
+    protected_paths.insert(wt_prot_path.worktree_path.clone());
+    let mut protected_branches = HashSet::new();
+    protected_branches.insert(wt_prot_branch.branch.clone());
+
+    // Dry-run must accurately preview removals without modifying disk or Git refs.
+    let dry_report = mgr
+        .prune_stale_worktrees(&repo, &protected_branches, &protected_paths, true)
+        .await
+        .expect("dry run prune");
+    assert!(dry_report.dry_run);
+    assert!(!dry_report.git_pruned);
+    assert!(dry_report.errors.is_empty(), "errors={:?}", dry_report.errors);
+    assert_eq!(dry_report.skipped_protected.len(), 2, "skipped={:?}", dry_report.skipped_protected);
+    assert_eq!(dry_report.removed_worktrees.len(), 2, "removed_worktrees={:?}", dry_report.removed_worktrees);
+    assert!(dry_report.removed_branches.contains(&wt_stale.branch));
+    assert!(dry_report.removed_branches.contains(&"lokiro/run-brnc/task-only".to_string()));
+    assert_eq!(dry_report.removed_empty_run_dirs.len(), 3, "empty_run_dirs={:?}", dry_report.removed_empty_run_dirs);
+
+    // Everything must still exist after dry_run = true.
+    assert!(wt_stale.worktree_path.exists());
+    assert!(orphan_dir.exists());
+    assert!(empty_run_dir.exists());
+
+    // Actual prune (`dry_run = false`) removes stale worktrees, orphan branches, and empty run dirs while preserving protected & external items.
+    let report = mgr
+        .prune_stale_worktrees(&repo, &protected_branches, &protected_paths, false)
+        .await
+        .expect("actual prune");
+    assert!(!report.dry_run);
+    assert!(report.git_pruned);
+    assert!(report.errors.is_empty(), "errors={:?}", report.errors);
+    assert_eq!(report.skipped_protected.len(), 2);
+    assert_eq!(report.removed_worktrees.len(), 2);
+    assert!(report.removed_branches.contains(&wt_stale.branch));
+    assert!(report.removed_branches.contains(&"lokiro/run-brnc/task-only".to_string()));
+    assert_eq!(report.removed_empty_run_dirs.len(), 3, "empty_run_dirs={:?}", report.removed_empty_run_dirs);
+
+    // Stale items are gone.
+    assert!(!wt_stale.worktree_path.exists());
+    assert!(!wt_stale.worktree_path.parent().unwrap().exists());
+    assert!(!orphan_dir.exists());
+    assert!(!orphan_dir.parent().unwrap().exists());
+    assert!(!empty_run_dir.exists());
+
+    // Protected and external items remain completely untouched.
+    assert!(wt_prot_path.worktree_path.exists());
+    assert!(wt_prot_branch.worktree_path.exists());
+    assert!(external_wt.exists());
+    let remaining_branches = run_git_cmd(&repo, &["branch", "--list"]).await;
+    assert!(remaining_branches.contains(&wt_prot_path.branch));
+    assert!(remaining_branches.contains(&wt_prot_branch.branch));
+    assert!(remaining_branches.contains("feature/external-work"));
+    assert!(!remaining_branches.contains(&wt_stale.branch));
+    assert!(!remaining_branches.contains("lokiro/run-brnc/task-only"));
+
+    let after = mgr.list_lokiro_worktrees(&repo).await.unwrap();
+    assert_eq!(after.len(), 2, "only protected entries should remain: {after:?}");
+}

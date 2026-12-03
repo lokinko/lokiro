@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sqlx::Row;
@@ -17,7 +18,40 @@ use crate::antigravity::{
     is_standalone_antigravity_project_id, merge_project_info, normalize_antigravity_project_path,
 };
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Default short TTL for in-memory local project discovery caching.
+pub const DEFAULT_LOCAL_PROJECT_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(20);
+const MAX_LOCAL_PROJECT_DISCOVERY_CACHE_ENTRIES: usize = 64;
+
+/// Returns the effective TTL for local project discovery caching, respecting optional
+/// `LOKIRO_PROJECT_DISCOVERY_CACHE_TTL_SECS` override (`0` disables caching).
+pub fn local_project_discovery_cache_ttl() -> Duration {
+    if let Ok(raw) = std::env::var("LOKIRO_PROJECT_DISCOVERY_CACHE_TTL_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs);
+    }
+    DEFAULT_LOCAL_PROJECT_DISCOVERY_CACHE_TTL
+}
+
+type LocalDiscoveryCacheMap =
+    HashMap<LocalProjectDiscoveryPaths, (Instant, Vec<AntigravityProjectInfo>)>;
+
+fn local_project_discovery_cache() -> &'static tokio::sync::RwLock<LocalDiscoveryCacheMap> {
+    static CACHE: OnceLock<tokio::sync::RwLock<LocalDiscoveryCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()))
+}
+
+/// Invalidates cached local project discovery entries (either for a specific `paths` key or all).
+pub async fn invalidate_local_project_discovery_cache(paths: Option<&LocalProjectDiscoveryPaths>) {
+    let mut guard = local_project_discovery_cache().write().await;
+    if let Some(key) = paths {
+        guard.remove(key);
+    } else {
+        guard.clear();
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct LocalProjectDiscoveryPaths {
     pub antigravity_projects_dirs: Vec<PathBuf>,
     pub antigravity_summaries_dbs: Vec<PathBuf>,
@@ -197,7 +231,10 @@ fn parse_antigravity_config_project_file(path: &Path) -> Option<AntigravityProje
 }
 
 async fn open_readonly_sqlite(db_path: &Path) -> Option<sqlx::SqlitePool> {
-    if !db_path.is_file() {
+    if !tokio::fs::metadata(db_path)
+        .await
+        .is_ok_and(|meta| meta.is_file())
+    {
         return None;
     }
     let opts = SqliteConnectOptions::new()
@@ -213,14 +250,10 @@ async fn open_readonly_sqlite(db_path: &Path) -> Option<sqlx::SqlitePool> {
         .ok()
 }
 
-pub async fn discover_local_antigravity_projects(
-    paths: &LocalProjectDiscoveryPaths,
-) -> Vec<AntigravityProjectInfo> {
-    let mut by_id: HashMap<String, usize> = HashMap::new();
-    let mut results: Vec<AntigravityProjectInfo> = Vec::new();
-
-    for dir in &paths.antigravity_projects_dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+fn scan_antigravity_config_dirs_sync(dirs: Vec<PathBuf>) -> Vec<AntigravityProjectInfo> {
+    let mut parsed = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         let mut json_files: Vec<PathBuf> = entries
@@ -236,12 +269,16 @@ pub async fn discover_local_antigravity_projects(
         json_files.sort();
         for file_path in json_files {
             if let Some(info) = parse_antigravity_config_project_file(&file_path) {
-                merge_project_info(&mut by_id, &mut results, info);
+                parsed.push(info);
             }
         }
     }
+    parsed
+}
 
-    for db_path in &paths.antigravity_summaries_dbs {
+async fn scan_antigravity_summaries_dbs(db_paths: &[PathBuf]) -> Vec<AntigravityProjectInfo> {
+    let mut parsed = Vec::new();
+    for db_path in db_paths {
         let Some(pool) = open_readonly_sqlite(db_path).await else {
             continue;
         };
@@ -274,21 +311,40 @@ pub async fn discover_local_antigravity_projects(
                     .first()
                     .map(|p| default_workspace_name_from_path(p))
                     .unwrap_or_else(|| pid.clone());
-                merge_project_info(
-                    &mut by_id,
-                    &mut results,
-                    AntigravityProjectInfo {
-                        id: pid,
-                        name,
-                        workspace_paths,
-                        provider: Some("antigravity".to_string()),
-                        source: Some("antigravity_db".to_string()),
-                        remote_host: None,
-                    },
-                );
+                parsed.push(AntigravityProjectInfo {
+                    id: pid,
+                    name,
+                    workspace_paths,
+                    provider: Some("antigravity".to_string()),
+                    source: Some("antigravity_db".to_string()),
+                    remote_host: None,
+                });
             }
         }
         pool.close().await;
+    }
+    parsed
+}
+
+pub async fn discover_local_antigravity_projects(
+    paths: &LocalProjectDiscoveryPaths,
+) -> Vec<AntigravityProjectInfo> {
+    let dirs = paths.antigravity_projects_dirs.clone();
+    let config_fut = async move {
+        tokio::task::spawn_blocking(move || scan_antigravity_config_dirs_sync(dirs))
+            .await
+            .unwrap_or_default()
+    };
+    let db_fut = scan_antigravity_summaries_dbs(&paths.antigravity_summaries_dbs);
+    let (config_projects, db_projects) = tokio::join!(config_fut, db_fut);
+
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut results: Vec<AntigravityProjectInfo> = Vec::new();
+    for info in config_projects {
+        merge_project_info(&mut by_id, &mut results, info);
+    }
+    for info in db_projects {
+        merge_project_info(&mut by_id, &mut results, info);
     }
 
     results
@@ -415,7 +471,7 @@ fn find_state_sqlite_files(codex_home: &Path) -> Vec<PathBuf> {
             found.push((num, path));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
     found.into_iter().map(|(_, p)| p).collect()
 }
 
@@ -504,22 +560,47 @@ fn insert_or_merge_codex_local(
     }
 }
 
+struct CodexHomeFsSnapshot {
+    sqlite_files: Vec<PathBuf>,
+    global_state_raw: Option<String>,
+    config_toml_raw: Option<String>,
+}
+
+fn scan_codex_homes_sync(codex_homes: Vec<PathBuf>) -> Vec<CodexHomeFsSnapshot> {
+    let mut snapshots = Vec::new();
+    for codex_home in codex_homes {
+        if !codex_home.is_dir() {
+            continue;
+        }
+        let sqlite_files = find_state_sqlite_files(&codex_home);
+        let global_state_raw = std::fs::read_to_string(codex_home.join(".codex-global-state.json")).ok();
+        let config_toml_raw = std::fs::read_to_string(codex_home.join("config.toml")).ok();
+        snapshots.push(CodexHomeFsSnapshot {
+            sqlite_files,
+            global_state_raw,
+            config_toml_raw,
+        });
+    }
+    snapshots
+}
+
 pub async fn discover_local_codex_projects(
     paths: &LocalProjectDiscoveryPaths,
 ) -> Vec<AntigravityProjectInfo> {
+    let codex_homes = paths.codex_homes.clone();
+    let snapshots = tokio::task::spawn_blocking(move || scan_codex_homes_sync(codex_homes))
+        .await
+        .unwrap_or_default();
+
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut path_keys_to_idx: HashMap<String, usize> = HashMap::new();
     let mut legacy_to_canonical: HashMap<String, String> = HashMap::new();
     let mut seen_remote: HashSet<(String, String)> = HashSet::new();
     let mut results: Vec<AntigravityProjectInfo> = Vec::new();
 
-    for codex_home in &paths.codex_homes {
-        if !codex_home.is_dir() {
-            continue;
-        }
-
+    for snapshot in snapshots {
         // 1. Read state_*.sqlite (highest version first)
-        for db_path in find_state_sqlite_files(codex_home) {
+        for db_path in snapshot.sqlite_files {
             let Some(pool) = open_readonly_sqlite(&db_path).await else {
                 continue;
             };
@@ -602,9 +683,8 @@ pub async fn discover_local_codex_projects(
             break;
         }
 
-        // 2. Read .codex-global-state.json
-        let global_state_path = codex_home.join(".codex-global-state.json");
-        if let Ok(raw_json) = std::fs::read_to_string(&global_state_path)
+        // 2. Parse .codex-global-state.json
+        if let Some(raw_json) = snapshot.global_state_raw
             && let Ok(val) = serde_json::from_str::<Value>(raw_json.strip_prefix('\u{feff}').unwrap_or(&raw_json))
             && let Some(root_obj) = val.as_object()
         {
@@ -727,9 +807,8 @@ pub async fn discover_local_codex_projects(
             }
         }
 
-        // 3. Read config.toml [projects.'...']
-        let config_toml_path = codex_home.join("config.toml");
-        if let Ok(toml_content) = std::fs::read_to_string(&config_toml_path) {
+        // 3. Parse config.toml [projects.'...']
+        if let Some(toml_content) = snapshot.config_toml_raw {
             for norm in parse_codex_config_toml_projects(&toml_content) {
                 let key = workspace_path_key(&norm);
                 if key.is_empty() || path_keys_to_idx.contains_key(&key) {
@@ -752,16 +831,47 @@ pub async fn discover_local_codex_projects(
     results
 }
 
-pub async fn discover_local_projects(
+pub async fn discover_local_projects_with_options(
     paths: &LocalProjectDiscoveryPaths,
+    force_refresh: bool,
 ) -> Vec<AntigravityProjectInfo> {
-    let mut projects = discover_local_antigravity_projects(paths).await;
-    let codex_projects = discover_local_codex_projects(paths).await;
+    let ttl = local_project_discovery_cache_ttl();
+    if !force_refresh && !ttl.is_zero() {
+        let guard = local_project_discovery_cache().read().await;
+        if let Some((ts, cached)) = guard.get(paths)
+            && ts.elapsed() < ttl
+        {
+            return cached.clone();
+        }
+    }
+
+    let (mut projects, codex_projects) = tokio::join!(
+        discover_local_antigravity_projects(paths),
+        discover_local_codex_projects(paths),
+    );
     let mut seen_ids: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
     for cp in codex_projects {
         if seen_ids.insert(cp.id.clone()) {
             projects.push(cp);
         }
     }
+
+    if !ttl.is_zero() {
+        let mut guard = local_project_discovery_cache().write().await;
+        if guard.len() >= MAX_LOCAL_PROJECT_DISCOVERY_CACHE_ENTRIES {
+            guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
+            if guard.len() >= MAX_LOCAL_PROJECT_DISCOVERY_CACHE_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(paths.clone(), (Instant::now(), projects.clone()));
+    }
+
     projects
+}
+
+pub async fn discover_local_projects(
+    paths: &LocalProjectDiscoveryPaths,
+) -> Vec<AntigravityProjectInfo> {
+    discover_local_projects_with_options(paths, false).await
 }

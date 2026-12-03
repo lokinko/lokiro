@@ -46,15 +46,34 @@ impl AntigravityConnector {
 
     pub async fn write_mcp_config(workspace_root: &Path, port: u16) -> LokiroResult<PathBuf> {
         let agents_dir = workspace_root.join(".agents");
-        tokio::fs::create_dir_all(&agents_dir).await.map_err(|err| { LokiroError::Runtime(format!("failed to create {}: {err}", agents_dir.display())) })?;
         let config_path = agents_dir.join("mcp_config.json");
         let existing = match tokio::fs::read_to_string(&config_path).await {
             Ok(c) => Some(c), Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => { return Err(LokiroError::Runtime(format!("failed to read {}: {err}", config_path.display()))); }
         };
+        let target_url = Self::mcp_url(port);
+        if let Some(ref raw) = existing
+            && !raw.trim().is_empty()
+            && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+            && parsed
+                .get("mcpServers")
+                .and_then(Value::as_object)
+                .and_then(|servers| servers.get("lokiro"))
+                .and_then(Value::as_object)
+                .and_then(|lokiro| lokiro.get("serverUrl"))
+                .and_then(Value::as_str)
+                == Some(target_url.as_str())
+        {
+            return Ok(config_path);
+        }
+        tokio::fs::create_dir_all(&agents_dir).await.map_err(|err| { LokiroError::Runtime(format!("failed to create {}: {err}", agents_dir.display())) })?;
         let merged = Self::merge_mcp_config(existing.as_deref(), port)?;
         let pretty = serde_json::to_string_pretty(&merged).map_err(|err| { LokiroError::Internal(format!("failed to serialize mcp_config.json: {err}")) })?;
-        tokio::fs::write(&config_path, format!("{pretty}\n")).await.map_err(|err| { LokiroError::Runtime(format!("failed to write {}: {err}", config_path.display())) })?;
+        let next_content = format!("{pretty}\n");
+        if existing.as_deref() == Some(next_content.as_str()) {
+            return Ok(config_path);
+        }
+        tokio::fs::write(&config_path, next_content).await.map_err(|err| { LokiroError::Runtime(format!("failed to write {}: {err}", config_path.display())) })?;
         Ok(config_path)
     }
 
@@ -725,10 +744,28 @@ pub fn parse_projects_from_conversations_response(payload: &Value) -> Vec<Antigr
     results
 }
 
+const PROJECTS_CACHE_TTL: Duration = Duration::from_secs(30);
+const PROJECTS_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProjectsCacheKey {
+    base_url: String,
+    csrf_token: String,
+    local_projects_dirs: Option<Vec<PathBuf>>,
+    local_summaries_dbs: Option<Vec<PathBuf>>,
+}
+
+type ProjectsCacheMap = HashMap<ProjectsCacheKey, (Instant, Vec<AntigravityProjectInfo>)>;
+
+fn projects_cache() -> &'static tokio::sync::RwLock<ProjectsCacheMap> {
+    static CACHE: std::sync::OnceLock<tokio::sync::RwLock<ProjectsCacheMap>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()))
+}
+
 #[derive(Debug, Clone)]
 pub struct AntigravityConversationAdapter {
     base_url: String, csrf_token: String, project_id: Option<String>, host_workspace_root: Option<PathBuf>, auto_resolve_project: bool, require_bound_project: bool,
-    poll_interval: Duration, stall_timeout: Duration, waiting_state_max_polls: u32, brain_dir: Option<PathBuf>, prefer_cache_stable_model: bool,
+    poll_interval: Duration, custom_poll_interval: bool, stall_timeout: Duration, waiting_state_max_polls: u32, brain_dir: Option<PathBuf>, prefer_cache_stable_model: bool,
     local_discovery_paths: Option<crate::project_discovery::LocalProjectDiscoveryPaths>,
     client: reqwest::Client, cancellations: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
 }
@@ -755,7 +792,7 @@ impl AntigravityConversationAdapter {
     pub fn with_endpoint(base_url: impl Into<String>, csrf_token: impl Into<String>, project_id: Option<String>) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(), csrf_token: csrf_token.into(), project_id, host_workspace_root: None, auto_resolve_project: false,
-            require_bound_project: false, poll_interval: Duration::from_secs(2), stall_timeout: default_stall_timeout_from_env(), waiting_state_max_polls: DEFAULT_WAITING_STATE_MAX_POLLS, brain_dir: None,
+            require_bound_project: false, poll_interval: Duration::from_secs(2), custom_poll_interval: false, stall_timeout: default_stall_timeout_from_env(), waiting_state_max_polls: DEFAULT_WAITING_STATE_MAX_POLLS, brain_dir: None,
             prefer_cache_stable_model: false, local_discovery_paths: None, client: crate::local_http_client(), cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -770,7 +807,11 @@ impl AntigravityConversationAdapter {
     pub fn host_workspace_root(&self) -> Option<&Path> { self.host_workspace_root.as_deref() }
     pub fn default_project_id(&self) -> Option<&str> { self.project_id.as_deref() }
     pub fn base_url(&self) -> &str { &self.base_url }
-    pub fn with_poll_interval(mut self, interval: Duration) -> Self { self.poll_interval = interval.max(Duration::from_millis(10)); self }
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval.max(Duration::from_millis(10));
+        self.custom_poll_interval = true;
+        self
+    }
     pub fn with_stall_timeout(mut self, timeout: Duration) -> Self { self.stall_timeout = timeout.max(Duration::from_millis(10)); self }
     pub fn stall_timeout(&self) -> Duration { self.stall_timeout }
     pub fn with_waiting_state_max_polls(mut self, max_polls: u32) -> Self { self.waiting_state_max_polls = max_polls.max(1); self }
@@ -778,6 +819,28 @@ impl AntigravityConversationAdapter {
     pub fn with_prefer_cache_stable_model(mut self, prefer: bool) -> Self { self.prefer_cache_stable_model = prefer; self }
     pub fn prefers_cache_stable_model(&self) -> bool { self.prefer_cache_stable_model }
     pub fn is_available() -> bool { Self::from_env().is_some() }
+
+    fn next_poll_delay(&self, completed_polls: u32) -> Duration {
+        if self.custom_poll_interval {
+            return self.poll_interval;
+        }
+        let adaptive = match completed_polls {
+            0..=3 => Duration::from_millis(500),
+            4..=7 => Duration::from_millis(1000),
+            8..=11 => Duration::from_millis(1500),
+            _ => self.poll_interval,
+        };
+        adaptive.min(self.poll_interval)
+    }
+
+    fn projects_cache_key(&self) -> ProjectsCacheKey {
+        ProjectsCacheKey {
+            base_url: self.base_url.clone(),
+            csrf_token: self.csrf_token.clone(),
+            local_projects_dirs: self.local_discovery_paths.as_ref().map(|p| p.antigravity_projects_dirs.clone()),
+            local_summaries_dbs: self.local_discovery_paths.as_ref().map(|p| p.antigravity_summaries_dbs.clone()),
+        }
+    }
 
     pub fn resolve_model_with_effort(model: Option<&str>, effort: Option<ReasoningEffort>) -> AntigravityModelResolution {
         let configured_model = model.map(str::trim).filter(|m| !m.is_empty()).map(ToString::to_string);
@@ -863,6 +926,16 @@ impl AntigravityConversationAdapter {
     }
 
     pub async fn list_projects(&self) -> LokiroResult<Vec<AntigravityProjectInfo>> {
+        let cache_key = self.projects_cache_key();
+        {
+            let guard = projects_cache().read().await;
+            if let Some((cached_at, cached)) = guard.get(&cache_key)
+                && cached_at.elapsed() < PROJECTS_CACHE_TTL
+            {
+                return Ok(cached.clone());
+            }
+        }
+
         let mut results: Vec<AntigravityProjectInfo> = Vec::new();
         let mut ls_err: Option<String> = None;
         for (service, method, body, parse_fn) in [
@@ -883,9 +956,11 @@ impl AntigravityConversationAdapter {
                 }
             }
         }
+        let mut has_local = false;
         if let Some(ref paths) = self.local_discovery_paths {
             let local = crate::project_discovery::discover_local_antigravity_projects(paths).await;
             if !local.is_empty() {
+                has_local = true;
                 let mut by_id = HashMap::new();
                 for (idx, p) in results.iter().enumerate() {
                     by_id.insert(p.id.clone(), idx);
@@ -893,12 +968,22 @@ impl AntigravityConversationAdapter {
                 for item in local {
                     merge_project_info(&mut by_id, &mut results, item);
                 }
-                return Ok(results);
             }
         }
-        if let Some(msg) = ls_err {
+        if !has_local
+            && let Some(msg) = ls_err
+        {
             return Err(LokiroError::Runtime(msg));
         }
+
+        let mut guard = projects_cache().write().await;
+        if guard.len() >= PROJECTS_CACHE_MAX_ENTRIES {
+            guard.retain(|_, (ts, _)| ts.elapsed() < PROJECTS_CACHE_TTL);
+            if guard.len() >= PROJECTS_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(cache_key, (Instant::now(), results.clone()));
         Ok(results)
     }
 
@@ -912,6 +997,7 @@ impl AntigravityConversationAdapter {
             Ok(val) => {
                 let Some(mut info) = parse_project_info(val.get("project").unwrap_or(&val)) else { return Ok(None); };
                 if info.workspace_paths.is_empty() { info.workspace_paths.push(normalized_root); }
+                projects_cache().write().await.remove(&self.projects_cache_key());
                 Ok(Some(info))
             }
             Err((status, msg)) if is_connect_unimplemented_error(status, &msg) => Ok(None), Err((_, msg)) => Err(LokiroError::Runtime(msg)),
@@ -1049,28 +1135,43 @@ impl AntigravityConversationAdapter {
         let mut last_raw_summary = initial_summary.clone();
         let mut last_update_time = initial_update_time.clone();
         let mut last_generated_title: Option<String> = None;
-        let mut last_transcript_fp: Option<TranscriptFingerprint> = None;
         let mut last_activity_transcript_fp: Option<TranscriptFingerprint> =
             read_transcript_fingerprint_async(self.brain_dir.clone(), conv_id.to_string()).await;
+        // If model is already known prior to polling, seed `last_transcript_fp` so unchanged
+        // transcripts never trigger a file open on poll 1.
+        let mut last_transcript_fp: Option<TranscriptFingerprint> = if resolved_model.is_some() {
+            last_activity_transcript_fp
+        } else {
+            None
+        };
         let mut last_activity_at = Instant::now();
 
         let result = loop {
+            let sleep_delay = self.next_poll_delay(polls);
             tokio::select! {
                 _ = &mut cancel_rx => break Err(LokiroError::Runtime(format!("step {step_id} cancelled (Antigravity conversation {conv_id})"))),
-                _ = tokio::time::sleep(self.poll_interval) => {
+                _ = tokio::time::sleep(sleep_delay) => {
                     polls += 1;
                     let resp = match self.get_conversation(conv_id).await { Ok(v) => v, Err(err) => break Err(err) };
-                    let prev_transcript_fp = last_transcript_fp;
-                    let polled_resolved_model = match Self::extract_conversation_model(&resp) {
-                        Some(m) => Some(m),
-                        None => read_transcript_actual_model_async(self.brain_dir.clone(), conv_id.to_string(), last_transcript_fp)
-                            .await.and_then(|(found, fp)| { last_transcript_fp = Some(fp); found }),
-                    };
-                    let current_transcript_fp = if last_transcript_fp != prev_transcript_fp && last_transcript_fp.is_some() {
-                        last_transcript_fp
+                    let rpc_resolved_model = Self::extract_conversation_model(&resp);
+                    let scan_mode = if rpc_resolved_model.is_some() {
+                        TranscriptModelScanMode::FingerprintOnly
+                    } else if resolved_model.is_some() {
+                        TranscriptModelScanMode::IncrementalTailOnly
                     } else {
-                        read_transcript_fingerprint_async(self.brain_dir.clone(), conv_id.to_string()).await
+                        TranscriptModelScanMode::TailThenFull
                     };
+                    let transcript_snapshot = poll_transcript_state_async(
+                        self.brain_dir.clone(),
+                        conv_id.to_string(),
+                        last_transcript_fp,
+                        scan_mode,
+                    ).await;
+                    if transcript_snapshot.fingerprint.is_some() {
+                        last_transcript_fp = transcript_snapshot.fingerprint;
+                    }
+                    let current_transcript_fp = transcript_snapshot.fingerprint;
+                    let polled_resolved_model = rpc_resolved_model.or(transcript_snapshot.model);
                     let transcript_changed = current_transcript_fp.is_some() && current_transcript_fp != last_activity_transcript_fp;
                     if transcript_changed {
                         last_activity_transcript_fp = current_transcript_fp;
@@ -1807,6 +1908,119 @@ async fn read_transcript_last_assistant_text_async(brain_dir_override: Option<Pa
     }).await.ok().flatten()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptModelScanMode {
+    /// Only check file metadata `(len, modified)` without opening or reading `transcript.jsonl`.
+    FingerprintOnly,
+    /// Model is already known: never trigger a full-file read; only inspect newly appended tail
+    /// bytes (capped at `TRANSCRIPT_TAIL_BYTES`) when the file grows so model substitutions in
+    /// recent turns are still detected with O(1) I/O.
+    IncrementalTailOnly,
+    /// Model is not yet known: read bounded tail first and fall back to full scan only on the
+    /// initial read; subsequent appends scan only newly appended bytes.
+    TailThenFull,
+}
+
+#[derive(Debug, Clone)]
+struct TranscriptPollSnapshot {
+    fingerprint: Option<TranscriptFingerprint>,
+    model: Option<String>,
+}
+
+fn parse_transcript_model_lines(raw: &str) -> Option<String> {
+    raw.lines().rev().find_map(|line| {
+        let l = line.trim();
+        (!l.is_empty() && l.contains("\"model\""))
+            .then(|| serde_json::from_str::<Value>(l).ok())
+            .flatten()
+            .and_then(|val| read_nonempty_json_str(&val, "model"))
+    })
+}
+
+fn read_transcript_range_tail(path: &Path, start_offset: u64, file_len: u64) -> Option<String> {
+    if file_len <= start_offset { return None; }
+    let mut file = std::fs::File::open(path).ok()?;
+    let clamped_start = start_offset.max(file_len.saturating_sub(TRANSCRIPT_TAIL_BYTES));
+    if clamped_start > 0 {
+        file.seek(SeekFrom::Start(clamped_start)).ok()?;
+    }
+    let to_read = (file_len - clamped_start).min(TRANSCRIPT_TAIL_BYTES) as usize;
+    let mut buf = Vec::with_capacity(to_read);
+    file.read_to_end(&mut buf).ok()?;
+    let slice_str = String::from_utf8_lossy(&buf);
+    let clean = if clamped_start > start_offset {
+        slice_str.find('\n').map(|idx| &slice_str[idx + 1..]).unwrap_or(&slice_str)
+    } else {
+        &slice_str
+    };
+    parse_transcript_model_lines(clean)
+}
+
+async fn poll_transcript_state_async(
+    brain_dir_override: Option<PathBuf>, conv_id: String, last_fp: Option<TranscriptFingerprint>, scan_mode: TranscriptModelScanMode,
+) -> TranscriptPollSnapshot {
+    tokio::task::spawn_blocking(move || {
+        let Some(transcript_path) = resolve_transcript_path(brain_dir_override, &conv_id) else {
+            return TranscriptPollSnapshot { fingerprint: None, model: None };
+        };
+        let Ok(meta) = std::fs::metadata(&transcript_path) else {
+            return TranscriptPollSnapshot { fingerprint: None, model: None };
+        };
+        let file_len = meta.len();
+        let fp: TranscriptFingerprint = (file_len, meta.modified().ok());
+        if last_fp == Some(fp) || scan_mode == TranscriptModelScanMode::FingerprintOnly {
+            return TranscriptPollSnapshot { fingerprint: Some(fp), model: None };
+        }
+        let model = match scan_mode {
+            TranscriptModelScanMode::FingerprintOnly => None,
+            TranscriptModelScanMode::IncrementalTailOnly => {
+                let prev_len = last_fp.map(|(len, _)| len).unwrap_or(0);
+                if file_len > prev_len {
+                    read_transcript_range_tail(&transcript_path, prev_len, file_len)
+                } else {
+                    None
+                }
+            }
+            TranscriptModelScanMode::TailThenFull => {
+                if let Some((prev_len, _)) = last_fp
+                    && file_len >= prev_len
+                {
+                    // Already scanned [0..prev_len]; only inspect newly appended bytes.
+                    read_transcript_range_tail(&transcript_path, prev_len, file_len)
+                } else {
+                    let mut file = match std::fs::File::open(&transcript_path) {
+                        Ok(f) => f,
+                        Err(_) => return TranscriptPollSnapshot { fingerprint: Some(fp), model: None },
+                    };
+                    if file_len > TRANSCRIPT_TAIL_BYTES {
+                        let start = file_len - TRANSCRIPT_TAIL_BYTES;
+                        if file.seek(SeekFrom::Start(start)).is_ok() {
+                            let mut buf = Vec::with_capacity(TRANSCRIPT_TAIL_BYTES as usize);
+                            if file.read_to_end(&mut buf).is_ok() {
+                                let tail_str = String::from_utf8_lossy(&buf);
+                                let clean_tail = tail_str.find('\n').map(|idx| &tail_str[idx + 1..]).unwrap_or(&tail_str);
+                                if let Some(found) = parse_transcript_model_lines(clean_tail) {
+                                    return TranscriptPollSnapshot { fingerprint: Some(fp), model: Some(found) };
+                                }
+                            }
+                        }
+                        if file.seek(SeekFrom::Start(0)).is_err() {
+                            return TranscriptPollSnapshot { fingerprint: Some(fp), model: None };
+                        }
+                    }
+                    let mut full = String::new();
+                    if file.read_to_string(&mut full).is_ok() {
+                        parse_transcript_model_lines(&full)
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        TranscriptPollSnapshot { fingerprint: Some(fp), model }
+    }).await.unwrap_or(TranscriptPollSnapshot { fingerprint: None, model: None })
+}
+
 async fn read_transcript_fingerprint_async(brain_dir_override: Option<PathBuf>, conv_id: String) -> Option<TranscriptFingerprint> {
     tokio::task::spawn_blocking(move || {
         let transcript_path = resolve_transcript_path(brain_dir_override, &conv_id)?;
@@ -1817,11 +2031,29 @@ async fn read_transcript_fingerprint_async(brain_dir_override: Option<PathBuf>, 
 
 async fn read_transcript_actual_model_async(brain_dir_override: Option<PathBuf>, conv_id: String, last_fp: Option<TranscriptFingerprint>) -> Option<(Option<String>, TranscriptFingerprint)> {
     tokio::task::spawn_blocking(move || {
-        read_transcript_tail_then_full(brain_dir_override, &conv_id, last_fp, true, |raw| {
-            raw.lines().rev().find_map(|line| {
-                let l = line.trim();
-                (!l.is_empty() && l.contains("\"model\"")).then(|| serde_json::from_str::<Value>(l).ok()).flatten().and_then(|val| read_nonempty_json_str(&val, "model"))
-            })
-        })
+        read_transcript_tail_then_full(brain_dir_override, &conv_id, last_fp, true, parse_transcript_model_lines)
     }).await.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_poll_delay_ramps_smoothly_and_respects_custom_poll_interval() {
+        let default_adapter = AntigravityConversationAdapter::with_endpoint("http://127.0.0.1:9", "tok", None);
+        assert_eq!(default_adapter.next_poll_delay(0), Duration::from_millis(500));
+        assert_eq!(default_adapter.next_poll_delay(3), Duration::from_millis(500));
+        assert_eq!(default_adapter.next_poll_delay(4), Duration::from_millis(1000));
+        assert_eq!(default_adapter.next_poll_delay(7), Duration::from_millis(1000));
+        assert_eq!(default_adapter.next_poll_delay(8), Duration::from_millis(1500));
+        assert_eq!(default_adapter.next_poll_delay(11), Duration::from_millis(1500));
+        assert_eq!(default_adapter.next_poll_delay(12), Duration::from_secs(2));
+        assert_eq!(default_adapter.next_poll_delay(50), Duration::from_secs(2));
+
+        let custom_adapter = default_adapter.with_poll_interval(Duration::from_millis(25));
+        for polls in [0, 1, 5, 10, 20] {
+            assert_eq!(custom_adapter.next_poll_delay(polls), Duration::from_millis(25));
+        }
+    }
 }
