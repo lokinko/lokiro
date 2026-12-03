@@ -32,9 +32,13 @@ pub(super) struct AntigravityProjectsResponse {
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub(super) struct AntigravityProjectsQuery { refresh: Option<bool> }
+
+#[derive(Debug, Default, Deserialize)]
 pub(super) struct ResolveWorkspaceProjectRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")] antigravity_project_id: Option<Option<String>>,
     create_if_missing: Option<bool>,
+    refresh: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,7 +51,7 @@ pub(super) struct ResolveWorkspaceProjectResponse {
 pub(super) struct ResolveWorkspaceResponse { workspace: Workspace, created: bool, normalized_root_path: String }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct WorkspaceSessionsQuery { include_done: Option<bool>, limit_per_workspace: Option<usize> }
+pub(super) struct WorkspaceSessionsQuery { include_done: Option<bool>, limit_per_workspace: Option<usize>, refresh: Option<bool> }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct WorkspaceTaskCounts { total: usize, active: usize, in_review: usize, done: usize, blocked: usize }
@@ -121,13 +125,38 @@ pub(super) struct CreateTaskByPathRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CreateTaskByPathResponse { pub(super) workspace: Workspace, pub(super) workspace_created: bool, pub(super) normalized_root_path: String, pub(super) task: TaskNode }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct AntigravitySessionInfo {
     pub(super) ls_base_url: Option<String>,
     pub(super) csrf_token: Option<String>,
     pub(super) host_project_id: Option<String>,
     pub(super) host_workspace_root: Option<String>,
     pub(super) local_discovery_paths: Option<lokiro_runtime::LocalProjectDiscoveryPaths>,
+}
+
+const MAX_LS_PROJECT_DISCOVERY_CACHE_ENTRIES: usize = 64;
+
+type LsDiscoveryCacheValue = (std::time::Instant, (bool, Vec<AntigravityProjectDescriptor>));
+
+fn ls_project_discovery_cache()
+-> &'static tokio::sync::RwLock<HashMap<AntigravitySessionInfo, LsDiscoveryCacheValue>> {
+    static CACHE: std::sync::OnceLock<
+        tokio::sync::RwLock<HashMap<AntigravitySessionInfo, LsDiscoveryCacheValue>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()))
+}
+
+pub(super) async fn invalidate_antigravity_projects_cache(session: Option<&AntigravitySessionInfo>) {
+    {
+        let mut guard = ls_project_discovery_cache().write().await;
+        if let Some(key) = session {
+            guard.remove(key);
+        } else {
+            guard.clear();
+        }
+    }
+    let local_paths = session.and_then(|s| s.local_discovery_paths.as_ref());
+    lokiro_runtime::project_discovery::invalidate_local_project_discovery_cache(local_paths).await;
 }
 
 pub(super) fn normalize_ls_base_url(raw: &str) -> Option<String> {
@@ -248,58 +277,96 @@ fn merge_descriptor(
     }
 }
 
-pub(super) async fn discover_antigravity_projects_from_ls(session: &AntigravitySessionInfo) -> (bool, Vec<AntigravityProjectDescriptor>) {
+async fn probe_ls_projects_rpc(
+    base_url: &str,
+    csrf: &str,
+) -> (bool, Vec<AntigravityProjectDescriptor>) {
     let mut ls_available = false;
-    let mut projects: Vec<AntigravityProjectDescriptor> = Vec::new();
-    let mut by_id: HashMap<String, usize> = HashMap::new();
-
-    if let (Some(base_url), Some(csrf)) = (session.ls_base_url.as_deref(), session.csrf_token.as_deref()) {
-        for (svc, method, body, from_convs) in [
-            ("product.v1.ProjectService", "ListProjects", json!({}), false),
-            ("product.v1.ConversationService", "ListProjects", json!({}), false),
-            ("product.v1.ConversationService", "ListConversations", json!({ "pageSize": 100 }), true),
-        ] {
-            match call_antigravity_ls_connect(base_url, csrf, svc, method, &body).await {
-                Ok(val) => {
+    let mut parsed_projects = Vec::new();
+    for (svc, method, body, from_convs) in [
+        ("product.v1.ProjectService", "ListProjects", json!({}), false),
+        ("product.v1.ConversationService", "ListProjects", json!({}), false),
+        ("product.v1.ConversationService", "ListConversations", json!({ "pageSize": 100 }), true),
+    ] {
+        match call_antigravity_ls_connect(base_url, csrf, svc, method, &body).await {
+            Ok(val) => {
+                ls_available = true;
+                parsed_projects = if from_convs {
+                    lokiro_runtime::antigravity::parse_projects_from_conversations_response(&val)
+                        .into_iter()
+                        .filter(|p| !is_standalone_antigravity_project_id(&p.id))
+                        .map(to_project_descriptor)
+                        .collect()
+                } else {
+                    lokiro_runtime::antigravity::parse_projects_list_response(&val)
+                        .into_iter()
+                        .map(to_project_descriptor)
+                        .collect()
+                };
+                break;
+            }
+            Err((Some(st), err_body))
+                if lokiro_runtime::antigravity::is_connect_unimplemented_error(st, &err_body) =>
+            {
+                if from_convs {
                     ls_available = true;
-                    let parsed: Vec<AntigravityProjectDescriptor> = if from_convs {
-                        lokiro_runtime::antigravity::parse_projects_from_conversations_response(&val)
-                            .into_iter()
-                            .filter(|p| !is_standalone_antigravity_project_id(&p.id))
-                            .map(to_project_descriptor)
-                            .collect()
-                    } else {
-                        lokiro_runtime::antigravity::parse_projects_list_response(&val)
-                            .into_iter()
-                            .map(to_project_descriptor)
-                            .collect()
-                    };
-                    for desc in parsed {
-                        merge_descriptor(&mut by_id, &mut projects, desc);
-                    }
-                    break;
                 }
-                Err((Some(st), err_body))
-                    if lokiro_runtime::antigravity::is_connect_unimplemented_error(st, &err_body) =>
-                {
-                    if from_convs {
-                        ls_available = true;
-                    }
-                }
-                Err((None, _)) => break,
-                Err(_) => {
-                    ls_available = true;
-                    break;
-                }
+            }
+            Err((None, _)) => break,
+            Err(_) => {
+                ls_available = true;
+                break;
             }
         }
     }
+    (ls_available, parsed_projects)
+}
 
-    if let Some(ref paths) = session.local_discovery_paths {
-        let local = lokiro_runtime::discover_local_projects(paths).await;
-        for info in local {
-            merge_descriptor(&mut by_id, &mut projects, to_project_descriptor(info));
+#[allow(dead_code)]
+pub(super) async fn discover_antigravity_projects_from_ls(
+    session: &AntigravitySessionInfo,
+) -> (bool, Vec<AntigravityProjectDescriptor>) {
+    discover_antigravity_projects_from_ls_with_options(session, false).await
+}
+
+pub(super) async fn discover_antigravity_projects_from_ls_with_options(
+    session: &AntigravitySessionInfo,
+    force_refresh: bool,
+) -> (bool, Vec<AntigravityProjectDescriptor>) {
+    let ttl = lokiro_runtime::project_discovery::local_project_discovery_cache_ttl();
+    if !force_refresh && !ttl.is_zero() {
+        let guard = ls_project_discovery_cache().read().await;
+        if let Some((ts, cached)) = guard.get(session)
+            && ts.elapsed() < ttl
+        {
+            return cached.clone();
         }
+    }
+
+    let ls_fut = async {
+        if let (Some(base_url), Some(csrf)) = (session.ls_base_url.as_deref(), session.csrf_token.as_deref()) {
+            probe_ls_projects_rpc(base_url, csrf).await
+        } else {
+            (false, Vec::new())
+        }
+    };
+    let local_fut = async {
+        if let Some(ref paths) = session.local_discovery_paths {
+            lokiro_runtime::project_discovery::discover_local_projects_with_options(paths, force_refresh).await
+        } else {
+            Vec::new()
+        }
+    };
+
+    let ((ls_available, ls_projects), local_projects) = tokio::join!(ls_fut, local_fut);
+
+    let mut projects: Vec<AntigravityProjectDescriptor> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for desc in ls_projects {
+        merge_descriptor(&mut by_id, &mut projects, desc);
+    }
+    for info in local_projects {
+        merge_descriptor(&mut by_id, &mut projects, to_project_descriptor(info));
     }
 
     if ls_available || !projects.is_empty() {
@@ -324,7 +391,18 @@ pub(super) async fn discover_antigravity_projects_from_ls(session: &AntigravityS
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
 
-    (ls_available || !projects.is_empty(), projects)
+    let result = (ls_available || !projects.is_empty(), projects);
+    if !ttl.is_zero() {
+        let mut guard = ls_project_discovery_cache().write().await;
+        if guard.len() >= MAX_LS_PROJECT_DISCOVERY_CACHE_ENTRIES {
+            guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
+            if guard.len() >= MAX_LS_PROJECT_DISCOVERY_CACHE_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(session.clone(), (std::time::Instant::now(), result.clone()));
+    }
+    result
 }
 
 pub(super) async fn create_antigravity_project_in_ls(session: &AntigravitySessionInfo, name: &str, normalized_root: &str) -> Option<AntigravityProjectDescriptor> {
@@ -346,6 +424,10 @@ pub(super) async fn create_antigravity_project_in_ls(session: &AntigravitySessio
 
 pub(super) async fn list_workspaces(State(state): State<AppState>) -> ApiResult<Json<Vec<Workspace>>> {
     Ok(Json(state.store.list_workspaces().await?))
+}
+
+pub(super) async fn list_workspace_summaries(State(state): State<AppState>) -> ApiResult<Json<Vec<WorkspaceSummary>>> {
+    Ok(Json(state.store.list_workspace_summaries().await?))
 }
 
 pub(super) async fn create_workspace(State(state): State<AppState>, Json(req): Json<CreateWorkspaceRequest>) -> ApiResult<(StatusCode, Json<Workspace>)> {
@@ -405,14 +487,25 @@ pub(super) async fn update_workspace(State(state): State<AppState>, AxumPath(id)
         },
         None => None,
     };
-    let updated = state.store.update_workspace(&id, WorkspaceUpdatePatch { name: req.name, root_path: resolved_root, description: req.description, default_isolation: req.default_isolation, antigravity_project_id: next_antigravity_project_id }).await?;
+    let updated = state.store.update_workspace(&id, WorkspaceUpdatePatch { name: req.name, root_path: resolved_root, description: req.description, default_isolation: req.default_isolation, antigravity_project_id: next_antigravity_project_id.clone() }).await?;
+    if next_antigravity_project_id.is_some() {
+        let session = resolve_antigravity_session_info(&state).await;
+        invalidate_antigravity_projects_cache(Some(&session)).await;
+    }
     Ok(Json(updated))
 }
 
-pub(super) async fn list_antigravity_projects(State(state): State<AppState>) -> ApiResult<Json<AntigravityProjectsResponse>> {
+pub(super) async fn list_antigravity_projects(
+    State(state): State<AppState>,
+    Query(q): Query<AntigravityProjectsQuery>,
+) -> ApiResult<Json<AntigravityProjectsResponse>> {
+    let force_refresh = q.refresh.unwrap_or(false);
     let session = resolve_antigravity_session_info(&state).await;
-    let (available, projects) = discover_antigravity_projects_from_ls(&session).await;
-    let workspaces = state.store.list_workspaces().await?;
+    let ((available, projects), workspaces_res) = tokio::join!(
+        discover_antigravity_projects_from_ls_with_options(&session, force_refresh),
+        state.store.list_workspaces(),
+    );
+    let workspaces = workspaces_res?;
     let workspace_bindings = workspaces.iter().map(|ws| { evaluate_workspace_antigravity_binding(ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref()) }).collect();
 
     Ok(Json(AntigravityProjectsResponse { available, host_project_id: session.host_project_id, host_workspace_root: session.host_workspace_root, projects, workspace_bindings }))
@@ -422,14 +515,18 @@ pub(super) async fn resolve_workspace_antigravity_project(
     State(state): State<AppState>, AxumPath(id): AxumPath<String>, body: Option<Json<ResolveWorkspaceProjectRequest>>,
 ) -> ApiResult<Json<ResolveWorkspaceProjectResponse>> {
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let ws = state.store.get_workspace(&id).await?;
+    let force_refresh = req.refresh.unwrap_or(false);
     let session = resolve_antigravity_session_info(&state).await;
-    let (ls_available, mut projects) = discover_antigravity_projects_from_ls(&session).await;
+    let (ws, (ls_available, mut projects)) = tokio::try_join!(
+        async { state.store.get_workspace(&id).await.map_err(ApiError::from) },
+        async { Ok::<_, ApiError>(discover_antigravity_projects_from_ls_with_options(&session, force_refresh).await) },
+    )?;
 
     // 1. Explicit bind / clear requested by caller.
     if let Some(explicit_opt) = req.antigravity_project_id {
         let clean = normalize_antigravity_project_id(explicit_opt.as_deref());
         let updated = state.store.set_workspace_antigravity_project_id(&id, clean.as_deref()).await?;
+        invalidate_antigravity_projects_cache(Some(&session)).await;
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
         let (resolved, source, message) = if let Some(ref pid) = clean {
             if is_standalone_antigravity_project_id(pid) {
@@ -475,6 +572,7 @@ pub(super) async fn resolve_workspace_antigravity_project(
         let created_name = created.name.clone();
         projects.push(created);
         let updated = state.store.set_workspace_antigravity_project_id(&id, Some(&created_id)).await?;
+        invalidate_antigravity_projects_cache(Some(&session)).await;
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
         return Ok(Json(ResolveWorkspaceProjectResponse {
             workspace: updated, binding, resolved: true, created_project: true, source: "ls_project_created".to_string(), message: Some(format!("Created and bound Antigravity project '{created_name}' ({created_id}) for '{normalized_root}'.")),
@@ -588,21 +686,40 @@ pub(super) fn is_task_channel(channel: &DiscussionChannel, task_id: &str) -> boo
 
 pub(super) async fn list_workspace_sessions(State(state): State<AppState>, Query(q): Query<WorkspaceSessionsQuery>) -> ApiResult<Json<WorkspaceSessionsResponse>> {
     let include_done = q.include_done.unwrap_or(true);
+    let force_refresh = q.refresh.unwrap_or(false);
     let session = resolve_antigravity_session_info(&state).await;
-    let (_ls_available, projects) = discover_antigravity_projects_from_ls(&session).await;
-    let workspaces = state.store.list_workspaces().await?;
+    let ((_ls_available, projects), workspaces_res) = tokio::join!(
+        discover_antigravity_projects_from_ls_with_options(&session, force_refresh),
+        state.store.list_workspaces(),
+    );
+    let workspaces = workspaces_res?;
     let mut groups_with_ts: Vec<(DateTime<Utc>, WorkspaceSessionGroup)> =
         Vec::with_capacity(workspaces.len());
 
     for ws in workspaces {
         let binding = evaluate_workspace_antigravity_binding(&ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
         let normalized_root_path = binding.normalized_root_path.clone();
-        let tasks = state.store.list_tasks(&ws.id, None).await?;
-        let runs = state.store.list_runs(&ws.id).await?;
-        let pending_approvals = state.store.list_approvals(&ws.id, Some(ApprovalStatus::Pending)).await?;
-        let recent_events = state.store.list_latest_timeline(&ws.id, None, None, None, Some(400)).await?;
-        let active_jobs = state.store.list_active_runtime_jobs(Some(&ws.id)).await.unwrap_or_default();
-        let worktree_conflicts = state.store.list_worktree_merge_conflicts(&ws.id, None).await.unwrap_or_default();
+        let (tasks, runs, pending_approvals, recent_events, active_jobs, worktree_conflicts) =
+            tokio::try_join!(
+                state.store.list_tasks(&ws.id, None),
+                state.store.list_runs(&ws.id),
+                state.store.list_approvals(&ws.id, Some(ApprovalStatus::Pending)),
+                state.store.list_latest_timeline(&ws.id, None, None, None, Some(400)),
+                async {
+                    Ok(state
+                        .store
+                        .list_active_runtime_jobs_for_workspace(&ws.id)
+                        .await
+                        .unwrap_or_default())
+                },
+                async {
+                    Ok(state
+                        .store
+                        .list_worktree_merge_conflicts(&ws.id, None)
+                        .await
+                        .unwrap_or_default())
+                },
+            )?;
 
         let active_run_id = runs.iter().filter(|r| matches!(r.status, RunStatus::Running | RunStatus::WaitingApproval)).max_by_key(|r| r.created_at).or_else(|| runs.iter().max_by_key(|r| r.created_at)).map(|r| r.id.clone());
 
@@ -864,32 +981,47 @@ pub(super) async fn list_workspace_sessions(State(state): State<AppState>, Query
 
 pub(super) async fn get_task_session(State(state): State<AppState>, AxumPath(task_id): AxumPath<String>) -> ApiResult<Json<TaskSessionDetailResponse>> {
     let task = state.store.get_task(&task_id).await?;
-    let workspace = state.store.get_workspace(&task.workspace_id).await?;
-    let all_tasks = state.store.list_tasks(&workspace.id, None).await?;
-    let runs = state.store.list_runs(&workspace.id).await?;
+    let ws_id = task.workspace_id.as_str();
+    let (workspace, all_tasks, runs, events, active_jobs, all_channels, all_pending_approvals) =
+        tokio::try_join!(
+            state.store.get_workspace(ws_id),
+            state.store.list_tasks(ws_id, None),
+            state.store.list_runs(ws_id),
+            state.store.list_latest_task_timeline(ws_id, &task.id, Some(400)),
+            async {
+                Ok(state
+                    .store
+                    .list_active_runtime_jobs_for_workspace(ws_id)
+                    .await
+                    .unwrap_or_default())
+            },
+            state.store.list_channels(ws_id, None),
+            state.store.list_approvals(ws_id, Some(ApprovalStatus::Pending)),
+        )?;
 
     let parent_task = task.parent_task_id.as_deref().and_then(|pid| all_tasks.iter().find(|t| t.id == pid).cloned());
     let child_tasks: Vec<TaskNode> = all_tasks.iter().filter(|t| { t.parent_task_id.as_deref() == Some(task.id.as_str()) && t.status != TaskStatus::Cancelled }).cloned().collect();
+    let channels: Vec<DiscussionChannel> = all_channels.into_iter().filter(|ch| is_task_channel(ch, &task.id)).collect();
 
-    let shared_session =
-        lookup_task_shared_session(&state.store, &workspace.id, &runs, &task).await;
+    let (shared_session, messages_res) = tokio::join!(
+        lookup_task_shared_session(&state.store, &workspace.id, &runs, &task),
+        async {
+            let mut collected = Vec::new();
+            for ch in &channels {
+                let mut ch_msgs = state.store.list_discussion_messages(&ch.id, None, Some(200)).await?;
+                collected.append(&mut ch_msgs);
+            }
+            Ok::<_, LokiroError>(collected)
+        },
+    );
+    let mut messages = messages_res?;
+    messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
 
-    let all_events = state.store.list_latest_timeline(&workspace.id, None, None, None, Some(400)).await?;
-    let events: Vec<AuditEvent> = all_events.into_iter().filter(|ev| ev.task_id.as_deref() == Some(task.id.as_str())).collect();
-
-    let active_jobs = state.store.list_active_runtime_jobs(Some(&workspace.id)).await.unwrap_or_default();
     let active_conversation_id = active_jobs.iter().filter(|j| j.task_id == task.id).max_by_key(|j| j.updated_at).and_then(|j| j.conversation_id.clone()).or_else(|| {
             events.iter().rev().find_map(|ev| read_nonempty_json_str(&ev.payload, "conversation_id"))
         }).or_else(|| shared_session.as_ref().map(|s| s.conversation_id.clone())).or_else(|| read_nonempty_json_str(&task.metadata, "shared_conversation_id")).or_else(|| read_nonempty_json_str(&task.metadata, "parent_conversation_id")).or_else(|| read_nonempty_json_str(&task.metadata, "decomposition_conversation_id"));
 
-    let all_channels = state.store.list_channels(&workspace.id, None).await?;
-    let channels: Vec<DiscussionChannel> = all_channels.into_iter().filter(|ch| is_task_channel(ch, &task.id)).collect();
-
-    let mut messages = Vec::new();
-    for ch in &channels { let mut ch_msgs = state.store.list_discussion_messages(&ch.id, None, Some(200)).await?; messages.append(&mut ch_msgs); }
-    messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
-
-    let pending_approvals: Vec<ApprovalRequest> = state.store.list_approvals(&workspace.id, Some(ApprovalStatus::Pending)).await?.into_iter().filter(|a| a.task_id.as_deref() == Some(task.id.as_str())).collect();
+    let pending_approvals: Vec<ApprovalRequest> = all_pending_approvals.into_iter().filter(|a| a.task_id.as_deref() == Some(task.id.as_str())).collect();
 
     Ok(Json(TaskSessionDetailResponse { workspace, task, parent_task, child_tasks, active_conversation_id, shared_session, channels, messages, events, pending_approvals }))
 }

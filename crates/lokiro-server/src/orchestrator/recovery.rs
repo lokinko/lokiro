@@ -873,32 +873,74 @@ pub(super) fn is_merge_already_in_flight_err(err: &LokiroError) -> bool {
     matches!(err, LokiroError::Conflict(msg) if msg.contains("already in flight"))
 }
 
-pub(super) async fn run_has_in_flight_merges(state: &AppState, run_id: &str) -> bool {
-    let steps = state.store.list_run_steps(run_id).await.unwrap_or_default();
-    let run_task_ids: std::collections::HashSet<&str> = steps.iter().map(|s| s.task_id.as_str()).collect();
-    {
+async fn run_has_in_flight_merges_with_steps(
+    state: &AppState, run_id: &str, cached_task_ids: &mut Option<HashSet<String>>,
+) -> bool {
+    let has_approval_candidate = {
         let pending_approvals = in_flight_approval_merges().lock().await;
-        if run_task_ids.iter().any(|tid| pending_approvals.contains_key(&(run_id.to_string(), (*tid).to_string())))
-        { return true; }
-    }
-    {
+        pending_approvals.keys().any(|(rid, _)| rid == run_id)
+    };
+    let conflict_prefix = format!("{run_id}:");
+    let has_conflict_candidate = {
         let in_flight_conf = state.in_flight_conflicts.lock().await;
-        if run_task_ids.iter().any(|tid| in_flight_conf.contains(&AppState::conflict_guard_key(run_id, tid)))
-        { return true; }
+        in_flight_conf.iter().any(|k| k.starts_with(&conflict_prefix))
+    };
+    if !has_approval_candidate && !has_conflict_candidate {
+        return false;
+    }
+
+    if cached_task_ids.is_none() {
+        let steps = state.store.list_run_steps(run_id).await.unwrap_or_default();
+        *cached_task_ids = Some(steps.into_iter().map(|s| s.task_id).collect());
+    }
+    let run_task_ids = cached_task_ids.as_ref().expect("populated above");
+
+    if has_approval_candidate {
+        let pending_approvals = in_flight_approval_merges().lock().await;
+        if run_task_ids.iter().any(|tid| pending_approvals.contains_key(&(run_id.to_string(), tid.clone()))) {
+            return true;
+        }
+    }
+    if has_conflict_candidate {
+        let in_flight_conf = state.in_flight_conflicts.lock().await;
+        if run_task_ids.iter().any(|tid| in_flight_conf.contains(&AppState::conflict_guard_key(run_id, tid))) {
+            return true;
+        }
     }
     false
 }
 
+pub(super) async fn run_has_in_flight_merges(state: &AppState, run_id: &str) -> bool {
+    let mut cached = None;
+    run_has_in_flight_merges_with_steps(state, run_id, &mut cached).await
+}
+
 pub(super) async fn run_has_merge_or_conflict_blockers(state: &AppState, workspace_id: &str, run_id: &str) -> bool {
-    if run_has_in_flight_merges(state, run_id).await { return true; }
-    let steps = state.store.list_run_steps(run_id).await.unwrap_or_default();
-    let run_task_ids: std::collections::HashSet<&str> = steps.iter().map(|s| s.task_id.as_str()).collect();
-    if let Ok(conflicts) = state.store.list_worktree_merge_conflicts(workspace_id, Some(run_id)).await
-        && conflicts.iter().any(|c| { run_task_ids.contains(c.incoming_task_id.as_str()) && matches!(c.status, WorktreeConflictStatus::Resolving | WorktreeConflictStatus::Escalated) })
-    { return true; }
+    let mut cached_task_ids: Option<HashSet<String>> = None;
+    if run_has_in_flight_merges_with_steps(state, run_id, &mut cached_task_ids).await {
+        return true;
+    }
+    if let Ok(conflicts) = state.store.list_worktree_merge_conflicts(workspace_id, Some(run_id)).await {
+        let active_conflicts: Vec<&WorktreeMergeConflictRecord> = conflicts
+            .iter()
+            .filter(|c| matches!(c.status, WorktreeConflictStatus::Resolving | WorktreeConflictStatus::Escalated))
+            .collect();
+        if !active_conflicts.is_empty() {
+            if cached_task_ids.is_none() {
+                let steps = state.store.list_run_steps(run_id).await.unwrap_or_default();
+                cached_task_ids = Some(steps.into_iter().map(|s| s.task_id).collect());
+            }
+            let run_task_ids = cached_task_ids.as_ref().expect("populated above");
+            if active_conflicts.iter().any(|c| run_task_ids.contains(c.incoming_task_id.as_str())) {
+                return true;
+            }
+        }
+    }
     if let Ok(approvals) = state.store.list_approvals(workspace_id, Some(ApprovalStatus::Pending)).await
         && approvals.iter().any(|a| { a.run_id.as_deref() == Some(run_id) && a.kind == ApprovalKind::FileConflictOverride })
-    { return true; }
+    {
+        return true;
+    }
     false
 }
 
@@ -908,9 +950,10 @@ pub(super) async fn advance_run_for_in_review_task(state: &AppState, workspace_i
     // AFTER the deferred worktree merge / conflict resolution finishes.
     if let Ok(latest) = state.store.get_task(task_id).await
         && latest.status == TaskStatus::InReview
-        && !run_has_in_flight_merges(state, run_id).await
         && !run_has_merge_or_conflict_blockers(state, workspace_id, run_id).await
-    { let _ = state.store.advance_run(run_id).await; }
+    {
+        let _ = state.store.advance_run(run_id).await;
+    }
 }
 
 pub(super) async fn dispatch_run_for_mode(state: &AppState, run_id: &str, mode: RunDispatchMode, context: &str) {
@@ -926,6 +969,53 @@ pub(super) async fn dispatch_run_for_mode(state: &AppState, run_id: &str, mode: 
             }
         }
         RunDispatchMode::None => {}
+    }
+}
+
+/// Per-`run_id` single-flight / coalesced advance-and-dispatch executor.
+///
+/// Guarantees at most one active pass per `run_id` while coalescing burst triggers into a single
+/// trailing rerun so high-frequency handoff/step-completed/task-updated bursts never drop a wakeup
+/// and never stampede `advance_run` + `dispatch_live_run`.
+pub(super) async fn coalesced_advance_and_dispatch(
+    state: &AppState, run_id: &str, mut advance: bool, mut workspace_id: Option<String>, context: &str,
+) {
+    let Some(mut guard) = state.try_begin_coalesced_dispatch(run_id, advance, workspace_id.as_deref(), context) else {
+        return;
+    };
+    let mut cur_context = context.to_string();
+    loop {
+        // Wait for any in-flight terminal cleanup (e.g. `run.failed` worktree checkpointing)
+        // on this same `run_id` to finish before advancing or dispatching workers.
+        {
+            let lifecycle = state.run_lifecycle_lock(run_id).await;
+            let _lifecycle_guard = lifecycle.lock().await;
+        }
+
+        if advance {
+            if !is_run_decomposing(&state.store, run_id).await && !run_has_in_flight_merges(state, run_id).await {
+                if let Err(err) = state.store.advance_run(run_id).await {
+                    tracing::debug!(run_id = %run_id, context = %cur_context, error = %err, "coalesced advance_run failed");
+                }
+                if let Some(ref ws_id) = workspace_id {
+                    state.reconcile_workspace_leases(ws_id).await;
+                }
+                let mode = run_dispatch_mode(&state.store, run_id).await;
+                dispatch_run_for_mode(state, run_id, mode, &cur_context).await;
+            }
+        } else {
+            let mode = run_dispatch_mode(&state.store, run_id).await;
+            dispatch_run_for_mode(state, run_id, mode, &cur_context).await;
+        }
+
+        match guard.finish_or_take_next() {
+            Some((next_advance, next_ws, next_ctx)) => {
+                advance = next_advance;
+                workspace_id = next_ws;
+                cur_context = next_ctx;
+            }
+            None => break,
+        }
     }
 }
 
@@ -947,14 +1037,7 @@ pub(super) async fn mark_ready_steps_deferred_if_in_flight(state: &AppState, run
 
 pub(super) fn advance_and_dispatch_run<'a>(state: &'a AppState, workspace_id: &'a str, run_id: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        if is_run_decomposing(&state.store, run_id).await { return; }
-        if run_has_in_flight_merges(state, run_id).await { return; }
-        if let Err(err) = state.store.advance_run(run_id).await {
-            tracing::debug!(run_id = %run_id, error = %err, "advance_run after merge/cleanup failed");
-        }
-        state.reconcile_workspace_leases(workspace_id).await;
-        let mode = run_dispatch_mode(&state.store, run_id).await;
-        dispatch_run_for_mode(state, run_id, mode, "after merge/cleanup").await;
+        coalesced_advance_and_dispatch(state, run_id, true, Some(workspace_id.to_string()), "after merge/cleanup").await;
     })
 }
 
@@ -970,8 +1053,7 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                         && let Some(ref tid) = ev.task_id
                     { advance_run_for_in_review_task(state, &ev.workspace_id, rid, tid).await; }
                     // Dispatch any Ready tasks that were deferred by file leases just released on handoff.
-                    let mode = run_dispatch_mode(&state.store, rid).await;
-                    dispatch_run_for_mode(state, rid, mode, "task.handoff_in_review").await;
+                    coalesced_advance_and_dispatch(state, rid, false, None, "task.handoff_in_review").await;
                     return;
                 }
                 let defer_to_in_flight_worker = if let Some(ref tid) = ev.task_id {
@@ -979,11 +1061,7 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                 } else { false };
                 if defer_to_in_flight_worker { return; }
                 if run_has_in_flight_merges(state, rid).await { return; }
-                if !is_decomposing
-                    && let Err(err) = state.store.advance_run(rid).await
-                { tracing::debug!(run_id = %rid, error = %err, "advance_run on handoff"); }
-                let mode = run_dispatch_mode(&state.store, rid).await;
-                dispatch_run_for_mode(state, rid, mode, &ev.event_type).await;
+                coalesced_advance_and_dispatch(state, rid, !is_decomposing, None, &ev.event_type).await;
             }
         }
         "task.updated" => {
@@ -996,7 +1074,9 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                 {
                     let _ = state.mark_step_deferred_if_in_flight(rid, tid).await;
                 }
-                dispatch_run_for_mode(state, rid, mode, "task.updated").await;
+                if mode != RunDispatchMode::None {
+                    coalesced_advance_and_dispatch(state, rid, false, None, "task.updated").await;
+                }
             }
         }
         "run.resumed" => {
@@ -1008,8 +1088,8 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                     } else {
                         mark_ready_steps_deferred_if_in_flight(state, rid).await;
                     }
+                    coalesced_advance_and_dispatch(state, rid, false, None, &ev.event_type).await;
                 }
-                dispatch_run_for_mode(state, rid, mode, &ev.event_type).await;
             }
         }
         "approval.resolved" => {
@@ -1062,8 +1142,10 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
                 mode = RunDispatchMode::Live;
             }
             // Keep existing worktree & branch so re-dispatch continues from prior changes.
-            if mode != RunDispatchMode::None { let _ = state.mark_step_deferred_if_in_flight(rid, tid).await; }
-            dispatch_run_for_mode(state, rid, mode, "approval.supplement").await;
+            if mode != RunDispatchMode::None {
+                let _ = state.mark_step_deferred_if_in_flight(rid, tid).await;
+                coalesced_advance_and_dispatch(state, rid, false, None, "approval.supplement").await;
+            }
             return;
         }
 
@@ -1104,12 +1186,11 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
         // Advance DAG dependencies strictly AFTER deferred worktree merge/cleanup so parent tasks
         // see merged commits and rejected approvals transition the run out of waiting_approval cleanly.
         if !run_has_in_flight_merges(state, rid).await {
-            let _ = state.store.advance_run(rid).await;
-            state.reconcile_workspace_leases(&approval.workspace_id).await;
-
             if approved {
-                let mode = run_dispatch_mode(&state.store, rid).await;
-                dispatch_run_for_mode(state, rid, mode, "approval.approved").await;
+                coalesced_advance_and_dispatch(state, rid, true, Some(approval.workspace_id.clone()), "approval.approved").await;
+            } else {
+                let _ = state.store.advance_run(rid).await;
+                state.reconcile_workspace_leases(&approval.workspace_id).await;
             }
         } else { state.reconcile_workspace_leases(&approval.workspace_id).await; }
     } else if approval.kind == ApprovalKind::FileConflictOverride

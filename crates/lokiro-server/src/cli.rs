@@ -51,4 +51,23 @@ pub enum Commands {
         #[arg(long, default_value_t = 7420)]
         port: u16,
     },
+
+    /// Inspect and prune stale Lokiro Git worktrees, empty run directories, and orphaned `lokiro/*` branches.
+    PruneWorktrees {
+        /// Workspace root path (or registered workspace ID) whose `.lokiro/worktrees/` should be pruned.
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+
+        /// Path to the SQLite WAL database file used to protect active runs and checkpoints.
+        #[arg(long, default_value = ".lokiro/lokiro.db")]
+        db: PathBuf,
+
+        /// Preview what would be removed without deleting any directories or branches.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Also prune preserved checkpoint worktrees from terminal runs (active runs stay protected).
+        #[arg(long, default_value_t = false)]
+        include_checkpoints: bool,
+    },
 }

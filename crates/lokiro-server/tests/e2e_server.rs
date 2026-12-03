@@ -3986,7 +3986,14 @@ async fn e2e_resumable_fork_frozen_prefix_and_compact_revision_delta() {
     assert!(dec_body["input"].as_str().unwrap().contains("Top-Down planning"));
     let frozen_instructions = dec_body["instructions"].as_str().unwrap().to_owned();
     let shared_cache_key = dec_body["prompt_cache_key"].as_str().unwrap().to_owned();
-    assert!(shared_cache_key.starts_with(&format!("lokiro:{ws_id}:ctx:")));
+    let expected_cache_prefix = format!(
+        "lokiro:{}:",
+        ws_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(8).collect::<String>()
+    );
+    assert!(
+        shared_cache_key.starts_with(&expected_cache_prefix) && shared_cache_key.len() <= 64,
+        "expected unified <=64-char cache key with prefix {expected_cache_prefix}, got {shared_cache_key}"
+    );
     assert!(frozen_instructions.contains("RULE_V1: Always preserve invariants"));
     // Scoped docs must NOT pollute the cacheable system prefix!
     assert!(!frozen_instructions.contains("SCOPED_SRC_CONTEXT_BODY"));

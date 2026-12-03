@@ -23,6 +23,7 @@ pub(super) use lokiro_runtime::{
     ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityConnector, AntigravityModelPreset, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
     DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_MODEL, antigravity_model_presets, antigravity_preset_model_ids, antigravity_tier_for_effort, detect_local_runtimes, is_standalone_antigravity_project_id,
 };
+pub(super) use lokiro_store::repo::WorkspaceSummary;
 pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntimeState, TaskUpdatePatch, WorkspaceUpdatePatch, WorktreeMergeConflictRecord };
 
 pub(super) use crate::orchestrator;
@@ -37,12 +38,14 @@ mod connectors;
 pub mod fs;
 mod tasks_runs;
 mod workspaces;
+mod worktrees;
 
 use collab_context::*;
 use connectors::*;
 use fs::*;
 use tasks_runs::*;
 use workspaces::*;
+use worktrees::*;
 
 async fn sync_and_enrich_workspace_audit(state: &AppState, workspace_id: &str, run_id: Option<&str>) -> ApiResult<Vec<AuditEvent>> {
     let mut events = state.store.list_latest_timeline(workspace_id, run_id, Some(0), None, Some(2000)).await?;
@@ -60,10 +63,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces", get(list_workspaces).post(create_workspace))
         .route("/api/v1/workspaces/resolve", post(resolve_workspace))
         .route("/api/v1/workspaces/sessions", get(list_workspace_sessions))
+        .route("/api/v1/workspaces/summaries", get(list_workspace_summaries))
         .route("/api/v1/workspaces/{id}", get(get_workspace).patch(update_workspace))
         .route("/api/v1/workspaces/{id}/antigravity-project/resolve", post(resolve_workspace_antigravity_project))
         .route("/api/v1/antigravity/projects", get(list_antigravity_projects))
         .route("/api/v1/workspaces/{id}/context", get(get_workspace_context))
+        .route("/api/v1/workspaces/{id}/context/arch-map", get(get_workspace_arch_map))
         .route("/api/v1/workspaces/{id}/context/docs", post(create_context_doc))
         .route("/api/v1/context/docs/{doc_id}", get(get_context_doc).put(update_context_doc))
         .route("/api/v1/context/docs/{doc_id}/revisions", get(list_context_revisions))
@@ -73,6 +78,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}/tasks/generate-title", post(generate_task_title))
         .route("/api/v1/tasks/by-path", post(create_task_by_path))
         .route("/api/v1/tasks/{task_id}", get(get_task).patch(update_task).delete(delete_task))
+        .route("/api/v1/tasks/{task_id}/context-packet", get(get_task_context_packet))
         .route("/api/v1/tasks/{task_id}/session", get(get_task_session))
         .route("/api/v1/tasks/{task_id}/session/message", post(post_task_session_message))
         .route("/api/v1/tasks/{parent_task_id}/subtasks", post(create_subtask))
@@ -91,6 +97,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/runs/{run_id}/recover", post(recover_run))
         .route("/api/v1/runs/{run_id}/timeline", get(get_run_timeline))
         .route("/api/v1/runs/{run_id}/channels", get(get_run_channels))
+        .route("/api/v1/workspaces/{id}/worktrees", get(list_workspace_worktrees))
+        .route("/api/v1/workspaces/{id}/worktrees/prune", post(prune_workspace_worktrees))
         .route("/api/v1/workspaces/{id}/worktree-conflicts", get(list_worktree_conflicts))
         .route("/api/v1/worktree-conflicts/{conflict_id}/retry", post(retry_worktree_conflict))
         .route("/api/v1/workspaces/{id}/channels", get(list_workspace_channels))
@@ -206,10 +214,12 @@ pub(super) struct DashboardQuery { range: Option<String>, date: Option<String>, 
 
 pub(super) async fn get_workspace_dashboard(State(state): State<AppState>, AxumPath(id): AxumPath<String>, Query(q): Query<DashboardQuery>) -> ApiResult<Json<DashboardSnapshot>> {
     let _ = state.store.get_workspace(&id).await?;
-    let tasks = state.store.list_tasks(&id, None).await?;
-    let runs = state.store.list_runs(&id).await?;
-    let docs = state.store.list_context_docs(&id).await?;
-    let audit_events = sync_and_enrich_workspace_audit(&state, &id, q.run_id.as_deref()).await?;
+    let (tasks, runs, docs, audit_events) = tokio::try_join!(
+        async { state.store.list_tasks(&id, None).await.map_err(ApiError::from) },
+        async { state.store.list_runs(&id).await.map_err(ApiError::from) },
+        async { state.store.list_context_docs(&id).await.map_err(ApiError::from) },
+        sync_and_enrich_workspace_audit(&state, &id, q.run_id.as_deref()),
+    )?;
 
     let records = state.store.list_llm_usage(&id, q.run_id.as_deref(), None, Some(10_000)).await?;
 

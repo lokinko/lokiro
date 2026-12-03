@@ -15,6 +15,108 @@ pub(super) async fn get_workspace_context(State(state): State<AppState>, AxumPat
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct TaskContextPacketQuery {
+    run_id: Option<String>,
+    token_budget: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct TaskContextPacketPreviewResponse {
+    packet: lokiro_core::ContextPacket,
+    stable_prefix: String,
+    volatile_delta: String,
+    stable_prefix_tokens: usize,
+    volatile_delta_tokens: usize,
+    default_token_budget: usize,
+}
+
+pub(super) async fn get_task_context_packet(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+    Query(q): Query<TaskContextPacketQuery>,
+) -> ApiResult<Json<TaskContextPacketPreviewResponse>> {
+    let task = state.store.get_task(&task_id).await?;
+    let packet = lokiro_mcp::resources::assemble_context_packet(
+        &state.store,
+        &task.workspace_id,
+        &task_id,
+        q.run_id.as_deref(),
+        q.token_budget,
+    )
+    .await?;
+    let (stable_prefix, volatile_delta) = lokiro_core::render_layered_context_sections(&packet);
+    let stable_prefix_tokens = lokiro_core::estimate_tokens(&stable_prefix);
+    let volatile_delta_tokens = lokiro_core::estimate_tokens(&volatile_delta);
+
+    Ok(Json(TaskContextPacketPreviewResponse {
+        packet,
+        stable_prefix,
+        volatile_delta,
+        stable_prefix_tokens,
+        volatile_delta_tokens,
+        default_token_budget: lokiro_core::DEFAULT_CONTEXT_TOKEN_BUDGET,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct WorkspaceArchMapResponse {
+    workspace_id: String,
+    arch_map: String,
+    arch_map_tokens: usize,
+    has_pinned_architecture_doc: bool,
+    pinned_docs_tokens: usize,
+    total_docs_tokens: usize,
+    default_token_budget: usize,
+}
+
+pub(super) async fn get_workspace_arch_map(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<WorkspaceArchMapResponse>> {
+    let ws = state.store.get_workspace(&id).await?;
+    let resolved_root = resolve_local_workspace_root_path(&ws.root_path);
+    let root_path_buf = PathBuf::from(if resolved_root.is_empty() { ws.root_path.clone() } else { resolved_root });
+
+    let arch_map = tokio::task::spawn_blocking(move || orchestrator::build_or_get_workspace_arch_map(&root_path_buf))
+        .await
+        .map_err(|err| LokiroError::Internal(format!("workspace arch-map task failed: {err}")))?;
+
+    let docs = state.store.list_context_docs(&id).await?;
+    let has_pinned_architecture_doc = docs.iter().filter(|d| d.pinned).any(|d| {
+        let slug = d.slug.to_ascii_lowercase();
+        let title = d.title.to_ascii_lowercase();
+        slug.contains("arch")
+            || slug.contains("map")
+            || slug.contains("index")
+            || slug.contains("overview")
+            || title.contains("architecture")
+            || title.contains("hot-file")
+            || title.contains("codebase map")
+    });
+
+    let arch_map_tokens = lokiro_core::estimate_tokens(&arch_map);
+    let pinned_docs_tokens: usize = docs
+        .iter()
+        .filter(|d| d.pinned)
+        .map(|d| lokiro_core::estimate_tokens(&d.title) + lokiro_core::estimate_tokens(&d.content))
+        .sum();
+    let total_docs_tokens: usize = docs
+        .iter()
+        .map(|d| lokiro_core::estimate_tokens(&d.title) + lokiro_core::estimate_tokens(&d.content))
+        .sum();
+
+    Ok(Json(WorkspaceArchMapResponse {
+        workspace_id: id,
+        arch_map,
+        arch_map_tokens,
+        has_pinned_architecture_doc,
+        pinned_docs_tokens,
+        total_docs_tokens,
+        default_token_budget: lokiro_core::DEFAULT_CONTEXT_TOKEN_BUDGET,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct CreateContextDocRequest {
     slug: String, title: String, content: String,
     #[serde(default)] pinned: bool,

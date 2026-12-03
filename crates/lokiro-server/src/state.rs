@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
@@ -13,6 +14,9 @@ use lokiro_store::Store;
 
 /// Maximum number of concurrent two-party merge conflict resolutions to bound subprocess/memory spikes.
 pub const MAX_CONCURRENT_CONFLICT_RESOLUTIONS: usize = 2;
+
+/// Default maximum number of concurrent live step executions (`LOKIRO_MAX_PARALLEL_STEPS`).
+pub const DEFAULT_MAX_PARALLEL_STEPS: usize = 8;
 
 /// Maximum number of resolved approval IDs retained in memory for idempotency deduplication.
 pub const MAX_HANDLED_APPROVALS: usize = 2048;
@@ -88,6 +92,63 @@ pub struct InFlightStepEntry {
     pub last_activity_at: Instant,
 }
 
+/// Single-flight / coalescing dispatch state tracked per `run_id`.
+#[derive(Debug, Default)]
+pub struct RunDispatchCoalesceEntry {
+    pub in_progress: bool,
+    pub pending_rerun: bool,
+    pub pending_advance: bool,
+    pub pending_workspace_id: Option<String>,
+    pub pending_context: Option<String>,
+}
+
+/// Cancellation-safe RAII guard owning the active single-flight dispatch slot for `run_id`.
+///
+/// Dropping the guard without calling [`CoalescedDispatchGuard::finish_or_take_next`] (for example
+/// if the worker task is aborted or panics) automatically clears `in_progress` and re-queues a
+/// `RunResumed` command if another trigger coalesced while it was active.
+pub struct CoalescedDispatchGuard {
+    map: Arc<StdMutex<HashMap<String, RunDispatchCoalesceEntry>>>,
+    orchestrator_tx: mpsc::Sender<OrchestratorCommand>,
+    run_id: String,
+    released: bool,
+}
+
+impl CoalescedDispatchGuard {
+    /// Atomically checks whether another trigger coalesced while this pass ran.
+    ///
+    /// Returns `Some((advance, workspace_id, context))` to run one coalesced follow-up pass while
+    /// retaining ownership, or `None` after releasing the slot and cleaning up the idle entry.
+    pub fn finish_or_take_next(&mut self) -> Option<(bool, Option<String>, String)> {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&self.run_id)
+            && entry.pending_rerun
+        {
+            entry.pending_rerun = false;
+            let advance = std::mem::take(&mut entry.pending_advance);
+            let ws_id = entry.pending_workspace_id.take();
+            let ctx = entry.pending_context.take().unwrap_or_else(|| "coalesced".to_string());
+            return Some((advance, ws_id, ctx));
+        }
+        guard.remove(&self.run_id);
+        self.released = true;
+        None
+    }
+}
+
+impl Drop for CoalescedDispatchGuard {
+    fn drop(&mut self) {
+        if self.released { return; }
+        let needs_retrigger = {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.run_id).is_some_and(|e| e.pending_rerun)
+        };
+        if needs_retrigger {
+            let _ = self.orchestrator_tx.try_send(OrchestratorCommand::RunResumed { run_id: self.run_id.clone() });
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
@@ -102,17 +163,31 @@ pub struct AppState {
     pub in_flight_steps: Arc<Mutex<HashSet<(String, String)>>>,
     pub in_flight_step_handles: Arc<Mutex<HashMap<(String, String), InFlightStepEntry>>>,
     pub deferred_redispatch_steps: Arc<Mutex<HashSet<(String, String)>>>,
+    pub throttled_dispatch_runs: Arc<Mutex<HashSet<String>>>,
+    pub run_dispatch_coalesce: Arc<StdMutex<HashMap<String, RunDispatchCoalesceEntry>>>,
+    pub max_parallel_steps: usize,
+    pub watchdog_running: Arc<AtomicBool>,
     pub in_flight_conflicts: Arc<Mutex<HashSet<String>>>,
     pub conflict_resolution_semaphore: Arc<Semaphore>,
     pub handled_approvals: Arc<Mutex<HashSet<String>>>,
     handled_approval_order: Arc<Mutex<VecDeque<String>>>,
     pub pending_runtime_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     pub git_repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
+    pub run_lifecycle_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl AppState {
     /// Canonical key used in `in_flight_conflicts` across merge orchestration and crash recovery.
     pub fn conflict_guard_key(run_id: &str, task_id: &str) -> String { format!("{run_id}:{task_id}") }
+
+    /// Reads the configured live step concurrency limit from `LOKIRO_MAX_PARALLEL_STEPS` (default 8).
+    pub fn max_parallel_steps_from_env() -> usize {
+        std::env::var("LOKIRO_MAX_PARALLEL_STEPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_MAX_PARALLEL_STEPS)
+    }
 
     /// Creates a new `AppState` and returns the `(AppState, mpsc::Receiver<OrchestratorCommand>)` pair.
     pub fn new(store: Store) -> (Self, mpsc::Receiver<OrchestratorCommand>) { Self::with_port(store, 7420) }
@@ -122,11 +197,70 @@ impl AppState {
         let (orchestrator_tx, orchestrator_rx) = mpsc::channel(256);
         let state = Self {
             store, worktree_mgr: Arc::new(WorktreeManager::new()), lease_mgr: Arc::new(LeaseManager::new()), http_port, orchestrator_tx, active_runs: Arc::new(RwLock::new(HashMap::new())), antigravity_conversation_override: Arc::new(RwLock::new(None)),
-            antigravity_session_override: Arc::new(RwLock::new(None)), parent_session_locks: Arc::new(Mutex::new(HashMap::new())), in_flight_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_step_handles: Arc::new(Mutex::new(HashMap::new())), deferred_redispatch_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),
+            antigravity_session_override: Arc::new(RwLock::new(None)), parent_session_locks: Arc::new(Mutex::new(HashMap::new())), in_flight_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_step_handles: Arc::new(Mutex::new(HashMap::new())), deferred_redispatch_steps: Arc::new(Mutex::new(HashSet::new())),
+            throttled_dispatch_runs: Arc::new(Mutex::new(HashSet::new())),
+            run_dispatch_coalesce: Arc::new(StdMutex::new(HashMap::new())),
+            max_parallel_steps: Self::max_parallel_steps_from_env(),
+            watchdog_running: Arc::new(AtomicBool::new(false)),
+            in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),
             conflict_resolution_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONFLICT_RESOLUTIONS)), handled_approvals: Arc::new(Mutex::new(HashSet::new())),
             handled_approval_order: Arc::new(Mutex::new(VecDeque::new())), pending_runtime_approvals: Arc::new(Mutex::new(HashMap::new())), git_repo_locks: Arc::new(Mutex::new(HashMap::new())),
+            run_lifecycle_locks: Arc::new(Mutex::new(HashMap::new())),
         };
         (state, orchestrator_rx)
+    }
+
+    /// Overrides the maximum concurrent live step limit (primarily for deterministic tests).
+    pub fn with_max_parallel_steps(mut self, max_steps: usize) -> Self {
+        self.max_parallel_steps = max_steps.max(1);
+        self
+    }
+
+    /// Attempts to acquire the single-flight dispatch ownership for `run_id`.
+    ///
+    /// If a dispatch pass is already active for `run_id`, merges `(advance, workspace_id, context)`
+    /// into the pending coalesced trigger and returns `None`.
+    pub fn try_begin_coalesced_dispatch(
+        &self, run_id: &str, advance: bool, workspace_id: Option<&str>, context: &str,
+    ) -> Option<CoalescedDispatchGuard> {
+        let mut guard = self.run_dispatch_coalesce.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(run_id.to_string()).or_default();
+        if entry.in_progress {
+            entry.pending_rerun = true;
+            entry.pending_advance |= advance;
+            if let Some(ws) = workspace_id {
+                entry.pending_workspace_id = Some(ws.to_string());
+            }
+            entry.pending_context = Some(context.to_string());
+            return None;
+        }
+        entry.in_progress = true;
+        entry.pending_rerun = false;
+        entry.pending_advance = false;
+        entry.pending_workspace_id = None;
+        entry.pending_context = None;
+        Some(CoalescedDispatchGuard {
+            map: Arc::clone(&self.run_dispatch_coalesce),
+            orchestrator_tx: self.orchestrator_tx.clone(),
+            run_id: run_id.to_string(),
+            released: false,
+        })
+    }
+
+    /// Records that `run_id` has Ready steps waiting on `max_parallel_steps` capacity so the next
+    /// finishing step automatically triggers a follow-up dispatch.
+    pub async fn mark_run_throttled(&self, run_id: &str) {
+        self.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
+    }
+
+    /// Attempts to acquire the watchdog tick anti-reentrancy flag.
+    pub fn try_begin_watchdog_tick(&self) -> bool {
+        self.watchdog_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// Releases the watchdog tick anti-reentrancy flag.
+    pub fn end_watchdog_tick(&self) {
+        self.watchdog_running.store(false, Ordering::Release);
     }
 
     /// Registers an abortable worker handle and initial activity timestamp for `(run_id, task_id)`.
@@ -233,9 +367,10 @@ impl AppState {
         } else { false }
     }
 
-    /// Removes `keys` from `in_flight_steps` and triggers `RunResumed` for any deferred re-dispatches.
+    /// Removes `keys` from `in_flight_steps` and triggers `RunResumed` for any deferred re-dispatches
+    /// or capacity-throttled runs waiting on `max_parallel_steps`.
     pub async fn finish_in_flight_steps(&self, keys: &[(String, String)]) {
-        let deferred_runs: Vec<String> = {
+        let runs_to_wake: Vec<String> = {
             let mut in_flight = self.in_flight_steps.lock().await;
             let mut handles = self.in_flight_step_handles.lock().await;
             let mut deferred = self.deferred_redispatch_steps.lock().await;
@@ -245,9 +380,17 @@ impl AppState {
                 handles.remove(key);
                 if deferred.remove(key) && !runs.contains(&key.0) { runs.push(key.0.clone()); }
             }
+            if in_flight.len() < self.max_parallel_steps {
+                let mut throttled = self.throttled_dispatch_runs.lock().await;
+                for run_id in throttled.drain() {
+                    if !runs.contains(&run_id) {
+                        runs.push(run_id);
+                    }
+                }
+            }
             runs
         };
-        for run_id in deferred_runs { let _ = self.orchestrator_tx.send(OrchestratorCommand::RunResumed { run_id }).await; }
+        for run_id in runs_to_wake { let _ = self.orchestrator_tx.send(OrchestratorCommand::RunResumed { run_id }).await; }
     }
 
     /// Records `approval_id` as handled and enforces `MAX_HANDLED_APPROVALS` FIFO cap.
@@ -261,8 +404,9 @@ impl AppState {
         true
     }
 
-    /// Prunes idle `git_repo_locks`, `parent_session_locks`, and caps `handled_approvals`
-    /// to prevent unbounded resident memory growth across long-lived server runs.
+    /// Prunes idle `git_repo_locks`, `parent_session_locks`, `run_dispatch_coalesce`,
+    /// `throttled_dispatch_runs`, and caps `handled_approvals` to prevent unbounded resident memory
+    /// growth across long-lived server runs.
     pub async fn prune_idle_caches(&self) {
         {
             let mut locks = self.git_repo_locks.lock().await;
@@ -273,6 +417,20 @@ impl AppState {
             let mut locks = self.parent_session_locks.lock().await;
             locks.retain(|_, lock| Arc::strong_count(lock) > 1 || lock.try_lock().is_err());
             if locks.capacity() > 64 && locks.capacity() > locks.len().saturating_mul(4) { locks.shrink_to_fit(); }
+        }
+        {
+            let mut locks = self.run_lifecycle_locks.lock().await;
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1 || lock.try_lock().is_err());
+            if locks.capacity() > 64 && locks.capacity() > locks.len().saturating_mul(4) { locks.shrink_to_fit(); }
+        }
+        {
+            let mut coalesce = self.run_dispatch_coalesce.lock().unwrap_or_else(|e| e.into_inner());
+            coalesce.retain(|_, entry| entry.in_progress || entry.pending_rerun);
+            if coalesce.capacity() > 64 && coalesce.capacity() > coalesce.len().saturating_mul(4) { coalesce.shrink_to_fit(); }
+        }
+        {
+            let mut throttled = self.throttled_dispatch_runs.lock().await;
+            if throttled.capacity() > 64 && throttled.capacity() > throttled.len().saturating_mul(4) { throttled.shrink_to_fit(); }
         }
         {
             let mut handled = self.handled_approvals.lock().await;
@@ -316,6 +474,14 @@ impl AppState {
     pub async fn repo_lock(&self, repo_root: PathBuf) -> Arc<Mutex<()>> {
         let mut guard = self.git_repo_locks.lock().await;
         guard.entry(repo_root).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    /// Acquires or creates a per-`run_id` lifecycle mutex so async terminal cleanup (e.g.
+    /// `run.failed` worktree checkpointing) and an immediate `run.resumed` dispatch for the same
+    /// run never collide on the same worktree or abort newly-resumed workers.
+    pub async fn run_lifecycle_lock(&self, run_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.run_lifecycle_locks.lock().await;
+        guard.entry(run_id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 
     /// Formats a workspace-namespaced shared session scope key so multi-task sessions

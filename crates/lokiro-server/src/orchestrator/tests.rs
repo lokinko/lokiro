@@ -466,3 +466,514 @@ fn earlier() -> Result<(), ()> {
         assert_eq!(state.store.get_task(&task.id).await.unwrap().status, TaskStatus::InReview);
         orch.abort();
     }
+
+    #[tokio::test]
+    async fn coalesced_dispatch_single_flight_merges_bursts_without_dropping_triggers() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, mut cmd_rx) = AppState::new(store);
+
+        // 1. First caller owns the single-flight slot; 15 concurrent burst triggers coalesce into a single trailing rerun.
+        let mut owner = state
+            .try_begin_coalesced_dispatch("run-sf", false, None, "initial")
+            .expect("first caller must acquire single-flight guard");
+
+        for i in 0..15 {
+            let needs_advance = i == 7;
+            let ws = (i == 7).then_some("ws-sf");
+            assert!(
+                state.try_begin_coalesced_dispatch("run-sf", needs_advance, ws, &format!("burst-{i}")).is_none(),
+                "concurrent trigger {i} must coalesce while pass 1 is active"
+            );
+        }
+
+        // First finish_or_take_next yields ONE coalesced trailing pass preserving advance=true & ws-sf.
+        let next = owner.finish_or_take_next().expect("coalesced rerun must not be dropped");
+        assert!(next.0, "pending_advance must be OR-preserved across coalesced burst");
+        assert_eq!(next.1.as_deref(), Some("ws-sf"));
+        assert_eq!(next.2, "burst-14");
+
+        // Second finish_or_take_next releases the slot and cleans up the map entry.
+        assert!(owner.finish_or_take_next().is_none());
+        assert!(state.run_dispatch_coalesce.lock().unwrap().is_empty());
+
+        // 2. Cancellation/drop safety: dropping an active guard while a trigger coalesced re-queues RunResumed.
+        {
+            let _aborted_owner = state
+                .try_begin_coalesced_dispatch("run-drop", false, None, "pass-1")
+                .expect("acquire guard");
+            assert!(state.try_begin_coalesced_dispatch("run-drop", true, Some("ws-drop"), "pass-2").is_none());
+        }
+        assert!(state.run_dispatch_coalesce.lock().unwrap().is_empty());
+        match cmd_rx.try_recv() {
+            Ok(OrchestratorCommand::RunResumed { run_id }) => assert_eq!(run_id, "run-drop"),
+            other => panic!("expected RunResumed recovery on dropped coalesced guard, got {other:?}"),
+        }
+
+        // 3. prune_idle_caches cleans up non-active entries without touching active ones.
+        {
+            let mut map = state.run_dispatch_coalesce.lock().unwrap();
+            map.insert("stale-run".to_string(), crate::state::RunDispatchCoalesceEntry::default());
+        }
+        state.prune_idle_caches().await;
+        assert!(!state.run_dispatch_coalesce.lock().unwrap().contains_key("stale-run"));
+    }
+
+    #[tokio::test]
+    async fn spawn_orchestrator_stays_responsive_and_guards_watchdog_reentrancy() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, cmd_rx) = AppState::new(store);
+
+        // Watchdog anti-reentrancy guard prevents overlapping ticks and releases cleanly.
+        assert!(state.try_begin_watchdog_tick());
+        assert!(!state.try_begin_watchdog_tick(), "overlapping watchdog tick must be rejected");
+        state.end_watchdog_tick();
+        assert!(state.try_begin_watchdog_tick());
+        state.end_watchdog_tick();
+
+        let orch = spawn_orchestrator(state.clone(), cmd_rx);
+        let now = Utc::now();
+        state.store.create_workspace(Workspace {
+            id: "ws-resp".into(), name: "Resp WS".into(), root_path: "/tmp/resp-ws".into(),
+            description: None, default_isolation: IsolationMode::SharedLock, antigravity_project_id: None,
+            created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        let task = state.store.create_task(sample_task_node("t-resp", "ws-resp", "Responsive Task")).await.unwrap();
+        let plan = compile_workflow(std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id), &CompileOptions {
+            entry_task_ids: vec![task.id.clone()], include_pinned_context: true,
+        }).unwrap();
+        let (run, _, _) = state.store.start_run("ws-resp", plan, "human_director").await.unwrap();
+        ensure_run_runtime_state(&state.store, &run.id, "ws-resp", RunDispatchMode::Mock).await.unwrap();
+
+        // Emit a burst of non-actionable progress events alongside a RunResumed command; the main
+        // select! loop must stay responsive and dispatch the run cleanly without lagging/blocking.
+        for i in 0..40 {
+            let _ = state.store.append_audit_event(
+                "ws-resp", Some(&run.id), Some(&task.id), None, "task.progress", "system",
+                json!({ "percent": i, "message": format!("progress {i}") }),
+            ).await;
+        }
+        state.orchestrator_tx.send(OrchestratorCommand::RunResumed { run_id: run.id.clone() }).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = state.store.get_run(&run.id).await.unwrap();
+            if cur.status == lokiro_core::RunStatus::WaitingApproval { break; }
+            assert!(tokio::time::Instant::now() < deadline, "orchestrator failed to process command promptly (status={:?})", cur.status);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        orch.abort();
+    }
+
+    #[tokio::test]
+    async fn leaf_detection_skips_list_tasks_and_relay_dedups_job_updates_and_drops_terminal_siblings() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let now = Utc::now();
+        store.create_workspace(Workspace {
+            id: "ws-relay".into(), name: "Relay WS".into(), root_path: "/tmp/relay-ws".into(),
+            description: None, default_isolation: IsolationMode::SharedLock, antigravity_project_id: None,
+            created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        let parent = store.create_task(sample_task_node("p-rel", "ws-relay", "Parent")).await.unwrap();
+        let mut child1 = sample_task_node("c1-rel", "ws-relay", "Child 1");
+        child1.parent_task_id = Some("p-rel".into());
+        let mut child2 = sample_task_node("c2-rel", "ws-relay", "Child 2");
+        child2.parent_task_id = Some("p-rel".into());
+        let child1 = store.create_task(child1).await.unwrap();
+        let child2 = store.create_task(child2).await.unwrap();
+        for cid in ["c1-rel", "c2-rel"] {
+            store.create_edge(lokiro_core::TaskEdge {
+                id: format!("e-{cid}"), workspace_id: "ws-relay".into(), from_task_id: "p-rel".into(),
+                to_task_id: cid.into(), kind: EdgeKind::HardDependency, condition: None, created_at: now,
+            }).await.unwrap();
+        }
+        let tasks = store.list_tasks("ws-relay", None).await.unwrap();
+        let edges = store.list_edges("ws-relay").await.unwrap();
+        let plan = compile_workflow(&tasks, &edges, &["p-rel".into()], &CompileOptions {
+            entry_task_ids: vec!["p-rel".into()], include_pinned_context: true,
+        }).unwrap();
+
+        // 1. Leaf fast-path predicate identifies leaves directly from compiled_plan without needing list_tasks.
+        assert!(is_known_leaf_in_plan(&plan, "c1-rel"));
+        assert!(is_known_leaf_in_plan(&plan, "c2-rel"));
+        assert!(!is_known_leaf_in_plan(&plan, "p-rel"));
+        assert!(is_parent_rollup_task(&plan, &parent, &tasks));
+        assert!(!is_parent_rollup_task(&plan, &child1, &[]));
+
+        // 2. relay_conversation_state_updates skips redundant runtime_jobs UPDATE when (conversation_id, effective_model) is unchanged.
+        let (run, _, _) = store.start_run("ws-relay", plan, "human_director").await.unwrap();
+        let job = store.create_runtime_job(RuntimeJob {
+            id: String::new(), workspace_id: "ws-relay".into(), run_id: Some(run.id.clone()), task_id: "c1-rel".into(),
+            job_kind: RuntimeJobKind::Step, status: RuntimeJobStatus::Running, provider: Some(AgentProvider::Antigravity),
+            transport: Some(AgentTransport::AntigravityConversation), agent_id: Some("ag-c1".into()),
+            conversation_id: None, model: Some("pro".into()), effort: None, attempt_count: 1, last_error: None,
+            payload_json: json!({}), started_at: now, updated_at: now, finished_at: None,
+        }).await.unwrap();
+
+        let tel_spec = resolve_model_telemetry(AgentProvider::Antigravity, AgentTransport::AntigravityConversation, Some("pro".into()), None);
+        let shared_tel = Arc::new(tokio::sync::Mutex::new(RuntimeTelemetryState::new(tel_spec)));
+        let relay_ctx = TelemetryRelayContext {
+            transport: AgentTransport::AntigravityConversation,
+            shared: shared_tel,
+            sync_agent_metadata: false,
+            job_ids: vec![job.id.clone()],
+        };
+
+        // First call sets conversation_id -> updates runtime_jobs.
+        relay_conversation_state_updates(
+            &store, "ws-relay", Some(&run.id), &[], &relay_ctx, &[], "conv-dedup-1", AgentProvider::Antigravity, Some("pro"),
+        ).await;
+        let after_first = store.find_latest_runtime_job_for_task("ws-relay", "c1-rel", Some(RuntimeJobKind::Step)).await.unwrap().unwrap();
+        assert_eq!(after_first.conversation_id.as_deref(), Some("conv-dedup-1"));
+        let ts_after_first = after_first.updated_at;
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Second call with identical (conversation_id, model) -> must NOT rewrite runtime_jobs.updated_at!
+        relay_conversation_state_updates(
+            &store, "ws-relay", Some(&run.id), &[], &relay_ctx, &[], "conv-dedup-1", AgentProvider::Antigravity, Some("pro"),
+        ).await;
+        let after_same = store.find_latest_runtime_job_for_task("ws-relay", "c1-rel", Some(RuntimeJobKind::Step)).await.unwrap().unwrap();
+        assert_eq!(after_same.updated_at, ts_after_first, "unchanged (conversation_id, model) must skip runtime_jobs UPDATE");
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Third call with resolved model change -> MUST update runtime_jobs.
+        relay_conversation_state_updates(
+            &store, "ws-relay", Some(&run.id), &[], &relay_ctx, &[], "conv-dedup-1", AgentProvider::Antigravity, Some("gemini-pro-orchestrator-neon"),
+        ).await;
+        let after_model_change = store.find_latest_runtime_job_for_task("ws-relay", "c1-rel", Some(RuntimeJobKind::Step)).await.unwrap().unwrap();
+        assert_eq!(after_model_change.model.as_deref(), Some("gemini-pro-orchestrator-neon"));
+        assert!(after_model_change.updated_at > ts_after_first);
+
+        // 3. Shared-group relay drops a sibling locally once it reaches a terminal state (Conflict) while continuing active siblings.
+        for (aid, tid) in [("ag-c1", "c1-rel"), ("ag-c2", "c2-rel")] {
+            store.register_agent(AgentInfo {
+                id: aid.into(), workspace_id: "ws-relay".into(), name: aid.into(), provider: AgentProvider::Antigravity,
+                transport: AgentTransport::AntigravityConversation, status: AgentStatus::Idle, capabilities: vec![],
+                current_task_id: None, last_heartbeat_at: now, metadata: json!({}), registered_at: now,
+            }).await.unwrap();
+            store.claim_task_atomic("ws-relay", Some(&run.id), tid, aid, Some(120)).await.unwrap();
+        }
+        // Hand off c1-rel to InReview so progress updates return Conflict and evict c1-rel from active_siblings.
+        store.submit_task_handoff("ws-relay", Some(&run.id), "c1-rel", "ag-c1", "done c1", None, true).await.unwrap();
+
+        let (tx, rx) = mpsc::channel(16);
+        let relay_handle = spawn_shared_group_event_relay(
+            store.clone(), "ws-relay".into(), run.id.clone(), "p-rel".into(),
+            vec![("c1-rel".into(), "ag-c1".into()), ("c2-rel".into(), "ag-c2".into())],
+            relay_ctx, rx,
+        );
+        tx.send(AdapterEvent::Progress { step_id: "s".into(), percent: Some(30), message: "tick 1".into() }).await.unwrap();
+        tx.send(AdapterEvent::Progress { step_id: "s".into(), percent: Some(60), message: "tick 2".into() }).await.unwrap();
+        drop(tx);
+        relay_handle.await.unwrap();
+
+        let all_events = store.list_timeline("ws-relay", Some(&run.id), None, None, Some(200)).await.unwrap();
+        let c1_progress = all_events.iter().filter(|e| e.event_type == "task.progress" && e.task_id.as_deref() == Some("c1-rel")).count();
+        let c2_progress = all_events.iter().filter(|e| e.event_type == "task.progress" && e.task_id.as_deref() == Some("c2-rel")).count();
+        assert_eq!(c1_progress, 0);
+        assert_eq!(c2_progress, 2);
+        let _ = child2;
+    }
+
+    #[tokio::test]
+    async fn max_parallel_steps_caps_concurrent_live_dispatch_and_auto_resumes_on_release() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state_raw, mut cmd_rx) = AppState::new(store);
+        let state = state_raw.with_max_parallel_steps(2);
+        let now = Utc::now();
+
+        state.store.create_workspace(Workspace {
+            id: "ws-cap".into(), name: "Cap WS".into(), root_path: "/tmp/cap-ws".into(),
+            description: None, default_isolation: IsolationMode::SharedLock, antigravity_project_id: None,
+            created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 1..=4 {
+            let mut t = sample_task_node(&format!("t-cap-{i}"), "ws-cap", &format!("Cap Task {i}"));
+            // Claude provider uses MCP pull fallback in dispatch_live_run, keeping step fast & deterministic,
+            // while pre-populating 2 occupied slots tests throttling cleanly before spawning workers.
+            t.preferred_provider = Some(AgentProvider::Mock);
+            t.write_scope = vec![format!("src/cap_{i}.rs")];
+            tasks.push(state.store.create_task(t).await.unwrap());
+        }
+        let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+        let plan = compile_workflow(&tasks, &[], &ids, &CompileOptions {
+            entry_task_ids: ids.clone(), include_pinned_context: true,
+        }).unwrap();
+        let (run, _, _) = state.store.start_run("ws-cap", plan, "human_director").await.unwrap();
+        ensure_run_runtime_state(&state.store, &run.id, "ws-cap", RunDispatchMode::Live).await.unwrap();
+
+        // Pre-occupy 2 in-flight slots (matching max_parallel_steps=2): dispatch_live_run must NOT spawn any more
+        // and must mark `run.id` as capacity-throttled.
+        let hold1 = (run.id.clone(), "t-cap-1".to_string());
+        let hold2 = (run.id.clone(), "t-cap-2".to_string());
+        {
+            let mut in_flight = state.in_flight_steps.lock().await;
+            in_flight.insert(hold1.clone());
+            in_flight.insert(hold2.clone());
+        }
+        dispatch_live_run(&state, &run.id).await.unwrap();
+        assert_eq!(state.in_flight_steps.lock().await.len(), 2, "dispatch_live_run must respect max_parallel_steps=2");
+        assert!(state.throttled_dispatch_runs.lock().await.contains(&run.id), "run must be recorded as throttled");
+
+        // Releasing one slot drops in_flight below max_parallel_steps and automatically emits RunResumed.
+        state.finish_in_flight_steps(std::slice::from_ref(&hold1)).await;
+        assert!(!state.throttled_dispatch_runs.lock().await.contains(&run.id));
+        match cmd_rx.try_recv() {
+            Ok(OrchestratorCommand::RunResumed { run_id }) => assert_eq!(run_id, run.id),
+            other => panic!("expected automatic RunResumed upon releasing capacity slot, got {other:?}"),
+        }
+
+        // Release remaining held slot and verify end-to-end auto-redispatch completes all 4 tasks under cap=2.
+        state.finish_in_flight_steps(std::slice::from_ref(&hold2)).await;
+        let orch = spawn_orchestrator(state.clone(), cmd_rx);
+        state.orchestrator_tx.send(OrchestratorCommand::RunResumed { run_id: run.id.clone() }).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let steps = state.store.list_run_steps(&run.id).await.unwrap();
+            if steps.iter().all(|s| s.status == TaskStatus::InReview) { break; }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for all 4 throttled tasks to finish: {steps:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        orch.abort();
+    }
+
+    #[test]
+    fn arch_map_prioritizes_production_files_fixes_mcp_quick_ref_and_builds_scoped_hints() {
+        let tmp_dir = std::env::temp_dir().join(format!("lokiro-arch-hints-{}", Uuid::new_v4()));
+        let prod_dir = tmp_dir.join("crates/demo/src/sub");
+        let test_dir = tmp_dir.join("crates/demo/tests");
+        std::fs::create_dir_all(&prod_dir).unwrap();
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        std::fs::write(tmp_dir.join("crates/demo/src/lib.rs"), "//! Demo core library.\npub mod sub;\n").unwrap();
+        let prod_body = format!(
+            "pub struct BudgetEngine {{}}\npub fn compute_slice() {{}}\n{}\n",
+            "// prod line\n".repeat(120)
+        );
+        std::fs::write(prod_dir.join("engine.rs"), &prod_body).unwrap();
+        // Huge 4000-line test file must NOT crowd out production source files in primary Hot Files list
+        std::fs::write(test_dir.join("giant_integration.rs"), "// test line\n".repeat(4000)).unwrap();
+
+        let map1 = build_or_get_workspace_arch_map(&tmp_dir);
+        assert!(map1.contains("crates/demo/src/sub/engine.rs"));
+        // Production file must appear BEFORE the Test Suites summary
+        let prod_pos = map1.find("crates/demo/src/sub/engine.rs").expect("prod file in arch map");
+        let test_pos = map1.find("Test Suites:").expect("test suites summary line");
+        assert!(prod_pos < test_pos, "production files must be listed before test suites:\n{map1}");
+
+        // Verify corrected MCP Quick-Ref parameter signatures aligned with `lokiro-mcp/src/tools.rs`
+        assert!(map1.contains("context_propose_patch(workspace_id, doc_id, base_version, proposed_content, diff_summary, rationale, agent_id, task_id?)"));
+        assert!(map1.contains("peer_discover(workspace_id, agent_id, task_id?, run_id?)"));
+        assert!(map1.contains("discussion_read(workspace_id, channel_id, agent_id, run_id?, task_id?)"));
+        assert!(map1.contains("discussion_post(workspace_id, channel_id, agent_id, content, run_id?, task_id?)"));
+
+        // Nested subdir modification invalidates cache fingerprint
+        std::fs::write(prod_dir.join("new_module.rs"), "pub fn newly_added() {}\n".repeat(250)).unwrap();
+        let map2 = build_or_get_workspace_arch_map(&tmp_dir);
+        assert!(map2.contains("crates/demo/src/sub/new_module.rs"), "nested file creation must invalidate arch-map cache:\n{map2}");
+
+        // Scoped file hints extract line counts and top-level symbol anchors
+        let hints = build_scoped_file_hints(
+            &tmp_dir,
+            &["crates/demo/src/sub/engine.rs".to_string()],
+            &["crates/demo/src/lib.rs".to_string()],
+            320,
+        );
+        assert!(hints.contains("## Scoped File Hints"));
+        assert!(hints.contains("crates/demo/src/sub/engine.rs"));
+        assert!(hints.contains("struct BudgetEngine (L1)"));
+        assert!(hints.contains("fn compute_slice (L2)"));
+        assert!(hints.contains("crates/demo/src/lib.rs"));
+        assert!(estimate_tokens(&hints) <= 320);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn parent_rollup_prompt_deduplicates_child_handoffs_bounds_output_and_omits_duplicate_mcp_url() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, _rx) = AppState::new(store);
+        let now = Utc::now();
+        let ws_id = "44b13fa6-6df1-46a7-8768-0955d21c8f7d";
+
+        state.store.create_workspace(Workspace {
+            id: ws_id.to_string(), name: "Rollup WS".to_string(), root_path: "/tmp/rollup-ws".to_string(),
+            description: None, default_isolation: IsolationMode::GitWorktree, antigravity_project_id: None, created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        let parent = state.store.create_task(sample_task_node("parent-rollup", ws_id, "Parent Rollup")).await.unwrap();
+        let mut child = sample_task_node("child-1", ws_id, "Child Leaf");
+        child.parent_task_id = Some(parent.id.clone());
+        child.created_by_type = TaskAuthorType::Agent;
+        child.status = TaskStatus::Ready;
+        let child = state.store.create_task(child).await.unwrap();
+
+        let edge = TaskEdge {
+            id: "edge-p-c".to_string(), workspace_id: ws_id.to_string(),
+            from_task_id: parent.id.clone(), to_task_id: child.id.clone(),
+            kind: EdgeKind::HardDependency, condition: None, created_at: now,
+        };
+        state.store.create_edge(edge.clone()).await.unwrap();
+
+        let plan = compile_workflow(
+            &[parent.clone(), child.clone()], &[edge], std::slice::from_ref(&parent.id),
+            &CompileOptions { entry_task_ids: vec![parent.id.clone()], include_pinned_context: true },
+        ).unwrap();
+        let (run, _, _) = state.store.start_run(ws_id, plan.clone(), "human_director").await.unwrap();
+
+        // Seed huge handoff & diff on child step
+        let huge_handoff = format!("Lokiro Workspace `{ws_id}` | MCP Server URL: `http://127.0.0.1:7420/mcp`\nUNIQUE_CHILD_SUMMARY_TOKEN {}", "detail ".repeat(1200));
+        let huge_diff = format!("UNIQUE_CHILD_DIFF_TOKEN {}", "+line\n".repeat(1200));
+        state.store.register_agent(AgentInfo {
+            id: "ag-child".to_string(), workspace_id: ws_id.to_string(), name: "Child Worker".to_string(),
+            provider: AgentProvider::Mock, transport: AgentTransport::InProcess, status: AgentStatus::Idle,
+            capabilities: vec![], current_task_id: None, last_heartbeat_at: now, metadata: json!({}), registered_at: now,
+        }).await.unwrap();
+        state.store.claim_task_atomic(ws_id, Some(&run.id), &child.id, "ag-child", Some(300)).await.unwrap();
+        state.store.submit_task_handoff(ws_id, Some(&run.id), &child.id, "ag-child", &huge_handoff, Some(&huge_diff), false).await.unwrap();
+
+        let bundle = build_live_task_prompt_parts(
+            &state, ws_id, Path::new("/tmp/rollup-ws"), &run.id, "ag-parent", &parent, &plan, Path::new("/tmp/rollup-ws"), None,
+        ).await;
+
+        assert!(!bundle.delta_prompt.contains("Lokiro MCP Server URL:"), "delta_prompt must not repeat Layer 0 MCP URL");
+        assert!(!bundle.delta_prompt.contains("## Upstream Handoffs"), "child handoffs must not be double-injected under Upstream Handoffs in parent roll-up mode");
+        assert!(bundle.delta_prompt.contains("## Parent Roll-Up & Conflict Integration Context"));
+        assert_eq!(bundle.delta_prompt.matches("UNIQUE_CHILD_SUMMARY_TOKEN").count(), 1, "child handoff summary must appear exactly once");
+        assert_eq!(bundle.delta_prompt.matches("UNIQUE_CHILD_DIFF_TOKEN").count(), 1, "child diff summary must appear exactly once");
+        assert!(bundle.delta_prompt.contains("...[truncated]..."), "huge child handoff/diff must be bounded in parent roll-up prompt");
+    }
+
+    #[tokio::test]
+    async fn unified_cache_key_bounded_prefix_and_shared_group_incremental_tracking() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, _rx) = AppState::new(store);
+        let now = Utc::now();
+        let ws_id = "44b13fa6-6df1-46a7-8768-0955d21c8f7d";
+
+        state.store.create_workspace(Workspace {
+            id: ws_id.to_string(), name: "Cache Key WS".to_string(), root_path: "/tmp/cache-ws".to_string(),
+            description: None, default_isolation: IsolationMode::GitWorktree, antigravity_project_id: None, created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        // 1. Verify giant pinned doc & deep ancestor are bounded in Layer 0 / Layer 1 static prefix
+        let giant_pinned = MasterContextDoc {
+            id: "doc-giant".to_string(), workspace_id: ws_id.to_string(), slug: "00-giant".to_string(), title: "Giant Pinned".to_string(),
+            content: "Pinned specification rule line.\n".repeat(4000), version: 1, pinned: true, tags: vec![], updated_by: "human".to_string(), created_at: now, updated_at: now,
+        };
+        let parent_for_cap = sample_task_node("parent-cap", ws_id, "Parent Cap");
+        let capped_prefix = build_static_context_prefix(
+            ws_id, Some("Cache Key WS"), 7420, None, &[giant_pinned], &parent_for_cap, std::slice::from_ref(&parent_for_cap), &[], None,
+        );
+        assert!(
+            estimate_tokens(&capped_prefix.system_prefix) <= STATIC_PREFIX_PINNED_MAX_TOKENS + 256,
+            "Layer 0 pinned docs must stay bounded: {} tokens",
+            estimate_tokens(&capped_prefix.system_prefix)
+        );
+
+        // 2. Normal pinned doc + scoped doc for shared group incremental tracking
+        state.store.create_context_doc(
+            MasterContextDoc {
+                id: "doc-pin-1".to_string(), workspace_id: ws_id.to_string(), slug: "01-rules".to_string(), title: "Core Rules".to_string(),
+                content: "Pinned specification rule line.\n".repeat(20), version: 3, pinned: true, tags: vec![], updated_by: "human".to_string(), created_at: now, updated_at: now,
+            },
+            "init",
+        ).await.unwrap();
+        state.store.create_context_doc(
+            MasterContextDoc {
+                id: "doc-scoped-1".to_string(), workspace_id: ws_id.to_string(), slug: "core-guide".to_string(), title: "Core Guide".to_string(),
+                content: "Scoped rules".to_string(), version: 2, pinned: false, tags: vec!["core".to_string()], updated_by: "human".to_string(), created_at: now, updated_at: now,
+            },
+            "init",
+        ).await.unwrap();
+
+        let parent = state.store.create_task(sample_task_node("11111111-2222-3333-4444-555555555555", ws_id, "Parent Goal")).await.unwrap();
+        let mut s1 = sample_task_node("aaaaaaaa-2222-3333-4444-555555555555", ws_id, "Sib 1");
+        s1.parent_task_id = Some(parent.id.clone());
+        s1.write_scope = vec!["crates/core/**".to_string()];
+        s1.created_by_type = TaskAuthorType::Agent;
+        let s1 = state.store.create_task(s1).await.unwrap();
+        let mut s2 = sample_task_node("bbbbbbbb-2222-3333-4444-555555555555", ws_id, "Sib 2");
+        s2.parent_task_id = Some(parent.id.clone());
+        s2.write_scope = vec!["crates/mcp/**".to_string()];
+        s2.created_by_type = TaskAuthorType::Agent;
+        let s2 = state.store.create_task(s2).await.unwrap();
+
+        let e1 = TaskEdge { id: "e1".to_string(), workspace_id: ws_id.to_string(), from_task_id: parent.id.clone(), to_task_id: s1.id.clone(), kind: EdgeKind::HardDependency, condition: None, created_at: now };
+        let e2 = TaskEdge { id: "e2".to_string(), workspace_id: ws_id.to_string(), from_task_id: parent.id.clone(), to_task_id: s2.id.clone(), kind: EdgeKind::HardDependency, condition: None, created_at: now };
+        state.store.create_edge(e1.clone()).await.unwrap();
+        state.store.create_edge(e2.clone()).await.unwrap();
+
+        let plan = compile_workflow(
+            &[parent.clone(), s1.clone(), s2.clone()], &[e1, e2], std::slice::from_ref(&parent.id),
+            &CompileOptions { entry_task_ids: vec![parent.id.clone()], include_pinned_context: true },
+        ).unwrap();
+        let (run, _, channels) = state.store.start_run(ws_id, plan.clone(), "human_director").await.unwrap();
+        let ch = channels.iter().find(|c| c.name == format!("task:{}", s1.id)).expect("task channel");
+        let msg = state.store.post_human_interjection(&ch.id, "Director", "Keep prefix static", None).await.unwrap();
+
+        // Shared group prompt captures delivered_doc_versions + delivered_message_ids and bounds Layer 0
+        let entries = vec![(&s1, "ag-s1", Path::new("/tmp/wt1")), (&s2, "ag-s2", Path::new("/tmp/wt2"))];
+        let group = build_shared_group_prompt(&state, ws_id, Path::new("/tmp/cache-ws"), &run.id, &parent.id, &parent.title, &plan, &entries).await;
+        assert!(estimate_tokens(&group.system_prefix) <= STATIC_PREFIX_PINNED_MAX_TOKENS + STATIC_PREFIX_ANCESTOR_MAX_TOKENS + 512);
+        assert_eq!(group.delivered_doc_versions.get("doc-pin-1").copied(), Some(3));
+        assert_eq!(group.delivered_doc_versions.get("doc-scoped-1").copied(), Some(2));
+        assert!(group.delivered_message_ids.contains(&msg.id));
+
+        // Unified prompt_cache_key is <= 64 chars and matches across prefix, shared group, and conflict resolution
+        let group_key = lokiro_core::derive_prompt_cache_key(ws_id, &group.prefix_sha256);
+        assert!(group_key.len() <= 64, "prompt_cache_key too long: {group_key}");
+        assert_eq!(group_key, derive_prefix_cache_key(ws_id, &group.system_prefix));
+
+        let saved_codex_session = SharedConversationSession {
+            conversation_id: "conv-shared-42".to_string(), provider: AgentProvider::Codex, transport: AgentTransport::CodexApi,
+            model: Some("codex/gpt-6.2-sol".to_string()), turns: vec![], frozen_system_prompt: Some(group.system_prefix.clone()), prefix_sha256: Some(group.prefix_sha256.clone()),
+            seen_doc_versions: group.delivered_doc_versions.clone(), seen_message_ids: group.delivered_message_ids.clone(),
+            seen_handoff_fingerprints: group.delivered_handoff_fingerprints.clone(), seen_supplement_count: 0, seen_task_ids: vec![s1.id.clone(), s2.id.clone()],
+        };
+        save_workspace_shared_session(&state.store, ws_id, Some(&run.id), &parent.id, &saved_codex_session).await;
+
+        let codex_binding = ResolvedLiveBinding {
+            provider: AgentProvider::Codex, transport: AgentTransport::CodexApi,
+            model: Some("codex/gpt-6.2-sol".to_string()), effort: None, adapter: None,
+            telemetry: resolve_model_telemetry(AgentProvider::Codex, AgentTransport::CodexApi, Some("codex/gpt-6.2-sol".to_string()), None),
+            fallback_reason: None,
+        };
+        let (conflict_cid, conflict_key) = resolve_conflict_session_and_cache_key(&state, ws_id, &run.id, &s1, &codex_binding).await;
+        assert_eq!(conflict_cid.as_deref(), Some("conv-shared-42"));
+        assert_eq!(conflict_key.as_deref(), Some(group_key.as_str()));
+        assert!(conflict_key.as_deref().unwrap().len() <= 64);
+
+        // Non-resumable conflict transport still receives the exact same <= 64-char unified prompt_cache_key
+        let ag_binding = ResolvedLiveBinding {
+            provider: AgentProvider::Antigravity, transport: AgentTransport::AntigravityConversation,
+            model: Some("pro".to_string()), effort: None, adapter: None,
+            telemetry: resolve_model_telemetry(AgentProvider::Antigravity, AgentTransport::AntigravityConversation, Some("pro".to_string()), None),
+            fallback_reason: None,
+        };
+        let (_, ag_conflict_key) = resolve_conflict_session_and_cache_key(&state, ws_id, &run.id, &s1, &ag_binding).await;
+        assert_eq!(ag_conflict_key.as_deref(), Some(group_key.as_str()));
+
+        // Persisted Antigravity session round-trips incremental tracking and omits already-delivered docs & messages on resume
+        let saved_ag_session = SharedConversationSession {
+            conversation_id: "conv-ag-99".to_string(), provider: AgentProvider::Antigravity, transport: AgentTransport::AntigravityConversation,
+            model: Some("pro".to_string()), turns: vec![], frozen_system_prompt: Some(group.system_prefix.clone()), prefix_sha256: Some(group.prefix_sha256.clone()),
+            seen_doc_versions: group.delivered_doc_versions.clone(), seen_message_ids: group.delivered_message_ids.clone(),
+            seen_handoff_fingerprints: group.delivered_handoff_fingerprints.clone(), seen_supplement_count: 0, seen_task_ids: vec![s1.id.clone()],
+        };
+        save_workspace_shared_session(&state.store, ws_id, Some(&run.id), &format!("task:{}", s1.id), &saved_ag_session).await;
+        let reloaded_ag = load_workspace_shared_session(&state.store, ws_id, Some(&run.id), &format!("task:{}", s1.id)).await.expect("reloaded Antigravity session");
+        assert_eq!(reloaded_ag.seen_doc_versions.get("doc-scoped-1").copied(), Some(2));
+        assert!(reloaded_ag.seen_message_ids.contains(&msg.id));
+
+        let resumed_bundle = build_live_task_prompt_parts(
+            &state, ws_id, Path::new("/tmp/cache-ws"), &run.id, "ag-s1", &s1, &plan, Path::new("/tmp/wt1"), Some(&reloaded_ag),
+        ).await;
+        assert!(!resumed_bundle.delta_prompt.contains("## Scoped Context Docs"), "unchanged scoped doc must not be re-sent on resume");
+        assert!(!resumed_bundle.delta_prompt.contains("Keep prefix static"), "already-seen channel message must not be re-sent on resume");
+        assert_eq!(resumed_bundle.prefix_sha256, group.prefix_sha256);
+    }

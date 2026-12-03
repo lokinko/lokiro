@@ -407,7 +407,7 @@ pub(super) async fn decompose_task_top_down_inner(
     let resolved_ws_root_str =
         crate::workspace_path::resolve_local_workspace_root_path(&workspace_root.to_string_lossy());
     let ws_name_display = ws_info.as_ref().map(|w| w.name.clone()).unwrap_or_else(|| { crate::workspace_path::default_workspace_name_from_path(&resolved_ws_root_str) });
-    let prefix_bundle = build_static_context_prefix(workspace_id, Some(ws_name_display.as_str()), state.http_port, Some(workspace_root), &docs, &parent, &all_tasks_before, &all_edges_before, hint, None);
+    let prefix_bundle = build_static_context_prefix(workspace_id, Some(ws_name_display.as_str()), state.http_port, Some(workspace_root), &docs, &parent, &all_tasks_before, &all_edges_before, None);
     let system_prefix = prefix_bundle.system_prefix;
 
     let parent_packet = build_context_packet(&parent, run_id, &docs, Vec::new(), Vec::new(), Vec::new(), None);
@@ -429,8 +429,6 @@ pub(super) async fn decompose_task_top_down_inner(
 
     let delta_prompt = format!(
         "You are performing Top-Down planning & decomposition in Lokiro for human-created task `{parent_task_id}` (Workspace `{workspace_id}`).\n\
-         Workspace Name: {ws_name_display}\n\
-         Workspace Root Path: `{resolved_ws_root_str}`\n\
          Parent Title: {title}\n\
          Parent Description: {desc}\n\
          Existing children: {existing_count} / {MAX_CHILDREN_PER_PARENT} (you may create at most {target_count} more).\n\
@@ -472,7 +470,7 @@ pub(super) async fn decompose_task_top_down_inner(
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(), run_id: run_id.map(ToString::to_string), step_id: step_id_for_usage.clone(), agent_id: agent_id.clone(), task: parent.clone(),
         workspace_root: resolved_ws_root.clone(), working_dir: resolved_ws_root, mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)), prompt: effective_prompt.clone(), system_prompt: effective_sys_prompt, session_continuation: None,
-        cache_key: Some(format!("lokiro:{workspace_id}:ctx:{}", prefix_bundle.workspace_prefix_hash)), conversation_history: Vec::new(),
+        cache_key: Some(lokiro_core::derive_prompt_cache_key(workspace_id, &prefix_bundle.prefix_sha256)), conversation_history: Vec::new(),
         model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: None, metadata: decompose_meta,
     };
 

@@ -80,12 +80,14 @@ mod prompts;
 mod recovery;
 mod telemetry;
 mod titles_summary;
+mod worktree_gc;
 
 pub use context_cache::*;
 pub use decompose::*;
 pub use prompts::build_cacheable_context_prefix;
 pub use recovery::{recover_orchestrator_state, recover_run, recover_run_with_options};
 pub use titles_summary::{ ApprovalAiSummary, GenerateTaskTitleOutcome, SubmitApprovalSummaryInput, compact_readable_title, generate_concise_task_title, is_overly_long_task_title, submit_approval_summary, summarize_approval_with_model };
+pub use worktree_gc::{ WorkspaceWorktreeInfo, WorkspaceWorktreesInventory, WorktreeProtectionStatus, inspect_workspace_worktrees, prune_workspace_stale_worktrees, reap_stale_worktrees_all_workspaces, shutdown_orchestrator_and_store };
 pub(crate) use live_exec::cleanup_worktree_checkpoints_for_tasks;
 pub(crate) use merge_conflict::cleanup_orphaned_worktree_records;
 pub(crate) use recovery::{clear_approval_merge_pending, mark_approval_merge_pending};
@@ -98,6 +100,7 @@ use prompts::*;
 use recovery::*;
 use telemetry::*;
 use titles_summary::*;
+use worktree_gc::cleanup_terminal_run_worktrees;
 
 #[cfg(test)]
 mod tests;
@@ -308,6 +311,31 @@ pub(super) fn trim_process_memory(trim_working_set: bool) {
     { let _ = trim_working_set; }
 }
 
+fn audit_event_requires_orchestrator_action(ev: &AuditEvent) -> bool {
+    match ev.event_type.as_str() {
+        "task.handoff"
+        | "run.step_completed"
+        | "run.resumed"
+        | "approval.resolved"
+        | "context.patch_resolved"
+        | "run.completed"
+        | "run.failed"
+        | "run.cancelled" => true,
+        "task.updated" => ev.payload.get("status").and_then(Value::as_str) == Some("ready") && ev.run_id.is_some(),
+        _ => false,
+    }
+}
+
+struct WatchdogGuard {
+    state: AppState,
+}
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        self.state.end_watchdog_tick();
+    }
+}
+
 /// Spawns the background orchestrator loop listening to `store.subscribe_audit()`,
 /// orchestrator commands, and the periodic lease TTL + recovery watchdog reaper.
 pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<OrchestratorCommand>) -> JoinHandle<()> {
@@ -328,27 +356,44 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(OrchestratorCommand::DispatchMock { run_id }) => {
-                            if let Err(err) = dispatch_mock_workers(&state, &run_id).await {
-                                tracing::warn!(%run_id, error = %err, "failed to dispatch mock workers");
-                            }
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = dispatch_mock_workers(&state_c, &run_id).await {
+                                    tracing::warn!(%run_id, error = %err, "failed to dispatch mock workers");
+                                }
+                            });
                         }
                         Some(OrchestratorCommand::DispatchLive { run_id }) => {
-                            if let Err(err) = dispatch_live_workers(&state, &run_id).await {
-                                tracing::warn!(%run_id, error = %err, "failed to dispatch live workers");
-                            }
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = dispatch_live_workers(&state_c, &run_id).await {
+                                    tracing::warn!(%run_id, error = %err, "failed to dispatch live workers");
+                                }
+                            });
                         }
                         Some(OrchestratorCommand::RunResumed { run_id }) => {
-                            let mode = resolve_dispatch_mode_for_resume(&state, &run_id).await;
-                            if mode != RunDispatchMode::None {
-                                mark_ready_steps_deferred_if_in_flight(&state, &run_id).await;
-                            }
-                            dispatch_run_for_mode(&state, &run_id, mode, "command.run_resumed").await;
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                let mode = resolve_dispatch_mode_for_resume(&state_c, &run_id).await;
+                                if mode != RunDispatchMode::None {
+                                    mark_ready_steps_deferred_if_in_flight(&state_c, &run_id).await;
+                                }
+                                coalesced_advance_and_dispatch(&state_c, &run_id, false, None, "command.run_resumed").await;
+                            });
                         }
-                        Some(OrchestratorCommand::RunCancelled { run_id }) => { cleanup_run_orchestrator_state(&state, &run_id, true).await; }
+                        Some(OrchestratorCommand::RunCancelled { run_id }) => {
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                cleanup_run_orchestrator_state(&state_c, &run_id, true).await;
+                            });
+                        }
                         Some(OrchestratorCommand::RecoverRun { run_id }) => {
-                            if let Err(err) = recover_run(&state, &run_id).await {
-                                tracing::warn!(%run_id, error = %err, "on-demand run recovery failed");
-                            }
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = recover_run(&state_c, &run_id).await {
+                                    tracing::warn!(%run_id, error = %err, "on-demand run recovery failed");
+                                }
+                            });
                         }
                         Some(OrchestratorCommand::ApprovalResolved {
                             approval_id, approved, continue_with_supplement, auto_redispatch,
@@ -370,19 +415,39 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                 }
                 ev_res = audit_rx.recv() => {
                     match ev_res {
-                        Ok(ev) => handle_audit_event(&state, ev).await,
+                        Ok(ev) => {
+                            if audit_event_requires_orchestrator_action(&ev) {
+                                let state_c = state.clone();
+                                tokio::spawn(async move {
+                                    handle_audit_event(&state_c, ev).await;
+                                });
+                            }
+                        }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => { tracing::debug!(skipped, "orchestrator audit subscriber lagged"); }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 _ = reaper.tick() => {
                     reaper_ticks = reaper_ticks.wrapping_add(1);
-                    if let Err(err) = state.store.expire_stale_leases().await { tracing::debug!(error = %err, "lease TTL reaper failed"); }
-                    let _ = state.lease_mgr.sweep_expired(Utc::now());
-                    state.reconcile_all_leases().await;
-                    state.prune_idle_caches().await;
-                    run_watchdog_tick(&state).await;
-                    if reaper_ticks.is_multiple_of(20) { state.store.compact_memory().await; trim_process_memory(false); }
+                    if !state.try_begin_watchdog_tick() {
+                        tracing::debug!(reaper_ticks, "skipping overlapping orchestrator watchdog tick");
+                        continue;
+                    }
+                    let state_c = state.clone();
+                    let should_compact = reaper_ticks.is_multiple_of(20);
+                    tokio::spawn(async move {
+                        let _guard = WatchdogGuard { state: state_c.clone() };
+                        if let Err(err) = state_c.store.expire_stale_leases().await { tracing::debug!(error = %err, "lease TTL reaper failed"); }
+                        let _ = state_c.lease_mgr.sweep_expired(Utc::now());
+                        state_c.reconcile_all_leases().await;
+                        state_c.prune_idle_caches().await;
+                        run_watchdog_tick(&state_c).await;
+                        if should_compact {
+                            reap_stale_worktrees_all_workspaces(&state_c).await;
+                            state_c.store.compact_memory().await;
+                            trim_process_memory(false);
+                        }
+                    });
                 }
             }
         }
@@ -477,6 +542,8 @@ pub(super) async fn resolve_dispatch_mode_for_resume(state: &AppState, run_id: &
 }
 
 pub(crate) async fn abort_and_checkpoint_superseded_run(state: &AppState, run_id: &str, preserve_checkpoints: bool) {
+    let lifecycle = state.run_lifecycle_lock(run_id).await;
+    let _lifecycle_guard = lifecycle.lock().await;
     let _ = state.store.set_run_decomposing(run_id, false).await;
     let _ = state.store.cancel_runtime_jobs_for_run(run_id, "superseded by new workflow run").await;
     if let Some(handle) = state.active_runs.write().await.remove(run_id) { handle.abort(); }
@@ -506,11 +573,28 @@ pub(crate) async fn abort_and_checkpoint_superseded_run(state: &AppState, run_id
 }
 
 pub(super) async fn cleanup_run_orchestrator_state(state: &AppState, run_id: &str, abort_workers: bool) {
+    let lifecycle = state.run_lifecycle_lock(run_id).await;
+    let _lifecycle_guard = lifecycle.lock().await;
+
+    // Guard against stale async `run.failed`/`run.cancelled` cleanup running after the run was
+    // already reopened to `Running` via `reopen_run_for_resume`.
+    let run_opt = state.store.get_run(run_id).await.ok();
+    if let Some(ref run) = run_opt
+        && !matches!(
+            run.status,
+            lokiro_core::RunStatus::Completed | lokiro_core::RunStatus::Failed | lokiro_core::RunStatus::Cancelled
+        )
+    {
+        tracing::debug!(%run_id, status = ?run.status, "skipping stale terminal cleanup for active run");
+        return;
+    }
+
     let _ = state.store.set_run_decomposing(run_id, false).await;
     state.deferred_redispatch_steps.lock().await.retain(|(rid, _)| rid != run_id);
+    state.throttled_dispatch_runs.lock().await.remove(run_id);
     let _ = state.store.delete_shared_sessions_for_scope(run_id).await;
     let _ = state.lease_mgr.release_for_run(run_id);
-    if let Ok(run) = state.store.get_run(run_id).await {
+    if let Some(ref run) = run_opt {
         let ws_run_scope = workspace_shared_scope(&run.workspace_id, Some(run_id));
         let _ = state.store.delete_shared_sessions_for_scope(&ws_run_scope).await;
         state.reconcile_workspace_leases(&run.workspace_id).await;
@@ -530,6 +614,9 @@ pub(super) async fn cleanup_run_orchestrator_state(state: &AppState, run_id: &st
             let title = state.store.get_task(&item.task_id).await.map(|t| t.title).unwrap_or_else(|_| item.task_id.clone());
             let _ = checkpoint_or_cleanup_worktree(state, &item, &title, "run_terminated").await;
         }
+    }
+    if let Some(ref run) = run_opt {
+        cleanup_terminal_run_worktrees(state, &run.workspace_id, run_id).await;
     }
     state.store.compact_memory().await;
     trim_process_memory(false);

@@ -86,6 +86,7 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
     if ready_steps.is_empty() { return Ok(()); }
 
     let run_override = run_model_override(&state.store, run_id).await;
+    let mut binding_ctx = LiveBindingDispatchContext::load(state, &workspace.id).await;
 
     struct Candidate { step: lokiro_core::RunStep, task: TaskNode, binding: ResolvedLiveBinding }
 
@@ -94,7 +95,7 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         let key = (run_id.to_string(), step.task_id.clone());
         if state.in_flight_steps.lock().await.contains(&key) { continue; }
         let Ok(task) = state.store.get_task(&step.task_id).await else { continue; };
-        let binding = resolve_live_binding(state, &workspace.id, workspace_root, &task, run_override.as_ref()).await;
+        let binding = resolve_live_binding_with_context(state, workspace_root, &task, run_override.as_ref(), &mut binding_ctx).await;
         candidates.push(Candidate { step, task, binding });
     }
 
@@ -128,11 +129,18 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         } else if let Some(single) = items.pop() { individuals.push(single); }
     }
 
+    let max_parallel = state.max_parallel_steps.max(1);
+    let mut capacity_throttled = false;
+
     // 1. Dispatch single-prompt shared sibling batches (AntigravityConversation / AntigravityCli)
     for (gkey, items) in active_batch_groups {
         let mut claimed_items = Vec::new();
         {
             let mut in_flight = state.in_flight_steps.lock().await;
+            if !in_flight.is_empty() && in_flight.len() >= max_parallel {
+                capacity_throttled = true;
+                break;
+            }
             for item in items { let key = (run_id.to_string(), item.step.task_id.clone()); if in_flight.insert(key) { claimed_items.push(item); } }
         }
         if claimed_items.is_empty() { continue; }
@@ -179,77 +187,107 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
     }
 
     // 2. Dispatch multi-turn resumable sibling groups sequentially per parent (parallel across parents)
-    for (gkey, mut items) in resumable_groups {
-        items.sort_by(|a, b| { b.task.priority.cmp(&a.task.priority).then_with(|| a.task.created_at.cmp(&b.task.created_at)).then_with(|| a.task.id.cmp(&b.task.id)) });
-        let mut claimed_items = Vec::new();
-        {
-            let mut in_flight = state.in_flight_steps.lock().await;
-            for item in items { let key = (run_id.to_string(), item.step.task_id.clone()); if in_flight.insert(key) { claimed_items.push(item); } }
-        }
-        if claimed_items.is_empty() { continue; }
-
-        let state_c = state.clone();
-        let workspace_c = workspace.clone();
-        let plan_c = run.compiled_plan.clone();
-        let run_id_c = run_id.to_string();
-        let parent_id_c = gkey.parent_id;
-        let step_items: Vec<(lokiro_core::RunStep, TaskNode)> = claimed_items.into_iter().map(|c| (c.step, c.task)).collect();
-        let register_keys: Vec<(String, String)> = step_items.iter().map(|(s, _)| (run_id_c.clone(), s.task_id.clone())).collect();
-
-        let handle = tokio::spawn(async move {
-            let lock = state_c.workspace_parent_session_lock(&workspace_c.id, Some(&run_id_c), &parent_id_c).await;
-            let _guard = lock.lock().await;
-
-            for (step, _) in &step_items {
-                let res = execute_live_step_with_session(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &step.id, &step.task_id, Some(&parent_id_c)).await;
-
-                let key = (run_id_c.clone(), step.task_id.clone());
-                state_c.finish_in_flight_steps(std::slice::from_ref(&key)).await;
-
-                if let Err(err) = res {
-                    if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
-                        tracing::debug!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step deferred by transient lease/claim contention");
-                    } else {
-                        tracing::warn!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step execution failed");
-                    }
-                    let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
-                    handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
+    if !capacity_throttled {
+        for (gkey, mut items) in resumable_groups {
+            items.sort_by(|a, b| { b.task.priority.cmp(&a.task.priority).then_with(|| a.task.created_at.cmp(&b.task.created_at)).then_with(|| a.task.id.cmp(&b.task.id)) });
+            let mut claimed_items = Vec::new();
+            {
+                let mut in_flight = state.in_flight_steps.lock().await;
+                if !in_flight.is_empty() && in_flight.len() >= max_parallel {
+                    capacity_throttled = true;
+                    break;
                 }
+                for item in items { let key = (run_id.to_string(), item.step.task_id.clone()); if in_flight.insert(key) { claimed_items.push(item); } }
             }
-        });
-        for (rid, tid) in &register_keys {
-            state.register_in_flight_step_handle(rid, tid, handle.abort_handle()).await;
+            if claimed_items.is_empty() { continue; }
+
+            let state_c = state.clone();
+            let workspace_c = workspace.clone();
+            let plan_c = run.compiled_plan.clone();
+            let run_id_c = run_id.to_string();
+            let parent_id_c = gkey.parent_id;
+            let step_items: Vec<(lokiro_core::RunStep, TaskNode)> = claimed_items.into_iter().map(|c| (c.step, c.task)).collect();
+            let register_keys: Vec<(String, String)> = step_items.iter().map(|(s, _)| (run_id_c.clone(), s.task_id.clone())).collect();
+
+            let handle = tokio::spawn(async move {
+                let lock = state_c.workspace_parent_session_lock(&workspace_c.id, Some(&run_id_c), &parent_id_c).await;
+                let _guard = lock.lock().await;
+
+                for (step, _) in &step_items {
+                    let res = execute_live_step_with_session(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &step.id, &step.task_id, Some(&parent_id_c)).await;
+
+                    let key = (run_id_c.clone(), step.task_id.clone());
+                    state_c.finish_in_flight_steps(std::slice::from_ref(&key)).await;
+
+                    if let Err(err) = res {
+                        if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
+                            tracing::debug!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step deferred by transient lease/claim contention");
+                        } else {
+                            tracing::warn!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step execution failed");
+                        }
+                        let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
+                        handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
+                    }
+                }
+            });
+            for (rid, tid) in &register_keys {
+                state.register_in_flight_step_handle(rid, tid, handle.abort_handle()).await;
+            }
         }
     }
 
     // 3. Dispatch remaining individual steps (singletons, parent roll-ups, MCP pull tasks)
-    for item in individuals {
-        let key = (run_id.to_string(), item.step.task_id.clone());
-        { let mut in_flight = state.in_flight_steps.lock().await; if !in_flight.insert(key.clone()) { continue; } }
-
-        let state_cloned = state.clone();
-        let workspace_cloned = workspace.clone();
-        let plan_cloned = run.compiled_plan.clone();
-        let run_id_owned = run_id.to_string();
-        let step = item.step;
-        let task_id_for_register = step.task_id.clone();
-
-        let handle = tokio::spawn(async move {
-            let res = execute_live_step_with_session(&state_cloned, &workspace_cloned.id, Path::new(&workspace_cloned.root_path), &run_id_owned, &plan_cloned, &step.id, &step.task_id, None).await;
-
-            state_cloned.finish_in_flight_steps(std::slice::from_ref(&key)).await;
-
-            if let Err(err) = res {
-                if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
-                    tracing::debug!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live worker step deferred by transient lease/claim contention");
-                } else {
-                    tracing::warn!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live runtime step execution failed");
+    if !capacity_throttled {
+        for item in individuals {
+            let key = (run_id.to_string(), item.step.task_id.clone());
+            {
+                let mut in_flight = state.in_flight_steps.lock().await;
+                if in_flight.len() >= max_parallel {
+                    capacity_throttled = true;
+                    break;
                 }
-                let fallback_agent = format!("live-{}-{}", short_id(&run_id_owned), short_id(&step.task_id));
-                handle_worker_step_error(&state_cloned, &workspace_cloned.id, &run_id_owned, &step.task_id, &fallback_agent, &err).await;
+                if !in_flight.insert(key.clone()) { continue; }
             }
-        });
-        state.register_in_flight_step_handle(run_id, &task_id_for_register, handle.abort_handle()).await;
+
+            let state_cloned = state.clone();
+            let workspace_cloned = workspace.clone();
+            let plan_cloned = run.compiled_plan.clone();
+            let run_id_owned = run_id.to_string();
+            let step = item.step;
+            let pre_resolved = (item.task, item.binding);
+            let task_id_for_register = step.task_id.clone();
+
+            let handle = tokio::spawn(async move {
+                let res = execute_live_step_with_session_and_binding(
+                    &state_cloned,
+                    &workspace_cloned.id,
+                    Path::new(&workspace_cloned.root_path),
+                    &run_id_owned,
+                    &plan_cloned,
+                    &step.id,
+                    &step.task_id,
+                    None,
+                    Some(pre_resolved),
+                ).await;
+
+                state_cloned.finish_in_flight_steps(std::slice::from_ref(&key)).await;
+
+                if let Err(err) = res {
+                    if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
+                        tracing::debug!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live worker step deferred by transient lease/claim contention");
+                    } else {
+                        tracing::warn!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live runtime step execution failed");
+                    }
+                    let fallback_agent = format!("live-{}-{}", short_id(&run_id_owned), short_id(&step.task_id));
+                    handle_worker_step_error(&state_cloned, &workspace_cloned.id, &run_id_owned, &step.task_id, &fallback_agent, &err).await;
+                }
+            });
+            state.register_in_flight_step_handle(run_id, &task_id_for_register, handle.abort_handle()).await;
+        }
+    }
+
+    if capacity_throttled {
+        state.mark_run_throttled(run_id).await;
     }
 
     Ok(())
@@ -265,16 +303,40 @@ pub(super) struct ResolvedLiveBinding {
     pub(super) fallback_reason: Option<String>,
 }
 
+struct LiveBindingDispatchContext {
+    profiles: Vec<lokiro_core::ConnectorProfile>,
+    agy_conv_override: Option<AntigravityConversationAdapter>,
+    mcp_config_written: bool,
+}
+
+impl LiveBindingDispatchContext {
+    async fn load(state: &AppState, workspace_id: &str) -> Self {
+        let profiles = state.store.list_connector_profiles(workspace_id).await.unwrap_or_default();
+        let agy_conv_override = state.antigravity_conversation_override.read().await.clone();
+        Self { profiles, agy_conv_override, mcp_config_written: false }
+    }
+}
+
 pub(super) async fn resolve_live_binding(
     state: &AppState, workspace_id: &str, workspace_root: &Path, task: &TaskNode, override_cfg: Option<&OrchestratorModelOverride>,
 ) -> ResolvedLiveBinding {
-    let profile = if let Some(pid) = task.metadata.get("connector_profile_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-    { state.store.get_connector_profile(pid).await.ok() } else { None };
+    let mut ctx = LiveBindingDispatchContext::load(state, workspace_id).await;
+    resolve_live_binding_with_context(state, workspace_root, task, override_cfg, &mut ctx).await
+}
 
-    let profiles = state.store.list_connector_profiles(workspace_id).await.unwrap_or_default();
+async fn resolve_live_binding_with_context(
+    state: &AppState, workspace_root: &Path, task: &TaskNode, override_cfg: Option<&OrchestratorModelOverride>, ctx: &mut LiveBindingDispatchContext,
+) -> ResolvedLiveBinding {
+    let profile = if let Some(pid) = task.metadata.get("connector_profile_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        match ctx.profiles.iter().find(|p| p.id == pid).cloned() {
+            Some(p) => Some(p),
+            None => state.store.get_connector_profile(pid).await.ok(),
+        }
+    } else {
+        None
+    };
 
-    let agy_conv_override = state.antigravity_conversation_override.read().await.clone();
-    let agy_conv = agy_conv_override.or_else(AntigravityConversationAdapter::from_env);
+    let agy_conv = ctx.agy_conv_override.clone().or_else(AntigravityConversationAdapter::from_env);
 
     let override_provider = override_cfg.and_then(|o| o.provider);
     let mut provider = task.preferred_provider.or_else(|| profile.as_ref().map(|p| p.provider)).or(override_provider).unwrap_or_else(|| {
@@ -283,7 +345,7 @@ pub(super) async fn resolve_live_binding(
             } else if find_binary_in_path("codex").is_some() { AgentProvider::Codex } else { AgentProvider::Antigravity }
         });
 
-    let matching_profile = profile.or_else(|| { profiles.into_iter().find(|p| p.enabled && p.provider == provider) });
+    let matching_profile = profile.or_else(|| { ctx.profiles.iter().find(|p| p.enabled && p.provider == provider).cloned() });
 
     if task.preferred_provider.is_none()
         && override_provider.is_none()
@@ -304,7 +366,10 @@ pub(super) async fn resolve_live_binding(
         AgentTransport, Option<Box<dyn RuntimeAdapter>>, Option<String>,
     ) = match provider {
         AgentProvider::Antigravity => {
-            let _ = AntigravityConnector::write_mcp_config(workspace_root, state.http_port).await;
+            if !ctx.mcp_config_written {
+                let _ = AntigravityConnector::write_mcp_config(workspace_root, state.http_port).await;
+                ctx.mcp_config_written = true;
+            }
             if preferred_transport == Some(AgentTransport::AntigravityCli)
                 && AntigravityCliAdapter::default().is_available()
             {
@@ -397,21 +462,25 @@ async fn persist_live_conversation_checkpoint(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn relay_conversation_state_updates(
+pub(super) async fn relay_conversation_state_updates(
     store: &lokiro_store::Store, workspace_id: &str, run_id: Option<&str>, task_ids: &[&str], ctx: &TelemetryRelayContext, agent_ids: &[&str], conversation_id: &str, provider: AgentProvider, model: Option<&str>,
 ) -> ModelTelemetrySpec {
-    let (snapshot, sync_payload, cid_changed) = {
+    let (snapshot, sync_payload, cid_changed, job_conv_changed) = {
         let mut guard = ctx.shared.lock().await;
+        let prev_model = guard.telemetry.effective_model.clone();
         let changed = guard.conversation_id.as_deref() != Some(conversation_id);
         guard.conversation_id = Some(conversation_id.to_string());
         guard.telemetry.apply_conversation_state(model);
+        let job_changed = changed || prev_model != guard.telemetry.effective_model;
         let sync = ctx.sync_agent_metadata.then(|| guard.mark_sync_needed()).flatten();
-        (guard.telemetry.clone(), sync, changed)
+        (guard.telemetry.clone(), sync, changed, job_changed)
     };
     if let Some((sync_tel, sync_cid)) = sync_payload {
         for aid in agent_ids { sync_agent_model_telemetry(store, aid, &sync_tel, sync_cid.as_deref()).await; }
     }
-    for jid in &ctx.job_ids { let _ = store.update_runtime_job_conversation(jid, conversation_id, snapshot.effective_model.as_deref()).await; }
+    if job_conv_changed {
+        for jid in &ctx.job_ids { let _ = store.update_runtime_job_conversation(jid, conversation_id, snapshot.effective_model.as_deref()).await; }
+    }
     if cid_changed && !task_ids.is_empty() {
         persist_live_conversation_checkpoint(
             store,
@@ -431,17 +500,22 @@ async fn relay_conversation_state_updates(
 }
 
 async fn relay_completed_updates(store: &lokiro_store::Store, ctx: &TelemetryRelayContext, agent_ids: &[&str], raw_output: Option<&Value>, title_target_task_id: Option<(&str, &'static str)>) {
-    let (sync_payload, cid_opt, model_opt) = {
+    let (sync_payload, cid_opt, model_opt, job_conv_changed) = {
         let mut guard = ctx.shared.lock().await;
+        let prev_cid = guard.conversation_id.clone();
+        let prev_model = guard.telemetry.effective_model.clone();
         if let Some(cid) = raw_output.and_then(|v| read_nonempty_json_str(v, "conversation_id")) { guard.conversation_id = Some(cid); }
         guard.telemetry.merge_raw_output(raw_output, None);
+        let job_changed = prev_cid != guard.conversation_id || prev_model != guard.telemetry.effective_model;
         let sync = ctx.sync_agent_metadata.then(|| guard.mark_sync_needed()).flatten();
-        (sync, guard.conversation_id.clone(), guard.telemetry.effective_model.clone())
+        (sync, guard.conversation_id.clone(), guard.telemetry.effective_model.clone(), job_changed)
     };
     if let Some((sync_tel, sync_cid)) = sync_payload {
         for aid in agent_ids { sync_agent_model_telemetry(store, aid, &sync_tel, sync_cid.as_deref()).await; }
     }
-    if let Some(cid) = cid_opt { for jid in &ctx.job_ids { let _ = store.update_runtime_job_conversation(jid, &cid, model_opt.as_deref()).await; } }
+    if job_conv_changed && let Some(cid) = cid_opt {
+        for jid in &ctx.job_ids { let _ = store.update_runtime_job_conversation(jid, &cid, model_opt.as_deref()).await; }
+    }
     if let Some((title_task_id, source)) = title_target_task_id
         && let Some(raw) = raw_output
         && let Some(candidate) = extract_generated_title_from_raw_output(raw)
@@ -514,11 +588,16 @@ pub(super) fn spawn_shared_group_event_relay_with_state(
     tokio::spawn(async move {
         let sibling_count = targets.len();
         let agent_ids: Vec<&str> = targets.iter().map(|(_, aid)| aid.as_str()).collect();
+        let mut active_siblings: HashSet<String> = targets.iter().map(|(tid, _)| tid.clone()).collect();
         while let Some(evt) = events_rx.recv().await {
             if let Some(st) = state.as_ref() {
                 match &evt {
                     AdapterEvent::Progress { .. } | AdapterEvent::ConversationState { .. } | AdapterEvent::ToolCall { .. } | AdapterEvent::OutputDelta { .. } => {
-                        for (tid, _) in &targets { st.touch_in_flight_step(&run_id, tid).await; }
+                        for (tid, _) in &targets {
+                            if active_siblings.contains(tid) {
+                                st.touch_in_flight_step(&run_id, tid).await;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -526,8 +605,13 @@ pub(super) fn spawn_shared_group_event_relay_with_state(
             match evt {
                 AdapterEvent::Progress { percent, message, .. } => {
                     for (tid, aid) in &targets {
-                        if is_task_actively_running(&store, tid).await {
-                            let _ = store.report_task_progress(&workspace_id, Some(&run_id), tid, aid, percent, &message).await;
+                        if !active_siblings.contains(tid) { continue; }
+                        match store.report_task_progress(&workspace_id, Some(&run_id), tid, aid, percent, &message).await {
+                            Ok(_) => {}
+                            Err(LokiroError::Conflict(_)) | Err(LokiroError::NotFound(_)) => {
+                                active_siblings.remove(tid);
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -535,8 +619,14 @@ pub(super) fn spawn_shared_group_event_relay_with_state(
                     let check_active = run_state == "RUN_STATE_RUNNING" || run_state == "starting";
                     let mut active_task_ids: Vec<String> = Vec::new();
                     for (tid, _) in &targets {
-                        if !check_active || is_task_actively_running(&store, tid).await {
+                        if !check_active {
                             active_task_ids.push(tid.clone());
+                        } else if active_siblings.contains(tid) {
+                            if is_task_actively_running(&store, tid).await {
+                                active_task_ids.push(tid.clone());
+                            } else {
+                                active_siblings.remove(tid);
+                            }
                         }
                     }
                     let task_id_refs: Vec<&str> = active_task_ids.iter().map(String::as_str).collect();
@@ -577,18 +667,14 @@ pub(super) async fn checkpoint_or_cleanup_worktree(
 ) -> bool {
     let wt_exists = item.worktree.worktree_path.exists() && item.worktree.worktree_path.join(".git").exists();
     let has_progress = if wt_exists {
-        let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(
+        let (diff_opt, has_commits) = commit_worktree_and_check_ahead(
             state,
             &item.worktree,
             &item.target_branch,
             &item.task_id,
             &format!("checkpoint: {task_title} ({reason})"),
         ).await;
-        if has_commits {
-            true
-        } else {
-            state.worktree_mgr.capture_diff_summary(&item.worktree.worktree_path).await.map(|d| !d.changed_files.is_empty()).unwrap_or(false)
-        }
+        has_commits || diff_opt.is_some()
     } else {
         state.worktree_mgr.has_commits_ahead(&item.worktree.repo_root, &item.worktree.branch, &item.target_branch).await
     };
@@ -742,6 +828,16 @@ pub(super) async fn provision_step_worktree(
 pub(super) async fn reconcile_task_outcome(
     state: &AppState, workspace_id: &str, run_id: &str, compiled_plan: &CompiledPlan, task: &TaskNode, agent_id: &str, outcome_summary: &str, worktree_pair: Option<(lokiro_runtime::WorktreeInfo, String)>,
 ) -> LokiroResult<()> {
+    reconcile_task_outcome_with_precomputed_commit(
+        state, workspace_id, run_id, compiled_plan, task, agent_id, outcome_summary, worktree_pair, None,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_task_outcome_with_precomputed_commit(
+    state: &AppState, workspace_id: &str, run_id: &str, compiled_plan: &CompiledPlan, task: &TaskNode, agent_id: &str, outcome_summary: &str, worktree_pair: Option<(lokiro_runtime::WorktreeInfo, String)>,
+    mut precomputed_commit: Option<(Option<String>, bool)>,
+) -> LokiroResult<()> {
     let task_id = task.id.as_str();
     let current_task = state.store.get_task(task_id).await?;
     match current_task.status {
@@ -749,7 +845,10 @@ pub(super) async fn reconcile_task_outcome(
             let mut diff_summary = None;
             let mut has_worktree_commits = false;
             if let Some((ref wt_info, ref target_branch)) = worktree_pair {
-                let (diff_opt, has_commits) = commit_worktree_and_check_ahead(state, wt_info, target_branch, task_id, &task.title).await;
+                let (diff_opt, has_commits) = match precomputed_commit.take() {
+                    Some(res) => res,
+                    None => commit_worktree_and_check_ahead(state, wt_info, target_branch, task_id, &task.title).await,
+                };
                 diff_summary = diff_opt;
                 has_worktree_commits = has_commits;
             }
@@ -856,7 +955,10 @@ pub(super) async fn reconcile_task_outcome(
             let _ = state.lease_mgr.release_for_task(task_id);
             state.reconcile_workspace_leases(workspace_id).await;
             if let Some((wt_info, target_branch)) = worktree_pair {
-                let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(state, &wt_info, &target_branch, task_id, &task.title).await;
+                let (_diff_opt, has_commits) = match precomputed_commit.take() {
+                    Some(res) => res,
+                    None => commit_worktree_and_check_ahead(state, &wt_info, &target_branch, task_id, &task.title).await,
+                };
                 let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
                 if has_commits {
                     let item = peek_pending_worktree_merge_item(&state.store, run_id, task_id).await.unwrap_or(pending);
@@ -889,7 +991,10 @@ pub(super) async fn reconcile_task_outcome(
             let _ = state.lease_mgr.release_for_task(task_id);
             state.reconcile_workspace_leases(workspace_id).await;
             if let Some((wt_info, target_branch)) = worktree_pair {
-                let (_diff_opt, has_commits) = commit_worktree_and_check_ahead(state, &wt_info, &target_branch, task_id, &task.title).await;
+                let (_diff_opt, has_commits) = match precomputed_commit.take() {
+                    Some(res) => res,
+                    None => commit_worktree_and_check_ahead(state, &wt_info, &target_branch, task_id, &task.title).await,
+                };
                 let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
                 if has_commits {
                     let _ = persist_pending_worktree_merge(&state.store, &pending).await;
@@ -944,10 +1049,25 @@ pub(super) async fn merge_task_metadata(state: &AppState, task_id: &str, patch_e
 pub(super) async fn execute_live_step_with_session(
     state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, compiled_plan: &CompiledPlan, step_id: &str, task_id: &str, session_parent_override: Option<&str>,
 ) -> LokiroResult<()> {
-    let task = state.store.get_task(task_id).await?;
-    let run_override = run_model_override(&state.store, run_id).await;
-    let binding =
-        resolve_live_binding(state, workspace_id, workspace_root, &task, run_override.as_ref()).await;
+    execute_live_step_with_session_and_binding(
+        state, workspace_id, workspace_root, run_id, compiled_plan, step_id, task_id, session_parent_override, None,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_live_step_with_session_and_binding(
+    state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, compiled_plan: &CompiledPlan, step_id: &str, task_id: &str, session_parent_override: Option<&str>,
+    pre_resolved: Option<(TaskNode, ResolvedLiveBinding)>,
+) -> LokiroResult<()> {
+    let (task, binding) = match pre_resolved {
+        Some(pair) => pair,
+        None => {
+            let task = state.store.get_task(task_id).await?;
+            let run_override = run_model_override(&state.store, run_id).await;
+            let binding = resolve_live_binding(state, workspace_id, workspace_root, &task, run_override.as_ref()).await;
+            (task, binding)
+        }
+    };
 
     let Some(adapter) = binding.adapter else {
         let _ = state.store.append_audit_event(
@@ -1010,6 +1130,7 @@ pub(super) async fn execute_live_step_with_session(
         };
         if let Some(s) = prior_ag_session {
             session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
+            compatible_session = Some(s);
             session_strategy = "task_resume";
             session_key = Some(task_session_key.clone());
         }
@@ -1084,11 +1205,16 @@ pub(super) async fn execute_live_step_with_session(
     let claimed = state.store.claim_task_atomic(workspace_id, Some(run_id), task_id, &agent_id, Some(600)).await?;
     state.track_leases(&claimed.leases);
 
-    let all_tasks = state.store.list_tasks(workspace_id, None).await.unwrap_or_default();
-    let is_parent_rollup = is_parent_rollup_task(compiled_plan, &task, &all_tasks);
+    let (is_parent_rollup, child_task_ids) = if is_known_leaf_in_plan(compiled_plan, &task.id) {
+        (false, Vec::new())
+    } else {
+        let all_tasks = state.store.list_tasks(workspace_id, None).await.unwrap_or_default();
+        let is_rollup = is_parent_rollup_task(compiled_plan, &task, &all_tasks);
+        let children = if is_rollup { collect_rollup_child_task_ids(compiled_plan, &task, &all_tasks) } else { Vec::new() };
+        (is_rollup, children)
+    };
     let step_phase: &'static str = if is_parent_rollup { "optimizing" } else { "executing" };
     let step_role: &'static str = if is_parent_rollup { "parent_rollup" } else { "leaf" };
-    let child_task_ids = if is_parent_rollup { collect_rollup_child_task_ids(compiled_plan, &task, &all_tasks) } else { Vec::new() };
 
     let step_job = state.store.create_runtime_job(RuntimeJob {
             id: String::new(), workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), task_id: task_id.to_string(), job_kind: RuntimeJobKind::Step,
@@ -1139,7 +1265,7 @@ pub(super) async fn execute_live_step_with_session(
         enrich_workspace_exec_metadata(state, &mut exec_metadata, workspace_id, workspace_root).await;
     if let Some(obj) = exec_metadata.as_object_mut() { obj.insert("fallback_full_prompt".to_string(), json!(prompt_bundle.fallback_full_prompt)); }
 
-    let cache_key = Some(format!("lokiro:{}:ctx:{}", workspace_id, prompt_bundle.workspace_prefix_hash));
+    let cache_key = Some(lokiro_core::derive_prompt_cache_key(workspace_id, &prompt_bundle.prefix_sha256));
 
     let approval_callback = if binding.transport == AgentTransport::CodexAppServer {
         Some(spawn_approval_bridge_relay( state.clone(), workspace_id.to_string(), Some(run_id.to_string()), Some(task_id.to_string()), Some(agent_id.clone()), ).into_callback())
@@ -1347,7 +1473,13 @@ pub(super) async fn execute_live_shared_group(
     }
 
     let prompt_entries: Vec<(&TaskNode, &str, &Path)> = prepared.iter().map(|p| (&p.task, p.agent_id.as_str(), p.working_dir.as_path())).collect();
-    let (static_system_prefix, dynamic_batch_body, workspace_prefix_hash) = build_shared_group_prompt(state, workspace_id, workspace_root, run_id, parent_task_id, &parent_title, compiled_plan, &prompt_entries).await;
+    let group_prompt = build_shared_group_prompt(state, workspace_id, workspace_root, run_id, parent_task_id, &parent_title, compiled_plan, &prompt_entries).await;
+    let static_system_prefix = group_prompt.system_prefix;
+    let dynamic_batch_body = group_prompt.dynamic_body;
+    let group_prefix_sha256 = group_prompt.prefix_sha256;
+    let group_delivered_docs = group_prompt.delivered_doc_versions;
+    let group_delivered_messages = group_prompt.delivered_message_ids;
+    let group_delivered_handoffs = group_prompt.delivered_handoff_fingerprints;
 
     let lead = &prepared[0];
     let targets: Vec<(String, String)> = prepared.iter().map(|p| (p.task.id.clone(), p.agent_id.clone())).collect();
@@ -1384,7 +1516,7 @@ pub(super) async fn execute_live_shared_group(
         workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), step_id: step_id_for_usage.clone(), agent_id: lead.agent_id.clone(), task: group_anchor_task,
         workspace_root: resolved_ws_root.clone(), working_dir: resolved_ws_root, mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
         prompt: effective_group_prompt, system_prompt: effective_group_sys_prompt, session_continuation: None,
-        cache_key: Some(format!("lokiro:{workspace_id}:ctx:{workspace_prefix_hash}")), conversation_history: Vec::new(), model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: None, metadata: group_meta,
+        cache_key: Some(lokiro_core::derive_prompt_cache_key(workspace_id, &group_prefix_sha256)), conversation_history: Vec::new(), model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: None, metadata: group_meta,
     };
 
     let outcome = match adapter.execute(ctx, events_tx).await {
@@ -1398,11 +1530,10 @@ pub(super) async fn execute_live_shared_group(
     ).await;
 
     if let Some(ref cid) = conv_id {
-        let prefix_sha = short_sha256(&static_system_prefix);
         let session = SharedConversationSession {
             conversation_id: cid.clone(), provider: binding.provider, transport: binding.transport, model: final_telemetry.effective_model.clone(), turns: Vec::new(),
-            frozen_system_prompt: Some(static_system_prefix), prefix_sha256: Some(prefix_sha), seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(),
-            seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: prepared.iter().map(|p| p.task.id.clone()).collect(),
+            frozen_system_prompt: Some(static_system_prefix), prefix_sha256: Some(group_prefix_sha256), seen_doc_versions: group_delivered_docs, seen_message_ids: group_delivered_messages,
+            seen_handoff_fingerprints: group_delivered_handoffs, seen_supplement_count: 0, seen_task_ids: prepared.iter().map(|p| p.task.id.clone()).collect(),
         };
         save_workspace_shared_session(&state.store, workspace_id, Some(run_id), parent_task_id, &session).await;
         merge_task_metadata(state, parent_task_id, &[("shared_conversation_id", json!(cid)), ("workspace_id", json!(workspace_id))]).await;
@@ -1412,9 +1543,43 @@ pub(super) async fn execute_live_shared_group(
         maybe_sync_generated_task_title(&state.store, parent_task_id, &candidate, "shared_execution_outcome").await;
     }
 
-    for p in prepared {
-        if let Some(ref cid) = conv_id { sync_shared_conv_meta(state, &p.task.id, cid, binding.provider, binding.transport, None).await; }
-        if let Err(err) = reconcile_task_outcome(state, workspace_id, run_id, compiled_plan, &p.task, &p.agent_id, &outcome.summary, p.worktree_pair).await
+    // Parallelize independent worktree diff/commit across all siblings before serializing merges
+    // onto the shared target branch inside `reconcile_task_outcome_with_precomputed_commit`.
+    type WorktreeCommitResult = (Option<String>, bool);
+    let mut precomputed_commits: Vec<Option<WorktreeCommitResult>> = vec![None; prepared.len()];
+    {
+        let mut commit_set: JoinSet<(usize, Option<WorktreeCommitResult>)> = JoinSet::new();
+        for (idx, p) in prepared.iter().enumerate() {
+            let state_c = state.clone();
+            let task_id = p.task.id.clone();
+            let task_title = p.task.title.clone();
+            let wt_opt = p.worktree_pair.clone();
+            let cid_opt = conv_id.clone();
+            let provider = binding.provider;
+            let transport = binding.transport;
+            commit_set.spawn(async move {
+                if let Some(ref cid) = cid_opt {
+                    sync_shared_conv_meta(&state_c, &task_id, cid, provider, transport, None).await;
+                }
+                let commit_res = if let Some((ref wt_info, ref target_branch)) = wt_opt {
+                    Some(commit_worktree_and_check_ahead(&state_c, wt_info, target_branch, &task_id, &task_title).await)
+                } else {
+                    None
+                };
+                (idx, commit_res)
+            });
+        }
+        while let Some(joined) = commit_set.join_next().await {
+            if let Ok((idx, commit_res)) = joined {
+                precomputed_commits[idx] = commit_res;
+            }
+        }
+    }
+
+    for (p, precomputed) in prepared.into_iter().zip(precomputed_commits) {
+        if let Err(err) = reconcile_task_outcome_with_precomputed_commit(
+            state, workspace_id, run_id, compiled_plan, &p.task, &p.agent_id, &outcome.summary, p.worktree_pair, precomputed,
+        ).await
         { let _ = state.store.finish_runtime_job(&p.job_id, RuntimeJobStatus::Failed, Some(&err.to_string())).await; return Err(err); }
         let _ = state.store.finish_runtime_job(&p.job_id, RuntimeJobStatus::Completed, None).await;
     }
@@ -1423,19 +1588,21 @@ pub(super) async fn execute_live_shared_group(
 }
 
 pub(super) async fn commit_worktree_and_check_ahead(state: &AppState, wt_info: &lokiro_runtime::WorktreeInfo, target_branch: &str, task_id: &str, task_title: &str) -> (Option<String>, bool) {
+    // Serialize only per-worktree path (never workspace `repo_root`) so distinct task worktrees
+    // diff & commit in parallel without blocking `repo_root` creates/merges, while concurrent
+    // commits against the exact same worktree never race on its index.
+    let wt_lock = state.repo_lock(wt_info.worktree_path.clone()).await;
+    let _wt_guard = wt_lock.lock().await;
     let diff_summary = match state.worktree_mgr.capture_diff_summary(&wt_info.worktree_path).await
     { Ok(diff) if !diff.changed_files.is_empty() => { Some(format!("{} files: {}", diff.changed_files.len(), diff.stat)) } _ => None };
-    let committed = {
-        let lock = state.repo_lock(wt_info.repo_root.clone()).await;
-        let _guard = lock.lock().await;
-        match state.worktree_mgr.commit_worktree_changes(&wt_info.worktree_path, &format!("lokiro({}): {}", short_id(task_id), task_title)).await {
-            Ok(sha_opt) => sha_opt,
-            Err(err) => {
-                tracing::warn!(worktree = %wt_info.worktree_path.display(), task_id = %task_id, error = %err, "commit_worktree_changes failed");
-                None
-            }
+    let committed = match state.worktree_mgr.commit_worktree_changes(&wt_info.worktree_path, &format!("lokiro({}): {}", short_id(task_id), task_title)).await {
+        Ok(sha_opt) => sha_opt,
+        Err(err) => {
+            tracing::warn!(worktree = %wt_info.worktree_path.display(), task_id = %task_id, error = %err, "commit_worktree_changes failed");
+            None
         }
     };
+    drop(_wt_guard);
     let has_commits = committed.is_some()
         || state.worktree_mgr.has_commits_ahead(&wt_info.repo_root, &wt_info.branch, target_branch).await;
     (diff_summary, has_commits)

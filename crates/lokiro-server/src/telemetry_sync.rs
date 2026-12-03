@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -15,8 +15,46 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use lokiro_core::{ AgentProvider, AgentTransport, AuditEvent, LlmUsageRecord, default_context_window, estimate_tokens };
 use lokiro_store::Store;
 
+/// Default short TTL for skipping redundant workspace telemetry scans when `(workspace_id, latest_seq)` is unchanged.
+pub const WORKSPACE_TELEMETRY_SYNC_DEDUP_TTL: Duration = Duration::from_secs(20);
+const MAX_WORKSPACE_TELEMETRY_SYNC_CACHE_ENTRIES: usize = 256;
+
 type TranscriptCacheKey = (String, PathBuf, Option<String>, usize, Option<String>, String);
 type TranscriptFingerprint = (u64, u128);
+type WorkspaceSyncCacheKey = (PathBuf, String);
+
+#[derive(Debug, Clone, Copy)]
+struct WorkspaceSyncFingerprint {
+    max_audit_seq: i64,
+    event_count: usize,
+    synced_at: Instant,
+}
+
+fn workspace_telemetry_sync_dedup_ttl() -> Duration {
+    if let Ok(raw) = std::env::var("LOKIRO_TELEMETRY_SYNC_DEDUP_TTL_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs);
+    }
+    WORKSPACE_TELEMETRY_SYNC_DEDUP_TTL
+}
+
+fn workspace_sync_cache() -> &'static Mutex<HashMap<WorkspaceSyncCacheKey, WorkspaceSyncFingerprint>> {
+    static CACHE: OnceLock<Mutex<HashMap<WorkspaceSyncCacheKey, WorkspaceSyncFingerprint>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Invalidates cached `(brain_dir, workspace_id, max_audit_seq)` telemetry sync fingerprints.
+pub fn invalidate_workspace_telemetry_sync_cache(workspace_id: Option<&str>) {
+    if let Ok(mut guard) = workspace_sync_cache().lock() {
+        if let Some(ws_id) = workspace_id {
+            guard.retain(|(_, cached_ws), _| cached_ws != ws_id);
+        } else {
+            guard.clear();
+        }
+    }
+}
 
 fn transcript_fingerprint_cache() -> &'static Mutex<HashMap<TranscriptCacheKey, TranscriptFingerprint>>
 {
@@ -73,8 +111,27 @@ pub struct ConversationBinding {
 
 /// Scans `audit_events` for Antigravity `conversation_id`s, parses their local `transcript.jsonl`
 /// turns, and idempotently upserts them into SQLite (`llm_usage_records`).
+///
+/// Deduplicates repeated calls for the same `(brain_dir, workspace_id, max_audit_seq)` within a
+/// short TTL so periodic dashboard polling avoids rescanning thousands of audit events & stat calls.
 pub async fn sync_workspace_antigravity_telemetry(store: &Store, workspace_id: &str, audit_events: &[AuditEvent]) -> usize {
+    if audit_events.is_empty() { return 0; }
     let Some(brain_dir) = resolve_antigravity_brain_dir() else { return 0; };
+
+    let max_audit_seq = audit_events.iter().map(|ev| ev.seq).max().unwrap_or(0);
+    let event_count = audit_events.len();
+    let dedup_ttl = workspace_telemetry_sync_dedup_ttl();
+    let ws_cache_key: WorkspaceSyncCacheKey = (brain_dir.clone(), workspace_id.to_string());
+
+    if !dedup_ttl.is_zero()
+        && let Ok(guard) = workspace_sync_cache().lock()
+        && let Some(prev) = guard.get(&ws_cache_key)
+        && prev.max_audit_seq == max_audit_seq
+        && prev.event_count == event_count
+        && prev.synced_at.elapsed() < dedup_ttl
+    {
+        return 0;
+    }
 
     let mut bindings: BTreeMap<String, ConversationBinding> = BTreeMap::new();
     for ev in audit_events {
@@ -103,18 +160,36 @@ pub async fn sync_workspace_antigravity_telemetry(store: &Store, workspace_id: &
         if model.is_some() { entry.fallback_model = model; }
     }
 
-    if bindings.is_empty() { return 0; }
-
     let mut all_records = Vec::new();
     for (conv_id, binding) in &bindings {
         let mut parsed = parse_conversation_transcript_if_changed(&brain_dir, conv_id, binding).await;
         all_records.append(&mut parsed);
     }
 
-    if all_records.is_empty() { return 0; }
+    let upserted = if all_records.is_empty() {
+        Ok(0)
+    } else {
+        store.upsert_llm_usage_batch(all_records).await
+    };
 
-    match store.upsert_llm_usage_batch(all_records).await {
-        Ok(n) => n,
+    match upserted {
+        Ok(n) => {
+            if !dedup_ttl.is_zero()
+                && let Ok(mut guard) = workspace_sync_cache().lock()
+            {
+                if guard.len() >= MAX_WORKSPACE_TELEMETRY_SYNC_CACHE_ENTRIES {
+                    guard.retain(|_, v| v.synced_at.elapsed() < dedup_ttl);
+                    if guard.len() >= MAX_WORKSPACE_TELEMETRY_SYNC_CACHE_ENTRIES {
+                        guard.clear();
+                    }
+                }
+                guard.insert(
+                    ws_cache_key,
+                    WorkspaceSyncFingerprint { max_audit_seq, event_count, synced_at: Instant::now() },
+                );
+            }
+            n
+        }
         Err(err) => { tracing::warn!(error = %err, "failed to upsert Antigravity transcript telemetry batch"); 0 }
     }
 }
@@ -125,7 +200,10 @@ pub async fn sync_single_antigravity_conversation(store: &Store, conv_id: &str, 
     let records = parse_conversation_transcript_if_changed(&brain_dir, conv_id, binding).await;
     if records.is_empty() { return 0; }
     match store.upsert_llm_usage_batch(records).await {
-        Ok(n) => n,
+        Ok(n) => {
+            invalidate_workspace_telemetry_sync_cache(Some(&binding.workspace_id));
+            n
+        }
         Err(err) => { tracing::warn!(error = %err, conv_id = %conv_id, "failed to sync single Antigravity conversation telemetry"); 0 }
     }
 }

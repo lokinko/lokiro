@@ -186,12 +186,23 @@ pub(super) async fn resolve_conflict_session_and_cache_key(
     state: &AppState, workspace_id: &str, run_id: &str, task: &TaskNode, binding: &ResolvedLiveBinding,
 ) -> (Option<String>, Option<String>) {
     let session_key = task.parent_task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&task.id);
-    let cache_key = Some(format!("lokiro:{workspace_id}:{session_key}"));
+    let mut prior_session = load_workspace_shared_session(&state.store, workspace_id, Some(run_id), session_key).await;
+    if prior_session.is_none() && session_key != task.id {
+        prior_session = load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &format!("task:{}", task.id)).await;
+    }
+    if prior_session.is_none() && session_key != task.id {
+        prior_session = load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task.id).await;
+    }
+
+    let prefix_seed = prior_session
+        .as_ref()
+        .and_then(|s| s.prefix_sha256.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_key);
+    let cache_key = Some(lokiro_core::derive_prompt_cache_key(workspace_id, prefix_seed));
 
     if !is_resumable_transport(binding.transport) || !shared_conversation_enabled(task) { return (None, cache_key); }
-
-    let mut prior_session = match load_shared_session(&state.store, run_id, session_key).await { Some(s) => Some(s), None => load_shared_session(&state.store, &format!("ws:{workspace_id}"), session_key).await };
-    if prior_session.is_none() && session_key != task.id { prior_session = load_shared_session(&state.store, run_id, &task.id).await; }
 
     if let Some(session) = prior_session
         && session.provider == binding.provider
@@ -695,11 +706,13 @@ pub(super) fn collect_rollup_child_task_ids(compiled_plan: &CompiledPlan, task: 
     ids
 }
 
+pub(super) fn is_known_leaf_in_plan(compiled_plan: &CompiledPlan, task_id: &str) -> bool {
+    compiled_plan.leaf_task_ids.iter().any(|id| id == task_id)
+        || compiled_plan.tasks.iter().find(|t| t.task_id == task_id).is_some_and(|t| t.is_leaf)
+}
+
 pub(super) fn is_parent_rollup_task(compiled_plan: &CompiledPlan, task: &TaskNode, all_tasks: &[TaskNode]) -> bool {
-    if compiled_plan.leaf_task_ids.iter().any(|id| id == &task.id)
-    { return false; }
-    let planned_is_leaf = compiled_plan.tasks.iter().find(|t| t.task_id == task.id).is_some_and(|t| t.is_leaf);
-    if planned_is_leaf { return false; }
+    if is_known_leaf_in_plan(compiled_plan, &task.id) { return false; }
     !collect_rollup_child_task_ids(compiled_plan, task, all_tasks).is_empty()
 }
 
@@ -872,13 +885,16 @@ pub(super) async fn finalize_worktree_merge_inner(
 
         match round_outcome {
             ConflictRoundOutcome::ReadyToMerge { summary } => {
+                // Commit resolved conflict exclusively inside the task's isolated worktree BEFORE
+                // acquiring the shared repository lock for the target-branch merge.
+                let commit_msg = format!("lokiro({}): resolve merge conflict with {}", short_id(&item.task_id), cp_task_id.as_deref().map(short_id).unwrap_or_else(|| item.target_branch.clone()));
+                state.worktree_mgr.commit_conflict_resolution(&item.worktree.worktree_path, &commit_msg).await?;
+                worktree_merge_prepared = false;
+                prepared_target_head = None;
+
                 let merge_attempt = {
                     let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
                     let _guard = lock.lock().await;
-                    let commit_msg = format!("lokiro({}): resolve merge conflict with {}", short_id(&item.task_id), cp_task_id.as_deref().map(short_id).unwrap_or_else(|| item.target_branch.clone()));
-                    state.worktree_mgr.commit_conflict_resolution(&item.worktree.worktree_path, &commit_msg).await?;
-                    worktree_merge_prepared = false;
-                    prepared_target_head = None;
                     state.worktree_mgr.merge_worktree_to_base_detailed(&item.worktree.repo_root, &item.worktree.branch, &item.target_branch).await?
                 };
 
@@ -1032,10 +1048,11 @@ pub(super) async fn retry_conflict_resolution(state: &AppState, conflict_id: &st
 
 pub(super) async fn cleanup_worktree_only(state: &AppState, item: &PendingWorktreeMerge) -> LokiroResult<()> {
     let _ = take_pending_worktree_merge_item(&state.store, &item.run_id, &item.task_id).await;
-    let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
-    let _guard = lock.lock().await;
-
-    state.worktree_mgr.cleanup_worktree(&item.worktree.repo_root, &item.worktree.worktree_path, Some(&item.worktree.branch)).await?;
+    {
+        let lock = state.repo_lock(item.worktree.repo_root.clone()).await;
+        let _guard = lock.lock().await;
+        state.worktree_mgr.cleanup_worktree(&item.worktree.repo_root, &item.worktree.worktree_path, Some(&item.worktree.branch)).await?;
+    }
 
     let ws_id = state.store.get_run(&item.run_id).await?.workspace_id;
     let _ = state.store.append_audit_event(&ws_id, Some(&item.run_id), Some(&item.task_id), None, "worktree.removed", "system", json!({ "branch": item.worktree.branch, "worktree_path": item.worktree.worktree_path.to_string_lossy() })).await;

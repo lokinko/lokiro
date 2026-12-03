@@ -1,4 +1,8 @@
+use std::io::{BufRead, BufReader, Read};
+
 use super::*;
+
+pub use lokiro_core::sanitize_context_summary;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(super) struct PersistedSharedSessionV2 {
@@ -41,56 +45,14 @@ pub const DEFAULT_SHARED_SESSION_MAX_TOKENS: usize = 4_096;
 /// Maximum tokens kept for the auto-cached Workspace Architecture & Hot-File Map.
 pub const WORKSPACE_ARCH_MAP_MAX_TOKENS: usize = 1_050;
 
+/// Maximum tokens kept for per-task scoped file & symbol hints in the volatile task delta.
+pub const SCOPED_FILE_HINTS_MAX_TOKENS: usize = 320;
+
 /// Derives a deterministic `<= 64`-character KV-cache routing key (`lokiro:<ws8>:<prefix16>`)
-/// from `(workspace_id, sha256(system_prefix))`.
+/// by delegating to `lokiro_core::derive_prompt_cache_key`.
 pub fn derive_prefix_cache_key(workspace_id: &str, system_prefix: &str) -> String {
-    let ws8: String = workspace_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(8).collect();
-    let ws_tag = if ws8.is_empty() { "ws" } else { ws8.as_str() };
-    let hex = sha256_hex(format!("{workspace_id}\n{system_prefix}").as_bytes());
-    let prefix16 = &hex[..16];
-    format!("lokiro:{ws_tag}:{prefix16}")
-}
-
-pub(super) fn is_echo_boilerplate_line(lower: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "lokiro workspace ", "you are executing lokiro", "you are performing top-down planning", "you are collaborating inside lokiro", "workflow execution order:",
-        "lokiro mcp server url:", "mcp server url:", "working directory:", "required handoff call:", "inherited parent understanding: lokiro workspace",
-        "- inherited parent understanding: lokiro workspace", "inherited parent understanding: you are executing lokiro", "- inherited parent understanding: you are executing lokiro",
-    ];
-    PREFIXES.iter().any(|p| lower.starts_with(p))
-}
-
-pub(super) fn is_echo_boilerplate_heading(lower: &str) -> bool {
-    const HEADINGS: &[&str] = &[
-        "## master context", "## inherited ancestor", "## shared sibling plan", "## shared sibling execution batch", "## shared batch instructions",
-        "## workspace architecture", "## task", "## task-scoped context", "## instructions", "## upstream handoffs", "## recent visible channel messages", "### sibling subtask",
-    ];
-    HEADINGS.iter().any(|h| lower.starts_with(h))
-}
-
-/// Filters echoed Lokiro prompt headers/sections from summaries and bounds output to `max_tokens`.
-pub fn sanitize_context_summary(raw: &str, max_tokens: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || max_tokens == 0 { return String::new(); }
-    let mut kept: Vec<&str> = Vec::new();
-    let mut skipping_section = false;
-    let mut prev_blank = false;
-
-    for line in trimmed.lines() {
-        let t = line.trim();
-        let lower = t.to_ascii_lowercase();
-        if t.is_empty() { if !skipping_section && !kept.is_empty() && !prev_blank { kept.push(""); prev_blank = true; } continue; }
-        if is_echo_boilerplate_line(&lower) { continue; }
-        if is_echo_boilerplate_heading(&lower) { skipping_section = true; continue; }
-        if skipping_section { if t.starts_with("## ") { skipping_section = false; } else { continue; } }
-        kept.push(t);
-        prev_blank = false;
-    }
-
-    while kept.last().is_some_and(|l| l.is_empty()) { kept.pop(); }
-    let cleaned = kept.join("\n");
-    if cleaned.trim().is_empty() { return String::new(); }
-    truncate_to_token_budget(cleaned.trim(), max_tokens)
+    let prefix_sha = short_sha256(system_prefix);
+    lokiro_core::derive_prompt_cache_key(workspace_id, &prefix_sha)
 }
 
 /// Cleans a Planner `decomposition_summary`, falling back to a compact structured overview
@@ -174,6 +136,77 @@ pub(super) fn path_mtime_stamp(path: &Path) -> Option<(u64, u128)> {
     Some((meta.len(), mtime))
 }
 
+fn is_ignored_dir_name(name: &str) -> bool {
+    matches!(name, "target" | "node_modules" | ".git" | ".lokiro" | "dist" | "build" | ".next" | ".agents") || name.starts_with('.')
+}
+
+fn is_supported_source_ext(ext: &str) -> bool {
+    matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "sql")
+}
+
+pub(super) fn is_test_source_path(rel: &str) -> bool {
+    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+    if lower.starts_with("tests/")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+        || lower.starts_with("__tests__/")
+    {
+        return true;
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    file_name.ends_with(".test.ts")
+        || file_name.ends_with(".test.tsx")
+        || file_name.ends_with(".test.js")
+        || file_name.ends_with(".test.jsx")
+        || file_name.ends_with(".spec.ts")
+        || file_name.ends_with(".spec.tsx")
+        || file_name.ends_with(".spec.js")
+        || file_name.ends_with(".spec.jsx")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+        || file_name.ends_with("_test.go")
+        || file_name.ends_with("_test.py")
+        || (file_name.starts_with("test_") && file_name.ends_with(".py"))
+}
+
+fn collect_dir_fingerprint(workspace_root: &Path, dir: &Path, depth: usize, parts: &mut Vec<String>, dirs_visited: &mut usize) {
+    if depth > 5 || *dirs_visited >= 256 || !dir.is_dir() { return; }
+    *dirs_visited += 1;
+
+    let rel_dir = dir.strip_prefix(workspace_root).unwrap_or(dir).to_string_lossy().replace('\\', "/");
+    let dir_mt = path_mtime_stamp(dir).map(|(_, mt)| mt).unwrap_or(0);
+    let Ok(entries) = std::fs::read_dir(dir) else { return; };
+
+    let mut subdirs = Vec::new();
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut max_file_mt = 0u128;
+
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue; };
+        if is_ignored_dir_name(name) { continue; }
+        let Ok(meta) = entry.metadata() else { continue; };
+        if meta.is_dir() {
+            subdirs.push(path);
+        } else if meta.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if is_supported_source_ext(ext) {
+                file_count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+                let mt = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+                if mt > max_file_mt { max_file_mt = mt; }
+            }
+        }
+    }
+
+    parts.push(format!("d/{rel_dir}:{dir_mt}:{file_count}:{total_bytes}:{max_file_mt}"));
+    subdirs.sort();
+    for sub in subdirs {
+        collect_dir_fingerprint(workspace_root, &sub, depth + 1, parts, dirs_visited);
+    }
+}
+
 pub(super) fn compute_workspace_arch_fingerprint(workspace_root: &Path) -> String {
     let mut parts = Vec::new();
     if let Some((len, mt)) = path_mtime_stamp(workspace_root) { parts.push(format!("root:{len}:{mt}")); }
@@ -183,6 +216,8 @@ pub(super) fn compute_workspace_arch_fingerprint(workspace_root: &Path) -> Strin
         let p = workspace_root.join(rel);
         if let Some((len, mt)) = path_mtime_stamp(&p) { parts.push(format!("{rel}:{len}:{mt}")); }
     }
+
+    let mut dirs_visited = 0usize;
     let crates_dir = workspace_root.join("crates");
     if let Ok(entries) = std::fs::read_dir(&crates_dir) {
         let mut names: Vec<String> = entries.filter_map(|e| e.ok()).filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir())).filter_map(|e| e.file_name().into_string().ok()).collect();
@@ -190,15 +225,21 @@ pub(super) fn compute_workspace_arch_fingerprint(workspace_root: &Path) -> Strin
         for name in names {
             let cdir = crates_dir.join(&name);
             if let Some((len, mt)) = path_mtime_stamp(&cdir.join("Cargo.toml")) { parts.push(format!("c/{name}/Cargo.toml:{len}:{mt}")); }
-            if let Some((len, mt)) = path_mtime_stamp(&cdir.join("src")) { parts.push(format!("c/{name}/src:{len}:{mt}")); }
+            let csrc = cdir.join("src");
+            if csrc.is_dir() { collect_dir_fingerprint(workspace_root, &csrc, 0, &mut parts, &mut dirs_visited); }
         }
+    }
+    for nested in ["web/src", "src", "packages", "apps"] {
+        let dir = workspace_root.join(nested);
+        if dir.is_dir() { collect_dir_fingerprint(workspace_root, &dir, 0, &mut parts, &mut dirs_visited); }
     }
     sha256_hex(parts.join("|").as_bytes())
 }
 
 pub(super) fn read_first_rust_doc_line(path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    for line in raw.lines().take(8) {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(8).flatten() {
         let trimmed = line.trim();
         if let Some(doc) = trimmed.strip_prefix("//!") {
             let clean = doc.trim();
@@ -208,29 +249,202 @@ pub(super) fn read_first_rust_doc_line(path: &Path) -> Option<String> {
     None
 }
 
+fn count_file_lines_streaming(path: &Path) -> Option<usize> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 8192];
+    let mut lines = 0usize;
+    let mut total_bytes = 0usize;
+    let mut last_byte = 0u8;
+
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 { break; }
+        total_bytes += n;
+        last_byte = buf[n - 1];
+        lines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+    }
+
+    if total_bytes > 0 && last_byte != b'\n' { lines += 1; }
+    Some(lines)
+}
+
 pub(super) fn collect_hot_source_files(workspace_root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, usize)>) {
-    if depth > 5 || out.len() >= 256 { return; }
+    if depth > 6 || out.len() >= 4096 { return; }
     let Ok(entries) = std::fs::read_dir(dir) else { return; };
     let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
     paths.sort();
 
     for path in paths {
+        if out.len() >= 4096 { break; }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue; };
-        if matches!(name, "target" | "node_modules" | ".git" | ".lokiro" | "dist" | "build" | ".next" | ".agents") || name.starts_with('.')
-        { continue; }
-        if path.is_dir() { collect_hot_source_files(workspace_root, &path, depth + 1, out); } else if path.is_file() {
+        if is_ignored_dir_name(name) { continue; }
+        if path.is_dir() {
+            collect_hot_source_files(workspace_root, &path, depth + 1, out);
+        } else if path.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "sql")
+            if is_supported_source_ext(ext)
                 && let Ok(meta) = std::fs::metadata(&path)
                 && meta.len() <= 2 * 1024 * 1024
-                && let Ok(content) = std::fs::read_to_string(&path)
+                && let Some(line_count) = count_file_lines_streaming(&path)
             {
-                let line_count = content.lines().count();
                 let rel = path.strip_prefix(workspace_root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
                 out.push((rel, line_count));
             }
         }
     }
+}
+
+fn extract_symbol_anchor(ext: &str, line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    match ext {
+        "rs" => {
+            for prefix in [
+                "pub async fn ", "pub fn ", "pub(crate) async fn ", "pub(crate) fn ",
+                "pub(super) async fn ", "pub(super) fn ", "pub struct ", "pub enum ", "pub trait ",
+            ] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let ident: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !ident.is_empty() {
+                        let kind = if prefix.contains("fn ") { "fn" }
+                            else if prefix.contains("struct ") { "struct" }
+                            else if prefix.contains("enum ") { "enum" }
+                            else { "trait" };
+                        return Some(format!("{kind} {ident}"));
+                    }
+                }
+            }
+            None
+        }
+        "ts" | "tsx" | "js" | "jsx" => {
+            for prefix in [
+                "export default async function ", "export default function ", "export async function ",
+                "export function ", "export interface ", "export type ", "export class ", "export const ",
+            ] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let ident: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+                    if !ident.is_empty() {
+                        let kind = if prefix.contains("function ") { "fn" }
+                            else if prefix.contains("interface ") { "interface" }
+                            else if prefix.contains("type ") { "type" }
+                            else if prefix.contains("class ") { "class" }
+                            else { "const" };
+                        return Some(format!("{kind} {ident}"));
+                    }
+                }
+            }
+            None
+        }
+        "py" => {
+            for prefix in ["async def ", "def ", "class "] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let ident: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !ident.is_empty() && !ident.starts_with('_') {
+                        let kind = if prefix.starts_with("class") { "class" } else { "def" };
+                        return Some(format!("{kind} {ident}"));
+                    }
+                }
+            }
+            None
+        }
+        "go" => {
+            for prefix in ["func ", "type "] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let ident: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !ident.is_empty() {
+                        return Some(format!("{}{ident}", prefix));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn inspect_file_lines_and_symbols(path: &Path, max_symbols: usize) -> Option<(usize, Vec<String>)> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut line_count = 0usize;
+    let mut symbols = Vec::new();
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { break; };
+        line_count += 1;
+        if symbols.len() < max_symbols
+            && let Some(sym) = extract_symbol_anchor(ext, &line)
+        {
+            symbols.push(format!("{sym} (L{line_count})"));
+        }
+    }
+    Some((line_count, symbols))
+}
+
+fn collect_scoped_source_paths(
+    workspace_root: &Path,
+    dir: &Path,
+    depth: usize,
+    write_scope: &[String],
+    read_scope: &[String],
+    out: &mut Vec<(String, PathBuf, bool)>,
+    scanned: &mut usize,
+) {
+    if depth > 6 || *scanned >= 4096 || out.len() >= 64 { return; }
+    let Ok(entries) = std::fs::read_dir(dir) else { return; };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+
+    for path in paths {
+        if *scanned >= 4096 || out.len() >= 64 { break; }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue; };
+        if is_ignored_dir_name(name) { continue; }
+        if path.is_dir() {
+            collect_scoped_source_paths(workspace_root, &path, depth + 1, write_scope, read_scope, out, scanned);
+        } else if path.is_file() {
+            *scanned += 1;
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !is_supported_source_ext(ext) { continue; }
+            let rel = path.strip_prefix(workspace_root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let rel_slice = std::slice::from_ref(&rel);
+            let in_write = !write_scope.is_empty() && scopes_overlap(rel_slice, write_scope);
+            let in_read = !in_write && !read_scope.is_empty() && scopes_overlap(rel_slice, read_scope);
+            if in_write || in_read {
+                out.push((rel, path, in_write));
+            }
+        }
+    }
+}
+
+/// Generates a compact list of workspace source files matching `write_scope`/`read_scope`,
+/// annotated with line counts and key top-level symbol anchors to reduce cold-start exploration.
+pub fn build_scoped_file_hints(workspace_root: &Path, write_scope: &[String], read_scope: &[String], max_tokens: usize) -> String {
+    if !workspace_root.is_dir() || max_tokens == 0 || (write_scope.is_empty() && read_scope.is_empty()) {
+        return String::new();
+    }
+
+    let mut matched = Vec::new();
+    let mut scanned = 0usize;
+    collect_scoped_source_paths(workspace_root, workspace_root, 0, write_scope, read_scope, &mut matched, &mut scanned);
+    if matched.is_empty() { return String::new(); }
+
+    // Write-scope files first, then read-scope files; deterministic alphabetical order within each tier.
+    matched.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+    let mut lines = vec!["## Scoped File Hints".to_string()];
+    for (rel, abs_path, is_write) in matched.into_iter().take(16) {
+        let Ok(meta) = std::fs::metadata(&abs_path) else { continue; };
+        if meta.len() > 2 * 1024 * 1024 { continue; }
+        let Some((line_count, symbols)) = inspect_file_lines_and_symbols(&abs_path, 6) else { continue; };
+        let mode = if is_write { "write" } else { "read" };
+        if symbols.is_empty() {
+            lines.push(format!("- `{rel}` ({line_count} lines, {mode})"));
+        } else {
+            lines.push(format!("- `{rel}` ({line_count} lines, {mode}): {}", symbols.join(", ")));
+        }
+    }
+
+    if lines.len() <= 1 { return String::new(); }
+    truncate_to_token_budget(&lines.join("\n"), max_tokens)
 }
 
 /// Builds and caches (by directory/manifest mtime fingerprint) a compact, deterministic
@@ -276,23 +490,37 @@ pub fn build_or_get_workspace_arch_map(workspace_root: &Path) -> String {
     }
     if !module_lines.is_empty() { sections.push(format!("Modules:\n{}", module_lines.join("\n"))); }
 
-    // 2. Hot source files with line counts (helps agents target line ranges instead of blind full-file scans)
+    // 2. Hot production source files (prioritized ahead of large integration test files)
     let mut files = Vec::new();
     collect_hot_source_files(workspace_root, workspace_root, 0, &mut files);
-    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if !files.is_empty() {
-        let hot_lines: Vec<String> = files.into_iter().take(16).map(|(rel, lines)| format!("- `{rel}` ({lines} lines)")).collect();
+    let (mut test_files, mut prod_files) =
+        files.into_iter().partition::<Vec<_>, _>(|(rel, _)| is_test_source_path(rel));
+    prod_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    test_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    if !prod_files.is_empty() {
+        let prod_cap = if test_files.is_empty() { 16 } else { 14 };
+        let mut hot_lines: Vec<String> = prod_files.into_iter().take(prod_cap).map(|(rel, lines)| format!("- `{rel}` ({lines} lines)")).collect();
+        if !test_files.is_empty() {
+            let test_summary: Vec<String> = test_files.into_iter().take(3).map(|(rel, lines)| format!("`{rel}` ({lines} lines)")).collect();
+            hot_lines.push(format!("- Test Suites: {}", test_summary.join(", ")));
+        }
+        sections.push(format!("Hot Files (prefer targeted line-range reads):\n{}", hot_lines.join("\n")));
+    } else if !test_files.is_empty() {
+        let hot_lines: Vec<String> = test_files.into_iter().take(16).map(|(rel, lines)| format!("- `{rel}` ({lines} lines)")).collect();
         sections.push(format!("Hot Files (prefer targeted line-range reads):\n{}", hot_lines.join("\n")));
     }
 
-    // 3. Compact `lokiro` MCP tool quick-reference (avoids repeatedly reading schema JSONs)
+    // 3. Compact `lokiro` MCP tool quick-reference (strictly aligned with `crates/lokiro-mcp/src/tools.rs`)
     sections.push(
         "Lokiro MCP Quick-Ref:\n\
          - `task_create_subtask(workspace_id, parent_task_id, title, description, agent_id, write_scope?, read_scope?, isolation_mode?)`\n\
          - `task_report_progress(workspace_id, task_id, agent_id, percent?, message, run_id?)`\n\
          - `task_submit_handoff(workspace_id, task_id, agent_id, handoff_summary, run_id?, diff_summary?)`\n\
-         - `context_get_packet(workspace_id, task_id, run_id?)` | `context_propose_patch(workspace_id, doc_id, proposed_content, rationale, agent_id)`\n\
-         - `peer_discover(workspace_id, task_id, run_id?)` | `discussion_read(channel_id)` | `discussion_post(channel_id, sender_id, content)`"
+         - `context_get_packet(workspace_id, task_id, run_id?, token_budget?)`\n\
+         - `context_propose_patch(workspace_id, doc_id, base_version, proposed_content, diff_summary, rationale, agent_id, task_id?)`\n\
+         - `peer_discover(workspace_id, agent_id, task_id?, run_id?)`\n\
+         - `discussion_read(workspace_id, channel_id, agent_id, run_id?, task_id?)` | `discussion_post(workspace_id, channel_id, agent_id, content, run_id?, task_id?)`"
             .to_string(),
     );
 

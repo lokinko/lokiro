@@ -76,23 +76,34 @@ pub(super) struct ConnectorsStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")] project_binding_warning: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct ConnectorsStatusQuery { workspace_id: Option<String>, workspace_path: Option<String> }
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct WorkspaceConnectorsStatusQuery { refresh: Option<bool> }
 
-pub(super) async fn get_workspace_connectors_status(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<ConnectorsStatusResponse>> {
-    let ws = state.store.get_workspace(&id).await?;
-    let profiles = state.store.list_connector_profiles(&id).await?;
+#[derive(Debug, Deserialize)]
+pub(super) struct ConnectorsStatusQuery { workspace_id: Option<String>, workspace_path: Option<String>, refresh: Option<bool> }
+
+pub(super) async fn get_workspace_connectors_status(
+    State(state): State<AppState>, AxumPath(id): AxumPath<String>, Query(q): Query<WorkspaceConnectorsStatusQuery>,
+) -> ApiResult<Json<ConnectorsStatusResponse>> {
+    let refresh = q.refresh.unwrap_or(false);
     let session = resolve_antigravity_session_info(&state).await;
-    let (_ls_available, projects) = discover_antigravity_projects_from_ls(&session).await;
+    let (ws, profiles, (_ls_available, projects)) = tokio::try_join!(
+        async { state.store.get_workspace(&id).await.map_err(ApiError::from) },
+        async { state.store.list_connector_profiles(&id).await.map_err(ApiError::from) },
+        async { Ok::<_, ApiError>(discover_antigravity_projects_from_ls_with_options(&session, refresh).await) },
+    )?;
     let binding = evaluate_workspace_antigravity_binding(&ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
     Ok(Json(build_connectors_status(Path::new(&binding.normalized_root_path), state.http_port, profiles, Some(&binding), &session).await))
 }
 
 pub(super) async fn get_global_connectors_status(State(state): State<AppState>, Query(q): Query<ConnectorsStatusQuery>) -> ApiResult<Json<ConnectorsStatusResponse>> {
+    let refresh = q.refresh.unwrap_or(false);
     let session = resolve_antigravity_session_info(&state).await;
     let (root, profiles, ws_opt) = if let Some(ws_id) = q.workspace_id {
-        let ws = state.store.get_workspace(&ws_id).await?;
-        let profs = state.store.list_connector_profiles(&ws_id).await?;
+        let (ws, profs) = tokio::try_join!(
+            state.store.get_workspace(&ws_id),
+            state.store.list_connector_profiles(&ws_id),
+        )?;
         (PathBuf::from(resolve_local_workspace_root_path(&ws.root_path)), profs, Some(ws))
     } else if let Some(path) = q.workspace_path {
         (PathBuf::from(resolve_local_workspace_root_path(&path)), Vec::new(), None)
@@ -101,7 +112,7 @@ pub(super) async fn get_global_connectors_status(State(state): State<AppState>, 
         (PathBuf::from(resolve_local_workspace_root_path(&first.root_path)), profs, Some(first))
     } else { (std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), Vec::new(), None) };
     let binding = if let Some(ref ws) = ws_opt {
-        let (_ls_available, projects) = discover_antigravity_projects_from_ls(&session).await;
+        let (_ls_available, projects) = discover_antigravity_projects_from_ls_with_options(&session, refresh).await;
         Some(evaluate_workspace_antigravity_binding(ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref()))
     } else {
         None

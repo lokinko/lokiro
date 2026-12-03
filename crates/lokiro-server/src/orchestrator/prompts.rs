@@ -59,6 +59,12 @@ pub(super) fn has_pinned_architecture_doc(pinned_docs: &[&MasterContextDoc]) -> 
     })
 }
 
+/// Maximum token budget allocated to Layer 0 pinned Master Context docs + architecture map in static prefix.
+pub const STATIC_PREFIX_PINNED_MAX_TOKENS: usize = 6_000;
+
+/// Maximum token budget allocated to Layer 1 ancestor chain in static prefix.
+pub const STATIC_PREFIX_ANCESTOR_MAX_TOKENS: usize = 2_048;
+
 /// Builds the strictly static, byte-stable KV-cache prefix shared across sibling tasks and DAG stages.
 ///
 /// Includes ONLY:
@@ -70,7 +76,7 @@ pub(super) fn has_pinned_architecture_doc(pinned_docs: &[&MasterContextDoc]) -> 
 /// task-specific `scoped_docs`, single-call `extra_parent_hint`, and `Recent Visible Channel Messages`).
 pub fn build_cacheable_context_prefix(
     workspace_id: &str, port: u16, workspace_root: Option<&Path>, docs: &[MasterContextDoc], anchor_task: &TaskNode, all_tasks: &[TaskNode], all_edges: &[TaskEdge],
-) -> String { build_static_context_prefix(workspace_id, None, port, workspace_root, docs, anchor_task, all_tasks, all_edges, None, None).system_prefix }
+) -> String { build_static_context_prefix(workspace_id, None, port, workspace_root, docs, anchor_task, all_tasks, all_edges, None).system_prefix }
 
 #[allow(dead_code)]
 pub(super) fn render_scoped_docs_section(scoped_docs: &[MasterContextDoc]) -> String {
@@ -100,7 +106,6 @@ pub(super) fn render_sibling_plan_section(
 pub(super) fn doc_versions_map(docs: &[MasterContextDoc]) -> BTreeMap<String, i64> { docs.iter().map(|d| (d.id.clone(), d.version)).collect() }
 
 pub(super) struct CacheablePrefixBundle {
-    pub(super) workspace_prefix_hash: String,
     pub(super) system_prefix: String,
     pub(super) prefix_sha256: String,
     pub(super) pinned_doc_versions: BTreeMap<String, i64>,
@@ -109,19 +114,50 @@ pub(super) struct CacheablePrefixBundle {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_static_context_prefix(
     workspace_id: &str, workspace_name: Option<&str>, port: u16, workspace_root: Option<&Path>, docs: &[MasterContextDoc], anchor_task: &TaskNode, all_tasks: &[TaskNode],
-    all_edges: &[TaskEdge], extra_parent_hint: Option<&str>, include_siblings_for_parent: Option<&str>,
+    all_edges: &[TaskEdge], include_siblings_for_parent: Option<&str>,
 ) -> CacheablePrefixBundle {
-    // Layer 0 (Workspace Immutable Prefix): pinned Master Context docs ONLY (no per-task scoped docs).
+    // Layer 0 (Workspace Immutable Prefix): pinned Master Context docs ONLY (no per-task scoped docs or one-off hints).
     let mut pinned_docs: Vec<&MasterContextDoc> = docs.iter().filter(|d| d.pinned).collect();
     pinned_docs.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
     let pinned_doc_versions: BTreeMap<String, i64> =
         pinned_docs.iter().map(|d| (d.id.clone(), d.version)).collect();
 
-    let mut master_blocks: Vec<String> = pinned_docs.iter().map(|d| format!("### {} ({})\n{}", d.title, d.slug, d.content)).collect();
-
-    if !has_pinned_architecture_doc(&pinned_docs)
+    let arch_map_opt = if !has_pinned_architecture_doc(&pinned_docs)
         && let Some(root) = workspace_root
-    { let arch_map = build_or_get_workspace_arch_map(root); if !arch_map.is_empty() { master_blocks.push(arch_map); } }
+    {
+        let map = build_or_get_workspace_arch_map(root);
+        (!map.is_empty()).then_some(map)
+    } else {
+        None
+    };
+
+    let arch_tokens = arch_map_opt.as_deref().map(estimate_tokens).unwrap_or(0);
+    let mut pinned_remaining = STATIC_PREFIX_PINNED_MAX_TOKENS.saturating_sub(arch_tokens);
+    let mut master_blocks: Vec<String> = Vec::new();
+    let pinned_len = pinned_docs.len();
+    for (idx, d) in pinned_docs.iter().enumerate() {
+        if pinned_remaining == 0 { break; }
+        let block = format!("### {} ({})\n{}", d.title, d.slug, d.content);
+        let tok = estimate_tokens(&block);
+        let rem_docs = pinned_len - idx;
+        let doc_cap = if rem_docs > 1 && tok > pinned_remaining {
+            (pinned_remaining / rem_docs).max(256.min(pinned_remaining))
+        } else {
+            pinned_remaining
+        };
+        if tok <= doc_cap {
+            pinned_remaining = pinned_remaining.saturating_sub(tok);
+            master_blocks.push(block);
+        } else {
+            let trimmed = truncate_to_token_budget(&block, doc_cap);
+            let used = estimate_tokens(&trimmed);
+            if used > 0 {
+                pinned_remaining = pinned_remaining.saturating_sub(used);
+                master_blocks.push(trimmed);
+            }
+        }
+    }
+    if let Some(arch_map) = arch_map_opt { master_blocks.push(arch_map); }
 
     let ctx_section = if master_blocks.is_empty() { "(No pinned context docs)".to_string() } else { master_blocks.join("\n\n") };
     let execution_order_label =
@@ -133,14 +169,14 @@ pub(super) fn build_static_context_prefix(
         (Some(name), None) => format!("Workspace Name: `{name}`\n"), (None, Some(root)) => format!("Workspace Root Path: `{root}`\n"), (None, None) => String::new(),
     };
     let layer0 = format!("Lokiro Workspace `{workspace_id}` | MCP Server URL: `http://127.0.0.1:{port}/mcp`\n{workspace_identity_line}Workflow Execution Order: {execution_order_label}\n\n## Master Context\n{ctx_section}");
-    let workspace_prefix_hash = short_sha256(&layer0);
 
-    // Layer 1: Inherited Ancestor & Parent Context (bounded, sanitized decomposition summaries).
+    // Layer 1: Inherited Ancestor & Parent Context (bounded, sanitized decomposition summaries; never includes one-off Director Hint).
     let ancestors = collect_ancestor_chain(anchor_task, all_tasks, all_edges);
     let mut ancestor_lines = Vec::new();
     let mut seen_summaries: HashSet<String> = HashSet::new();
     for anc in &ancestors {
-        let mut line = format!("- `{}` **{}**: {}", anc.task_id, anc.title, anc.description);
+        let bounded_desc = truncate_to_token_budget(&anc.description, 256);
+        let mut line = format!("- `{}` **{}**: {}", anc.task_id, anc.title, bounded_desc);
         if let Some(ref raw_sum) = anc.decomposition_summary {
             let clean = sanitize_context_summary(raw_sum, 256);
             if !clean.is_empty() { seen_summaries.insert(clean.clone()); line.push_str(&format!("\n  - Decomposition Understanding: {clean}")); }
@@ -154,8 +190,12 @@ pub(super) fn build_static_context_prefix(
             ancestor_lines.push(format!("- Inherited Parent Understanding: {clean_self}"));
         }
     }
-    if let Some(hint) = extra_parent_hint.map(str::trim).filter(|s| !s.is_empty()) { ancestor_lines.push(format!("- Director / Parent Hint: {hint}")); }
-    let ancestor_section = if ancestor_lines.is_empty() { String::new() } else { format!("\n\n## Inherited Ancestor & Parent Context\n{}", ancestor_lines.join("\n")) };
+    let ancestor_section = if ancestor_lines.is_empty() {
+        String::new()
+    } else {
+        let bounded_anc = truncate_to_token_budget(&ancestor_lines.join("\n"), STATIC_PREFIX_ANCESTOR_MAX_TOKENS);
+        format!("\n\n## Inherited Ancestor & Parent Context\n{bounded_anc}")
+    };
 
     // Layer 2: Static Shared Sibling Plan (task IDs, titles, write scopes ONLY — no volatile status/handoffs).
     let sibling_section = if let Some(pid) = include_siblings_for_parent {
@@ -173,13 +213,12 @@ pub(super) fn build_static_context_prefix(
     let system_prefix = format!("{layer0}{ancestor_section}{sibling_section}");
     let prefix_sha256 = short_sha256(&system_prefix);
 
-    CacheablePrefixBundle { workspace_prefix_hash, system_prefix, prefix_sha256, pinned_doc_versions }
+    CacheablePrefixBundle { system_prefix, prefix_sha256, pinned_doc_versions }
 }
 
 pub(super) struct LiveTaskPromptBundle {
     pub(super) effective_system_prefix: String,
     pub(super) prefix_sha256: String,
-    pub(super) workspace_prefix_hash: String,
     pub(super) full_prompt: String,
     pub(super) delta_prompt: String,
     pub(super) fallback_full_prompt: String,
@@ -205,6 +244,7 @@ pub(super) async fn build_live_task_prompt_parts(
     let upstream_ids: Vec<String> = compiled_plan.context_plan.iter().find(|entry| entry.task_id == task.id).map(|entry| entry.upstream_handoff_task_ids.clone()).unwrap_or_default();
     let child_tasks: Vec<&TaskNode> = all_tasks.iter().filter(|t| { t.parent_task_id.as_deref() == Some(task.id.as_str()) && t.status != TaskStatus::Cancelled }).collect();
     let is_parent_rollup = !child_tasks.is_empty();
+    let child_id_set: HashSet<&str> = child_tasks.iter().map(|c| c.id.as_str()).collect();
 
     let mut handoff_lookup_ids = upstream_ids.clone();
     if let Some(ref pid) = task.parent_task_id {
@@ -217,7 +257,9 @@ pub(super) async fn build_live_task_prompt_parts(
     for child in &child_tasks { if !handoff_lookup_ids.contains(&child.id) { handoff_lookup_ids.push(child.id.clone()); } }
     let fallback_handoffs = state.store.latest_task_handoffs(workspace_id, &handoff_lookup_ids).await.unwrap_or_default();
 
-    let upstream_handoffs: Vec<UpstreamHandoffSlice> = upstream_ids.iter().filter_map(|uid| {
+    // In parent roll-up mode, child handoffs & diffs are presented exclusively in `parent_rollup_section`
+    // (sanitized and bounded) to prevent duplicate injection in `## Upstream Handoffs`.
+    let upstream_handoffs: Vec<UpstreamHandoffSlice> = upstream_ids.iter().filter(|uid| !(is_parent_rollup && child_id_set.contains(uid.as_str()))).filter_map(|uid| {
             let step = step_map.get(uid.as_str()).copied();
             let fallback = fallback_handoffs.get(uid);
             let handoff_summary = step.and_then(|s| s.handoff_summary.clone()).or_else(|| fallback.and_then(|f| f.0.clone()));
@@ -233,15 +275,12 @@ pub(super) async fn build_live_task_prompt_parts(
     let packet = build_context_packet(task, Some(run_id), &docs, upstream_handoffs, Vec::new(), visible_channels_spec, None);
 
     let ws_name_opt = state.store.get_workspace(workspace_id).await.ok().map(|w| w.name);
-    let prefix_bundle = build_static_context_prefix(workspace_id, ws_name_opt.as_deref(), state.http_port, Some(workspace_root), &docs, task, &all_tasks, &all_edges, None, task.parent_task_id.as_deref());
+    let prefix_bundle = build_static_context_prefix(workspace_id, ws_name_opt.as_deref(), state.http_port, Some(workspace_root), &docs, task, &all_tasks, &all_edges, task.parent_task_id.as_deref());
 
-    let (effective_system_prefix, effective_prefix_sha256, effective_ws_prefix_hash) =
+    let (effective_system_prefix, effective_prefix_sha256) =
         match prior_session.and_then(|s| { s.frozen_system_prompt.as_ref().map(|p| (p, s.prefix_sha256.as_ref())) }) {
-            Some((frozen, sha)) => {
-                let frozen_layer0 = frozen.split("\n\n## Inherited Ancestor & Parent Context").next().unwrap_or(frozen).split("\n\n## Shared Sibling Plan").next().unwrap_or(frozen);
-                (frozen.clone(), sha.cloned().unwrap_or_else(|| short_sha256(frozen)), short_sha256(frozen_layer0))
-            }
-            None => (prefix_bundle.system_prefix.clone(), prefix_bundle.prefix_sha256.clone(), prefix_bundle.workspace_prefix_hash.clone()),
+            Some((frozen, sha)) => (frozen.clone(), sha.cloned().unwrap_or_else(|| short_sha256(frozen))),
+            None => (prefix_bundle.system_prefix.clone(), prefix_bundle.prefix_sha256.clone()),
         };
 
     // Track which docs are delivered (either in fresh Layer 0 or as deltas in Layer 3).
@@ -397,8 +436,6 @@ pub(super) async fn build_live_task_prompt_parts(
     let full_revision_section = build_revision_section(&supplement_lines, true);
 
     let parent_rollup_section = if is_parent_rollup {
-        let child_id_set: std::collections::HashSet<&str> =
-            child_tasks.iter().map(|c| c.id.as_str()).collect();
         let child_lines: Vec<String> = child_tasks.iter().map(|c| {
                 let step = step_map.get(c.id.as_str()).copied();
                 let fallback = fallback_handoffs.get(&c.id);
@@ -406,8 +443,15 @@ pub(super) async fn build_live_task_prompt_parts(
                 let diff = step.and_then(|s| s.diff_summary.as_deref()).or_else(|| fallback.and_then(|f| f.1.as_deref())).map(str::trim).filter(|s| !s.is_empty());
                 let scope = if c.write_scope.is_empty() { "unrestricted".to_string() } else { c.write_scope.join(", ") };
                 let mut details = vec![format!("status: {:?}", c.status), format!("scope: {scope}")];
-                if let Some(h) = handoff { details.push(format!("handoff: {h}")); }
-                if let Some(d) = diff { details.push(format!("diff: {d}")); }
+                if let Some(h) = handoff {
+                    let clean_h = sanitize_context_summary(h, MAX_HANDOFF_PROMPT_CHARS);
+                    if !clean_h.is_empty() {
+                        details.push(format!("handoff: {}", truncate_text_bounded(&clean_h, MAX_HANDOFF_PROMPT_CHARS)));
+                    }
+                }
+                if let Some(d) = diff {
+                    details.push(format!("diff: {}", truncate_text_bounded(d, MAX_HANDOFF_PROMPT_CHARS)));
+                }
                 format!("- `{}` **{}** ({})", c.id, c.title, details.join(" | "))
             }).collect();
 
@@ -420,8 +464,8 @@ pub(super) async fn build_live_task_prompt_parts(
                 if let Some(ref cp) = c.counterparty_task_id { parts.push(format!("counterparty: `{cp}`")); }
                 if !c.conflicted_files.is_empty() { parts.push(format!("files: [{}]", c.conflicted_files.join(", "))); }
                 if let Some(ref sha) = c.resolved_merge_sha { parts.push(format!("merge_sha: `{sha}`")); }
-                if let Some(ref summary) = c.resolution_summary { parts.push(format!("resolution: {summary}")); }
-                if let Some(ref err) = c.last_error { parts.push(format!("last_error: {err}")); }
+                if let Some(ref summary) = c.resolution_summary { parts.push(format!("resolution: {}", truncate_text_bounded(summary, MAX_CHANNEL_MSG_CHARS))); }
+                if let Some(ref err) = c.last_error { parts.push(format!("last_error: {}", truncate_text_bounded(err, MAX_CHANNEL_MSG_CHARS))); }
                 format!("- Conflict `{}` ({})", c.id, parts.join(" | "))
             }).collect();
 
@@ -455,21 +499,24 @@ pub(super) async fn build_live_task_prompt_parts(
         state, workspace_id, workspace_root, run_id, task, working_dir, step_map.get(task.id.as_str()).copied(),
     ).await;
 
+    let hints_root = if working_dir.is_dir() { working_dir } else { workspace_root };
+    let scoped_hints_raw = build_scoped_file_hints(hints_root, &task.write_scope, &task.read_scope, SCOPED_FILE_HINTS_MAX_TOKENS);
+    let scoped_file_hints_section = if scoped_hints_raw.is_empty() { String::new() } else { format!("\n\n{scoped_hints_raw}") };
+
     let full_delta_prompt = format!(
         "You are executing Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
-         Working directory: `{workdir}`\n\
-         Lokiro MCP Server URL: `http://127.0.0.1:{port}/mcp`\n\n\
+         Working directory: `{workdir}`\n\n\
          ## Task\n\
          Title: {title}\n\
          Description: {desc}\n\
          Write Scope: {write_scope}\n\
          Visible Peers: {peers}\n\
-         Visible Channels: {chans}{scoped_docs_section}\n\
+         Visible Channels: {chans}{scoped_file_hints_section}{scoped_docs_section}\n\
          {upstream_section}{parent_rollup_section}{recent_messages_section}{resume_checkpoint_section}{revision_section}\n\n\
          {instructions_section}",
-        task_id = task.id, workdir = working_dir.display(), port = state.http_port, title = task.title, desc = task.description,
+        task_id = task.id, workdir = working_dir.display(), title = task.title, desc = task.description,
         write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") }, peers = if visible_peers.is_empty() { "none".to_string() } else { visible_peers.join(", ") },
-        chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") }, scoped_docs_section = scoped_docs_full_section,
+        chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") }, scoped_file_hints_section = scoped_file_hints_section, scoped_docs_section = scoped_docs_full_section,
         upstream_section = handoff_full_section, parent_rollup_section = parent_rollup_section, recent_messages_section = recent_messages_full_section, resume_checkpoint_section = resume_checkpoint_section, revision_section = full_revision_section, instructions_section = instructions_section,
     );
 
@@ -489,17 +536,16 @@ pub(super) async fn build_live_task_prompt_parts(
     } else if prior_session.is_some() {
         format!(
             "You are executing Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
-             Working directory: `{workdir}`\n\
-             Lokiro MCP Server URL: `http://127.0.0.1:{port}/mcp`\n\n\
+             Working directory: `{workdir}`\n\n\
              ## Task\n\
              Title: {title}\n\
              Description: {desc}\n\
              Write Scope: {write_scope}\n\
              Visible Peers: {peers}\n\
-             Visible Channels: {chans}{updated_pinned_section}{scoped_docs_delta_section}\n\
+             Visible Channels: {chans}{scoped_file_hints_section}{updated_pinned_section}{scoped_docs_delta_section}\n\
              {handoff_delta_section}{parent_rollup_section}{recent_messages_delta_section}{resume_checkpoint_section}{full_revision_section}\n\n\
              {instructions_section}",
-            task_id = task.id, workdir = working_dir.display(), port = state.http_port, title = task.title, desc = task.description, write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") },
+            task_id = task.id, workdir = working_dir.display(), title = task.title, desc = task.description, write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") },
             peers = if visible_peers.is_empty() { "none".to_string() } else { visible_peers.join(", ") }, chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") },
         )
     } else { full_delta_prompt.clone() };
@@ -508,7 +554,7 @@ pub(super) async fn build_live_task_prompt_parts(
     let fallback_full_prompt = format!("{}\n\n{}", prefix_bundle.system_prefix, full_delta_prompt);
 
     LiveTaskPromptBundle {
-        effective_system_prefix, prefix_sha256: effective_prefix_sha256, workspace_prefix_hash: effective_ws_prefix_hash, full_prompt, delta_prompt, fallback_full_prompt,
+        effective_system_prefix, prefix_sha256: effective_prefix_sha256, full_prompt, delta_prompt, fallback_full_prompt,
         delivered_doc_versions, delivered_message_ids, delivered_handoff_fingerprints, total_supplement_count,
     }
 }
@@ -590,10 +636,19 @@ async fn build_resume_checkpoint_section(
     )
 }
 
+pub(super) struct SharedGroupPromptBundle {
+    pub(super) system_prefix: String,
+    pub(super) dynamic_body: String,
+    pub(super) prefix_sha256: String,
+    pub(super) delivered_doc_versions: BTreeMap<String, i64>,
+    pub(super) delivered_message_ids: Vec<String>,
+    pub(super) delivered_handoff_fingerprints: BTreeMap<String, String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_shared_group_prompt(
     state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, parent_task_id: &str, parent_title: &str, compiled_plan: &CompiledPlan, entries: &[(&TaskNode, &str, &Path)],
-) -> (String, String, String) {
+) -> SharedGroupPromptBundle {
     let docs = state.store.list_context_docs(workspace_id).await.unwrap_or_default();
     let steps = state.store.list_run_steps(run_id).await.unwrap_or_default();
     let all_tasks = state.store.list_tasks(workspace_id, None).await.unwrap_or_default();
@@ -621,10 +676,12 @@ pub(super) async fn build_shared_group_prompt(
 
     let anchor = all_tasks.iter().find(|t| t.id == parent_task_id).unwrap_or(entries[0].0);
     let ws_name_opt = state.store.get_workspace(workspace_id).await.ok().map(|w| w.name);
-    let prefix_bundle = build_static_context_prefix(workspace_id, ws_name_opt.as_deref(), state.http_port, Some(workspace_root), &docs, anchor, &all_tasks, &all_edges, None, Some(parent_task_id));
+    let prefix_bundle = build_static_context_prefix(workspace_id, ws_name_opt.as_deref(), state.http_port, Some(workspace_root), &docs, anchor, &all_tasks, &all_edges, Some(parent_task_id));
     let system_prefix = prefix_bundle.system_prefix;
+    let prefix_sha256 = prefix_bundle.prefix_sha256;
 
     // Collect deduplicated union of non-pinned scoped docs across anchor and sibling entries.
+    let mut delivered_doc_versions = prefix_bundle.pinned_doc_versions;
     let mut scoped_docs_by_id: BTreeMap<String, MasterContextDoc> = BTreeMap::new();
     let anchor_pkt = build_context_packet(anchor, Some(run_id), &docs, Vec::new(), Vec::new(), Vec::new(), None);
     for d in anchor_pkt.scoped_docs { scoped_docs_by_id.entry(d.id.clone()).or_insert(d); }
@@ -634,18 +691,24 @@ pub(super) async fn build_shared_group_prompt(
     }
     let mut scoped_docs_list: Vec<MasterContextDoc> = scoped_docs_by_id.into_values().collect();
     scoped_docs_list.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
+    for d in &scoped_docs_list { delivered_doc_versions.insert(d.id.clone(), d.version); }
     let scoped_docs_section = if scoped_docs_list.is_empty() { String::new() } else {
         let rendered: Vec<String> = scoped_docs_list.iter().map(|d| format!("### {} ({})\n{}", d.title, d.slug, d.content)).collect();
         format!("## Scoped Context Docs\n{}\n\n", rendered.join("\n\n"))
     };
 
-    // Lift upstream handoffs referenced by >= 2 siblings once into `## Shared Upstream Handoffs`.
-    let format_upstream_line = |uid: &str, edge_kind: EdgeKind| -> Option<String> {
+    // Lift upstream handoffs referenced by >= 2 siblings once into `## Shared Upstream Handoffs`,
+    // recording delivered handoff fingerprints for incremental session tracking.
+    let mut delivered_handoff_fingerprints: BTreeMap<String, String> = BTreeMap::new();
+    let format_upstream_line = |uid: &str, edge_kind: EdgeKind, fp_out: &mut BTreeMap<String, String>| -> Option<String> {
         let step = step_map.get(uid).copied();
         let fallback = fallback_handoffs.get(uid);
         let handoff_summary = step.and_then(|s| s.handoff_summary.clone()).or_else(|| fallback.and_then(|f| f.0.clone()));
         let diff_summary = step.and_then(|s| s.diff_summary.clone()).or_else(|| fallback.and_then(|f| f.1.clone()));
         if handoff_summary.is_none() && diff_summary.is_none() { return None; }
+        let h_raw = handoff_summary.as_deref().unwrap_or("");
+        let d_raw = diff_summary.as_deref().unwrap_or("");
+        fp_out.insert(uid.to_string(), short_sha256(&format!("{h_raw}|{d_raw}")));
         let mut parts = Vec::new();
         if let Some(s) = handoff_summary { parts.push(format!("Handoff: {}", truncate_text_bounded(&s, MAX_HANDOFF_PROMPT_CHARS))); }
         if let Some(d) = diff_summary { parts.push(format!("Diff: {}", truncate_text_bounded(&d, MAX_HANDOFF_PROMPT_CHARS))); }
@@ -656,18 +719,20 @@ pub(super) async fn build_shared_group_prompt(
     let mut shared_upstream_ids: Vec<String> = upstream_ref_counts.iter().filter(|&(_, count)| *count >= 2).map(|(uid, _)| uid.clone()).collect();
     shared_upstream_ids.sort();
     let shared_upstream_set: HashSet<String> = shared_upstream_ids.iter().cloned().collect();
-    let shared_upstream_lines: Vec<String> = shared_upstream_ids.iter().filter_map(|uid| format_upstream_line(uid, EdgeKind::HardDependency)).collect();
+    let shared_upstream_lines: Vec<String> = shared_upstream_ids.iter().filter_map(|uid| format_upstream_line(uid, EdgeKind::HardDependency, &mut delivered_handoff_fingerprints)).collect();
     let shared_upstream_section = if shared_upstream_lines.is_empty() { String::new() } else { format!("## Shared Upstream Handoffs\n{}\n\n", shared_upstream_lines.join("\n")) };
 
     let mut visible_ch_union: BTreeSet<String> = BTreeSet::new();
     for (task, _, _) in entries { for ch in allowed_channels(compiled_plan, &task.id) { visible_ch_union.insert(ch); } }
     let mut recent_messages_lines = Vec::new();
+    let mut delivered_message_ids: Vec<String> = Vec::new();
     if let Ok(run_channels) = state.store.list_channels(workspace_id, Some(run_id)).await {
         for ch in run_channels.into_iter().filter(|ch| visible_ch_union.contains(&ch.name))
         {
             if let Ok(msgs) = state.store.list_discussion_messages(&ch.id, None, Some(10)).await {
                 for m in msgs {
                     recent_messages_lines.push(format!("- [#{}] {}: {}", ch.name, m.sender_name, truncate_text_bounded(&m.content, MAX_CHANNEL_MSG_CHARS)));
+                    if !delivered_message_ids.iter().any(|id| id == &m.id) { delivered_message_ids.push(m.id); }
                     if recent_messages_lines.len() >= 15 { break; }
                 }
             }
@@ -683,12 +748,21 @@ pub(super) async fn build_shared_group_prompt(
         let upstream_ids: Vec<String> = compiled_plan.context_plan.iter().find(|e| e.task_id == task.id).map(|e| e.upstream_handoff_task_ids.clone()).unwrap_or_default();
         let upstream_lines: Vec<String> = upstream_ids.iter().filter(|uid| !shared_upstream_set.contains(*uid)).filter_map(|uid| {
                 let kind = edge_kind_map.get(&(task.id.as_str(), uid.as_str())).copied().unwrap_or(EdgeKind::HardDependency);
-                format_upstream_line(uid, kind)
+                format_upstream_line(uid, kind, &mut delivered_handoff_fingerprints)
             }).collect();
 
         let confirm_note = if compiled_plan.human_confirm_task_ids.iter().any(|id| id == &task.id)
         { " (Human Acceptance Gate: handoff places it in `in_review`)" } else { "" };
         let upstream_block = if upstream_lines.is_empty() { String::new() } else { format!("\nUpstream Handoffs:\n{}", upstream_lines.join("\n")) };
+
+        let hints_root = if working_dir.is_dir() { *working_dir } else { workspace_root };
+        let hints_raw = build_scoped_file_hints(hints_root, &task.write_scope, &task.read_scope, 160);
+        let hints_block = if hints_raw.is_empty() {
+            String::new()
+        } else {
+            let body = hints_raw.strip_prefix("## Scoped File Hints\n").unwrap_or(&hints_raw);
+            format!("\nScoped File Hints:\n{body}")
+        };
 
         let mut supplement_lines = Vec::new();
         if let Some(arr) = task.metadata.get("human_supplements").and_then(Value::as_array)
@@ -714,7 +788,7 @@ pub(super) async fn build_shared_group_prompt(
              Description: {desc}\n\
              Write Scope: {write_scope}\n\
              Visible Peers: {peers}\n\
-             Visible Channels: {chans}{confirm_note}{upstream_block}{revision_block}\n\
+             Visible Channels: {chans}{confirm_note}{hints_block}{upstream_block}{revision_block}\n\
              Required Handoff Call: `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)`",
             num = idx + 1, task_id = task.id, workdir = working_dir.display(), title = task.title, desc = task.description, write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") },
             peers = if visible_peers.is_empty() { "none".to_string() } else { visible_peers.join(", ") }, chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") },
@@ -733,5 +807,12 @@ pub(super) async fn build_shared_group_prompt(
         count = entries.len(), subtasks = subtask_blocks.join("\n\n"),
     );
 
-    (system_prefix, dynamic_body, prefix_bundle.workspace_prefix_hash)
+    SharedGroupPromptBundle {
+        system_prefix,
+        dynamic_body,
+        prefix_sha256,
+        delivered_doc_versions,
+        delivered_message_ids,
+        delivered_handoff_fingerprints,
+    }
 }
