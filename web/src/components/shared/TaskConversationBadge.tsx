@@ -137,8 +137,62 @@ export function TaskConversationBadge({ activity, taskStatus, variant = "compact
     );
   }
 
+  const hasConflict =
+    isConflictResolving ||
+    isMergeEscalated ||
+    Boolean(activity.conflictedFiles && activity.conflictedFiles.length > 0);
+  const isExpandedCompact =
+    Boolean(activity.active) ||
+    isRunning ||
+    isMergeActive ||
+    hasConflict ||
+    isFailed ||
+    taskStatus === "failed";
+
+  const compactTooltip = [
+    statusText,
+    modelInfo.primaryModel
+      ? `${t("模型", "Model")}: ${modelInfo.primaryModel}${modelInfo.fallbackUsed ? ` (${t("已回退", "fallback")})` : ""}`
+      : null,
+    activity.sharedConversation
+      ? activity.sharedSiblingCount && activity.sharedSiblingCount > 1
+        ? t(`共享对话 (${activity.sharedSiblingCount})`, `Shared Conv (${activity.sharedSiblingCount})`)
+        : t("共享对话", "Shared Conv")
+      : null,
+    activity.inheritedFromParent ? t("继承父上下文", "Inherited Context") : null,
+    detailLine,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  if (!isExpandedCompact) {
+    return (
+      <div
+        title={compactTooltip}
+        className={`mt-1.5 flex items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-[10px] ${containerClasses}`}
+      >
+        <span className="inline-flex min-w-0 items-center gap-1 font-medium">
+          {renderPhaseIcon("h-3 w-3 shrink-0")}
+          <span className="truncate">{statusText}</span>
+        </span>
+
+        {shortConvId && (
+          <button
+            type="button"
+            onClick={handleCopyId}
+            title={t(`点击复制完整对话 ID: ${activity.conversationId}`, `Copy full conversation ID: ${activity.conversationId}`)}
+            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-white/75 px-1 py-0.5 font-mono text-[9px] text-zinc-700 transition hover:bg-white dark:bg-zinc-900/80 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            {copied ? (<Check className="h-2.5 w-2.5 text-emerald-500" />) : (<MessageSquare className="h-2.5 w-2.5 opacity-70" />)}
+            <span>{copied ? t("已复制", "Copied") : shortConvId}</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div className={`mt-2 rounded-lg border px-2 py-1.5 text-[10px] ${containerClasses}`}>
+    <div title={compactTooltip} className={`mt-2 rounded-lg border px-2 py-1.5 text-[10px] ${containerClasses}`}>
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <span className="inline-flex min-w-0 items-center gap-1 font-medium">{renderPhaseIcon("h-3 w-3 shrink-0")} <span className="truncate">{statusText}</span></span>
 

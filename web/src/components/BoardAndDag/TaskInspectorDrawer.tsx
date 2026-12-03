@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, ChevronDown, Loader2, Lock, Play, Plus, Save, Sparkles, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ArrowRight, ChevronDown, Layers, Loader2, Lock, Play, Plus, RefreshCw, RotateCcw, Save, Sparkles, Trash2, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import {
-  MAX_CHILDREN_PER_PARENT, type AgentProvider, type ApprovalPolicy, type DiscoveryMode, type IsolationMode, type ReasoningEffort, type TaskNode, type TaskStatus,
+  MAX_CHILDREN_PER_PARENT, type AgentProvider, type ApprovalPolicy, type DiscoveryMode, type IsolationMode, type ReasoningEffort, type TaskContextPacketPreview, type TaskNode, type TaskStatus,
 } from "../../types";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
 import { countCascadeDescendants } from "../../utils/taskHierarchy";
+import { isTaskFormDirty, taskNodeToFormDraft, type TaskFormDraft } from "../../utils/taskInteraction";
 import { isOverlyLongTaskTitle, resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
 import { AuthorBadge, TaskPhasePill, TaskStatusPill, type TaskPhasePillKind } from "../shared/StatusBadges";
@@ -55,7 +56,15 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const [newAllowedRole, setNewAllowedRole] = useState("");
   const [allowDirectPeer, setAllowDirectPeer] = useState(task.discovery_policy.allow_direct_peer_messaging);
 
+  const [showAcceptanceCriteria, setShowAcceptanceCriteria] = useState(
+    () => Boolean(String(task.metadata?.acceptance_criteria ?? "").trim())
+  );
   const [showDiscovery, setShowDiscovery] = useState(false);
+  const [showContextPreview, setShowContextPreview] = useState(false);
+  const [previewBudget, setPreviewBudget] = useState<number>(8192);
+  const [contextPreview, setContextPreview] = useState<TaskContextPacketPreview | null>(null);
+  const [contextPreviewLoading, setContextPreviewLoading] = useState(false);
+  const [contextPreviewError, setContextPreviewError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -70,41 +79,142 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const decomposing = Boolean(store.decomposingTaskIds[task.id]) ||
     Boolean(activity?.phase === "decomposing" && activity.active);
   const [decomposeNote, setDecomposeNote] = useState("");
+  const [pendingNav, setPendingNav] = useState<
+    { kind: "close" } | { kind: "select_task"; taskId: string; label?: string } | null
+  >(null);
+
+  const resetDraftToTask = useCallback((source: TaskNode) => {
+    const base = taskNodeToFormDraft(source);
+    setTitle(base.title);
+    setDescription(base.description);
+    setAcceptanceCriteria(base.acceptanceCriteria);
+    if (base.acceptanceCriteria.trim()) {
+      setShowAcceptanceCriteria(true);
+    }
+    setRoleTag(base.roleTag);
+    setRuntimeHint(base.runtimeHint);
+    setConnectorProfileId(base.connectorProfileId);
+    setModelOverride(base.modelOverride);
+    setEffortOverride(base.effortOverride);
+    setStatus(base.status);
+    setPriority(base.priority);
+    setIsolationMode(base.isolationMode);
+    setApprovalPolicy(base.approvalPolicy);
+    setPreferredProvider(base.preferredProvider);
+    setWriteScope(base.writeScope);
+    setReadScope(base.readScope);
+    setContextDocIds(base.contextDocIds);
+    setDiscMode(base.discMode);
+    setGroupId(base.groupId);
+    setMaxMessages(base.maxMessages);
+    setAllowedRoles(base.allowedRoles);
+    setAllowDirectPeer(base.allowDirectPeer);
+    setNewWriteGlob("");
+    setNewReadGlob("");
+    setNewAllowedRole("");
+  }, []);
+
+  const loadContextPreview = useCallback(
+    async (budgetOverride?: number) => {
+      const targetBudget = budgetOverride ?? previewBudget;
+      setContextPreviewLoading(true);
+      setContextPreviewError(null);
+      try {
+        const res = await store.loadTaskContextPacket(task.id, {
+          run_id: store.activeRunId ?? undefined,
+          token_budget: targetBudget,
+        });
+        setContextPreview(res);
+      } catch (err) {
+        setContextPreviewError(
+          err instanceof Error ? err.message : t("加载上下文包预览失败", "Failed to load context packet preview")
+        );
+      } finally {
+        setContextPreviewLoading(false);
+      }
+    },
+    [previewBudget, store.activeRunId, store.loadTaskContextPacket, t, task.id]
+  );
 
   useEffect(() => {
     setDecomposeNote("");
     setShowAddSubtask(false);
     setConfirmDelete(false);
+    setContextPreview(null);
+    setContextPreviewError(null);
+    setPendingNav(null);
+    setShowAcceptanceCriteria(Boolean(String(task.metadata?.acceptance_criteria ?? "").trim()));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.id]);
 
   useEffect(() => {
-    setTitle(task.title);
-    setDescription(task.description);
-    setAcceptanceCriteria(String(task.metadata?.acceptance_criteria ?? ""));
-    setRoleTag(String(task.metadata?.role_tag ?? ""));
-    setRuntimeHint(String(task.metadata?.runtime_hint ?? ""));
-    setConnectorProfileId(String(task.metadata?.connector_profile_id ?? ""));
-    setModelOverride(String(task.metadata?.model ?? ""));
-    setEffortOverride((task.metadata?.effort as ReasoningEffort | undefined) ?? "");
-    setStatus(task.status);
-    setPriority(task.priority);
-    setIsolationMode(task.isolation_mode);
-    setApprovalPolicy(task.approval_policy);
-    setPreferredProvider(task.preferred_provider ?? "");
-    setWriteScope(task.write_scope);
-    setReadScope(task.read_scope);
-    setContextDocIds(task.context_doc_ids);
-    setDiscMode(task.discovery_policy.mode);
-    setGroupId(String(task.metadata?.group_id ?? ""));
-    setMaxMessages(task.discovery_policy.max_messages_per_run);
-    setAllowedRoles(
-      Array.isArray(task.metadata?.allowed_roles) ? (task.metadata.allowed_roles as string[]) : []
-    );
-    setAllowDirectPeer(task.discovery_policy.allow_direct_peer_messaging);
+    if (!showContextPreview) return;
+    void loadContextPreview(previewBudget);
+  }, [loadContextPreview, previewBudget, showContextPreview, task.id, task.version]);
+
+  useEffect(() => {
+    resetDraftToTask(task);
     // Sync form fields only when the task identity or server version/timestamp actually changes,
     // so unrelated WebSocket listTasks refreshes never wipe in-progress user edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [task.id, task.version, task.updated_at]);
+  }, [task.id, task.version, task.updated_at, resetDraftToTask]);
+
+  const currentDraft = useMemo<TaskFormDraft>(
+    () => ({
+      title,
+      description,
+      acceptanceCriteria,
+      roleTag,
+      runtimeHint,
+      connectorProfileId,
+      modelOverride,
+      effortOverride,
+      status,
+      priority,
+      isolationMode,
+      approvalPolicy,
+      preferredProvider,
+      writeScope,
+      readScope,
+      contextDocIds,
+      discMode,
+      groupId,
+      maxMessages,
+      allowedRoles,
+      allowDirectPeer,
+    }),
+    [
+      title,
+      description,
+      acceptanceCriteria,
+      roleTag,
+      runtimeHint,
+      connectorProfileId,
+      modelOverride,
+      effortOverride,
+      status,
+      priority,
+      isolationMode,
+      approvalPolicy,
+      preferredProvider,
+      writeScope,
+      readScope,
+      contextDocIds,
+      discMode,
+      groupId,
+      maxMessages,
+      allowedRoles,
+      allowDirectPeer,
+    ]
+  );
+
+  const isDirty = useMemo(() => isTaskFormDirty(task, currentDraft), [task, currentDraft]);
+
+  useEffect(() => {
+    if (!isDirty && pendingNav) {
+      setPendingNav(null);
+    }
+  }, [isDirty, pendingNav]);
 
   const incomingEdges = store.edges.filter((e) => e.to_task_id === task.id);
   const outgoingEdges = store.edges.filter((e) => e.from_task_id === task.id);
@@ -167,8 +277,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     val: string, list: string[], setter: (next: string[]) => void, clearInput: () => void
   ) => { const trimmed = val.trim(); if (!trimmed || list.includes(trimmed)) return; setter([...list, trimmed]); clearInput(); };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveChanges = useCallback(async (): Promise<boolean> => {
+    if (saving) return false;
     setSaving(true);
     try {
       const allowedChannels = Array.from(
@@ -188,11 +298,95 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
         },
         expected_version: task.version,
       });
-      store.notify("success", t(`已保存「${title}」`, `Saved "${title}"`));
+      store.notify("success", t(`已保存「${nextTitle}」`, `Saved "${nextTitle}"`));
+      return true;
     } catch {
       // updateTask already displays error toast on 409 conflict or API failure
+      return false;
     } finally { setSaving(false); }
+  }, [
+    acceptanceCriteria, allowDirectPeer, allowedRoles, approvalPolicy, connectorProfileId, contextDocIds, description, discMode, effortOverride, groupId, isolationMode, maxMessages, modelOverride, preferredProvider, priority, readScope, roleTag, runtimeHint, saving, status, store, t, task, title, writeScope,
+  ]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isDirty) return;
+    await saveChanges();
   };
+
+  const executePendingNav = useCallback(
+    (action: { kind: "close" } | { kind: "select_task"; taskId: string; label?: string }) => {
+      setPendingNav(null);
+      if (action.kind === "close") {
+        onClose();
+      } else {
+        store.setSelectedTaskId(action.taskId);
+      }
+    },
+    [onClose, store]
+  );
+
+  const requestClose = useCallback(() => {
+    if (isDirty) {
+      setPendingNav({ kind: "close" });
+      return;
+    }
+    onClose();
+  }, [isDirty, onClose]);
+
+  const requestSelectTask = useCallback(
+    (targetId: string, label?: string) => {
+      if (targetId === task.id) return;
+      if (isDirty) {
+        setPendingNav({ kind: "select_task", taskId: targetId, label });
+        return;
+      }
+      store.setSelectedTaskId(targetId);
+    },
+    [isDirty, store, task.id]
+  );
+
+  const saveChangesRef = useRef(saveChanges);
+  saveChangesRef.current = saveChanges;
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+  const savingRef = useRef(saving);
+  savingRef.current = saving;
+  const pendingNavRef = useRef(pendingNav);
+  pendingNavRef.current = pendingNav;
+
+  // Ctrl/Cmd+S quick save & Escape guard when unsaved edits exist
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"]')) return;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (isDirtyRef.current && !savingRef.current) {
+          void saveChangesRef.current();
+        }
+        return;
+      }
+
+      if (e.key === "Escape") {
+        if (document.querySelector('[data-model-selector-open="true"]')) return;
+        if (pendingNavRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          setPendingNav(null);
+          return;
+        }
+        if (isDirtyRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          setPendingNav({ kind: "close" });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
 
   const handleDelete = async () => {
     setDeleting(true);
@@ -218,11 +412,21 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   return (
     <>
       {/* Mobile backdrop for overlay sheet */}
-      <div aria-hidden="true" onClick={onClose} className="fixed inset-0 z-30 bg-zinc-950/40 backdrop-blur-[1px] md:hidden" />
+      <div aria-hidden="true" onClick={requestClose} className="fixed inset-0 z-30 bg-zinc-950/40 backdrop-blur-[1px] md:hidden" />
       <aside className="fixed inset-y-0 right-0 z-40 flex h-full w-full max-w-[420px] flex-col border-l border-zinc-200/80 bg-white shadow-2xl md:static md:z-auto md:w-[400px] md:shrink-0 md:shadow-none dark:border-zinc-800/80 dark:bg-zinc-900">
       {/* Clean Header */}
       <div className="flex items-center justify-between gap-2 border-b border-zinc-200/80 px-4 py-3 dark:border-zinc-800/80">
-        <div className="flex min-w-0 items-center gap-2"><TaskStatusPill status={task.status} /> <AuthorBadge authorType={task.created_by_type} /> <span title={`${task.id} · v${task.version}`} className="truncate font-mono text-[10px] text-zinc-400">v{task.version}</span></div>
+        <div className="flex min-w-0 items-center gap-2">
+          <TaskStatusPill status={task.status} />
+          <AuthorBadge authorType={task.created_by_type} />
+          <span title={`${task.id} · v${task.version}`} className="truncate font-mono text-[10px] text-zinc-400">v{task.version}</span>
+          {isDirty && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+              {t("未保存", "Unsaved")}
+            </span>
+          )}
+        </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
           <button
@@ -244,9 +448,62 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
               ? t("续跑", "Resume")
               : t("运行", "Run")}
           </button>
-          <button type="button" onClick={onClose} aria-label="Close inspector" className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"><X className="h-4 w-4" /></button>
+          <button type="button" onClick={requestClose} aria-label="Close inspector" className="rounded-lg p-1 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"><X className="h-4 w-4" /></button>
         </div>
       </div>
+
+      {/* Inline Unsaved Changes Guard Bar */}
+      {pendingNav && isDirty && (
+        <div className="border-b border-amber-300/80 bg-amber-50/90 px-4 py-2.5 text-[11px] text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/40 dark:text-amber-100">
+          <div className="flex items-start gap-1.5 font-medium">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              {pendingNav.kind === "close"
+                ? t("当前任务有未保存修改，关闭前要如何处理？", "You have unsaved changes. Save before closing?")
+                : t(
+                    `当前任务有未保存修改，切换至「${pendingNav.label ?? "目标任务"}」前要如何处理？`,
+                    `Unsaved changes. Save before switching to "${pendingNav.label ?? "selected task"}"?`
+                  )}
+            </span>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => setPendingNav(null)}
+              className="rounded-md px-2 py-1 font-medium text-amber-800 transition hover:bg-amber-200/60 dark:text-amber-200 dark:hover:bg-amber-500/20"
+            >
+              {t("取消", "Cancel")}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => {
+                resetDraftToTask(task);
+                executePendingNav(pendingNav);
+              }}
+              className="rounded-md border border-amber-400/70 bg-white/80 px-2 py-1 font-medium text-amber-900 transition hover:bg-white dark:border-amber-500/40 dark:bg-zinc-900/70 dark:text-amber-200"
+            >
+              {pendingNav.kind === "close" ? t("放弃并关闭", "Discard & Close") : t("放弃并切换", "Discard & Switch")}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={async () => {
+                const ok = await saveChanges();
+                if (ok) executePendingNav(pendingNav);
+              }}
+              className="rounded-md bg-indigo-600 px-2.5 py-1 font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {saving
+                ? t("保存中...", "Saving...")
+                : pendingNav.kind === "close"
+                ? t("保存并关闭", "Save & Close")
+                : t("保存并切换", "Save & Switch")}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Two-tab switcher */}
       <div className="border-b border-zinc-200/80 px-4 py-2 dark:border-zinc-800/80">
@@ -333,10 +590,23 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                 </div>
               </div>
 
-              <div>
-                <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("验收标准", "Acceptance Criteria")}</label>
-                <textarea rows={2} value={acceptanceCriteria} onChange={(e) => setAcceptanceCriteria(e.target.value)} placeholder={t("可选：测试要求或交付标准...", "Optional tests or verification criteria...")} className={fieldCls} />
-              </div>
+              {showAcceptanceCriteria || acceptanceCriteria.trim() ? (
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("验收标准", "Acceptance Criteria")}</label>
+                  <textarea rows={2} value={acceptanceCriteria} onChange={(e) => setAcceptanceCriteria(e.target.value)} placeholder={t("可选：测试要求或交付标准...", "Optional tests or verification criteria...")} className={fieldCls} />
+                </div>
+              ) : (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAcceptanceCriteria(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-dashed border-zinc-200 px-2.5 py-1.5 text-[11px] font-medium text-zinc-500 transition hover:border-indigo-300 hover:bg-indigo-50/40 hover:text-indigo-600 dark:border-zinc-800 dark:text-zinc-400 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-500/10 dark:hover:text-indigo-300"
+                  >
+                    <Plus className="h-3 w-3" />
+                    {t("添加验收标准", "Add Acceptance Criteria")}
+                  </button>
+                </div>
+              )}
 
               {/* Subtasks & Top-Down Decomposition */}
               <div className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
@@ -352,7 +622,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                   {parentTask && (() => {
                     const parentResolved = resolveReadableTaskTitle(parentTask);
                     return (
-                      <button type="button" title={parentResolved.fullTitle} onClick={() => store.setSelectedTaskId(parentTask.id)} className="truncate text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+                      <button type="button" title={parentResolved.fullTitle} onClick={() => requestSelectTask(parentTask.id, parentResolved.displayTitle)} className="truncate text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">
                         ↑ {parentResolved.displayTitle}
                       </button>
                     );
@@ -371,7 +641,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                         <button
                           key={ct.id}
                           type="button"
-                          onClick={() => store.setSelectedTaskId(ct.id)}
+                          onClick={() => requestSelectTask(ct.id, ctResolved.displayTitle)}
                           className="flex w-full items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/10"
                         >
                           <div className="min-w-0 flex-1">
@@ -500,20 +770,6 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                     )}
                   </>
                 )}
-
-                {childTaskIds.length > 0 && (
-                  <div className="space-y-1 pt-0.5">
-                    {childTaskIds.map((cid) => {
-                      const c = taskMap.get(cid);
-                      if (!c) return null;
-                      return (
-                        <button key={cid} type="button" onClick={() => store.setSelectedTaskId(cid)} className="flex w-full items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-left text-[11px] transition hover:border-indigo-400 dark:border-zinc-800 dark:bg-zinc-900">
-                          <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">{c.title}</span> <TaskStatusPill status={c.status} />
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
               </div>
 
               {/* Dependencies & Active Leases */}
@@ -639,17 +895,6 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                   />
                   <ModelTierCorrespondenceHint provider={preferredProvider} selectedModel={modelOverride} onSelectModel={setModelOverride} compact />
                 </div>
-
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">{t("角色标签", "Role Tag")}</label>
-                    <input value={roleTag} onChange={(e) => setRoleTag(e.target.value)} placeholder="e.g. rust-dev" className={`${fieldCls} font-mono text-[11px]`} />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] text-zinc-500">{t("运行时提示", "Runtime Hint")}</label>
-                    <input value={runtimeHint} onChange={(e) => setRuntimeHint(e.target.value)} placeholder="e.g. codex_app_server" className={`${fieldCls} font-mono text-[11px]`} />
-                  </div>
-                </div>
               </div>
 
               {/* Isolation & File Scopes */}
@@ -735,14 +980,31 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                 </div>
               </div>
 
-              {/* Collapsible Advanced Discovery & Context Docs */}
+              {/* Collapsible Advanced Settings, Discovery & Context Docs */}
               <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800">
-                <button type="button" onClick={() => setShowDiscovery((v) => !v)} className="flex w-full items-center justify-between px-3 py-2.5 text-left text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
-                  <span>{t("协同边界与上下文文档", "Discovery & Context Docs")}</span> <ChevronDown className={`h-3.5 w-3.5 text-zinc-400 transition-transform ${ showDiscovery ? "rotate-180" : "" }`} />
+                <button
+                  type="button"
+                  aria-expanded={showDiscovery}
+                  onClick={() => setShowDiscovery((v) => !v)}
+                  className="flex w-full items-center justify-between px-3 py-2.5 text-left text-[11px] font-semibold text-zinc-700 dark:text-zinc-300"
+                >
+                  <span>{t("高级配置与协同边界", "Advanced & Discovery")}</span>
+                  <ChevronDown className={`h-3.5 w-3.5 text-zinc-400 transition-transform ${ showDiscovery ? "rotate-180" : "" }`} />
                 </button>
 
                 {showDiscovery && (
                   <div className="space-y-3 border-t border-zinc-200/80 p-3 dark:border-zinc-800">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="mb-1 block text-[11px] text-zinc-500">{t("角色标签", "Role Tag")}</label>
+                        <input value={roleTag} onChange={(e) => setRoleTag(e.target.value)} placeholder="e.g. rust-dev" className={`${fieldCls} font-mono text-[11px]`} />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] text-zinc-500">{t("运行时提示", "Runtime Hint")}</label>
+                        <input value={runtimeHint} onChange={(e) => setRuntimeHint(e.target.value)} placeholder="e.g. codex_app_server" className={`${fieldCls} font-mono text-[11px]`} />
+                      </div>
+                    </div>
+
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
                         <label className="mb-1 block text-[11px] text-zinc-500">{t("发现范围", "Discovery Mode")}</label>
@@ -814,6 +1076,215 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                   </div>
                 )}
               </div>
+
+              {/* Collapsible On-Demand ContextPacket Preview */}
+              <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setShowContextPreview((v) => !v)}
+                  className="flex w-full items-center justify-between px-3 py-2.5 text-left text-[11px] font-semibold text-zinc-700 dark:text-zinc-300"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Layers className="h-3.5 w-3.5 text-indigo-500" />
+                    {t("上下文包预览", "Context Packet Preview")}
+                  </span>
+                  <ChevronDown className={`h-3.5 w-3.5 text-zinc-400 transition-transform ${showContextPreview ? "rotate-180" : ""}`} />
+                </button>
+
+                {showContextPreview && (
+                  <div className="space-y-3 border-t border-zinc-200/80 p-3 text-[11px] dark:border-zinc-800">
+                    {/* Budget selector & Refresh */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="inline-flex items-center gap-1 rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-900">
+                        {[4096, 8192, 16384].map((b) => (
+                          <button
+                            key={b}
+                            type="button"
+                            onClick={() => setPreviewBudget(b)}
+                            className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-medium transition ${
+                              previewBudget === b
+                                ? "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100"
+                                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                            }`}
+                          >
+                            {b.toLocaleString()}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={contextPreviewLoading}
+                        onClick={() => void loadContextPreview(previewBudget)}
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-[10px] font-medium text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                      >
+                        <RefreshCw className={`h-2.5 w-2.5 ${contextPreviewLoading ? "animate-spin" : ""}`} />
+                        {t("刷新", "Refresh")}
+                      </button>
+                    </div>
+
+                    {contextPreviewLoading && !contextPreview && (
+                      <div className="flex items-center justify-center gap-1.5 py-4 text-zinc-400">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>{t("正在装配上下文包...", "Assembling context packet...")}</span>
+                      </div>
+                    )}
+
+                    {contextPreviewError && (
+                      <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                        {contextPreviewError}
+                      </div>
+                    )}
+
+                    {contextPreview && (() => {
+                      const pkt = contextPreview.packet;
+                      const budget = pkt.token_budget ?? previewBudget ?? contextPreview.default_token_budget;
+                      const totalTok = pkt.total_estimated_tokens;
+                      const usedPct = Math.round((totalTok / Math.max(1, budget)) * 100);
+                      const sec = pkt.section_tokens ?? {
+                        task_core: 0,
+                        pinned_docs: 0,
+                        ancestor_chain: 0,
+                        upstream_handoffs: 0,
+                        scoped_docs: 0,
+                        sibling_tasks: 0,
+                        leases_and_channels: 0,
+                      };
+                      const sectionDefs = [
+                        { key: "task_core", label: t("任务核心", "Task Core"), value: sec.task_core, color: "bg-sky-500" },
+                        { key: "pinned_docs", label: t("置顶文档", "Pinned Docs"), value: sec.pinned_docs, color: "bg-indigo-500" },
+                        { key: "ancestor_chain", label: t("祖先链", "Ancestors"), value: sec.ancestor_chain, color: "bg-violet-500" },
+                        { key: "upstream_handoffs", label: t("上游交接", "Handoffs"), value: sec.upstream_handoffs, color: "bg-emerald-500" },
+                        { key: "scoped_docs", label: t("作用域文档", "Scoped Docs"), value: sec.scoped_docs, color: "bg-amber-500" },
+                        { key: "sibling_tasks", label: t("兄弟任务", "Siblings"), value: sec.sibling_tasks, color: "bg-teal-500" },
+                        { key: "leases_and_channels", label: t("租约与频道", "Leases/Ch"), value: sec.leases_and_channels, color: "bg-zinc-400" },
+                      ];
+                      const barDenom = Math.max(1, totalTok);
+                      const truncatedSections = pkt.truncated_sections ?? [];
+                      const omittedDocIds = pkt.omitted_doc_ids ?? [];
+                      const prefixTotal = Math.max(1, contextPreview.stable_prefix_tokens + contextPreview.volatile_delta_tokens);
+                      const staticSharePct = Math.round((contextPreview.stable_prefix_tokens / prefixTotal) * 100);
+
+                      return (
+                        <div className="space-y-3">
+                          {/* Total Token Budget Bar */}
+                          <div>
+                            <div className="mb-1 flex items-center justify-between font-mono text-[10px]">
+                              <span className="text-zinc-600 dark:text-zinc-300">
+                                {totalTok.toLocaleString()} / {budget.toLocaleString()} tok
+                              </span>
+                              <span className={usedPct >= 85 ? "font-semibold text-rose-600 dark:text-rose-400" : usedPct >= 50 ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400"}>
+                                {usedPct}%
+                              </span>
+                            </div>
+                            {/* 7-section stacked proportional bar */}
+                            <div className="flex h-2 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+                              {sectionDefs.filter((s) => s.value > 0).map((s) => (
+                                <div
+                                  key={s.key}
+                                  title={`${s.label}: ${s.value.toLocaleString()} tok`}
+                                  className={`h-full ${s.color}`}
+                                  style={{ width: `${Math.max(2, (s.value / barDenom) * 100)}%` }}
+                                />
+                              ))}
+                            </div>
+                            <div className="mt-2 grid grid-cols-2 gap-x-2 gap-y-1">
+                              {sectionDefs.map((s) => (
+                                <div key={s.key} className="flex items-center justify-between gap-1 text-[10px]">
+                                  <span className="inline-flex min-w-0 items-center gap-1 text-zinc-600 dark:text-zinc-400">
+                                    <span className={`h-2 w-2 shrink-0 rounded-full ${s.color}`} />
+                                    <span className="truncate">{s.label}</span>
+                                  </span>
+                                  <span className="font-mono text-zinc-700 dark:text-zinc-300">{s.value.toLocaleString()}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Static Prefix vs Volatile Delta + Cache Key */}
+                          <div className="space-y-1.5 rounded-lg bg-zinc-50 p-2.5 dark:bg-zinc-950/70">
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="font-medium text-zinc-600 dark:text-zinc-300">
+                                {t("静态前缀 vs 动态增量", "Static Prefix vs Volatile Delta")}
+                              </span>
+                              <span className="font-mono text-indigo-600 dark:text-indigo-400">
+                                {t(`可缓存 ${staticSharePct}%`, `${staticSharePct}% cacheable`)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                              <span>{t("静态", "Prefix")}: {contextPreview.stable_prefix_tokens.toLocaleString()} tok</span>
+                              <span>{t("增量", "Delta")}: {contextPreview.volatile_delta_tokens.toLocaleString()} tok</span>
+                            </div>
+                            {pkt.prompt_cache_key && (
+                              <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px]">
+                                <span className="text-zinc-500">cache_key</span>
+                                <code className="truncate rounded bg-zinc-200/70 px-1.5 py-0.5 font-mono text-[9px] text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                                  {pkt.prompt_cache_key}
+                                </code>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Truncation / Omission warnings (optional fields, safe across branches) */}
+                          {(truncatedSections.length > 0 || omittedDocIds.length > 0) && (
+                            <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-2 text-[10px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                              <div className="flex items-center gap-1 font-medium">
+                                <AlertTriangle className="h-3 w-3 shrink-0" />
+                                <span>{t("预算裁剪提示", "Budget Truncation Notice")}</span>
+                              </div>
+                              {truncatedSections.length > 0 && (
+                                <div className="mt-0.5 font-mono">
+                                  {t("已裁剪分段", "Truncated")}: {truncatedSections.join(", ")}
+                                </div>
+                              )}
+                              {omittedDocIds.length > 0 && (
+                                <div className="mt-0.5 font-mono">
+                                  {t("已省略文档", "Omitted docs")}: {omittedDocIds.length}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Matched Pinned & Scoped Docs */}
+                          <div className="space-y-1.5">
+                            <div className="text-[10px] font-medium text-zinc-500">
+                              {t(
+                                `命中文档（置顶 ${pkt.pinned_docs.length} · 作用域 ${pkt.scoped_docs.length}）`,
+                                `Matched Docs (Pinned ${pkt.pinned_docs.length} · Scoped ${pkt.scoped_docs.length})`
+                              )}
+                            </div>
+                            {pkt.pinned_docs.length === 0 && pkt.scoped_docs.length === 0 ? (
+                              <div className="text-[10px] text-zinc-400">{t("当前任务未命中任何上下文文档。", "No context docs matched for this task.")}</div>
+                            ) : (
+                              <div className="space-y-1">
+                                {pkt.pinned_docs.map((d) => (
+                                  <div key={`pin-${d.id}`} className="flex items-center justify-between gap-2 rounded-md border border-zinc-200/70 bg-white px-2 py-1 dark:border-zinc-800 dark:bg-zinc-900">
+                                    <span className="min-w-0 truncate text-[10px] text-zinc-800 dark:text-zinc-200">
+                                      {d.title} <span className="font-mono text-zinc-400">({d.slug} v{d.version})</span>
+                                    </span>
+                                    <span className="shrink-0 rounded bg-indigo-500/10 px-1.5 py-0.5 text-[9px] font-medium text-indigo-600 dark:text-indigo-300">
+                                      {t("置顶", "Pinned")}
+                                    </span>
+                                  </div>
+                                ))}
+                                {pkt.scoped_docs.map((d) => (
+                                  <div key={`scoped-${d.id}`} className="flex items-center justify-between gap-2 rounded-md border border-zinc-200/70 bg-white px-2 py-1 dark:border-zinc-800 dark:bg-zinc-900">
+                                    <span className="min-w-0 truncate text-[10px] text-zinc-800 dark:text-zinc-200">
+                                      {d.title} <span className="font-mono text-zinc-400">({d.slug} v{d.version})</span>
+                                    </span>
+                                    <span className="shrink-0 rounded bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-medium text-amber-700 dark:text-amber-300">
+                                      {t("作用域", "Scoped")}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+              </div>
             </>
           )}
         </div>
@@ -842,10 +1313,36 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                 {t("删除", "Delete")}
               </button>
             )}
-            <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white">
-              <Save className="h-3.5 w-3.5" />
-              {saving ? t("保存中...", "Saving...") : t("保存修改", "Save Changes")}
-            </button>
+            <div className="flex items-center gap-1.5">
+              {isDirty && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    resetDraftToTask(task);
+                    setPendingNav(null);
+                  }}
+                  title={t("放弃未保存的修改", "Discard unsaved edits")}
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {t("放弃修改", "Discard")}
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={saving || !isDirty}
+                title={isDirty ? t("保存修改 (Ctrl/⌘+S)", "Save changes (Ctrl/⌘+S)") : t("当前无未保存修改", "No unsaved changes")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed ${
+                  isDirty
+                    ? "bg-indigo-600 text-white shadow-xs hover:bg-indigo-500 disabled:opacity-50"
+                    : "bg-zinc-100 text-zinc-400 dark:bg-zinc-800/80 dark:text-zinc-500"
+                }`}
+              >
+                <Save className="h-3.5 w-3.5" />
+                {saving ? t("保存中...", "Saving...") : t("保存修改", "Save Changes")}
+              </button>
+            </div>
           </div>
         </div>
       </form>

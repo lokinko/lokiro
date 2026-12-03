@@ -1,20 +1,21 @@
 import { useMemo, useState } from "react";
 import {
-  CheckSquare, CornerDownRight, GitBranch, ListTodo, Loader2, PanelLeftClose, PanelLeftOpen, Plus, Search, X,
+  CheckSquare, CornerDownRight, GitBranch, ListTodo, Loader2, PanelLeftClose, PanelLeftOpen, Plus,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { getWorkspaceAccent } from "../../state/workspaceSync";
 import type { TaskNode, TaskStatus } from "../../types";
 import { resolveReadableTaskTitle } from "../../utils/taskTitle";
-import { ProviderBadge, TASK_STATUS_META } from "../shared/StatusBadges";
-import { TaskConversationBadge } from "../shared/TaskConversationBadge";
+import { TASK_STATUS_META } from "../shared/StatusBadges";
 
 interface TaskSpaceRailProps {
   store: LokiroStore;
   collapsed: boolean;
   onToggleCollapse: () => void;
   onCreateTask: () => void;
+  searchQuery?: string;
+  onSearchChange?: (query: string) => void;
 }
 
 type TaskFilterBucket = "all" | "active" | "done";
@@ -96,9 +97,15 @@ function buildOrderedTaskItems(tasks: readonly TaskNode[]): OrderedTaskItem[] {
   return ordered;
 }
 
-export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask }: TaskSpaceRailProps) {
+export function TaskSpaceRail({
+  store,
+  collapsed,
+  onToggleCollapse,
+  onCreateTask,
+  searchQuery = "",
+  onSearchChange,
+}: TaskSpaceRailProps) {
   const { t, taskStatusLabel } = useI18n();
-  const [taskQuery, setTaskQuery] = useState("");
   const [statusBucket, setStatusBucket] = useState<TaskFilterBucket>("all");
 
   const activeAccent = getWorkspaceAccent(store.activeWorkspace?.id ?? store.activeWorkspaceId);
@@ -116,7 +123,7 @@ export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask
   const orderedTasks = useMemo(() => buildOrderedTaskItems(store.tasks), [store.tasks]);
 
   const filteredItems = useMemo(() => {
-    const q = taskQuery.trim().toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
     if (!q && statusBucket === "all") return orderedTasks;
 
     const matchingIds = new Set<string>();
@@ -141,7 +148,7 @@ export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask
     }
 
     return orderedTasks.filter((item) => matchingIds.has(item.task.id));
-  }, [orderedTasks, store.tasks, statusBucket, taskQuery]);
+  }, [orderedTasks, store.tasks, statusBucket, searchQuery]);
 
   const counts = useMemo(() => {
     let active = 0;
@@ -306,30 +313,10 @@ export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask
             </div>
           </div>
 
-          {/* Search & status bucket filter */}
+          {/* Ultra-compact status bucket filter (search unified with workbench toolbar) */}
           {store.tasks.length > 0 && (
-            <div className="space-y-1.5 border-b border-zinc-200/70 px-2.5 py-2 dark:border-zinc-800/70">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-zinc-400" />
-                <input
-                  value={taskQuery}
-                  onChange={(e) => setTaskQuery(e.target.value)}
-                  placeholder={t("筛选任务...", "Filter tasks...")}
-                  className="w-full rounded-lg border border-zinc-200/80 bg-zinc-50/70 py-1 pl-6.5 pr-6 text-[11px] text-zinc-800 outline-none transition focus:border-indigo-500 focus:bg-white dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-100 dark:focus:bg-zinc-900"
-                />
-                {taskQuery && (
-                  <button
-                    type="button"
-                    aria-label={t("清空筛选", "Clear filter")}
-                    onClick={() => setTaskQuery("")}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-100/90 p-0.5 text-[10px] dark:bg-zinc-900">
+            <div className="border-b border-zinc-200/70 px-2 py-1.5 dark:border-zinc-800/70">
+              <div className="grid grid-cols-3 gap-0.5 rounded-lg bg-zinc-100/90 p-0.5 text-[10px] dark:bg-zinc-900">
                 {(
                   [
                     { id: "all", label: `${t("全部", "All")} ${counts.all}` },
@@ -341,7 +328,7 @@ export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask
                     key={tab.id}
                     type="button"
                     onClick={() => setStatusBucket(tab.id)}
-                    className={`rounded-md px-1.5 py-0.5 text-center font-medium transition ${
+                    className={`rounded-md px-1 py-0.5 text-center font-medium transition ${
                       statusBucket === tab.id
                         ? "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100"
                         : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
@@ -354,8 +341,8 @@ export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask
             </div>
           )}
 
-          {/* Task cards list */}
-          <div className="flex-1 space-y-1 overflow-y-auto p-2">
+          {/* Compact single-line task list */}
+          <div className="flex-1 space-y-0.5 overflow-y-auto p-1.5">
             {store.isWorkspaceLoading ? (
               <div className="flex items-center justify-center gap-1.5 py-8 text-xs text-zinc-400">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -368,7 +355,7 @@ export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask
                     ? t("当前工作区暂无任务", "No tasks in this workspace yet")
                     : t("没有匹配的任务", "No matching tasks")}
                 </div>
-                {store.tasks.length === 0 && (
+                {store.tasks.length === 0 ? (
                   <button
                     type="button"
                     onClick={onCreateTask}
@@ -377,7 +364,15 @@ export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask
                     <Plus className="h-3 w-3" />
                     {t("新建任务", "New Task")}
                   </button>
-                )}
+                ) : searchQuery.trim() && onSearchChange ? (
+                  <button
+                    type="button"
+                    onClick={() => onSearchChange("")}
+                    className="mt-2 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                  >
+                    {t("清空筛选", "Clear filter")}
+                  </button>
+                ) : null}
               </div>
             ) : (
               filteredItems.map(({ task, depth, childCount }) => {
@@ -385,6 +380,7 @@ export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask
                 const meta = TASK_STATUS_META[task.status] ?? TASK_STATUS_META.backlog;
                 const readable = resolveReadableTaskTitle(task);
                 const act = store.taskActivityById[task.id];
+                const isLiveActive = Boolean(act?.active) || Boolean(store.decomposingTaskIds[task.id]);
                 const pendingCount = pendingApprovalsByTaskId[task.id] ?? 0;
 
                 return (
@@ -392,80 +388,59 @@ export function TaskSpaceRail({ store, collapsed, onToggleCollapse, onCreateTask
                     key={task.id}
                     type="button"
                     aria-current={isSelected ? "true" : undefined}
-                    title={readable.fullTitle}
+                    title={`${readable.fullTitle}\n${taskStatusLabel(task.status, false)}`}
                     onClick={() => store.setSelectedTaskId(task.id)}
-                    style={depth > 0 ? { marginLeft: `${depth * 10}px`, width: `calc(100% - ${depth * 10}px)` } : undefined}
-                    className={`group relative flex w-full flex-col gap-1 overflow-hidden rounded-xl border py-2 pl-3 pr-2.5 text-left transition ${
+                    style={depth > 0 ? { paddingLeft: `${8 + depth * 12}px` } : undefined}
+                    className={`group relative flex w-full items-center justify-between gap-1.5 overflow-hidden rounded-lg border px-2 py-1.5 text-left transition ${
                       isSelected
                         ? `${activeAccent.activeCardClass} shadow-2xs`
-                        : "border-transparent bg-transparent hover:border-zinc-200/80 hover:bg-zinc-50/90 dark:hover:border-zinc-800 dark:hover:bg-zinc-900/70"
+                        : "border-transparent bg-transparent hover:bg-zinc-100/80 dark:hover:bg-zinc-900/75"
                     }`}
                   >
                     <span
-                      className={`absolute bottom-1.5 left-0 top-1.5 w-1 rounded-r-full transition-opacity ${activeAccent.barClass} ${
+                      className={`absolute bottom-1 left-0 top-1 w-0.5 rounded-r-full transition-opacity ${activeAccent.barClass} ${
                         isSelected ? "opacity-100" : "opacity-0 group-hover:opacity-60"
                       }`}
                     />
 
-                    <div className="flex items-start justify-between gap-1.5">
-                      <div className="flex min-w-0 items-start gap-1.5">
-                        {depth > 0 && <CornerDownRight className="mt-0.5 h-3 w-3 shrink-0 text-zinc-400" />}
-                        <span className={`mt-1.25 h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} />
-                        <span
-                          className={`line-clamp-2 text-xs leading-snug ${
-                            isSelected
-                              ? "font-semibold text-zinc-900 dark:text-zinc-50"
-                              : "font-medium text-zinc-700 group-hover:text-zinc-900 dark:text-zinc-200 dark:group-hover:text-zinc-50"
-                          }`}
-                        >
-                          {readable.displayTitle}
-                        </span>
-                      </div>
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      {depth > 0 && <CornerDownRight className="h-2.5 w-2.5 shrink-0 text-zinc-400" />}
+                      {isLiveActive ? (
+                        <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin text-indigo-500" />
+                      ) : (
+                        <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} />
+                      )}
+                      <span
+                        className={`line-clamp-1 truncate text-xs leading-snug ${
+                          isSelected
+                            ? "font-semibold text-zinc-900 dark:text-zinc-50"
+                            : "font-medium text-zinc-700 group-hover:text-zinc-900 dark:text-zinc-200 dark:group-hover:text-zinc-50"
+                        }`}
+                      >
+                        {readable.displayTitle}
+                      </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-1 pl-3.5 text-[10px]">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span className={`rounded px-1.5 py-0.25 font-medium ${meta.badgeClass}`}>
-                          {taskStatusLabel(task.status, true)}
-                        </span>
+                    {(childCount > 0 || pendingCount > 0) && (
+                      <div className="flex shrink-0 items-center gap-1 text-[10px]">
                         {childCount > 0 && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-zinc-100 px-1 py-0.25 font-mono text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                          <span className="inline-flex items-center gap-0.5 font-mono text-zinc-400 dark:text-zinc-500">
                             <GitBranch className="h-2.5 w-2.5" />
                             {childCount}
                           </span>
                         )}
                         {pendingCount > 0 && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-violet-500/12 px-1 py-0.25 font-mono font-semibold text-violet-700 dark:bg-violet-500/20 dark:text-violet-300">
+                          <span className="inline-flex items-center gap-0.5 rounded-full bg-violet-500/15 px-1.5 py-0.25 font-mono font-semibold text-violet-700 dark:bg-violet-500/25 dark:text-violet-300">
                             <CheckSquare className="h-2.5 w-2.5" />
                             {pendingCount}
                           </span>
                         )}
-                      </div>
-
-                      <ProviderBadge provider={task.preferred_provider} />
-                    </div>
-
-                    {act && (
-                      <div className="pl-3">
-                        <TaskConversationBadge activity={act} taskStatus={task.status} variant="compact" />
                       </div>
                     )}
                   </button>
                 );
               })
             )}
-          </div>
-
-          {/* Footer: Quick New Task CTA */}
-          <div className="border-t border-zinc-200/80 p-2 dark:border-zinc-800/80">
-            <button
-              type="button"
-              onClick={onCreateTask}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-zinc-300/90 bg-zinc-50/70 px-2.5 py-1.5 text-xs font-medium text-zinc-600 transition hover:border-indigo-400 hover:bg-indigo-50/60 hover:text-indigo-700 dark:border-zinc-700/90 dark:bg-zinc-900/50 dark:text-zinc-300 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-500/10 dark:hover:text-indigo-300"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {t("新建任务", "New Task")}
-            </button>
           </div>
         </aside>
       )}

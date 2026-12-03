@@ -1,10 +1,13 @@
 import type {
-  AgentInfo, ApprovalRequest, AuditEvent, CompiledPlan, ConnectorsStatusResponse, ContextPatchProposal, DiscussionChannel, DiscussionMessage, FileLease, MasterContextDoc, MasterContextRevision, RunStep, TaskEdge, TaskNode, WorkflowRun, WorktreeMergeConflict,
+  AgentInfo, ApprovalRequest, AuditEvent, CompiledPlan, ConnectorsStatusResponse, ConsoleTab, ContextPatchProposal, DiscussionChannel, DiscussionMessage, FileLease, MasterContextDoc, MasterContextRevision, RunStep, TaskEdge, TaskNode, WorkflowRun, WorktreeMergeConflict,
 } from "../types";
+import { normalizeConsoleTab } from "../utils/keyboardNav";
 
 export const DEFAULT_MAX_CACHED_AUDIT_EVENTS = 500;
 export const ACTIVE_WORKSPACE_STORAGE_KEY = "lokiro-active-workspace-id";
 export const WORKSPACE_QUERY_PARAM = "workspace";
+export const TAB_QUERY_PARAM = "tab";
+export const TASK_QUERY_PARAM = "task";
 
 export interface StorageLike { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem?(key: string): void; }
 
@@ -91,6 +94,16 @@ export function readWorkspaceIdFromSearch(search: string): string | null {
   try { const params = new URLSearchParams(search); const val = params.get(WORKSPACE_QUERY_PARAM)?.trim(); return val ? val : null; } catch { return null; }
 }
 
+export function readTabFromSearch(search: string): ConsoleTab | null {
+  if (!search) return null;
+  try { const params = new URLSearchParams(search); return normalizeConsoleTab(params.get(TAB_QUERY_PARAM)); } catch { return null; }
+}
+
+export function readTaskIdFromSearch(search: string): string | null {
+  if (!search) return null;
+  try { const params = new URLSearchParams(search); const val = params.get(TASK_QUERY_PARAM)?.trim(); return val ? val : null; } catch { return null; }
+}
+
 function getDefaultStorage(): StorageLike | null { if (typeof window === "undefined") return null; try { return window.localStorage; } catch { return null; } }
 
 export function readPersistedWorkspaceId(storage?: StorageLike | null): string | null {
@@ -115,21 +128,49 @@ export function persistActiveWorkspaceId(workspaceId: string, storage?: StorageL
  * other query parameters, and hash. Returns a relative URL suitable for `history.replaceState`.
  */
 export function buildWorkspaceUrl(currentHref: string, workspaceId: string): string {
+  return buildConsoleUrl(currentHref, { workspaceId });
+}
+
+export interface ConsoleUrlParams {
+  workspaceId?: string | null;
+  tab?: ConsoleTab | null;
+  taskId?: string | null;
+}
+
+/**
+ * Updates any provided `workspace`, `tab`, and `task` query parameters on `currentHref` while
+ * preserving pathname, unspecified query parameters, and hash.
+ */
+export function buildConsoleUrl(currentHref: string, params: ConsoleUrlParams): string {
   const url = new URL(currentHref, "http://localhost");
-  const trimmed = workspaceId.trim();
-  if (trimmed) { url.searchParams.set(WORKSPACE_QUERY_PARAM, trimmed); } else { url.searchParams.delete(WORKSPACE_QUERY_PARAM); }
+  if ("workspaceId" in params) {
+    const trimmed = params.workspaceId?.trim() ?? "";
+    if (trimmed) { url.searchParams.set(WORKSPACE_QUERY_PARAM, trimmed); } else { url.searchParams.delete(WORKSPACE_QUERY_PARAM); }
+  }
+  if ("tab" in params) {
+    const normalized = normalizeConsoleTab(params.tab ?? null);
+    if (normalized) { url.searchParams.set(TAB_QUERY_PARAM, normalized); } else { url.searchParams.delete(TAB_QUERY_PARAM); }
+  }
+  if ("taskId" in params) {
+    const trimmed = params.taskId?.trim() ?? "";
+    if (trimmed) { url.searchParams.set(TASK_QUERY_PARAM, trimmed); } else { url.searchParams.delete(TASK_QUERY_PARAM); }
+  }
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
-export function syncWorkspaceIdToUrl(workspaceId: string): void {
+export function syncNavigationStateToUrl(params: ConsoleUrlParams): void {
   if (typeof window === "undefined" || typeof window.history?.replaceState !== "function") { return; }
   try {
     const currentRelative = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-    const nextRelative = buildWorkspaceUrl(window.location.href, workspaceId);
+    const nextRelative = buildConsoleUrl(window.location.href, params);
     if (nextRelative !== currentRelative) { window.history.replaceState(window.history.state, "", nextRelative); }
   } catch {
     // Ignore restricted history API contexts
   }
+}
+
+export function syncWorkspaceIdToUrl(workspaceId: string): void {
+  syncNavigationStateToUrl({ workspaceId });
 }
 
 /**
@@ -212,6 +253,7 @@ export interface WorkspaceSwitchResetState {
   auditEvents: AuditEvent[];
   connectors: ConnectorsStatusResponse | null;
   selectedTaskId: string | null;
+  focusedChannelId: string | null;
   compileModalEntryIds: string[] | null;
   lastCompiledPlan: CompiledPlan | null;
   decomposingTaskIds: Record<string, boolean>;
@@ -230,7 +272,7 @@ export interface WorkspaceSwitchResetState {
 export function createWorkspaceSwitchResetState(): WorkspaceSwitchResetState {
   return {
     hydratedWorkspaceId: "", tasks: [], edges: [], docs: [], revisionsByDoc: {}, proposals: [], runs: [], activeRunId: null, runSteps: [], agents: [], leases: [], channels: [],
-    messagesByChannel: {}, approvals: [], worktreeConflicts: [], auditEvents: [], connectors: null, selectedTaskId: null, compileModalEntryIds: null, lastCompiledPlan: null, decomposingTaskIds: {}, summarizingApprovalIds: {}, summarizingAllApprovals: false, liveDashboard: null, dashboardLoading: false, dashboardError: null,
+    messagesByChannel: {}, approvals: [], worktreeConflicts: [], auditEvents: [], connectors: null, selectedTaskId: null, focusedChannelId: null, compileModalEntryIds: null, lastCompiledPlan: null, decomposingTaskIds: {}, summarizingApprovalIds: {}, summarizingAllApprovals: false, liveDashboard: null, dashboardLoading: false, dashboardError: null,
   };
 }
 

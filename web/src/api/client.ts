@@ -4,8 +4,8 @@ import type {
   CreateTaskRequest, CreateWorkspaceRequest, DashboardRange, DashboardSnapshot, DecomposeBatchRequest, DecomposeBatchResponse, DecomposeTaskRequest, DecomposeTaskResponse,
   DiscussionChannel, DiscussionMessage, FileLease, GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest, InitConnectorsResponse, ListDirectoriesResponse, LlmUsageRecord,
   MasterContextDoc, MasterContextRevision, PickDirectoryRequest, PickDirectoryResponse, PostChannelMessageRequest, PostTaskSessionMessageRequest, PostTaskSessionMessageResponse, ResolveApprovalRequest, ResolvePatchProposalRequest,
-  ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest, ResolveWorkspaceResult, RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse, SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskEdge, TaskNode, TaskSessionDetail, UpdateConnectorProfileRequest,
-  UpdateContextDocRequest, UpdateTaskRequest, UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceContextResponse, WorkspaceSessionGroup, WorkspaceSessionsResponse, WorktreeMergeConflict,
+  ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest, ResolveWorkspaceResult, RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse, SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskContextPacketPreview, TaskEdge, TaskNode, TaskSessionDetail, UpdateConnectorProfileRequest,
+  UpdateContextDocRequest, UpdateTaskRequest, UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse, WorkspaceSessionGroup, WorkspaceSessionsResponse, WorktreeMergeConflict,
 } from "../types";
 import { computeWorkspaceSummary, type WorkspaceSummary } from "../state/workspaceSync";
 
@@ -19,9 +19,46 @@ export class ApiError extends Error {
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
+export interface WorkspaceSummaryApiItem {
+  workspace_id?: string;
+  workspaceId?: string;
+  total_tasks?: number;
+  totalTasks?: number;
+  running_tasks?: number;
+  runningTasks?: number;
+  in_review_tasks?: number;
+  inReviewTasks?: number;
+  done_tasks?: number;
+  doneTasks?: number;
+  active_runs?: number;
+  activeRuns?: number;
+  pending_approvals?: number;
+  pendingApprovals?: number;
+  updated_at?: string;
+  updatedAt?: string;
+}
+
+export function normalizeWorkspaceSummary(
+  item: WorkspaceSummaryApiItem,
+  fallbackUpdatedAt?: string
+): WorkspaceSummary | null {
+  const workspaceId = (item.workspace_id ?? item.workspaceId ?? "").trim();
+  if (!workspaceId) return null;
+  return {
+    workspaceId,
+    totalTasks: Number(item.total_tasks ?? item.totalTasks ?? 0),
+    runningTasks: Number(item.running_tasks ?? item.runningTasks ?? 0),
+    inReviewTasks: Number(item.in_review_tasks ?? item.inReviewTasks ?? 0),
+    doneTasks: Number(item.done_tasks ?? item.doneTasks ?? 0),
+    activeRuns: Number(item.active_runs ?? item.activeRuns ?? 0),
+    pendingApprovals: Number(item.pending_approvals ?? item.pendingApprovals ?? 0),
+    updatedAt: item.updated_at ?? item.updatedAt ?? fallbackUpdatedAt,
+  };
+}
+
 async function request<T>(path: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const res = await fetch(path, {
@@ -49,7 +86,7 @@ async function request<T>(path: string, init: RequestInit = {}, timeoutMs = DEFA
     if (err instanceof ApiError) { throw err; }
     if (err instanceof DOMException && err.name === "AbortError") { throw new ApiError("Request timed out connecting to Lokiro server", 0, "TIMEOUT"); }
     throw new ApiError(err instanceof Error ? err.message : "Network error connecting to Lokiro server", 0, "NETWORK_ERROR");
-  } finally { window.clearTimeout(timer); }
+  } finally { globalThis.clearTimeout(timer); }
 }
 
 function unwrapArray<T>(raw: unknown, key: string): T[] {
@@ -77,8 +114,10 @@ export const lokiroApi = {
   updateWorkspace: (id: string, payload: UpdateWorkspaceRequest) =>
     request<Workspace>(`/api/v1/workspaces/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
 
-  listAntigravityProjects: () =>
-    request<AntigravityProjectsResponse>("/api/v1/antigravity/projects"),
+  listAntigravityProjects: (params: { refresh?: boolean } = {}) => {
+    const suffix = params.refresh ? "?refresh=true" : "";
+    return request<AntigravityProjectsResponse>(`/api/v1/antigravity/projects${suffix}`);
+  },
 
   resolveWorkspaceAntigravityProject: (id: string, payload: ResolveWorkspaceProjectRequest = {}) =>
     request<ResolveWorkspaceProjectResponse>(
@@ -112,11 +151,12 @@ export const lokiroApi = {
     request<CreateTaskByPathResponse>("/api/v1/tasks/by-path", { method: "POST", body: JSON.stringify(payload) }),
 
   listWorkspaceSessions: async (
-    params: { include_done?: boolean; limit_per_workspace?: number } = {}
+    params: { include_done?: boolean; limit_per_workspace?: number; refresh?: boolean } = {}
   ): Promise<WorkspaceSessionGroup[]> => {
     const qs = new URLSearchParams();
     if (params.include_done !== undefined) { qs.set("include_done", String(params.include_done)); }
     if (params.limit_per_workspace !== undefined) { qs.set("limit_per_workspace", String(params.limit_per_workspace)); }
+    if (params.refresh) { qs.set("refresh", "true"); }
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const res = await request<WorkspaceSessionsResponse | WorkspaceSessionGroup[]>(`/api/v1/workspaces/sessions${suffix}`);
     return unwrapArray<WorkspaceSessionGroup>(res, "workspaces");
@@ -128,6 +168,59 @@ export const lokiroApi = {
   postTaskSessionMessage: (taskId: string, payload: PostTaskSessionMessageRequest) =>
     request<PostTaskSessionMessageResponse>(`/api/v1/tasks/${encodeURIComponent(taskId)}/session/message`, { method: "POST", body: JSON.stringify(payload) }),
 
+  listWorkspaceSummaries: async (
+    options: { workspaceIds?: ReadonlyArray<string>; skipWorkspaceId?: string } = {}
+  ): Promise<WorkspaceSummary[]> => {
+    const nowIso = new Date().toISOString();
+    try {
+      const res = await request<WorkspaceSummaryApiItem[] | { summaries: WorkspaceSummaryApiItem[] }>(
+        "/api/v1/workspaces/summaries"
+      );
+      if (!Array.isArray(res) && !(res && typeof res === "object" && "summaries" in res)) {
+        throw new ApiError("Unsupported workspace summaries payload", 404, "UNSUPPORTED_ENDPOINT", res);
+      }
+      const rawItems = unwrapArray<WorkspaceSummaryApiItem>(res, "summaries");
+      const normalized = rawItems
+        .map((item) => normalizeWorkspaceSummary(item, nowIso))
+        .filter((item): item is WorkspaceSummary => item !== null);
+      return options.skipWorkspaceId
+        ? normalized.filter((s) => s.workspaceId !== options.skipWorkspaceId)
+        : normalized;
+    } catch (err) {
+      if (
+        !(err instanceof ApiError) ||
+        (err.status !== 404 && err.status !== 405 && err.status !== 501)
+      ) {
+        throw err;
+      }
+      // Graceful fallback for older servers predating GET /api/v1/workspaces/summaries
+      const targetIds = options.workspaceIds
+        ? Array.from(options.workspaceIds)
+        : (await lokiroApi.listWorkspaces()).map((w) => w.id);
+      const filteredIds = options.skipWorkspaceId
+        ? targetIds.filter((id) => id !== options.skipWorkspaceId)
+        : targetIds;
+      const results: WorkspaceSummary[] = [];
+      const concurrency = 4;
+      for (let i = 0; i < filteredIds.length; i += concurrency) {
+        const batch = filteredIds.slice(i, i + concurrency);
+        const settled = await Promise.all(
+          batch.map(async (wsId) => {
+            try {
+              return await lokiroApi.getWorkspaceSummary(wsId);
+            } catch {
+              return null;
+            }
+          })
+        );
+        for (const summary of settled) {
+          if (summary) results.push(summary);
+        }
+      }
+      return results;
+    }
+  },
+
   getWorkspaceSummary: async (workspaceId: string): Promise<WorkspaceSummary> => {
     const [tasks, runs, pendingApprovals] = await Promise.all([lokiroApi.listTasks(workspaceId), lokiroApi.listRuns(workspaceId), lokiroApi.listApprovals(workspaceId, { status: "pending" })]);
     return computeWorkspaceSummary(workspaceId, tasks, runs, pendingApprovals, new Date().toISOString());
@@ -137,6 +230,19 @@ export const lokiroApi = {
     const res = await request<WorkspaceContextResponse | MasterContextDoc[]>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/context`);
     if (Array.isArray(res)) { return { docs: res, proposals: [] }; }
     return { docs: res.docs ?? [], proposals: res.proposals ?? [] };
+  },
+
+  getWorkspaceArchMap: (workspaceId: string) =>
+    request<WorkspaceArchMapPreview>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/context/arch-map`),
+
+  getTaskContextPacket: (taskId: string, opts?: { run_id?: string; token_budget?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.run_id) qs.set("run_id", opts.run_id);
+    if (typeof opts?.token_budget === "number" && Number.isFinite(opts.token_budget)) {
+      qs.set("token_budget", String(Math.max(1, Math.floor(opts.token_budget))));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<TaskContextPacketPreview>(`/api/v1/tasks/${encodeURIComponent(taskId)}/context-packet${suffix}`);
   },
 
   createContextDoc: (workspaceId: string, payload: CreateContextDocRequest) =>
@@ -299,8 +405,10 @@ export const lokiroApi = {
     ),
 
   // Connectors
-  getConnectorsStatus: (workspaceId: string) =>
-    request<ConnectorsStatusResponse>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connectors/status`),
+  getConnectorsStatus: (workspaceId: string, params: { refresh?: boolean } = {}) => {
+    const suffix = params.refresh ? "?refresh=true" : "";
+    return request<ConnectorsStatusResponse>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connectors/status${suffix}`);
+  },
 
   initConnectors: (workspaceId: string, payload: InitConnectorsRequest = {}) =>
     request<InitConnectorsResponse>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connectors/init`, { method: "POST", body: JSON.stringify(payload) }),

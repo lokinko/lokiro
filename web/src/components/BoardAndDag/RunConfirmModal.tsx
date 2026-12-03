@@ -127,13 +127,18 @@ export function RunConfirmModal({
           setShowMoreModes(false);
           return;
         }
+        if (showModelPicker) {
+          e.preventDefault();
+          setShowModelPicker(false);
+          return;
+        }
         e.preventDefault();
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose, showMoreModes]);
+  }, [onClose, showMoreModes, showModelPicker]);
 
   useEffect(() => {
     if (!showMoreModes) return;
@@ -471,19 +476,8 @@ export function RunConfirmModal({
             </span>
           </div>
 
-          {/* Role + Effective Provider / Model / Effort */}
+          {/* Effective Provider / Model / Effort (role already indicated by outer group section) */}
           <div title={modelTooltip} className="mt-1.5 flex flex-wrap items-center gap-1">
-            <span
-              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                item.role === "leaf"
-                  ? "bg-teal-500/10 text-teal-700 dark:text-teal-300"
-                  : "bg-violet-500/10 text-violet-700 dark:text-violet-300"
-              }`}
-            >
-              <Layers className="h-2.5 w-2.5 shrink-0" />
-              {item.role === "leaf" ? t("叶子", "Leaf") : t("汇总", "Rollup")}
-            </span>
-
             {item.effectiveModel.provider ? (
               <ProviderBadge provider={item.effectiveModel.provider} />
             ) : (
@@ -749,11 +743,18 @@ export function RunConfirmModal({
                       </span>
                     )}
 
-                    {preview.kpis.autoDecomposeCount > 0 && (
-                      <span className="rounded-md bg-indigo-500/12 px-1.5 py-0.5 font-medium text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
+                    {(preview.kpis.autoDecomposeCount > 0 || unexpandedHumanLeavesCount > 0) && (
+                      <span
+                        title={t(
+                          `含 ${Math.max(preview.kpis.autoDecomposeCount, unexpandedHumanLeavesCount)} 个未拆解任务：启动时将自动拆分 1 层子任务（≤ 3 个），完成后需人工确认推进。`,
+                          `${Math.max(preview.kpis.autoDecomposeCount, unexpandedHumanLeavesCount)} unexpanded task(s): agents will auto-split 1 layer (≤ 3 subtasks) on launch with human review.`
+                        )}
+                        className="inline-flex items-center gap-1 rounded-md bg-indigo-500/12 px-1.5 py-0.5 font-medium text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"
+                      >
+                        <Sparkles className="h-2.5 w-2.5 shrink-0" />
                         {t(
-                          `自动拆解 ${preview.kpis.autoDecomposeCount}`,
-                          `${preview.kpis.autoDecomposeCount} auto-split`
+                          `自动拆解 ${Math.max(preview.kpis.autoDecomposeCount, unexpandedHumanLeavesCount)}`,
+                          `${Math.max(preview.kpis.autoDecomposeCount, unexpandedHumanLeavesCount)} auto-split`
                         )}
                       </span>
                     )}
@@ -823,70 +824,89 @@ export function RunConfirmModal({
                 </div>
               )}
 
-              {/* Overlapping Active/Stalled Run Supersede Notice */}
-              {overlappingActiveRuns.length > 0 && (
-                <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200">
-                  <RotateCcw className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
-                  <div className="min-w-0 flex-1 leading-relaxed">
-                    <strong className="font-medium">
-                      {t(
-                        `检测到 ${overlappingActiveRuns.length} 个重叠的进行中/卡死运行`,
-                        `${overlappingActiveRuns.length} overlapping active/stalled run(s) detected`
+              {/* Compact 1-Line Execution Mode Switcher (Resume Checkpoint / Reset & Rerun + Overlapping Run Notice) */}
+              {(resettableTasksCount > 0 || resumeCheckpointCount > 0 || overlappingActiveRuns.length > 0) && (() => {
+                const overlapIds = overlappingActiveRuns
+                  .map((r) => `#${r.id.slice(0, 8)}`)
+                  .join(t("、", ", "));
+                const fullTooltip = resetDoneTasks
+                  ? t(
+                      `重置重跑：将清空 ${resettableTasksCount} 个已完成、失败、卡住或阻塞任务的状态与断点并从头重新执行。${overlappingActiveRuns.length > 0 ? `同时将中断旧运行（${overlapIds}）。` : ""}`,
+                      `Reset & Rerun: clears checkpoints on ${resettableTasksCount} done/failed/stalled/blocked task(s) and runs from scratch.${overlappingActiveRuns.length > 0 ? ` Also supersedes active run(s) (${overlapIds}).` : ""}`
+                    )
+                  : t(
+                      `续跑断点：保留已完成进度与工作树改动${resumeCheckpointCount > 0 ? `（${resumeCheckpointCount} 项续跑）` : ""}。${overlappingActiveRuns.length > 0 ? `将自动中断并接管 ${overlappingActiveRuns.length} 个重叠运行（${overlapIds}）。` : ""}`,
+                      `Resume Checkpoint: preserves completed progress and worktree edits${resumeCheckpointCount > 0 ? ` (${resumeCheckpointCount} resumable)` : ""}.${overlappingActiveRuns.length > 0 ? ` Supersedes ${overlappingActiveRuns.length} overlapping run(s) (${overlapIds}).` : ""}`
+                    );
+                const shortHint = resetDoneTasks
+                  ? t(
+                      `清空 ${resettableTasksCount} 项已有进度/断点并从头重跑${overlappingActiveRuns.length > 0 ? ` · 接管 ${overlapIds}` : ""}`,
+                      `Clears ${resettableTasksCount} task checkpoint(s) and reruns from scratch${overlappingActiveRuns.length > 0 ? ` · supersedes ${overlapIds}` : ""}`
+                    )
+                  : overlappingActiveRuns.length > 0
+                  ? t(
+                      `将接管 ${overlappingActiveRuns.length} 个重叠运行（${overlapIds}），保留已完成进度与工作树断点`,
+                      `Supersedes ${overlappingActiveRuns.length} overlapping run(s) (${overlapIds}), keeping checkpoints`
+                    )
+                  : t(
+                      `保留已完成进度与工作树断点（${resumeCheckpointCount} 项续跑 / ${resettableTasksCount} 项已有状态）`,
+                      `Preserves completed progress & worktree checkpoints (${resumeCheckpointCount} resumable / ${resettableTasksCount} with state)`
+                    );
+
+                return (
+                  <div
+                    title={fullTooltip}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                      resetDoneTasks
+                        ? "border-amber-500/30 bg-amber-500/8 text-amber-900 dark:text-amber-200"
+                        : overlappingActiveRuns.length > 0
+                        ? "border-sky-500/30 bg-sky-500/8 text-sky-900 dark:text-sky-200"
+                        : "border-zinc-200/80 bg-zinc-50/80 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-300"
+                    }`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      {(resettableTasksCount > 0 || resumeCheckpointCount > 0) && (
+                        <div className="inline-flex shrink-0 rounded-lg bg-black/5 p-0.5 text-[11px] dark:bg-white/10">
+                          <button
+                            type="button"
+                            aria-pressed={!resetDoneTasks}
+                            onClick={() => {
+                              setResetTouched(true);
+                              setResetDoneTasks(false);
+                            }}
+                            className={`rounded-md px-2 py-0.5 font-medium transition ${
+                              !resetDoneTasks
+                                ? "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100"
+                                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                            }`}
+                          >
+                            {t("续跑断点", "Resume")}
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={resetDoneTasks}
+                            onClick={() => {
+                              setResetTouched(true);
+                              setResetDoneTasks(true);
+                            }}
+                            className={`rounded-md px-2 py-0.5 font-medium transition ${
+                              resetDoneTasks
+                                ? "bg-amber-600 text-white shadow-2xs"
+                                : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                            }`}
+                          >
+                            {t("重置重跑", "Reset & Rerun")}
+                          </button>
+                        </div>
                       )}
-                    </strong>
-                    {" — "}
-                    {t(
-                      `启动本次运行将自动中断并接管旧运行（${overlappingActiveRuns.map((r) => `#${r.id.slice(0, 8)}`).join("、")}），保留工作树断点改动与已完成任务进度后继续执行。`,
-                      `Launching will automatically supersede and interrupt prior run(s) (${overlappingActiveRuns.map((r) => `#${r.id.slice(0, 8)}`).join(", ")}), preserving worktree checkpoints and completed progress.`
-                    )}
+                      {resettableTasksCount === 0 && resumeCheckpointCount === 0 && (
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                      )}
+                      <span className="min-w-0 truncate text-[11px] opacity-90">{shortHint}</span>
+                    </div>
                   </div>
-                </div>
-              )}
-
-              {/* Resume Checkpoint vs Reset Completed/Failed Tasks Prompt */}
-              {(resettableTasksCount > 0 || resumeCheckpointCount > 0) && (
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
-                  <input
-                    type="checkbox"
-                    checked={resetDoneTasks}
-                    onChange={(e) => {
-                      setResetTouched(true);
-                      setResetDoneTasks(e.target.checked);
-                    }}
-                    className="mt-0.5 accent-indigo-600"
-                  />
-                  <span>
-                    <strong className="font-medium">
-                      {resetDoneTasks
-                        ? t("重置重跑（放弃断点从头执行）", "Reset & Rerun (discard checkpoints and start fresh)")
-                        : t("默认续跑断点 · 勾选可重置重跑", "Resume from checkpoint by default · Check to reset & rerun")}
-                    </strong>
-                    {" — "}
-                    {resetDoneTasks
-                      ? t(
-                          `已勾选重置：将清空 ${resettableTasksCount} 个已完成、失败、卡住或阻塞任务的状态与断点并从头重新执行。`,
-                          `Reset enabled: ${resettableTasksCount} done, failed, stalled, or blocked task(s) will discard checkpoints and rerun from scratch.`
-                        )
-                      : t(
-                          `包含 ${resettableTasksCount} 个已有进度/异常任务（其中 ${resumeCheckpointCount} 项将续跑断点）：默认自动接管卡死运行并保留已完成进度与工作树改动；勾选后将放弃断点全部从头执行。`,
-                          `${resettableTasksCount} task(s) have prior state (${resumeCheckpointCount} resumable): by default, stalled runs are superseded while keeping completed progress and worktree edits; check to discard checkpoints and rerun from scratch.`
-                        )}
-                  </span>
-                </label>
-              )}
-
-              {/* Concise 1-Line Auto-Decompose Hint */}
-              {unexpandedHumanLeavesCount > 0 && (
-                <div className="flex items-center gap-2 rounded-xl border border-indigo-500/20 bg-indigo-500/8 px-3.5 py-2 text-xs text-indigo-800 dark:text-indigo-200">
-                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
-                  <span>
-                    {t(
-                      `含 ${unexpandedHumanLeavesCount} 个未拆解任务：启动时将自动拆分 1 层子任务（≤ 3 个），完成后需人工确认推进。`,
-                      `${unexpandedHumanLeavesCount} task(s) have no subtasks yet — agents will auto-split them (≤ 3 subtasks) on launch.`
-                    )}
-                  </span>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Bottom-Up DAG Task Preview */}
               <div>
@@ -1243,59 +1263,39 @@ export function RunConfirmModal({
           )}
         </div>
 
-        {/* Collapsible 1-Line Default Model Bar */}
-        <div className="border-t border-zinc-200/80 bg-zinc-50/50 px-5 py-2.5 text-xs dark:border-zinc-800/80 dark:bg-zinc-950/40">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
-              <Cpu className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-              <span className="shrink-0 text-zinc-500 dark:text-zinc-400">
-                {t("默认模型：", "Default Model:")}
-              </span>
-              <span
-                className={`truncate font-medium ${
-                  defaultModelSummary.isCustomOverride
-                    ? "text-indigo-700 dark:text-indigo-300"
-                    : "text-zinc-800 dark:text-zinc-200"
-                }`}
-              >
-                {defaultModelSummary.label}
-              </span>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-2">
-              {defaultModelSummary.isCustomOverride && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDefaultProvider("");
-                    setDefaultModel("");
-                    setDefaultEffort("");
-                  }}
-                  className="text-[11px] text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-                >
-                  {t("恢复默认", "Reset")}
-                </button>
-              )}
-              <button
-                type="button"
-                aria-expanded={showModelPicker}
-                onClick={() => setShowModelPicker((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
-                  showModelPicker
-                    ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
-                    : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                }`}
-              >
-                {t("自定义模型", "Customize Model")}
-                <ChevronDown
-                  className={`h-3 w-3 transition ${showModelPicker ? "rotate-180" : ""}`}
-                />
-              </button>
-            </div>
-          </div>
-
+        {/* Unified Footer with Inline Model Chip & Expandable Picker */}
+        <div className="rounded-b-2xl border-t border-zinc-200/80 bg-zinc-50/70 px-5 py-3 dark:border-zinc-800/80 dark:bg-zinc-950/60">
           {showModelPicker && (
-            <div className="mt-2.5 space-y-2 border-t border-zinc-200/70 pt-2.5 dark:border-zinc-800/70">
+            <div className="mb-3 space-y-2 rounded-xl border border-zinc-200/80 bg-white/90 p-3 dark:border-zinc-800 dark:bg-zinc-900/90">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                  {t("本次运行默认引擎与模型", "Default Provider & Model for This Run")}
+                </span>
+                <div className="flex items-center gap-2">
+                  {defaultModelSummary.isCustomOverride && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDefaultProvider("");
+                        setDefaultModel("");
+                        setDefaultEffort("");
+                      }}
+                      className="text-[11px] text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                    >
+                      {t("恢复默认", "Reset")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowModelPicker(false)}
+                    className="rounded p-0.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                    aria-label={t("收起模型选择", "Close model selector")}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   aria-label={t("默认执行引擎", "Default Provider")}
@@ -1310,7 +1310,7 @@ export function RunConfirmModal({
                       setDefaultModel(preset?.default_model ?? "");
                     }
                   }}
-                  className="rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-[11px] text-zinc-800 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                  className="rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-[11px] text-zinc-800 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200"
                 >
                   <option value="">{t("自动选择 (Auto)", "Auto")}</option>
                   {presets.map((p) => (
@@ -1341,7 +1341,7 @@ export function RunConfirmModal({
                   aria-label={t("默认推理强度", "Default Effort")}
                   value={defaultEffort}
                   onChange={(e) => setDefaultEffort(e.target.value as ReasoningEffort | "")}
-                  className="rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-[11px] text-zinc-800 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                  className="rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-[11px] text-zinc-800 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200"
                 >
                   <option value="">{t("推理强度：默认", "Effort: Default")}</option>
                   <option value="minimal">Minimal</option>
@@ -1361,126 +1361,159 @@ export function RunConfirmModal({
               />
             </div>
           )}
-        </div>
 
-        {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-b-2xl border-t border-zinc-200/80 bg-zinc-50/70 px-5 py-3 dark:border-zinc-800/80 dark:bg-zinc-950/60">
-          <div className="flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
-            {loading ? (
-              <>
-                <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-500" />
-                <span>{t("正在准备运行计划...", "Preparing run plan...")}</span>
-              </>
-            ) : plan && !plan.has_errors ? (
-              <>
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                <span>
-                  {isOfflineDemo
-                    ? t("离线演示模式，点击将模拟演练流程", "Offline demo mode — runs a local simulation")
-                    : t("已就绪，可开始运行", "Ready to run")}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+              {loading ? (
+                <span className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-500" />
+                  <span>{t("准备中...", "Preparing...")}</span>
                 </span>
-              </>
-            ) : (
-              <>
-                <AlertOctagon className="h-3.5 w-3.5 text-rose-500" />
-                <span>{t("请先处理上方阻塞错误", "Resolve blocking errors before running")}</span>
-              </>
-            )}
-          </div>
+              ) : plan && !plan.has_errors ? (
+                <span
+                  title={
+                    isOfflineDemo
+                      ? t("离线演示模式，点击将模拟演练流程", "Offline demo mode — runs a local simulation")
+                      : t("已就绪，可开始运行", "Ready to run")
+                  }
+                  className="inline-flex items-center text-emerald-500"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                  <AlertOctagon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="font-medium">{t("存在阻塞错误", "Blocking errors")}</span>
+                </span>
+              )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-200/60 dark:text-zinc-400 dark:hover:bg-zinc-800"
-            >
-              {t("取消", "Cancel")}
-            </button>
-
-            <div ref={moreMenuRef} className="relative">
               <button
                 type="button"
-                disabled={!plan || plan.has_errors || starting}
-                aria-haspopup="menu"
-                aria-expanded={showMoreModes}
-                onClick={() => setShowMoreModes((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                aria-expanded={showModelPicker}
+                title={t("点击自定义本次运行的默认引擎与模型", "Customize default provider & model for this run")}
+                onClick={() => setShowModelPicker((v) => !v)}
+                className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:max-w-[320px] ${
+                  showModelPicker || defaultModelSummary.isCustomOverride
+                    ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 hover:bg-indigo-500/15 dark:text-indigo-300"
+                    : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                }`}
               >
-                {t("更多启动方式", "More Options")}
+                <Cpu className="h-3 w-3 shrink-0 opacity-75" />
+                <span className="truncate">{defaultModelSummary.label}</span>
                 <ChevronDown
-                  className={`h-3.5 w-3.5 text-zinc-400 transition ${
-                    showMoreModes ? "rotate-180" : ""
-                  }`}
+                  className={`h-3 w-3 shrink-0 opacity-70 transition ${showModelPicker ? "rotate-180" : ""}`}
                 />
               </button>
 
-              {showMoreModes && (
-                <div
-                  role="menu"
-                  className="absolute right-0 bottom-full z-40 mb-2 w-72 rounded-xl border border-zinc-200 bg-white p-1.5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+              {defaultModelSummary.isCustomOverride && !showModelPicker && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDefaultProvider("");
+                    setDefaultModel("");
+                    setDefaultEffort("");
+                  }}
+                  className="text-[11px] text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
                 >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={!plan || plan.has_errors || starting}
-                    onClick={() => void handleStart("pull")}
-                    className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-zinc-100 disabled:opacity-40 dark:hover:bg-zinc-800"
-                  >
-                    <Play className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                    <span className="min-w-0">
-                      <span className="block text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                        {t("仅入队", "Queue Only")}
-                      </span>
-                      <span className="mt-0.5 block text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
-                        {t(
-                          "仅创建任务队列，等待外部 MCP 智能体手动认领。",
-                          "Create the task queue without auto-launching; external MCP agents claim tasks manually."
-                        )}
-                      </span>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={!plan || plan.has_errors || starting}
-                    onClick={() => void handleStart("mock")}
-                    className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-zinc-100 disabled:opacity-40 dark:hover:bg-zinc-800"
-                  >
-                    <Bot className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                    <span className="min-w-0">
-                      <span className="block text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                        {t("模拟运行", "Demo Run")}
-                      </span>
-                      <span className="mt-0.5 block text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
-                        {t(
-                          "仅用 Mock 演练流程，不调用真实智能体或修改代码。",
-                          "Dry-run with mock agents to preview workflow flow without real execution."
-                        )}
-                      </span>
-                    </span>
-                  </button>
-                </div>
+                  {t("恢复默认", "Reset")}
+                </button>
               )}
             </div>
 
-            <button
-              type="button"
-              disabled={!plan || plan.has_errors || starting}
-              onClick={() => void handleStart(primaryMode)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-40"
-            >
-              {isOfflineDemo ? (
-                <Bot className="h-3.5 w-3.5" />
-              ) : (
-                <Play className="h-3.5 w-3.5 fill-current" />
-              )}
-              {starting
-                ? t("启动中...", "Starting...")
-                : isOfflineDemo
-                ? t("开始模拟运行", "Start Demo Run")
-                : t("开始运行", "Start Run")}
-            </button>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-200/60 dark:text-zinc-400 dark:hover:bg-zinc-800"
+              >
+                {t("取消", "Cancel")}
+              </button>
+
+              <div ref={moreMenuRef} className="relative">
+                <button
+                  type="button"
+                  disabled={!plan || plan.has_errors || starting}
+                  aria-haspopup="menu"
+                  aria-expanded={showMoreModes}
+                  onClick={() => setShowMoreModes((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                >
+                  {t("更多启动方式", "More Options")}
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 text-zinc-400 transition ${
+                      showMoreModes ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+
+                {showMoreModes && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 bottom-full z-40 mb-2 w-72 rounded-xl border border-zinc-200 bg-white p-1.5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!plan || plan.has_errors || starting}
+                      onClick={() => void handleStart("pull")}
+                      className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-zinc-100 disabled:opacity-40 dark:hover:bg-zinc-800"
+                    >
+                      <Play className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                      <span className="min-w-0">
+                        <span className="block text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                          {t("仅入队", "Queue Only")}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
+                          {t(
+                            "仅创建任务队列，等待外部 MCP 智能体手动认领。",
+                            "Create the task queue without auto-launching; external MCP agents claim tasks manually."
+                          )}
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!plan || plan.has_errors || starting}
+                      onClick={() => void handleStart("mock")}
+                      className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-zinc-100 disabled:opacity-40 dark:hover:bg-zinc-800"
+                    >
+                      <Bot className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                      <span className="min-w-0">
+                        <span className="block text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                          {t("模拟运行", "Demo Run")}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
+                          {t(
+                            "仅用 Mock 演练流程，不调用真实智能体或修改代码。",
+                            "Dry-run with mock agents to preview workflow flow without real execution."
+                          )}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={!plan || plan.has_errors || starting}
+                onClick={() => void handleStart(primaryMode)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-40"
+              >
+                {isOfflineDemo ? (
+                  <Bot className="h-3.5 w-3.5" />
+                ) : (
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                )}
+                {starting
+                  ? t("启动中...", "Starting...")
+                  : isOfflineDemo
+                  ? t("开始模拟运行", "Start Demo Run")
+                  : t("开始运行", "Start Run")}
+              </button>
+            </div>
           </div>
         </div>
       </div>

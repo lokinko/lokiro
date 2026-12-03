@@ -1,9 +1,10 @@
-import { useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCircle2, FileDiff, GitPullRequest, Loader2, MessageSquare, RefreshCw, Send, ShieldAlert, Sparkles, Terminal, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Check, CheckCheck, CheckCircle2, FileDiff, GitBranch, GitPullRequest, Loader2, MessageSquare, MessagesSquare, RefreshCw, Send, ShieldAlert, Sparkles, Terminal, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider, ApprovalAiSummary, ApprovalKind, ApprovalRequest } from "../../types";
 import { formatRelativeTime } from "../../utils/diff";
+import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { DiffViewer } from "../shared/DiffViewer";
 
 interface ApprovalsViewProps { store: LokiroStore; }
@@ -39,11 +40,16 @@ function recommendationBadge(
   }
 }
 
+type ApprovalKindFilter = "all" | "task_completion" | "command_execution" | "context_patch" | "file_conflict_override";
+
 export function ApprovalsView({ store }: ApprovalsViewProps) {
   const { t } = useI18n();
   const [filter, setFilter] = useState<"pending" | "all">("pending");
+  const [kindFilter, setKindFilter] = useState<ApprovalKindFilter>("all");
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmBatchApprove, setConfirmBatchApprove] = useState(false);
+  const [batchApproving, setBatchApproving] = useState(false);
   const [summaryModelKey, setSummaryModelKey] = useState<string>("antigravity:gemini-pro-orchestrator-neon");
   const inputRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
 
@@ -79,9 +85,67 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
     () => new Map(store.tasks.map((item) => [item.id, item])),
     [store.tasks]
   );
-  const items = store.approvals.filter((a) =>
-    filter === "pending" ? a.status === "pending" : true
+  const statusFilteredItems = useMemo(
+    () => store.approvals.filter((a) => (filter === "pending" ? a.status === "pending" : true)),
+    [filter, store.approvals]
   );
+  const items = useMemo(
+    () =>
+      kindFilter === "all"
+        ? statusFilteredItems
+        : statusFilteredItems.filter((a) => a.kind === kindFilter),
+    [kindFilter, statusFilteredItems]
+  );
+  const pendingCompletionItems = useMemo(
+    () => items.filter((a) => a.status === "pending" && a.kind === "task_completion"),
+    [items]
+  );
+
+  useEffect(() => {
+    if (pendingCompletionItems.length < 2 && confirmBatchApprove) {
+      setConfirmBatchApprove(false);
+    }
+  }, [confirmBatchApprove, pendingCompletionItems.length]);
+
+  const handleBatchApprove = async () => {
+    if (batchApproving || pendingCompletionItems.length < 2) return;
+    setBatchApproving(true);
+    let succeeded = 0;
+    let failed = 0;
+    try {
+      for (const app of pendingCompletionItems) {
+        const rawNote = notes[app.id]?.trim() || "";
+        try {
+          await store.resolveApproval(app.id, {
+            decision: "approved",
+            decided_by: "human_director",
+            decision_note: rawNote || undefined,
+            human_note: rawNote || undefined,
+          });
+          succeeded += 1;
+        } catch {
+          failed += 1;
+        }
+      }
+      if (failed === 0) {
+        store.notify(
+          "success",
+          t(`已批量批准 ${succeeded} 项待验收任务。`, `Batch approved ${succeeded} completion approval(s).`)
+        );
+      } else {
+        store.notify(
+          "info",
+          t(
+            `批量批准完成：成功 ${succeeded} 项，失败 ${failed} 项。`,
+            `Batch approve finished: ${succeeded} succeeded, ${failed} failed.`
+          )
+        );
+      }
+    } finally {
+      setBatchApproving(false);
+      setConfirmBatchApprove(false);
+    }
+  };
 
   const handleResolve = async (
     approval: ApprovalRequest, decision: "approved" | "rejected" | "continue"
@@ -157,6 +221,83 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
         </div>
       </div>
 
+      {/* Approval Kind Filter & Batch Approve Sub-bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/70 bg-white/50 px-5 py-2 dark:border-zinc-800/70 dark:bg-zinc-950/50">
+        <div className="flex flex-wrap items-center gap-1">
+          {(
+            [
+              { id: "all", zh: "全部类型", en: "All Kinds" },
+              { id: "task_completion", zh: "完成验收", en: "Completion" },
+              { id: "command_execution", zh: "命令审批", en: "Command" },
+              { id: "context_patch", zh: "上下文提案", en: "Context Patch" },
+              { id: "file_conflict_override", zh: "冲突覆盖", en: "Conflict Override" },
+            ] as Array<{ id: ApprovalKindFilter; zh: string; en: string }>
+          ).map((opt) => {
+            const count =
+              opt.id === "all"
+                ? statusFilteredItems.length
+                : statusFilteredItems.filter((a) => a.kind === opt.id).length;
+            const active = kindFilter === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setKindFilter(opt.id)}
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                  active
+                    ? "bg-zinc-900 text-white shadow-2xs dark:bg-zinc-100 dark:text-zinc-950"
+                    : "bg-zinc-100/80 text-zinc-600 hover:bg-zinc-200/70 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                }`}
+              >
+                <span>{t(opt.zh, opt.en)}</span>
+                <span className={`font-mono text-[10px] ${active ? "opacity-80" : "opacity-65"}`}>{count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {pendingCompletionItems.length >= 2 && (
+          <div className="flex items-center gap-1.5">
+            {confirmBatchApprove ? (
+              <>
+                <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                  {t(
+                    `确认一次批准 ${pendingCompletionItems.length} 项待验收？`,
+                    `Approve all ${pendingCompletionItems.length} pending completions?`
+                  )}
+                </span>
+                <button
+                  type="button"
+                  disabled={batchApproving}
+                  onClick={() => void handleBatchApprove()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {batchApproving ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCheck className="h-3.5 w-3.5" />}
+                  {batchApproving ? t("批准中...", "Approving...") : t("确认批量批准", "Confirm Batch Approve")}
+                </button>
+                <button
+                  type="button"
+                  disabled={batchApproving}
+                  onClick={() => setConfirmBatchApprove(false)}
+                  className="rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                >
+                  {t("取消", "Cancel")}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmBatchApprove(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300/80 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:border-emerald-500/40 dark:text-emerald-300"
+              >
+                <CheckCheck className="h-3.5 w-3.5" />
+                {t(`批量批准 (${pendingCompletionItems.length})`, `Batch Approve (${pendingCompletionItems.length})`)}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Inbox List */}
       <div className="flex-1 overflow-y-auto p-5">
         <div className="mx-auto max-w-3xl space-y-3">
@@ -171,7 +312,9 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
           {items.map((app) => {
             const meta = KIND_STYLE[app.kind] ?? KIND_STYLE.custom;
             const Icon = meta.Icon;
-            const taskTitle = app.task_id ? taskMap.get(app.task_id)?.title ?? app.task_id : null;
+            const linkedTask = app.task_id ? taskMap.get(app.task_id) : undefined;
+            const resolvedTaskTitle = linkedTask ? resolveReadableTaskTitle(linkedTask) : null;
+            const taskTitle = app.task_id ? resolvedTaskTitle?.displayTitle ?? app.task_id : null;
             const payload = app.payload ?? {};
             const proposalId = payload.proposal_id as string | undefined;
             const linkedProposal = proposalId ? store.proposals.find((p) => p.id === proposalId) : undefined;
@@ -206,12 +349,34 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                     <h3 className="mt-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">{app.title}</h3>
 
                     {(taskTitle || app.agent_id) && (
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
-                        {taskTitle && (
-                          <span>
-                            {t("任务：", "Task: ")}
-                            {taskTitle}
-                          </span>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
+                        {taskTitle && app.task_id && (
+                          <div className="inline-flex flex-wrap items-center gap-1">
+                            <button
+                              type="button"
+                              title={t(
+                                `跳转到任务板查看「${resolvedTaskTitle?.fullTitle ?? taskTitle}」`,
+                                `Open "${resolvedTaskTitle?.fullTitle ?? taskTitle}" in Board`
+                              )}
+                              onClick={() => store.navigateToTask(app.task_id!, "board")}
+                              className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-1.5 py-0.5 font-medium text-zinc-700 transition hover:bg-indigo-500/12 hover:text-indigo-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-300"
+                            >
+                              <GitBranch className="h-3 w-3 shrink-0 text-indigo-500" />
+                              <span className="max-w-[260px] truncate">
+                                {t("任务：", "Task: ")}
+                                {taskTitle}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              title={t("在会话工作台打开此任务", "Open this task in Sessions workbench")}
+                              onClick={() => store.navigateToTask(app.task_id!, "sessions")}
+                              className="inline-flex items-center gap-1 rounded-md border border-zinc-200/80 bg-white px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-indigo-500/50 dark:hover:text-indigo-300"
+                            >
+                              <MessagesSquare className="h-2.5 w-2.5" />
+                              {t("会话", "Session")}
+                            </button>
+                          </div>
                         )}
                         {taskTitle && app.agent_id && <span>·</span>}
                         {app.agent_id && <span className="font-mono">{app.agent_id}</span>}
@@ -298,10 +463,7 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                       {typeof payload.conflict_channel_id === "string" && payload.conflict_channel_id && (
                         <button
                           type="button"
-                          onClick={() => {
-                            void store.loadChannelMessages(String(payload.conflict_channel_id));
-                            store.setActiveTab("discussions");
-                          }}
+                          onClick={() => store.openDiscussionChannel(String(payload.conflict_channel_id))}
                           className="inline-flex items-center gap-1 rounded-lg border border-rose-300/60 bg-white px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-500/10 dark:border-rose-500/30 dark:bg-zinc-900 dark:text-rose-300"
                         >
                           <MessageSquare className="h-3 w-3" />
@@ -379,39 +541,51 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                       onChange={(e) =>
                         setNotes((prev) => ({ ...prev, [app.id]: e.target.value }))
                       }
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+                          if (busyId === app.id || batchApproving) return;
+                          e.preventDefault();
+                          void handleResolve(app, e.shiftKey ? "continue" : "approved");
+                        }
+                      }}
                       placeholder={t(
                         "输入审批备注；若需继续修改，在此填写补充要求并点击「补充内容继续推进」...",
                         "Optional note, or enter supplemental instructions to continue..."
                       )}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                     />
-                    <div className="flex flex-wrap items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        disabled={busyId === app.id}
-                        onClick={() => void handleResolve(app, "rejected")}
-                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-50 dark:border-zinc-800 dark:text-zinc-300"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                        {t("拒绝", "Reject")}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyId === app.id}
-                        onClick={() => void handleResolve(app, "continue")}
-                        className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-500/20 disabled:opacity-50 dark:border-indigo-500/40 dark:text-indigo-300"
-                      >
-                        {busyId === app.id ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Send className="h-3.5 w-3.5" />
-                        )}
-                        {t("补充内容继续推进", "Supplement & Continue")}
-                      </button>
-                      <button type="button" disabled={busyId === app.id} onClick={() => void handleResolve(app, "approved")} className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50">
-                        <Check className="h-3.5 w-3.5" />
-                        {t("批准", "Approve")}
-                      </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[10px] text-zinc-400">
+                        {t("Ctrl/⌘+Enter 快捷批准 · Ctrl/⌘+Shift+Enter 补充推进", "Ctrl/⌘+Enter approve · Ctrl/⌘+Shift+Enter continue")}
+                      </span>
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={busyId === app.id || batchApproving}
+                          onClick={() => void handleResolve(app, "rejected")}
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-50 dark:border-zinc-800 dark:text-zinc-300"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          {t("拒绝", "Reject")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === app.id || batchApproving}
+                          onClick={() => void handleResolve(app, "continue")}
+                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-500/20 disabled:opacity-50 dark:border-indigo-500/40 dark:text-indigo-300"
+                        >
+                          {busyId === app.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Send className="h-3.5 w-3.5" />
+                          )}
+                          {t("补充内容继续推进", "Supplement & Continue")}
+                        </button>
+                        <button type="button" disabled={busyId === app.id || batchApproving} onClick={() => void handleResolve(app, "approved")} className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50">
+                          <Check className="h-3.5 w-3.5" />
+                          {t("批准", "Approve")}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ) : (

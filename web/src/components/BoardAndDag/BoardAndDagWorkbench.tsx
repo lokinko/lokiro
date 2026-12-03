@@ -1,12 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
-import { AlertOctagon, AlertTriangle, CheckSquare, ChevronDown, Columns3, Folder, HelpCircle, Link2, ListTree, Loader2, MessagesSquare, Network, Pause, Play, Plus, RotateCcw, Search, Settings2, Sparkles, Square, Unlink, Workflow, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertOctagon, AlertTriangle, ChevronDown, Columns3, HelpCircle, ListTree, Loader2, MessagesSquare, Network, Pause, Play, Plus, RotateCcw, Search, Sparkles, Square, Workflow, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import { formatWorkspacePathSummary, getWorkspaceAccent } from "../../state/workspaceSync";
+import { getWorkspaceAccent } from "../../state/workspaceSync";
 import type { AgentProvider, IsolationMode, TaskStatus } from "../../types";
 import { isOverlyLongTaskTitle } from "../../utils/taskTitle";
 import { deriveWorkspaceAntigravityBinding } from "../../utils/workspacePath";
-import { IsolationBadge } from "../shared/StatusBadges";
 import { ModalShell } from "../shared/ModalShell";
 import { WorkspaceSettingsModal } from "../shared/WorkspaceModals";
 import { KanbanBoard } from "./KanbanBoard";
@@ -23,6 +22,8 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   const [viewMode, setViewMode] = useState<"tree" | "outline" | "kanban">("tree");
   const [recoverMode, setRecoverMode] = useState<null | "normal" | "force">(null);
   const recoveringRun = recoverMode !== null;
+  const [runMenuOpen, setRunMenuOpen] = useState(false);
+  const runMenuRef = useRef<HTMLDivElement | null>(null);
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SPACE_RAIL_COLLAPSED_STORAGE_KEY) === "1";
@@ -61,6 +62,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   useEffect(() => {
     setSearchQuery("");
     setShowCreateModal(false);
+    setRunMenuOpen(false);
     setNewIso(store.activeWorkspace?.default_isolation ?? "git_worktree");
   }, [store.activeWorkspaceId, store.activeWorkspace?.default_isolation]);
 
@@ -76,7 +78,6 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   }, [activeWorkspace, store.antigravityProjects, store.hostAntigravityProjectId, store.hostWorkspaceRoot]);
   const activeAccent = getWorkspaceAccent(activeWorkspace?.id ?? store.activeWorkspaceId);
   const activeSummary = store.activeWorkspaceId ? store.workspaceSummaries[store.activeWorkspaceId] : undefined;
-  const totalTasksCount = store.isWorkspaceLoading ? (activeSummary?.totalTasks ?? store.tasks.length) : store.tasks.length;
   const runningTasksCount = store.isWorkspaceLoading ? (activeSummary?.runningTasks ?? 0) : store.tasks.filter((task) => task.status === "running" || task.status === "claimed").length;
   const activeRunsCount = store.isWorkspaceLoading ? (activeSummary?.activeRuns ?? 0) : store.runs.filter((run) => run.status === "running" || run.status === "waiting_approval")
         .length;
@@ -108,11 +109,25 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
     Object.values(store.taskActivityById).some(
       (act) => act.phase === "decomposing" && act.active
     );
-  const pendingApprovalsCount = store.isWorkspaceLoading ? (activeSummary?.pendingApprovals ?? store.pendingApprovalsCount) : store.pendingApprovalsCount;
-  const activePathSummary = formatWorkspacePathSummary(activeWorkspace?.root_path, 3);
+
+  useEffect(() => {
+    if (!runMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (runMenuRef.current && !runMenuRef.current.contains(e.target as Node)) {
+        setRunMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [runMenuOpen]);
+
+  useEffect(() => {
+    if (!controllableRun) setRunMenuOpen(false);
+  }, [controllableRun]);
 
   const handleControlRun = async (action: "pause" | "resume" | "cancel") => {
     if (!controllableRun) return;
+    setRunMenuOpen(false);
     try {
       await store.controlRun(controllableRun.id, action);
     } catch (err) {
@@ -125,6 +140,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
 
   const handleRecoverRun = async (force = false) => {
     if (!controllableRun || recoveringRun) return;
+    setRunMenuOpen(false);
     setRecoverMode(force ? "force" : "normal");
     try {
       await store.recoverRun(controllableRun.id, force ? { force: true } : undefined);
@@ -179,7 +195,10 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (showCreateModal) {
+      if (runMenuOpen) {
+        e.preventDefault();
+        setRunMenuOpen(false);
+      } else if (showCreateModal) {
         e.preventDefault();
         setShowCreateModal(false);
       } else if (showLegend) {
@@ -193,7 +212,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showCreateModal, showLegend, store]);
+  }, [runMenuOpen, showCreateModal, showLegend, store]);
 
   const openQuickCreate = (status: TaskStatus = "ready") => { setNewStatus(status); setNewIso(store.activeWorkspace?.default_isolation ?? "git_worktree"); setShowMoreOptions(false); setShowCreateModal(true); };
 
@@ -231,189 +250,14 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
         collapsed={railCollapsed}
         onToggleCollapse={toggleRailCollapsed}
         onCreateTask={() => openQuickCreate("ready")}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
       />
 
       {/* Active Workspace Main Workbench Column */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Active Project Space Context Strip */}
-        {activeWorkspace && (
-          <div className="relative flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-zinc-200/80 bg-zinc-50/90 px-4 py-1.5 dark:border-zinc-800/80 dark:bg-zinc-900/65">
-            <span className={`absolute bottom-0 left-0 top-0 w-1 ${activeAccent.barClass}`} aria-hidden="true" />
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <div className={`inline-flex max-w-[220px] items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-semibold ${activeAccent.softBgClass} ${activeAccent.borderClass} ${activeAccent.textClass}`} title={activeWorkspace.name}>
-                <span className={`h-2 w-2 shrink-0 rounded-full ${activeAccent.dotClass}`} />
-                <span className="truncate">{activeWorkspace.name}</span>
-              </div>
-
-              <span title={activeWorkspace.root_path} className="inline-flex max-w-[260px] items-center gap-1 rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] text-zinc-600 ring-1 ring-zinc-200/70 sm:max-w-[340px] dark:bg-zinc-950/70 dark:text-zinc-300 dark:ring-zinc-800">
-                <Folder className="h-3 w-3 shrink-0 text-zinc-400" /> <span className="truncate">{activePathSummary}</span>
-              </span>
-
-              <IsolationBadge mode={activeWorkspace.default_isolation} />
-
-              {activeBinding && (
-                <button
-                  type="button"
-                  onClick={() => setShowWorkspaceSettings(true)}
-                  title={t(activeBinding.warningZh ?? activeBinding.labelZh, activeBinding.warningEn ?? activeBinding.labelEn)}
-                  className={`inline-flex max-w-[240px] items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium transition ${
-                    activeBinding.status === "bound" || activeBinding.status === "host_matched"
-                      ? "bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/15 dark:text-emerald-300"
-                      : activeBinding.status === "mismatch"
-                      ? "bg-amber-500/15 text-amber-700 ring-1 ring-amber-500/30 hover:bg-amber-500/25 dark:bg-amber-500/20 dark:text-amber-300"
-                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 dark:bg-zinc-800 dark:text-zinc-300"
-                  }`}
-                >
-                  {activeBinding.status === "mismatch" ? (
-                    <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
-                  ) : activeBinding.status === "unbound" ? (
-                    <Unlink className="h-2.5 w-2.5 shrink-0" />
-                  ) : (
-                    <Link2 className="h-2.5 w-2.5 shrink-0" />
-                  )}
-                  <span className="truncate">{t(activeBinding.labelZh, activeBinding.labelEn)}</span>
-                  <Settings2 className="h-2.5 w-2.5 shrink-0 opacity-70" />
-                </button>
-              )}
-
-              {store.isWorkspaceLoading && (
-                <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400"><Loader2 className="h-3 w-3 animate-spin" /> {t("切换空间中...", "Switching space...")}</span>
-              )}
-            </div>
-
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="rounded-md bg-white/80 px-2 py-0.5 font-medium text-zinc-600 ring-1 ring-zinc-200/70 dark:bg-zinc-950/70 dark:text-zinc-300 dark:ring-zinc-800">{t(`${totalTasksCount} 个任务`, `${totalTasksCount} tasks`)}</span>
-
-              {runningTasksCount > 0 && (
-                <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" />
-                  {t(`${runningTasksCount} 进行中`, `${runningTasksCount} running`)}
-                </span>
-              )}
-
-              {controllableRun ? (
-                <div
-                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 ${
-                    controllableRun.status === "failed"
-                      ? "border-rose-500/30 bg-rose-500/8 dark:bg-rose-500/12"
-                      : controllableRun.status === "cancelled"
-                      ? "border-zinc-300/80 bg-zinc-500/8 dark:border-zinc-700 dark:bg-zinc-800/60"
-                      : "border-emerald-500/25 bg-emerald-500/8 dark:bg-emerald-500/12"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => store.setActiveTab("sessions")}
-                    title={t(
-                      `运行 #${controllableRun.id.slice(0, 8)} · ${runStatusLabel(controllableRun.status)}（前往会话）`,
-                      `Run #${controllableRun.id.slice(0, 8)} · ${runStatusLabel(controllableRun.status)} (open Sessions)`
-                    )}
-                    className={`inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium transition ${
-                      controllableRun.status === "failed"
-                        ? "text-rose-700 hover:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/20"
-                        : controllableRun.status === "cancelled"
-                        ? "text-zinc-700 hover:bg-zinc-500/15 dark:text-zinc-300 dark:hover:bg-zinc-700/60"
-                        : "text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/20"
-                    }`}
-                  >
-                    <Workflow className="h-3 w-3" />
-                    <span>
-                      {activeRunsCount > 1
-                        ? t(`${activeRunsCount} 活跃运行`, `${activeRunsCount} active runs`)
-                        : runStatusLabel(controllableRun.status)}
-                    </span>
-                  </button>
-                  {controllableRun.status === "running" && (
-                    <button
-                      type="button"
-                      onClick={() => void handleControlRun("pause")}
-                      title={t("暂停运行", "Pause run")}
-                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-zinc-700 transition hover:bg-white/80 dark:text-zinc-200 dark:hover:bg-zinc-800/80"
-                    >
-                      <Pause className="h-3 w-3" />
-                      <span className="hidden sm:inline">{t("暂停", "Pause")}</span>
-                    </button>
-                  )}
-                  {(controllableRun.status === "paused" ||
-                    controllableRun.status === "failed" ||
-                    controllableRun.status === "cancelled") && (
-                    <button
-                      type="button"
-                      onClick={() => void handleControlRun("resume")}
-                      title={
-                        controllableRun.status === "paused"
-                          ? t("恢复已暂停的运行", "Resume paused run")
-                          : t(
-                              "保留已完成步骤与工作树断点并重新续跑",
-                              "Reopen run preserving completed steps and worktree checkpoints"
-                            )
-                      }
-                      className="inline-flex items-center gap-0.5 rounded bg-emerald-600 px-1.5 py-0.5 font-medium text-white transition hover:bg-emerald-500"
-                    >
-                      <Play className="h-3 w-3 fill-current" />
-                      <span className="hidden sm:inline">
-                        {controllableRun.status === "paused" ? t("恢复", "Resume") : t("续跑", "Resume")}
-                      </span>
-                    </button>
-                  )}
-                  {controllableRunIsActive && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={recoveringRun}
-                        onClick={() => void handleRecoverRun(false)}
-                        title={t("检查并恢复卡住或中断的任务", "Recover stuck or interrupted tasks")}
-                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-amber-700 transition hover:bg-amber-500/15 disabled:opacity-50 dark:text-amber-300 dark:hover:bg-amber-500/20"
-                      >
-                        <RotateCcw className={`h-3 w-3 ${recoverMode === "normal" ? "animate-spin" : ""}`} />
-                        <span className="hidden md:inline">{t("恢复卡住", "Recover")}</span>
-                      </button>
-                      {hasInFlightWork && (
-                        <button
-                          type="button"
-                          disabled={recoveringRun}
-                          onClick={() => void handleRecoverRun(true)}
-                          title={t(
-                            "强制中止当前卡死的执行句柄，保存工作树断点后立即续跑",
-                            "Force-abort hung in-flight step handles, checkpoint worktrees, and re-dispatch"
-                          )}
-                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-rose-700 transition hover:bg-rose-500/15 disabled:opacity-50 dark:text-rose-300 dark:hover:bg-rose-500/20"
-                        >
-                          <AlertOctagon className={`h-3 w-3 ${recoverMode === "force" ? "animate-pulse" : ""}`} />
-                          <span className="hidden md:inline">{t("强制中断续跑", "Force Recover")}</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => void handleControlRun("cancel")}
-                        title={t("停止运行", "Stop run")}
-                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-rose-600 transition hover:bg-rose-500/15 dark:text-rose-400 dark:hover:bg-rose-500/20"
-                      >
-                        <Square className="h-2.5 w-2.5 fill-current" />
-                        <span className="hidden sm:inline">{t("停止", "Stop")}</span>
-                      </button>
-                    </>
-                  )}
-                </div>
-              ) : activeRunsCount > 0 ? (
-                <button type="button" onClick={() => store.setActiveTab("sessions")} className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25">
-                  <Workflow className="h-3 w-3" />
-                  {t(`${activeRunsCount} 活跃运行`, `${activeRunsCount} active run`)}
-                </button>
-              ) : null}
-
-              {pendingApprovalsCount > 0 && (
-                <button type="button" onClick={() => store.setActiveTab("approvals")} className="inline-flex items-center gap-1 rounded-md bg-violet-500/10 px-2 py-0.5 font-medium text-violet-700 transition hover:bg-violet-500/20 dark:bg-violet-500/15 dark:text-violet-300 dark:hover:bg-violet-500/25">
-                  <CheckSquare className="h-3 w-3" />
-                  {t(`${pendingApprovalsCount} 待审批`, `${pendingApprovalsCount} pending`)}
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
         {/* Unified Single Workspace Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-white/75 px-4 py-2 backdrop-blur-xs dark:border-zinc-800/80 dark:bg-zinc-950/75">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-white/80 px-4 py-1.5 backdrop-blur-xs dark:border-zinc-800/80 dark:bg-zinc-950/80">
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-900">
               <button
@@ -452,10 +296,6 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 <Columns3 className="h-3.5 w-3.5" />
                 {t("看板", "Board")}
               </button>
-              <button type="button" onClick={() => store.setActiveTab("sessions")} className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-500/10 dark:text-indigo-300 dark:hover:bg-indigo-500/20">
-                <MessagesSquare className="h-3.5 w-3.5" />
-                {t("会话模式", "Sessions")}
-              </button>
             </div>
 
             {viewMode !== "kanban" && (
@@ -468,6 +308,183 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 </button>
               </div>
             )}
+
+            {store.isWorkspaceLoading && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span className="hidden sm:inline">{t("切换空间中...", "Switching...")}</span>
+              </span>
+            )}
+
+            {activeBinding?.status === "mismatch" && (
+              <button
+                type="button"
+                onClick={() => setShowWorkspaceSettings(true)}
+                title={t(activeBinding.warningZh ?? activeBinding.labelZh, activeBinding.warningEn ?? activeBinding.labelEn)}
+                className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 ring-1 ring-amber-500/30 transition hover:bg-amber-500/25 dark:bg-amber-500/20 dark:text-amber-300"
+              >
+                <AlertTriangle className="h-3 w-3 shrink-0" />
+                <span className="hidden sm:inline">{t("项目绑定异常", "Project Mismatch")}</span>
+              </button>
+            )}
+
+            {controllableRun ? (
+              <div ref={runMenuRef} className="relative">
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={runMenuOpen}
+                  title={t(
+                    `运行 #${controllableRun.id.slice(0, 8)} · ${runStatusLabel(controllableRun.status)}（点击管理运行）`,
+                    `Run #${controllableRun.id.slice(0, 8)} · ${runStatusLabel(controllableRun.status)} (manage run)`
+                  )}
+                  onClick={() => setRunMenuOpen((open) => !open)}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                    controllableRun.status === "failed"
+                      ? "border-rose-500/30 bg-rose-500/10 text-rose-700 hover:bg-rose-500/18 dark:bg-rose-500/15 dark:text-rose-300"
+                      : controllableRun.status === "cancelled"
+                      ? "border-zinc-300/80 bg-zinc-500/10 text-zinc-700 hover:bg-zinc-500/18 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-300"
+                      : controllableRun.status === "paused"
+                      ? "border-amber-500/30 bg-amber-500/10 text-amber-700 hover:bg-amber-500/18 dark:bg-amber-500/15 dark:text-amber-300"
+                      : controllableRun.status === "waiting_approval"
+                      ? "border-violet-500/30 bg-violet-500/10 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/15 dark:text-violet-300"
+                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/15 dark:text-emerald-300"
+                  }`}
+                >
+                  {recoveringRun ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Workflow className="h-3 w-3" />
+                  )}
+                  <span>
+                    {activeRunsCount > 1
+                      ? t(`${activeRunsCount} 活跃运行`, `${activeRunsCount} active runs`)
+                      : runStatusLabel(controllableRun.status)}
+                  </span>
+                  <ChevronDown className={`h-3 w-3 opacity-70 transition-transform ${runMenuOpen ? "rotate-180" : ""}`} />
+                </button>
+
+                {runMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label={t("运行控制菜单", "Run Controls")}
+                    className="absolute left-0 top-full z-40 mt-1.5 w-60 rounded-xl border border-zinc-200/90 bg-white/98 p-1 shadow-xl backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-900/98"
+                  >
+                    <div className="flex items-center justify-between border-b border-zinc-100 px-2.5 py-1.5 text-[10px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+                      <span className="font-mono">#{controllableRun.id.slice(0, 8)}</span>
+                      <span className="font-medium">{runStatusLabel(controllableRun.status)}</span>
+                    </div>
+
+                    <div className="space-y-0.5 pt-1">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setRunMenuOpen(false);
+                          store.setActiveTab("sessions");
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                      >
+                        <MessagesSquare className="h-3.5 w-3.5 text-indigo-500" />
+                        <span>{t("查看会话动态", "Open Sessions")}</span>
+                      </button>
+
+                      {controllableRun.status === "running" && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void handleControlRun("pause")}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                        >
+                          <Pause className="h-3.5 w-3.5 text-amber-500" />
+                          <span>{t("暂停运行", "Pause Run")}</span>
+                        </button>
+                      )}
+
+                      {(controllableRun.status === "paused" ||
+                        controllableRun.status === "failed" ||
+                        controllableRun.status === "cancelled") && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          title={
+                            controllableRun.status === "paused"
+                              ? t("恢复已暂停的运行", "Resume paused run")
+                              : t(
+                                  "保留已完成步骤与工作树断点并重新续跑",
+                                  "Reopen run preserving completed steps and worktree checkpoints"
+                                )
+                          }
+                          onClick={() => void handleControlRun("resume")}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/10 dark:text-emerald-300"
+                        >
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                          <span>
+                            {controllableRun.status === "paused"
+                              ? t("恢复运行", "Resume Run")
+                              : t("续跑断点", "Resume from Checkpoint")}
+                          </span>
+                        </button>
+                      )}
+
+                      {controllableRunIsActive && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={recoveringRun}
+                            title={t("检查并恢复卡住或中断的任务", "Recover stuck or interrupted tasks")}
+                            onClick={() => void handleRecoverRun(false)}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-amber-700 transition hover:bg-amber-500/10 disabled:opacity-50 dark:text-amber-300"
+                          >
+                            <RotateCcw className={`h-3.5 w-3.5 ${recoverMode === "normal" ? "animate-spin" : ""}`} />
+                            <span>{t("恢复卡住", "Recover Stuck Tasks")}</span>
+                          </button>
+
+                          {hasInFlightWork && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              disabled={recoveringRun}
+                              title={t(
+                                "强制中止当前卡死的执行句柄，保存工作树断点后立即续跑",
+                                "Force-abort hung in-flight step handles, checkpoint worktrees, and re-dispatch"
+                              )}
+                              onClick={() => void handleRecoverRun(true)}
+                              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-rose-700 transition hover:bg-rose-500/10 disabled:opacity-50 dark:text-rose-300"
+                            >
+                              <AlertOctagon className={`h-3.5 w-3.5 ${recoverMode === "force" ? "animate-pulse" : ""}`} />
+                              <span>{t("强制中断续跑", "Force Recover")}</span>
+                            </button>
+                          )}
+
+                          <div className="my-1 border-t border-zinc-100 dark:border-zinc-800" />
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => void handleControlRun("cancel")}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400"
+                          >
+                            <Square className="h-3 w-3 fill-current" />
+                            <span>{t("停止运行", "Stop Run")}</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : activeRunsCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => store.setActiveTab("sessions")}
+                className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
+              >
+                <Workflow className="h-3 w-3" />
+                {t(`${activeRunsCount} 活跃运行`, `${activeRunsCount} active run`)}
+              </button>
+            ) : null}
           </div>
 
           <div className="flex items-center gap-2">

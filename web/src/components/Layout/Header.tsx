@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, Link2, ListTodo, MessageSquare, MessagesSquare, Moon, Pause, Play, Plug, Plus, RefreshCw, Settings2, Square, Sun,
+  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, Link2, ListTodo, MessageSquare, MessagesSquare, Moon, MoreHorizontal, Pause, Play, Plug, Plus, RefreshCw, Settings2, Square, Sun,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
@@ -15,6 +15,8 @@ export function Header({ store }: HeaderProps) {
   const { locale, toggleLocale, t, wsStateLabel, isolationLabel, runStatusLabel } = useI18n();
   const [wsMenuOpen, setWsMenuOpen] = useState(false);
   const wsMenuRef = useRef<HTMLDivElement | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [showNewWs, setShowNewWs] = useState(false);
   const [editingWsId, setEditingWsId] = useState<string | null>(null);
 
@@ -42,16 +44,39 @@ export function Header({ store }: HeaderProps) {
     [editingWsId, store.workspaces]
   );
 
-  const navItems: Array<{
+  type NavItem = {
     id: ConsoleTab;
     label: string;
     Icon: typeof GitBranch;
     badge?: number;
-  }> = [
-    { id: "board", label: t("任务板", "Board"), Icon: GitBranch }, { id: "sessions", label: t("会话", "Sessions"), Icon: MessagesSquare }, { id: "dashboard", label: t("看板", "Dashboard"), Icon: BarChart3 },
-    { id: "approvals", label: t("审批", "Approvals"), Icon: CheckSquare, badge: store.pendingApprovalsCount > 0 ? store.pendingApprovalsCount : undefined }, { id: "context", label: t("上下文", "Context"), Icon: BookOpen, badge: store.pendingProposalsCount > 0 ? store.pendingProposalsCount : undefined },
-    { id: "discussions", label: t("讨论", "Discussions"), Icon: MessageSquare }, { id: "connectors", label: t("连接器", "Connectors"), Icon: Plug }, { id: "replay", label: t("回放", "Replay"), Icon: History },
+  };
+
+  const primaryNavItems: NavItem[] = [
+    { id: "board", label: t("任务板", "Board"), Icon: GitBranch },
+    { id: "sessions", label: t("会话", "Sessions"), Icon: MessagesSquare },
+    {
+      id: "approvals",
+      label: t("审批", "Approvals"),
+      Icon: CheckSquare,
+      badge: store.pendingApprovalsCount > 0 ? store.pendingApprovalsCount : undefined,
+    },
+    { id: "dashboard", label: t("用量", "Usage"), Icon: BarChart3 },
   ];
+
+  const secondaryNavItems: NavItem[] = [
+    {
+      id: "context",
+      label: t("上下文", "Context"),
+      Icon: BookOpen,
+      badge: store.pendingProposalsCount > 0 ? store.pendingProposalsCount : undefined,
+    },
+    { id: "discussions", label: t("讨论", "Discussions"), Icon: MessageSquare },
+    { id: "connectors", label: t("连接器", "Connectors"), Icon: Plug },
+    { id: "replay", label: t("回放", "Replay"), Icon: History },
+  ];
+
+  const activeSecondaryItem = secondaryNavItems.find((item) => item.id === store.activeTab) ?? null;
+  const secondaryBadgeTotal = store.pendingProposalsCount > 0 ? store.pendingProposalsCount : undefined;
 
   useEffect(() => {
     if (!wsMenuOpen) return;
@@ -65,6 +90,19 @@ export function Header({ store }: HeaderProps) {
     window.addEventListener("keydown", onKeyDown);
     return () => { window.removeEventListener("mousedown", onPointerDown); window.removeEventListener("keydown", onKeyDown); };
   }, [wsMenuOpen]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) { setMoreMenuOpen(false); }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); setMoreMenuOpen(false); }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => { window.removeEventListener("mousedown", onPointerDown); window.removeEventListener("keydown", onKeyDown); };
+  }, [moreMenuOpen]);
 
   const openNewWsModal = () => {
     setShowNewWs(true);
@@ -227,6 +265,8 @@ export function Header({ store }: HeaderProps) {
                                 className={`inline-flex h-5 w-5 items-center justify-center rounded-md transition ${
                                   binding?.status === "mismatch"
                                     ? "bg-amber-500/15 text-amber-600 hover:bg-amber-500/25 dark:text-amber-300"
+                                    : isActive
+                                    ? "text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-700 dark:hover:text-zinc-100"
                                     : "text-zinc-400 opacity-75 hover:bg-zinc-200/70 hover:text-zinc-800 hover:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 dark:hover:bg-zinc-700 dark:hover:text-zinc-100"
                                 }`}
                               >
@@ -275,42 +315,21 @@ export function Header({ store }: HeaderProps) {
                   </div>
                 </div>
               )}
-              <button
-                type="button"
-                onClick={openNewWsModal}
-                title={t("新建工作区", "New Workspace")}
-                aria-label={t("新建工作区", "New Workspace")}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
-              {store.activeWorkspace && (
-                <button
-                  type="button"
-                  onClick={() => setEditingWsId(store.activeWorkspace!.id)}
-                  title={t("当前工作区设置与项目绑定", "Active workspace settings & project binding")}
-                  aria-label={t("当前工作区设置与项目绑定", "Active workspace settings & project binding")}
-                  className={`inline-flex h-6 w-6 items-center justify-center rounded-md transition ${
-                    activeBinding?.status === "mismatch"
-                      ? "bg-amber-500/15 text-amber-600 hover:bg-amber-500/25 dark:text-amber-300"
-                      : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                  }`}
-                >
-                  <Settings2 className="h-3.5 w-3.5" />
-                </button>
-              )}
             </div>
           </div>
 
-          {/* Center: Minimal Navigation */}
-          <nav aria-label="Primary" className="order-3 flex w-full items-center gap-0.5 overflow-x-auto pb-0.5 lg:order-2 lg:w-auto lg:min-w-0 lg:py-1">
-            {navItems.map(({ id, label, Icon, badge }) => {
+          {/* Center: Minimal Navigation (4 primary tabs + compact More menu) */}
+          <nav aria-label="Primary" className="order-3 flex w-full flex-wrap items-center gap-0.5 pb-0.5 lg:order-2 lg:w-auto lg:min-w-0 lg:flex-nowrap lg:py-1">
+            {primaryNavItems.map(({ id, label, Icon, badge }) => {
               const active = store.activeTab === id;
               return (
                 <button
                   key={id}
                   type="button"
-                  onClick={() => store.setActiveTab(id)}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    store.setActiveTab(id);
+                  }}
                   className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                     active
                       ? "bg-zinc-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-950"
@@ -318,10 +337,98 @@ export function Header({ store }: HeaderProps) {
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5 shrink-0" /> <span>{label}</span>
-                  {badge !== undefined && ( <span className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${ active ? "bg-white/20 text-white dark:bg-zinc-900/20 dark:text-zinc-950" : "bg-indigo-600 text-white" }`}>{badge}</span> )}
+                  {badge !== undefined && (
+                    <span className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${ active ? "bg-white/20 text-white dark:bg-zinc-900/20 dark:text-zinc-950" : "bg-indigo-600 text-white" }`}>
+                      {badge}
+                    </span>
+                  )}
                 </button>
               );
             })}
+
+            <div ref={moreMenuRef} className="relative">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={moreMenuOpen}
+                aria-label={t("更多视图", "More views")}
+                onClick={() => setMoreMenuOpen((open) => !open)}
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                  activeSecondaryItem
+                    ? "bg-zinc-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-950"
+                    : moreMenuOpen
+                    ? "bg-zinc-100 text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100"
+                    : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+                }`}
+              >
+                {activeSecondaryItem ? (
+                  <activeSecondaryItem.Icon className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <MoreHorizontal className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>{activeSecondaryItem ? activeSecondaryItem.label : t("更多", "More")}</span>
+                {secondaryBadgeTotal !== undefined && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                      activeSecondaryItem
+                        ? "bg-white/20 text-white dark:bg-zinc-900/20 dark:text-zinc-950"
+                        : "bg-indigo-600 text-white"
+                    }`}
+                  >
+                    {secondaryBadgeTotal}
+                  </span>
+                )}
+                <ChevronDown className={`h-3 w-3 shrink-0 opacity-70 transition-transform ${moreMenuOpen ? "rotate-180" : ""}`} />
+              </button>
+
+              {moreMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label={t("次级视图", "Secondary views")}
+                  className="absolute left-0 top-full z-40 mt-1.5 w-44 rounded-xl border border-zinc-200/90 bg-white/98 p-1 shadow-xl backdrop-blur-md lg:left-auto lg:right-0 dark:border-zinc-800 dark:bg-zinc-900/98"
+                >
+                  {secondaryNavItems.map(({ id, label, Icon, badge }) => {
+                    const active = store.activeTab === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        role="menuitem"
+                        aria-current={active ? "page" : undefined}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          store.setActiveTab(id);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition ${
+                          active
+                            ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"
+                            : "text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Icon className="h-3.5 w-3.5 shrink-0" />
+                          <span>{label}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          {badge !== undefined && (
+                            <span
+                              className={`rounded-full px-1.5 py-0.25 font-mono text-[10px] font-semibold ${
+                                active
+                                  ? "bg-white/20 text-white dark:bg-zinc-900/20 dark:text-zinc-950"
+                                  : "bg-indigo-600 text-white"
+                              }`}
+                            >
+                              {badge}
+                            </span>
+                          )}
+                          {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </nav>
 
           {/* Right: Active run, connection, language & theme */}
@@ -391,10 +498,23 @@ export function Header({ store }: HeaderProps) {
             )}
 
             {store.backendMode === "live" ? (
-              <div title={`WebSocket ${store.wsState} · #${lastSeq}`} className="hidden items-center gap-1.5 rounded-full px-2 py-1 text-[11px] font-medium text-zinc-500 sm:inline-flex dark:text-zinc-400">
-                <span className={`h-2 w-2 rounded-full ${ store.wsState === "connected" ? "bg-emerald-500" : "bg-amber-400 animate-pulse" }`} />
-                <span>{wsStateLabel(store.wsState)}</span>
-              </div>
+              store.wsState === "connected" ? (
+                <div
+                  title={`WebSocket connected · #${lastSeq}`}
+                  aria-label={`WebSocket connected · #${lastSeq}`}
+                  className="hidden h-7 w-5 items-center justify-center sm:inline-flex"
+                >
+                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                </div>
+              ) : (
+                <div
+                  title={`WebSocket ${store.wsState} · #${lastSeq}`}
+                  className="hidden items-center gap-1.5 rounded-full px-2 py-1 text-[11px] font-medium text-amber-700 sm:inline-flex dark:text-amber-300"
+                >
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+                  <span>{wsStateLabel(store.wsState)}</span>
+                </div>
+              )
             ) : store.backendMode === "connecting" ? (
               <div className="hidden items-center gap-1.5 rounded-full px-2 py-1 text-[11px] font-medium text-zinc-400 sm:inline-flex"><span className="h-1.5 w-1.5 animate-pulse rounded-full bg-zinc-400" /> <span>{t("连接中...", "Connecting...")}</span></div>
             ) : (

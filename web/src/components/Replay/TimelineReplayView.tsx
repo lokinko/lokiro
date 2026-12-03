@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, Pause, Play, RotateCcw } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, ChevronDown, ChevronLeft, ChevronRight, Pause, Play, RotateCcw } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { replayAuditEvents } from "../../state/auditReducer";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider } from "../../types";
+import { isEditableElement } from "../../utils/keyboardNav";
 import { extractModelTelemetryFromEvent, resolveModelDisplay } from "../../utils/modelPresets";
+import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { ModelTelemetryBadges, ProviderBadge, RunStatusPill, TaskStatusPill } from "../shared/StatusBadges";
 
 interface TimelineReplayViewProps { store: LokiroStore; }
@@ -16,21 +18,41 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
   const [cursorIdx, setCursorIdx] = useState<number>(store.auditEvents.length === 0 ? -1 : store.auditEvents.length - 1);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<1 | 2 | 4>(1);
+  const eventRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+
+  const taskMap = useMemo(
+    () => new Map(store.tasks.map((item) => [item.id, item])),
+    [store.tasks]
+  );
+
+  const taskTitleMap = useMemo(() => {
+    const map = new Map<string, { displayTitle: string; fullTitle: string }>();
+    for (const item of store.tasks) {
+      const resolved = resolveReadableTaskTitle(item);
+      map.set(item.id, { displayTitle: resolved.displayTitle, fullTitle: resolved.fullTitle });
+    }
+    return map;
+  }, [store.tasks]);
 
   const filteredEvents = useMemo(() => {
     const q = eventFilter.trim().toLowerCase();
     return store.auditEvents.filter((ev) => {
       if (selectedRunId !== "all" && ev.run_id !== selectedRunId) return false;
-      if (
-        q &&
-        !ev.event_type.toLowerCase().includes(q) &&
-        !ev.actor.toLowerCase().includes(q) &&
-        !(ev.task_id ?? "").toLowerCase().includes(q) &&
-        !JSON.stringify(ev.payload ?? {}).toLowerCase().includes(q)
-      ) { return false; }
+      if (q) {
+        const readableTitle = ev.task_id ? taskTitleMap.get(ev.task_id)?.fullTitle ?? "" : "";
+        if (
+          !ev.event_type.toLowerCase().includes(q) &&
+          !ev.actor.toLowerCase().includes(q) &&
+          !(ev.task_id ?? "").toLowerCase().includes(q) &&
+          !readableTitle.toLowerCase().includes(q) &&
+          !JSON.stringify(ev.payload ?? {}).toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      }
       return true;
     });
-  }, [store.auditEvents, selectedRunId, eventFilter]);
+  }, [store.auditEvents, selectedRunId, eventFilter, taskTitleMap]);
 
   useEffect(() => {
     setCursorIdx((prev) =>
@@ -44,6 +66,62 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
     const timer = window.setTimeout(() => { setCursorIdx((i) => Math.min(filteredEvents.length - 1, i + 1)); }, Math.round(900 / speed));
     return () => window.clearTimeout(timer);
   }, [playing, cursorIdx, filteredEvents.length, speed]);
+
+  // Smoothly keep the highlighted current event row scrolled into view during stepping or playback
+  useEffect(() => {
+    if (cursorIdx < 0) return;
+    eventRowRefs.current.get(cursorIdx)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [cursorIdx]);
+
+  // Keyboard playback controls: Space (play/pause), ArrowLeft/Right (step), Home/End (bounds)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (isEditableElement(e.target) || document.querySelector('[role="dialog"]')) return;
+      if (filteredEvents.length === 0) return;
+
+      if (e.key === " ") {
+        e.preventDefault();
+        setPlaying((wasPlaying) => {
+          if (!wasPlaying && cursorIdx >= filteredEvents.length - 1) {
+            setCursorIdx(0);
+            return filteredEvents.length > 1;
+          }
+          return !wasPlaying;
+        });
+        return;
+      }
+
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setPlaying(false);
+        setCursorIdx((i) => Math.max(0, i - 1));
+        return;
+      }
+
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setPlaying(false);
+        setCursorIdx((i) => Math.min(filteredEvents.length - 1, i + 1));
+        return;
+      }
+
+      if (e.key === "Home") {
+        e.preventDefault();
+        setPlaying(false);
+        setCursorIdx(0);
+        return;
+      }
+
+      if (e.key === "End") {
+        e.preventDefault();
+        setPlaying(false);
+        setCursorIdx(filteredEvents.length - 1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [cursorIdx, filteredEvents.length]);
 
   const taskSeed = useMemo(
     () =>
@@ -67,6 +145,17 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
     () => (currentEventTelemetry ? resolveModelDisplay(currentEventTelemetry) : null),
     [currentEventTelemetry]
   );
+
+  const resolveEventTaskLabel = (taskId?: string | null): { display: string; full: string } | null => {
+    if (!taskId) return null;
+    const fromStore = taskTitleMap.get(taskId);
+    if (fromStore) return { display: fromStore.displayTitle, full: `${fromStore.fullTitle} (${taskId})` };
+    const snapTitle = snapshot.tasks[taskId]?.title;
+    if (snapTitle && snapTitle !== taskId) {
+      return { display: snapTitle, full: `${snapTitle} (${taskId})` };
+    }
+    return { display: taskId, full: taskId };
+  };
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-zinc-50 dark:bg-zinc-950">
@@ -94,13 +183,16 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
               setEventFilter(e.target.value);
               setPlaying(false);
             }}
-            placeholder={t("筛选事件...", "Filter events...")}
+            placeholder={t("筛选事件或任务...", "Filter events or tasks...")}
             className="w-48 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
           />
         </div>
 
         {/* Scrubber Controls */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mr-1 hidden text-[10px] text-zinc-400 xl:inline">
+            {t("Space 播放 · ←/→ 单步 · Home/End 起止", "Space play · ←/→ step · Home/End bounds")}
+          </span>
           <button
             type="button"
             disabled={filteredEvents.length === 0 || cursorIdx <= 0}
@@ -110,7 +202,7 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
               setCursorIdx(0);
             }}
             aria-label={t("重置到起点", "Reset")}
-            title={t("重置到起点", "Reset")}
+            title={t("重置到起点 (Home)", "Reset (Home)")}
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-35 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -124,7 +216,7 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
               setCursorIdx((i) => Math.max(0, i - 1));
             }}
             aria-label={t("上一步", "Step Back")}
-            title={t("上一步", "Step Back")}
+            title={t("上一步 (←)", "Step Back (←)")}
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-35 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
           >
             <ChevronLeft className="h-3.5 w-3.5" />
@@ -137,6 +229,7 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
               if (!playing && cursorIdx >= filteredEvents.length - 1) { setCursorIdx(0); if (filteredEvents.length > 1) setPlaying(true); return; }
               setPlaying((p) => !p);
             }}
+            title={t("播放 / 暂停 (Space)", "Play / Pause (Space)")}
             className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
           >
             {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
@@ -151,7 +244,7 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
               setCursorIdx((i) => Math.min(filteredEvents.length - 1, i + 1));
             }}
             aria-label={t("下一步", "Step Forward")}
-            title={t("下一步", "Step Forward")}
+            title={t("下一步 (→)", "Step Forward (→)")}
             className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-35 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
           >
             <ChevronRight className="h-3.5 w-3.5" />
@@ -181,9 +274,14 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
               const passed = idx <= cursorIdx;
               const evTelemetry = extractModelTelemetryFromEvent(ev);
               const evModelInfo = resolveModelDisplay(evTelemetry);
+              const taskLabel = resolveEventTaskLabel(ev.task_id);
               return (
                 <button
                   key={ev.id}
+                  ref={(el) => {
+                    if (el) eventRowRefs.current.set(idx, el);
+                    else eventRowRefs.current.delete(idx);
+                  }}
                   type="button"
                   onClick={() => {
                     setPlaying(false);
@@ -191,7 +289,7 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
                   }}
                   className={`flex w-full items-start justify-between gap-2 px-4 py-2.5 text-left text-xs transition ${
                     active
-                      ? "bg-indigo-500/10"
+                      ? "bg-indigo-500/12 ring-1 ring-inset ring-indigo-500/25"
                       : passed
                       ? "hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
                       : "opacity-45 hover:opacity-80"
@@ -199,7 +297,17 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2"><span className="font-mono text-[10px] font-semibold text-indigo-500">#{ev.seq}</span> <span className="truncate font-mono font-medium text-zinc-900 dark:text-zinc-100">{ev.event_type}</span></div>
-                    <div className="mt-0.5 truncate font-mono text-[10px] text-zinc-400">{ev.actor} {ev.task_id ? ` · ${ev.task_id}` : ""}</div>
+                    <div className="mt-0.5 flex items-center gap-1 truncate text-[10px] text-zinc-400">
+                      <span className="shrink-0 font-mono">{ev.actor}</span>
+                      {taskLabel && (
+                        <>
+                          <span>·</span>
+                          <span title={taskLabel.full} className="truncate text-zinc-600 dark:text-zinc-300">
+                            {taskLabel.display}
+                          </span>
+                        </>
+                      )}
+                    </div>
                     {(evModelInfo.primaryModel || evModelInfo.fallbackUsed) && ( <div className="mt-1"><ModelTelemetryBadges info={evModelInfo} compact /></div> )}
                   </div>
                   <span className="shrink-0 font-mono text-[10px] text-zinc-400">{new Date(ev.created_at).toLocaleTimeString()}</span>
@@ -236,10 +344,31 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
               {Object.values(snapshot.tasks).map((item) => {
                 const taskModelInfo = resolveModelDisplay(item);
                 const hasModelInfo = Boolean(taskModelInfo.primaryModel || taskModelInfo.fallbackUsed || taskModelInfo.fallbackReason);
+                const liveTask = taskMap.get(item.id);
+                const resolvedTitle = liveTask ? resolveReadableTaskTitle(liveTask) : null;
+                const displayTitle = resolvedTitle?.displayTitle ?? item.title;
+                const fullTitle = resolvedTitle?.fullTitle ?? item.title;
                 return (
                   <div key={item.id} className="flex items-start justify-between gap-2 rounded-xl bg-zinc-50/80 px-3 py-2 text-xs dark:bg-zinc-950/60">
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5"><span className="font-medium text-zinc-900 dark:text-zinc-100">{item.title}</span> <ProviderBadge provider={item.provider as AgentProvider | undefined} /></div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {liveTask ? (
+                          <button
+                            type="button"
+                            title={t(`点击跳转到任务「${fullTitle}」`, `Open task "${fullTitle}" in Board`)}
+                            onClick={() => store.navigateToTask(item.id, "board")}
+                            className="group/jump inline-flex max-w-full items-center gap-1 text-left font-medium text-zinc-900 transition hover:text-indigo-600 dark:text-zinc-100 dark:hover:text-indigo-400"
+                          >
+                            <span className="truncate">{displayTitle}</span>
+                            <ArrowUpRight className="h-3 w-3 shrink-0 opacity-0 transition group-hover/jump:opacity-100" />
+                          </button>
+                        ) : (
+                          <span title={fullTitle} className="truncate font-medium text-zinc-900 dark:text-zinc-100">
+                            {displayTitle}
+                          </span>
+                        )}
+                        <ProviderBadge provider={item.provider as AgentProvider | undefined} />
+                      </div>
                       {hasModelInfo && ( <div className="mt-1"><ModelTelemetryBadges info={taskModelInfo} showReason /></div> )}
                       {item.last_progress && ( <p className="mt-1 truncate text-[10px] text-zinc-400">{item.last_progress}</p> )}
                     </div>

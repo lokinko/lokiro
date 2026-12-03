@@ -209,6 +209,87 @@ export interface PostTaskSessionMessageResponse { channel: DiscussionChannel; me
 
 export interface WorkspaceContextResponse { docs: MasterContextDoc[]; proposals: ContextPatchProposal[]; }
 
+export interface ContextSectionTokens {
+  task_core: number;
+  pinned_docs: number;
+  ancestor_chain: number;
+  upstream_handoffs: number;
+  scoped_docs: number;
+  sibling_tasks: number;
+  leases_and_channels: number;
+}
+
+export interface AncestorContextSlice {
+  task_id: string;
+  title: string;
+  description: string;
+  decomposition_summary?: string | null;
+  shared_conversation_id?: string | null;
+}
+
+export interface SiblingTaskSlice {
+  task_id: string;
+  title: string;
+  status: TaskStatus;
+  write_scope: string[];
+  handoff_summary?: string | null;
+}
+
+export interface UpstreamHandoffSlice {
+  task_id: string;
+  task_title: string;
+  edge_kind: EdgeKind;
+  diff_summary?: string | null;
+  handoff_summary?: string | null;
+}
+
+export interface ContextPacket {
+  workspace_id: string;
+  run_id?: string | null;
+  task_id: string;
+  task_title: string;
+  task_description: string;
+  isolation_mode: IsolationMode;
+  write_scope: string[];
+  read_scope: string[];
+  pinned_docs: MasterContextDoc[];
+  scoped_docs: MasterContextDoc[];
+  upstream_handoffs: UpstreamHandoffSlice[];
+  active_leases: FileLease[];
+  visible_channels: CompiledChannelSpec[];
+  ancestor_chain?: AncestorContextSlice[];
+  sibling_tasks?: SiblingTaskSlice[];
+  shared_conversation_id?: string | null;
+  shared_context_group?: string | null;
+  token_budget?: number | null;
+  stable_prefix_sha256?: string | null;
+  prompt_cache_key?: string | null;
+  section_tokens?: ContextSectionTokens;
+  truncated_sections?: string[];
+  omitted_doc_ids?: string[];
+  total_estimated_tokens: number;
+  packet_sha256: string;
+}
+
+export interface TaskContextPacketPreview {
+  packet: ContextPacket;
+  stable_prefix: string;
+  volatile_delta: string;
+  stable_prefix_tokens: number;
+  volatile_delta_tokens: number;
+  default_token_budget: number;
+}
+
+export interface WorkspaceArchMapPreview {
+  workspace_id: string;
+  arch_map: string;
+  arch_map_tokens: number;
+  has_pinned_architecture_doc: boolean;
+  pinned_docs_tokens: number;
+  total_docs_tokens: number;
+  default_token_budget: number;
+}
+
 export interface CreateContextDocRequest { slug: string; title: string; content: string; pinned?: boolean; tags?: string[]; updated_by?: string; }
 
 export interface UpdateContextDocRequest { title?: string; content?: string; pinned?: boolean; tags?: string[]; expected_version: number; base_version?: number;

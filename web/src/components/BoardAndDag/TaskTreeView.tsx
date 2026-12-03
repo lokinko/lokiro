@@ -1,14 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, CornerDownRight, GitBranch, Link2, Loader2, Play, Plus, ShieldCheck, Sparkles, Trash2, Unlink, X,
+  AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, CornerDownRight, GitBranch, Link2, Loader2, Maximize2, Minus, Play, Plus, ShieldCheck, Sparkles, Trash2, Unlink,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import {
   MAX_CHILDREN_PER_PARENT, type ApprovalRequest, type EdgeKind, type RunStep, type TaskEdge, type TaskNode, type TaskStatus, type WorktreeMergeConflict,
 } from "../../types";
+import { ModalShell } from "../shared/ModalShell";
 import { TASK_STATUS_META, TaskPhasePill, TaskStatusPill, type TaskPhasePillKind } from "../shared/StatusBadges";
 import { TaskConversationBadge, type LiveActivityView } from "../shared/TaskConversationBadge";
+import {
+  CANVAS_ZOOM_DEFAULT, CANVAS_ZOOM_MAX, CANVAS_ZOOM_MIN, buildLinearTreeTaskOrder, computeFitCanvasZoom, isEditableKeyboardTarget, resolveAdjacentTaskId, stepCanvasZoom,
+} from "../../utils/taskInteraction";
 import { isOverlyLongTaskTitle, resolveReadableTaskTitle } from "../../utils/taskTitle";
 
 type TreeOrientation = "horizontal" | "outline";
@@ -60,6 +64,23 @@ export function TaskTreeView({
   const [linkTargetId, setLinkTargetId] = useState("");
   const [linkEdgeKind, setLinkEdgeKind] = useState<EdgeKind>("hard_dependency");
   const [linkSubmitting, setLinkSubmitting] = useState(false);
+
+  // Selected node auto-scroll & horizontal canvas pan/zoom state
+  const nodeRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const canvasContentRef = useRef<HTMLDivElement | null>(null);
+  const panStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressCanvasClickRef = useRef(false);
+  const [isPanning, setIsPanning] = useState(false);
+  const [canvasZoom, setCanvasZoom] = useState<number>(CANVAS_ZOOM_DEFAULT);
+  const [contentSize, setContentSize] = useState<{ width: number; height: number } | null>(null);
 
   const taskMap = useMemo(
     () => new Map(store.tasks.map((task) => [task.id, task])),
@@ -242,6 +263,25 @@ export function TaskTreeView({
     return matched;
   }, [searchQuery, taskMap, childrenMap, rootTasks]);
 
+  const visibleRoots = useMemo(
+    () => rootTasks.filter((root) => !visibleTaskIds || visibleTaskIds.has(root.id)),
+    [rootTasks, visibleTaskIds]
+  );
+
+  const linearVisibleTaskIds = useMemo(() => {
+    const childIdsByParent = new Map<string, string[]>();
+    for (const [parentId, links] of childrenMap.entries()) {
+      childIdsByParent.set(parentId, links.map((l) => l.childId));
+    }
+    return buildLinearTreeTaskOrder({
+      rootIds: visibleRoots.map((root) => root.id),
+      childrenByParent: childIdsByParent,
+      collapsedIds,
+      visibleIds: visibleTaskIds,
+      primaryParentByChild: primaryParentMap,
+    });
+  }, [childrenMap, collapsedIds, primaryParentMap, visibleRoots, visibleTaskIds]);
+
   const toggleCollapse = (taskId: string) => {
     setCollapsedIds((prev) => { const next = new Set(prev); if (next.has(taskId)) next.delete(taskId); else next.add(taskId); return next; });
   };
@@ -255,12 +295,190 @@ export function TaskTreeView({
     }
   }, [treeAction, childrenMap]);
 
+  // Expand collapsed ancestors & smoothly scroll the selected node card into view whenever selection changes
   useEffect(() => {
-    if (!addingParentId && !linkingParentId) return;
-    const onKeyDown = (e: KeyboardEvent) => { if (e.key !== "Escape") return; e.preventDefault(); if (addingParentId) setAddingParentId(null); else if (linkingParentId) setLinkingParentId(null); };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [addingParentId, linkingParentId]);
+    const selectedId = store.selectedTaskId;
+    if (!selectedId) return;
+
+    const ancestorsToExpand: string[] = [];
+    const seen = new Set<string>([selectedId]);
+    let cursor = primaryParentMap.get(selectedId);
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      ancestorsToExpand.push(cursor);
+      cursor = primaryParentMap.get(cursor);
+    }
+
+    if (ancestorsToExpand.length > 0) {
+      setCollapsedIds((prev) => {
+        let changed = false;
+        for (const aid of ancestorsToExpand) {
+          if (prev.has(aid)) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return prev;
+        const next = new Set(prev);
+        for (const aid of ancestorsToExpand) next.delete(aid);
+        return next;
+      });
+    }
+
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      const el = nodeRefs.current.get(selectedId);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+      } else {
+        raf2 = window.requestAnimationFrame(() => {
+          nodeRefs.current.get(selectedId)?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+        });
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [store.selectedTaskId, orientation, primaryParentMap]);
+
+  // Track natural canvas content size in horizontal mode so scrollbars accurately match CSS scale
+  useEffect(() => {
+    if (orientation !== "horizontal") {
+      setContentSize(null);
+      return;
+    }
+    const el = canvasContentRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      setContentSize({ width: el.offsetWidth, height: el.offsetHeight });
+    };
+    updateSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [orientation, visibleRoots.length, store.tasks.length, store.edges.length, collapsedIds]);
+
+  // Ctrl/Cmd + Wheel zoom on horizontal canvas (non-passive so browser page zoom is prevented)
+  useEffect(() => {
+    if (orientation !== "horizontal") return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const direction = e.deltaY < 0 ? "in" : "out";
+      setCanvasZoom((prev) => stepCanvasZoom(prev, direction));
+    };
+    container.addEventListener("wheel", onWheel, { passive: false });
+    return () => container.removeEventListener("wheel", onWheel);
+  }, [orientation]);
+
+  // Keyboard ArrowUp / ArrowDown traversal across visible tree order
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      if (addingParentId || linkingParentId || store.compileModalEntryIds) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      if (isEditableKeyboardTarget(e.target)) return;
+      if (linearVisibleTaskIds.length === 0) return;
+
+      const nextId = resolveAdjacentTaskId(
+        linearVisibleTaskIds,
+        store.selectedTaskId,
+        e.key === "ArrowDown" ? "next" : "prev"
+      );
+      if (!nextId) return;
+      e.preventDefault();
+      if (nextId !== store.selectedTaskId) {
+        store.setSelectedTaskId(nextId);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [addingParentId, linkingParentId, linearVisibleTaskIds, store]);
+
+  const handleFitCanvas = useCallback(() => {
+    const container = scrollContainerRef.current;
+    const content = canvasContentRef.current;
+    if (!container || !content) {
+      setCanvasZoom(CANVAS_ZOOM_DEFAULT);
+      return;
+    }
+    const fit = computeFitCanvasZoom(
+      container.clientWidth,
+      container.clientHeight,
+      content.offsetWidth,
+      content.offsetHeight,
+      48
+    );
+    setCanvasZoom(fit);
+    container.scrollTo({ left: 0, top: 0, behavior: "smooth" });
+  }, []);
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (orientation !== "horizontal" || e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        '[data-task-card="true"], [data-canvas-control="true"], button, a, input, textarea, select, [role="button"]'
+      )
+    ) {
+      return;
+    }
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    panStateRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: container.scrollLeft,
+      scrollTop: container.scrollTop,
+      moved: false,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer events without capture support
+    }
+    setIsPanning(true);
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const pan = panStateRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const dx = e.clientX - pan.startX;
+    const dy = e.clientY - pan.startY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+      pan.moved = true;
+    }
+    container.scrollLeft = pan.scrollLeft - dx;
+    container.scrollTop = pan.scrollTop - dy;
+  };
+
+  const handleCanvasPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const pan = panStateRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return;
+    if (pan.moved) {
+      suppressCanvasClickRef.current = true;
+      window.setTimeout(() => {
+        suppressCanvasClickRef.current = false;
+      }, 0);
+    }
+    panStateRef.current = null;
+    setIsPanning(false);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors
+    }
+  };
 
   const handleDeleteEdge = async (edgeId: string) => {
     try {
@@ -345,7 +563,7 @@ export function TaskTreeView({
     );
   }, [linkingParentId, childrenMap, store.tasks]);
 
-  const renderNodeCard = (task: TaskNode, depth: number, isReferenceCopy = false) => {
+  const renderNodeCard = (task: TaskNode, isReferenceCopy = false) => {
     const effectiveStatus = resolveEffectiveStatus(task);
     const meta = TASK_STATUS_META[effectiveStatus] ?? TASK_STATUS_META.backlog;
     const selected = store.selectedTaskId === task.id;
@@ -364,11 +582,11 @@ export function TaskTreeView({
     const isHuman = (task.created_by_type ?? "human") === "human";
     const remainingSlots = Math.max(0, MAX_CHILDREN_PER_PARENT - childCount);
     const isCollapsed = collapsedIds.has(task.id);
+    const hasPendingApproval = pendingApprovalByTaskId.has(task.id);
     const isLeaf = childCount === 0;
     const requiresHumanConfirm = isLeaf ||
       task.approval_policy === "on_complete" ||
       task.approval_policy === "always";
-    const hasPendingApproval = pendingApprovalByTaskId.has(task.id);
     const rawActivity = store.taskActivityById[task.id];
     const activity = rawActivity as LiveActivityView | undefined;
     const taskConflicts = activeConflictsByTaskId.get(task.id) ?? [];
@@ -401,6 +619,15 @@ export function TaskTreeView({
       activity.totalChildCount > 0 ? { done: activity.mergedChildCount, total: activity.totalChildCount } : childCount > 0 && (parentStage === "merging" || parentStage === "conflict_resolving" || parentStage === "merged") ? { done: doneKidsCount, total: childCount } : null;
 
     const isConvRunning = Boolean(activity?.active) || isDecomposing;
+    const isResumeState = effectiveStatus === "failed" || effectiveStatus === "running" || effectiveStatus === "claimed";
+    const metaSummary = [
+      `${authorLabel(task.created_by_type)}${isHuman ? ` ${childCount}/${MAX_CHILDREN_PER_PARENT}` : ""}`,
+      task.preferred_provider
+        ? `${task.preferred_provider.charAt(0).toUpperCase()}${task.preferred_provider.slice(1)}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
 
     const cardFrameClass = isCycleNode ? "border-rose-500 shadow-sm ring-2 ring-rose-500/20" : selected ? "border-indigo-500 shadow-sm ring-2 ring-indigo-500/20" : parentStage === "conflict_resolving" ? "border-amber-400/90 shadow-sm ring-2 ring-amber-500/25 dark:border-amber-500/75"
       : parentStage === "merge_escalated" || parentStage === "merge_failed" ? "border-rose-400/90 shadow-sm ring-2 ring-rose-500/20 dark:border-rose-500/70" : parentStage === "merging" ? "border-cyan-400/90 shadow-sm ring-2 ring-cyan-500/25 dark:border-cyan-500/70" : parentStage === "optimizing"
@@ -409,7 +636,20 @@ export function TaskTreeView({
       : `${meta.borderClass} shadow-2xs hover:border-zinc-300 hover:shadow-sm dark:hover:border-zinc-700`;
 
     return (
-      <div onClick={() => store.setSelectedTaskId(task.id)} className={`group relative cursor-pointer rounded-2xl border bg-white p-3.5 transition dark:bg-zinc-900 ${ orientation === "horizontal" ? "w-72 shrink-0" : "w-full max-w-2xl" } ${cardFrameClass} ${isReferenceCopy ? "border-dashed opacity-80" : ""}`}>
+      <div
+        ref={
+          !isReferenceCopy
+            ? (el) => {
+                if (el) nodeRefs.current.set(task.id, el);
+                else nodeRefs.current.delete(task.id);
+              }
+            : undefined
+        }
+        data-task-card="true"
+        data-task-id={task.id}
+        onClick={() => store.setSelectedTaskId(task.id)}
+        className={`group relative cursor-pointer rounded-2xl border bg-white p-3.5 transition dark:bg-zinc-900 ${ orientation === "horizontal" ? "w-72 shrink-0" : "w-full max-w-2xl" } ${cardFrameClass} ${isReferenceCopy ? "border-dashed opacity-80" : ""}`}
+      >
         {/* Top row: status dot/check + title + collapse toggle */}
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-start gap-2">
@@ -458,23 +698,37 @@ export function TaskTreeView({
         {/* Concise 1-line description */}
         {task.description && ( <p className="mt-1.5 line-clamp-1 pl-4 text-[11px] text-zinc-500 dark:text-zinc-400">{task.description}</p> )}
 
-        {/* Prominent status pill + parent merge/optimize phase pill + quiet metadata */}
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 pl-4 text-[11px] text-zinc-400">
+        {/* Status pill + parent phase pill + understated single-line metadata */}
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-4">
           <TaskStatusPill status={effectiveStatus} />
           {parentStage && ( <TaskPhasePill kind={parentStage} progress={mergeProgress} compact /> )}
-          {effectiveStatus === "in_review" && hasPendingApproval && (
-            <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"><ShieldCheck className="h-2.5 w-2.5" /> {t("待验收", "Needs Review")}</span>
+          {effectiveStatus === "in_review" && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                store.setSelectedTaskId(task.id);
+                store.setActiveTab("approvals");
+              }}
+              title={
+                hasPendingApproval
+                  ? t("点击前往审批队列进行验收", "Click to open Approvals and review")
+                  : t("前往审批队列查看", "Open Approvals queue")
+              }
+              className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-500/25 transition hover:bg-amber-500/25 hover:text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30"
+            >
+              <ShieldCheck className="h-2.5 w-2.5" />
+              {t("待验收", "Needs Review")}
+            </button>
           )}
-          <span className="text-[10px] text-zinc-400">{authorLabel(task.created_by_type)} {isHuman ? ` ${childCount}/${MAX_CHILDREN_PER_PARENT}` : ""}</span>
-          {task.preferred_provider && ( <span className="text-[10px] capitalize text-zinc-400">· {task.preferred_provider}</span> )}
-          {requiresHumanConfirm && effectiveStatus !== "in_review" && ( <span title={t("叶子节点完成后需人工验收", "Requires human confirmation")} className="inline-flex items-center text-amber-500"><ShieldCheck className="h-3 w-3" /></span> )}
+          <span className="truncate text-[10px] text-zinc-400">{metaSummary}</span>
+          {requiresHumanConfirm && effectiveStatus !== "in_review" && ( <span title={t("叶子节点完成后需人工验收", "Requires human confirmation")} className="inline-flex items-center text-amber-500/85"><ShieldCheck className="h-3 w-3" /></span> )}
           {isReferenceCopy && ( <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-600 dark:text-sky-300">{t("引用", "Ref")}</span> )}
-          {depth === 0 && ( <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">{t("根", "Root")}</span> )}
         </div>
 
         {/* Child completion roll-up summary + segmented progress bar for parents */}
         {childCount > 0 && (
-          <div className="mt-2.5 space-y-1 pl-4">
+          <div className="mt-2 space-y-1 pl-4">
             <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
               <span className="font-medium text-zinc-500 dark:text-zinc-400">{t(`已完成 ${doneKidsCount}/${childCount}`, `Done ${doneKidsCount}/${childCount}`)}</span>
               <div className="flex items-center gap-1.5">
@@ -492,9 +746,15 @@ export function TaskTreeView({
         {/* Linked Agent Decomposition, Merge & Conversation State */}
         {activity && ( <div className="pl-4"><TaskConversationBadge activity={activity} taskStatus={effectiveStatus} variant="compact" onCopied={(convId) => store.notify( "info", t(`已复制对话 ID ${convId.slice(0, 8)}`, `Copied conversation ID ${convId.slice(0, 8)}`) ) } /></div> )}
 
-        {/* Calm Action Footer */}
-        <div className="mt-3 flex items-center justify-between gap-1.5 border-t border-zinc-100 pt-2 dark:border-zinc-800/70">
-          <div className="flex items-center gap-1">
+        {/* Calm Action Footer — revealed on hover/focus/selection on desktop, always accessible on touch */}
+        <div className="mt-2.5 flex items-center justify-between gap-1.5 border-t border-zinc-100/80 pt-2 dark:border-zinc-800/60">
+          <div
+            className={`flex items-center gap-1 transition-opacity ${
+              selected || isDecomposing
+                ? "opacity-100"
+                : "sm:[@media(hover:hover)]:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
+            }`}
+          >
             {isHuman && remainingSlots > 0 && !isReferenceCopy && (
               <>
                 <button
@@ -532,7 +792,7 @@ export function TaskTreeView({
           <button
             type="button"
             title={
-              effectiveStatus === "failed" || effectiveStatus === "running" || effectiveStatus === "claimed"
+              isResumeState
                 ? t("从此任务续跑（保留已完成进度与断点）", "Resume from this task (preserving checkpoints)")
                 : t("从此任务开始运行", "Run from this task")
             }
@@ -543,13 +803,13 @@ export function TaskTreeView({
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
               selected
                 ? "bg-indigo-600 text-white hover:bg-indigo-500"
-                : effectiveStatus === "failed" || effectiveStatus === "running" || effectiveStatus === "claimed"
+                : isResumeState
                 ? "bg-sky-500/10 text-sky-700 hover:bg-sky-600 hover:text-white dark:bg-sky-500/15 dark:text-sky-300"
-                : "text-zinc-500 hover:bg-indigo-600 hover:text-white group-hover:bg-indigo-500/10 group-hover:text-indigo-600 dark:text-zinc-400 dark:group-hover:text-indigo-300"
+                : "text-zinc-500 hover:bg-indigo-600 hover:text-white group-hover:bg-indigo-500/10 group-hover:text-indigo-600 sm:[@media(hover:hover)]:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 dark:text-zinc-400 dark:group-hover:text-indigo-300"
             }`}
           >
             <Play className="h-2.5 w-2.5 fill-current" />
-            {effectiveStatus === "failed" || effectiveStatus === "running" || effectiveStatus === "claimed"
+            {isResumeState
               ? t("续跑", "Resume")
               : t("运行", "Run")}
           </button>
@@ -578,7 +838,7 @@ export function TaskTreeView({
 
     return (
       <div className="flex items-center">
-        {renderNodeCard(task, depth, isSecondaryRef)}
+        {renderNodeCard(task, isSecondaryRef)}
 
         {showChildren && (
           <div className="flex items-center">
@@ -698,7 +958,7 @@ export function TaskTreeView({
           </div>
         )}
 
-        {renderNodeCard(task, depth, isSecondaryRef)}
+        {renderNodeCard(task, isSecondaryRef)}
 
         {showChildren && (
           <div className="ml-5 space-y-2.5 border-l border-zinc-200 pl-5 pt-1 dark:border-zinc-800">
@@ -724,17 +984,23 @@ export function TaskTreeView({
     );
   };
 
-  const visibleRoots = rootTasks.filter(
-    (root) => !visibleTaskIds || visibleTaskIds.has(root.id)
-  );
   const addingParentTask = addingParentId ? taskMap.get(addingParentId) : null;
   const linkingParentTask = linkingParentId ? taskMap.get(linkingParentId) : null;
+  const addingParentResolved = addingParentTask ? resolveReadableTaskTitle(addingParentTask) : null;
+  const linkingParentResolved = linkingParentTask ? resolveReadableTaskTitle(linkingParentTask) : null;
+  const scaledWrapperStyle =
+    orientation === "horizontal" && canvasZoom !== 1 && contentSize
+      ? {
+          width: Math.ceil(contentSize.width * canvasZoom),
+          height: Math.ceil(contentSize.height * canvasZoom),
+        }
+      : undefined;
 
   return (
     <div className="relative flex h-full flex-col overflow-hidden bg-zinc-50 dark:bg-zinc-950">
       {/* On-demand Legend Popover */}
       {showLegend && (
-        <div className="absolute right-4 top-3 z-20 w-56 rounded-xl border border-zinc-200 bg-white/95 p-3 text-[11px] shadow-lg backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-900/95">
+        <div data-canvas-control="true" className="absolute right-4 top-3 z-20 w-56 rounded-xl border border-zinc-200 bg-white/95 p-3 text-[11px] shadow-lg backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-900/95">
           <div className="mb-2 font-medium text-zinc-700 dark:text-zinc-200">{t("依赖连线说明", "Edge Types")}</div>
           <div className="space-y-1.5 text-zinc-500 dark:text-zinc-400">
             <div className="flex items-center gap-2"><span className="inline-block h-0.5 w-5 bg-zinc-400" /> <span>{t("硬依赖", "Hard Dependency")}</span></div>
@@ -751,12 +1017,77 @@ export function TaskTreeView({
               <div className="flex items-center gap-2"><span className="inline-block h-2.5 w-2.5 rounded-full border-2 border-sky-400" /> <span>{t("天蓝：父节点合并优化中", "Sky: Optimizing Rollup")}</span></div>
             </div>
           </div>
-          <p className="mt-2 border-t border-zinc-100 pt-2 text-[10px] text-zinc-400 dark:border-zinc-800">{t("自顶向下拆解（每层 ≤ 3），自底向上执行并人工验收。", "Top-down plan (≤ 3/layer), bottom-up build with human review.")}</p>
+          <p className="mt-2 border-t border-zinc-100 pt-2 text-[10px] text-zinc-400 dark:border-zinc-800">{t("自顶向下拆解（每层 ≤ 3），自底向上执行并人工验收。支持拖拽画布、Ctrl/⌘+滚轮缩放与 ↑/↓ 切换节点。", "Top-down plan (≤ 3/layer), bottom-up build with human review. Drag canvas to pan, Ctrl/⌘+wheel to zoom, ↑/↓ to navigate.")}</p>
+        </div>
+      )}
+
+      {/* Horizontal Branch Canvas Zoom & Fit Controls */}
+      {orientation === "horizontal" && visibleRoots.length > 0 && (
+        <div
+          data-canvas-control="true"
+          className="absolute bottom-4 right-4 z-20 inline-flex items-center gap-0.5 rounded-xl border border-zinc-200/90 bg-white/92 p-1 text-[11px] shadow-md backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-900/92"
+        >
+          <button
+            type="button"
+            disabled={canvasZoom <= CANVAS_ZOOM_MIN}
+            onClick={() => setCanvasZoom((prev) => stepCanvasZoom(prev, "out"))}
+            title={t("缩小画布 (Ctrl/⌘ + 滚轮)", "Zoom out (Ctrl/⌘ + Wheel)")}
+            aria-label={t("缩小画布", "Zoom out")}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-35 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+          >
+            <Minus className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setCanvasZoom(CANVAS_ZOOM_DEFAULT)}
+            title={t("重置为 100%", "Reset zoom to 100%")}
+            className="min-w-[44px] rounded-lg px-1.5 py-0.5 text-center font-mono text-[11px] font-medium text-zinc-700 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            {Math.round(canvasZoom * 100)}%
+          </button>
+          <button
+            type="button"
+            disabled={canvasZoom >= CANVAS_ZOOM_MAX}
+            onClick={() => setCanvasZoom((prev) => stepCanvasZoom(prev, "in"))}
+            title={t("放大画布 (Ctrl/⌘ + 滚轮)", "Zoom in (Ctrl/⌘ + Wheel)")}
+            aria-label={t("放大画布", "Zoom in")}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-35 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+          >
+            <Plus className="h-3 w-3" />
+          </button>
+          <span className="mx-0.5 h-3.5 w-px bg-zinc-200 dark:bg-zinc-700" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={handleFitCanvas}
+            title={t("复位适配画布", "Fit & reset view")}
+            aria-label={t("复位适配画布", "Fit & reset view")}
+            className="inline-flex h-6 items-center gap-1 rounded-lg px-1.5 text-[10px] font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+          >
+            <Maximize2 className="h-3 w-3" />
+            <span className="hidden sm:inline">{t("适配", "Fit")}</span>
+          </button>
         </div>
       )}
 
       {/* Scrollable Tree Container */}
-      <div className="flex-1 overflow-auto p-6" onClick={() => { if (showLegend) onCloseLegend(); }}>
+      <div
+        ref={scrollContainerRef}
+        onPointerDown={handleCanvasPointerDown}
+        onPointerMove={handleCanvasPointerMove}
+        onPointerUp={handleCanvasPointerEnd}
+        onPointerCancel={handleCanvasPointerEnd}
+        className={`flex-1 overflow-auto p-6 ${
+          orientation === "horizontal" && visibleRoots.length > 0
+            ? isPanning
+              ? "cursor-grabbing select-none"
+              : "cursor-grab"
+            : ""
+        }`}
+        onClick={() => {
+          if (suppressCanvasClickRef.current) return;
+          if (showLegend) onCloseLegend();
+        }}
+      >
         {visibleRoots.length === 0 ? (
           <div className="mx-auto mt-16 flex max-w-sm flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-200 bg-white p-10 text-center dark:border-zinc-800 dark:bg-zinc-900/60">
             <GitBranch className="mb-3 h-7 w-7 text-zinc-400" />
@@ -769,10 +1100,19 @@ export function TaskTreeView({
             )}
           </div>
         ) : orientation === "horizontal" ? (
-          <div className="inline-flex min-w-full flex-col gap-8 pb-8">
-            {visibleRoots.map((root) => (
-              <div key={root.id}>{renderHorizontalBranch(root.id, 0, new Set())}</div>
-            ))}
+          <div style={scaledWrapperStyle} className="min-w-full">
+            <div
+              ref={canvasContentRef}
+              style={{
+                transform: canvasZoom === 1 ? undefined : `scale(${canvasZoom})`,
+                transformOrigin: "top left",
+              }}
+              className="inline-flex min-w-full flex-col gap-8 pb-12"
+            >
+              {visibleRoots.map((root) => (
+                <div key={root.id}>{renderHorizontalBranch(root.id, 0, new Set())}</div>
+              ))}
+            </div>
           </div>
         ) : (
           <div className="mx-auto max-w-3xl space-y-6 pb-8">
@@ -785,151 +1125,151 @@ export function TaskTreeView({
 
       {/* Add Child Branch Modal */}
       {addingParentTask && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 p-4 backdrop-blur-xs" onClick={() => setAddingParentId(null)}>
-          <form onClick={(e) => e.stopPropagation()} onSubmit={handleAddBranchSubmit} className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
-            <div className="mb-4 flex items-center justify-between">
-              <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{t("添加子分支", "Add Subtask Branch")}</h3>
-                {(() => {
-                  const parentResolved = resolveReadableTaskTitle(addingParentTask);
-                  return (<p title={parentResolved.fullTitle} className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400" > {parentResolved.displayTitle} </p>);
-                })()}
-              </div>
-              <button type="button" onClick={() => setAddingParentId(null)} className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="space-y-3 text-xs">
-              <div className="space-y-1.5">
-                <input
-                  required
-                  autoFocus
-                  value={branchTitle}
-                  onChange={(e) => setBranchTitle(e.target.value)}
-                  placeholder={t("子分支标题...", "Branch title...")}
-                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none placeholder:font-normal focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
-                />
-                {isOverlyLongTaskTitle(branchTitle) && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-200/70 bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200">
-                    <span>
-                      {t(
-                        "子标题较长，可一键精简并将原文保留至描述",
-                        "Title is long — auto-distill and keep full text in description"
-                      )}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={generatingBranchTitle}
-                      onClick={async () => {
-                        setGeneratingBranchTitle(true);
-                        try {
-                          const res = await store.generateTaskTitle({ text: branchTitle, description: branchDesc, language: locale });
-                          setBranchTitle(res.title);
-                          setBranchDesc(res.description);
-                        } finally { setGeneratingBranchTitle(false); }
-                      }}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
-                    >
-                      {generatingBranchTitle ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Sparkles className="h-3 w-3" />
-                      )}
-                      {t("精简标题", "Auto-title")}
-                    </button>
-                  </div>
-                )}
-              </div>
-              <textarea
-                rows={2}
-                value={branchDesc}
-                onChange={(e) => setBranchDesc(e.target.value)}
-                placeholder={t("目标说明或验收标准（可选）...", "Goal or criteria (optional)...")}
-                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
-              />
-
-              <button type="button" onClick={() => setShowBranchAdvanced((v) => !v)} className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200">
-                <ChevronDown className={`h-3.5 w-3.5 transition-transform ${ showBranchAdvanced ? "rotate-180" : "" }`} />
-                {t("更多选项（依赖类型、写入范围）", "More options (dependency, scope)")}
-              </button>
-
-              {showBranchAdvanced && (
-                <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
-                  <div>
-                    <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">{t("依赖类型", "Dependency")}</label>
-                    <select value={branchEdgeKind} onChange={(e) => setBranchEdgeKind(e.target.value as EdgeKind)} className="w-full rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100">
-                      <option value="hard_dependency">{t("硬依赖", "Hard Dependency")}</option> <option value="artifact_handoff">{t("产物交接", "Artifact Handoff")}</option>
-                      <option value="soft_context">{t("软上下文", "Soft Context")}</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">{t("写入范围", "Write Scope")}</label>
-                    <input value={branchScope} onChange={(e) => setBranchScope(e.target.value)} placeholder="web/src/**" className="w-full rounded-lg border border-zinc-200 bg-white px-2 py-1.5 font-mono text-[11px] text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100" />
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2">
+        <ModalShell
+          onClose={() => setAddingParentId(null)}
+          onSubmit={handleAddBranchSubmit}
+          maxWidthClass="max-w-md"
+          title={t("添加子分支", "Add Subtask Branch")}
+          subtitle={addingParentResolved?.displayTitle}
+          footer={
+            <>
               <button type="button" onClick={() => setAddingParentId(null)} className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800">
                 {t("取消", "Cancel")}
               </button>
-              <button type="submit" disabled={branchSubmitting || !branchTitle.trim()} className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40">{branchSubmitting ? t("创建中...", "Creating...") : t("添加分支", "Add Branch")}</button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Link Existing Task as Child Modal */}
-      {linkingParentTask && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 p-4 backdrop-blur-xs" onClick={() => setLinkingParentId(null)}>
-          <form onClick={(e) => e.stopPropagation()} onSubmit={handleLinkSubmit} className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
-            <div className="mb-4 flex items-center justify-between">
-              <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{t("关联已有任务", "Link Existing Task")}</h3>
-                {(() => {
-                  const parentResolved = resolveReadableTaskTitle(linkingParentTask);
-                  return (<p title={parentResolved.fullTitle} className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400" > {parentResolved.displayTitle} </p>);
-                })()}
-              </div>
-              <button type="button" onClick={() => setLinkingParentId(null)} className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800">
-                <X className="h-4 w-4" />
+              <button
+                type="submit"
+                disabled={branchSubmitting || !branchTitle.trim()}
+                title={t("支持 Ctrl/⌘+Enter 快捷提交", "Press Ctrl/⌘+Enter to submit")}
+                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+              >
+                {branchSubmitting ? t("创建中...", "Creating...") : t("添加分支", "Add Branch")}
               </button>
-            </div>
-
-            {linkCandidates.length === 0 ? (
-              <p className="rounded-xl border border-dashed border-zinc-200 p-6 text-center text-xs text-zinc-400 dark:border-zinc-800">{t("暂无其他可关联的任务。", "No other tasks available to link.")}</p>
-            ) : (
-              <div className="space-y-3 text-xs">
-                <div>
-                  <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("选择任务", "Task")}</label>
-                  <select required value={linkTargetId} onChange={(e) => setLinkTargetId(e.target.value)} className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100">
-                    <option value="">{t("请选择...", "Choose a task...")}</option>
-                    {linkCandidates.map((cand) => {
-                      const candResolved = resolveReadableTaskTitle(cand);
-                      return (<option key={cand.id} value={cand.id} title={candResolved.fullTitle}> {candResolved.displayTitle} </option>);
-                    })}
-                  </select>
+            </>
+          }
+        >
+          <div className="space-y-3 text-xs">
+            <div className="space-y-1.5">
+              <input
+                required
+                autoFocus
+                value={branchTitle}
+                onChange={(e) => setBranchTitle(e.target.value)}
+                placeholder={t("子分支标题...", "Branch title...")}
+                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-900 outline-none placeholder:font-normal focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+              />
+              {isOverlyLongTaskTitle(branchTitle) && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-indigo-200/70 bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200">
+                  <span>
+                    {t(
+                      "子标题较长，可一键精简并将原文保留至描述",
+                      "Title is long — auto-distill and keep full text in description"
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={generatingBranchTitle}
+                    onClick={async () => {
+                      setGeneratingBranchTitle(true);
+                      try {
+                        const res = await store.generateTaskTitle({ text: branchTitle, description: branchDesc, language: locale });
+                        setBranchTitle(res.title);
+                        setBranchDesc(res.description);
+                      } finally { setGeneratingBranchTitle(false); }
+                    }}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {generatingBranchTitle ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    {t("精简标题", "Auto-title")}
+                  </button>
                 </div>
+              )}
+            </div>
+            <textarea
+              rows={2}
+              value={branchDesc}
+              onChange={(e) => setBranchDesc(e.target.value)}
+              placeholder={t("目标说明或验收标准（可选）...", "Goal or criteria (optional)...")}
+              className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+            />
+
+            <button type="button" onClick={() => setShowBranchAdvanced((v) => !v)} className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200">
+              <ChevronDown className={`h-3.5 w-3.5 transition-transform ${ showBranchAdvanced ? "rotate-180" : "" }`} />
+              {t("更多选项（依赖类型、写入范围）", "More options (dependency, scope)")}
+            </button>
+
+            {showBranchAdvanced && (
+              <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
                 <div>
-                  <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("依赖类型", "Dependency")}</label>
-                  <select value={linkEdgeKind} onChange={(e) => setLinkEdgeKind(e.target.value as EdgeKind)} className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100">
+                  <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">{t("依赖类型", "Dependency")}</label>
+                  <select value={branchEdgeKind} onChange={(e) => setBranchEdgeKind(e.target.value as EdgeKind)} className="w-full rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100">
                     <option value="hard_dependency">{t("硬依赖", "Hard Dependency")}</option> <option value="artifact_handoff">{t("产物交接", "Artifact Handoff")}</option>
                     <option value="soft_context">{t("软上下文", "Soft Context")}</option>
                   </select>
                 </div>
+                <div>
+                  <label className="mb-1 block font-medium text-zinc-600 dark:text-zinc-400">{t("写入范围", "Write Scope")}</label>
+                  <input value={branchScope} onChange={(e) => setBranchScope(e.target.value)} placeholder="web/src/**" className="w-full rounded-lg border border-zinc-200 bg-white px-2 py-1.5 font-mono text-[11px] text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100" />
+                </div>
               </div>
             )}
+          </div>
+        </ModalShell>
+      )}
 
-            <div className="mt-5 flex justify-end gap-2">
+      {/* Link Existing Task as Child Modal */}
+      {linkingParentTask && (
+        <ModalShell
+          onClose={() => setLinkingParentId(null)}
+          onSubmit={handleLinkSubmit}
+          maxWidthClass="max-w-md"
+          title={t("关联已有任务", "Link Existing Task")}
+          subtitle={linkingParentResolved?.displayTitle}
+          footer={
+            <>
               <button type="button" onClick={() => setLinkingParentId(null)} className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800">
                 {t("取消", "Cancel")}
               </button>
-              {linkCandidates.length > 0 && ( <button type="submit" disabled={linkSubmitting || !linkTargetId} className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40">{linkSubmitting ? t("关联中...", "Linking...") : t("确认关联", "Link")}</button> )}
+              {linkCandidates.length > 0 && (
+                <button
+                  type="submit"
+                  disabled={linkSubmitting || !linkTargetId}
+                  title={t("支持 Ctrl/⌘+Enter 快捷提交", "Press Ctrl/⌘+Enter to submit")}
+                  className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                >
+                  {linkSubmitting ? t("关联中...", "Linking...") : t("确认关联", "Link")}
+                </button>
+              )}
+            </>
+          }
+        >
+          {linkCandidates.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-zinc-200 p-6 text-center text-xs text-zinc-400 dark:border-zinc-800">{t("暂无其他可关联的任务。", "No other tasks available to link.")}</p>
+          ) : (
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("选择任务", "Task")}</label>
+                <select autoFocus required value={linkTargetId} onChange={(e) => setLinkTargetId(e.target.value)} className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100">
+                  <option value="">{t("请选择...", "Choose a task...")}</option>
+                  {linkCandidates.map((cand) => {
+                    const candResolved = resolveReadableTaskTitle(cand);
+                    return (<option key={cand.id} value={cand.id} title={candResolved.fullTitle}> {candResolved.displayTitle} </option>);
+                  })}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-zinc-700 dark:text-zinc-300">{t("依赖类型", "Dependency")}</label>
+                <select value={linkEdgeKind} onChange={(e) => setLinkEdgeKind(e.target.value as EdgeKind)} className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-2 text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100">
+                  <option value="hard_dependency">{t("硬依赖", "Hard Dependency")}</option> <option value="artifact_handoff">{t("产物交接", "Artifact Handoff")}</option>
+                  <option value="soft_context">{t("软上下文", "Soft Context")}</option>
+                </select>
+              </div>
             </div>
-          </form>
-        </div>
+          )}
+        </ModalShell>
       )}
     </div>
   );
