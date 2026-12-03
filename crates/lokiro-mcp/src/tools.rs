@@ -1,6 +1,6 @@
 //! All 18 Lokiro MCP tools implemented via `rmcp`'s `#[tool_router]` and `#[tool]`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -91,6 +91,32 @@ pub struct ContextGetPacketRequest {
     pub task_id: String,
     #[serde(default)] pub run_id: Option<String>,
     #[serde(default)] pub token_budget: Option<usize>,
+    /// Optional SHA-256 of the caller's last received packet; if unchanged, returns a compact unchanged summary.
+    #[serde(default)] pub known_packet_sha256: Option<String>,
+    /// Optional map of `doc_id -> version` already cached by the caller; matching docs omit `content` and return metadata stubs.
+    #[serde(default)] pub known_doc_versions: Option<BTreeMap<String, i64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ContextPacketUnchangedResponse {
+    pub unchanged: bool,
+    pub workspace_id: String,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub run_id: Option<String>,
+    pub packet_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub stable_prefix_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub prompt_cache_key: Option<String>,
+    pub total_estimated_tokens: usize,
+    pub pinned_doc_count: usize,
+    pub scoped_doc_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct IncrementalContextPacketResponse {
+    #[serde(flatten)]
+    packet: ContextPacket,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    elided_unchanged_doc_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -411,10 +437,42 @@ impl LokiroMcpServer {
     /// Build and return a token-budgeted Master Context & coordination packet for a task.
     #[tool(
         name = "context_get_packet",
-        description = "Assemble a bounded ContextPacket for a task (pinned docs, scoped docs, upstream handoffs, leases, channels)"
+        description = "Assemble a bounded ContextPacket for a task (supports known_packet_sha256 short-circuit and known_doc_versions body elision)"
     )]
     pub async fn context_get_packet(&self, Parameters(req): Parameters<ContextGetPacketRequest>) -> Result<CallToolResult, McpError> {
-        let packet = assemble_context_packet(&self.store, &req.workspace_id, &req.task_id, req.run_id.as_deref(), req.token_budget).await.map_err(map_lokiro_err)?;
+        let mut packet = assemble_context_packet(&self.store, &req.workspace_id, &req.task_id, req.run_id.as_deref(), req.token_budget).await.map_err(map_lokiro_err)?;
+
+        if let Some(known_sha) = req.known_packet_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && known_sha == packet.packet_sha256
+        {
+            return ok_json(&ContextPacketUnchangedResponse {
+                unchanged: true,
+                workspace_id: packet.workspace_id,
+                task_id: packet.task_id,
+                run_id: packet.run_id,
+                packet_sha256: packet.packet_sha256,
+                stable_prefix_sha256: packet.stable_prefix_sha256,
+                prompt_cache_key: packet.prompt_cache_key,
+                total_estimated_tokens: packet.total_estimated_tokens,
+                pinned_doc_count: packet.pinned_docs.len(),
+                scoped_doc_count: packet.scoped_docs.len(),
+            });
+        }
+
+        if let Some(known_versions) = req.known_doc_versions.as_ref().filter(|m| !m.is_empty()) {
+            let mut elided_unchanged_doc_ids = Vec::new();
+            for doc in packet.pinned_docs.iter_mut().chain(packet.scoped_docs.iter_mut()) {
+                if known_versions.get(&doc.id).copied() == Some(doc.version) {
+                    doc.content.clear();
+                    if !elided_unchanged_doc_ids.iter().any(|id| id == &doc.id) {
+                        elided_unchanged_doc_ids.push(doc.id.clone());
+                    }
+                }
+            }
+            if !elided_unchanged_doc_ids.is_empty() {
+                return ok_json(&IncrementalContextPacketResponse { packet, elided_unchanged_doc_ids });
+            }
+        }
 
         ok_json(&packet)
     }

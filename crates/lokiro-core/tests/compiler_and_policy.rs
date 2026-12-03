@@ -698,3 +698,159 @@ fn preview_worktree_branches_and_readable_diagnostics_preserve_determinism() {
     let plan2 = compile_workflow(&rev_tasks, &rev_edges, &[root_id.to_string()], &opts).unwrap();
     assert_eq!(plan.plan_hash, plan2.plan_hash);
 }
+
+#[test]
+fn hierarchy_budget_does_not_invert_priority_against_scoped_docs_and_leases() {
+    let mut task = make_task("leaf-prio", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/core/**"]);
+    task.context_doc_ids = vec!["doc-scoped-big".to_string()];
+
+    let docs = vec![
+        MasterContextDoc {
+            id: "doc-pinned-small".to_string(), workspace_id: "ws-1".to_string(), slug: "01-rules".to_string(), title: "Rules".to_string(),
+            content: "Keep invariants.".to_string(), version: 1, pinned: true, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
+        },
+        MasterContextDoc {
+            id: "doc-scoped-big".to_string(), workspace_id: "ws-1".to_string(), slug: "02-scoped".to_string(), title: "Big Scoped Guide".to_string(),
+            content: "Scoped details paragraph.\n\n".repeat(40), version: 1, pinned: false, tags: vec!["core".to_string()], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
+        },
+    ];
+
+    let leases = vec![FileLease {
+        id: "lease-low-prio".to_string(), workspace_id: "ws-1".to_string(), run_id: Some("run-1".to_string()), task_id: "other".to_string(), agent_id: "ag-other".to_string(),
+        glob_pattern: "crates/other/src/very_long_module_name.rs".to_string(), exclusive: true, acquired_at: ts(1), expires_at: ts(600),
+    }];
+
+    // Base packet fills up to budget=200 using scoped_docs + leases.
+    let base = build_context_packet(&task, Some("run-1"), &docs, vec![], leases.clone(), vec![], Some(200));
+    assert!(base.section_tokens.scoped_docs > 100);
+
+    // Attaching ancestor_chain must NOT be starved by lower-priority scoped_docs / leases!
+    let ancestors = vec![AncestorContextSlice {
+        task_id: "parent-goal".to_string(), title: "Parent Goal".to_string(),
+        description: "High-priority parent specification that must survive scoped doc pressure.".to_string(),
+        decomposition_summary: Some("Split into core and mcp leaf subtasks.".to_string()),
+        shared_conversation_id: None,
+    }];
+    let enriched = base.with_hierarchy_budgeted(ancestors.clone(), vec![], None, Some("parent-goal".to_string()), Some(200));
+    assert!(enriched.total_estimated_tokens <= 200);
+    assert_eq!(enriched.ancestor_chain.len(), 1);
+    assert!(enriched.ancestor_chain[0].description.contains("High-priority parent specification"));
+    assert!(enriched.section_tokens.ancestor_chain > 20, "ancestor_chain must take priority over scoped_docs");
+    assert!(enriched.truncated_sections.contains(&"scoped_docs".to_string()));
+
+    // Single-pass build_context_packet_with_hierarchy also protects ancestors & handoffs against an oversized pinned doc.
+    let huge_pinned = MasterContextDoc {
+        id: "doc-pinned-giant".to_string(), workspace_id: "ws-1".to_string(), slug: "00-giant".to_string(), title: "Giant Pinned".to_string(),
+        content: "# Architecture\n\nDetailed section body.\n\n".repeat(120), version: 1, pinned: true, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
+    };
+    let handoffs = vec![UpstreamHandoffSlice {
+        task_id: "up-1".to_string(), task_title: "Upstream Step".to_string(), edge_kind: EdgeKind::ArtifactHandoff,
+        diff_summary: Some("src/lib.rs (+12)".to_string()), handoff_summary: Some("Completed schema update.".to_string()),
+    }];
+    let unified = lokiro_core::context::build_context_packet_with_hierarchy(
+        &task, Some("run-1"), &[huge_pinned], handoffs, leases, vec![], ancestors, vec![], None, Some("parent-goal".to_string()), Some(240),
+    );
+    assert!(unified.total_estimated_tokens <= 240);
+    assert!(!unified.pinned_docs.is_empty());
+    assert_eq!(unified.ancestor_chain.len(), 1, "oversized pinned doc must not starve ancestor_chain");
+    assert_eq!(unified.upstream_handoffs.len(), 1, "oversized pinned doc must not starve upstream_handoffs");
+    assert!(unified.truncated_sections.contains(&"pinned_docs".to_string()));
+}
+
+#[test]
+fn cjk_hierarchy_compaction_obeys_utf8_byte_token_budget() {
+    let task = make_task("leaf-cjk", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/core/**"]);
+    let ancestors = vec![
+        AncestorContextSlice {
+            task_id: "root-cn".to_string(), title: "根目标".to_string(),
+            description: "这是用于验证中文多字节文本预算裁剪精度的超长根任务描述。".repeat(40),
+            decomposition_summary: Some("拆分为三个互不重叠的子任务并按底向上执行。".repeat(30)),
+            shared_conversation_id: None,
+        },
+        AncestorContextSlice {
+            task_id: "parent-cn".to_string(), title: "父任务".to_string(),
+            description: "优化上下文切片预算优先级并防止中文字节膨胀触发二次截断。".repeat(40),
+            decomposition_summary: Some("优先保留直接父任务说明以及关键交接摘要。".repeat(30)),
+            shared_conversation_id: None,
+        },
+    ];
+    let siblings = vec![SiblingTaskSlice {
+        task_id: "sib-cn".to_string(), title: "兄弟任务".to_string(), status: TaskStatus::Done,
+        write_scope: vec!["crates/mcp/**".to_string()],
+        handoff_summary: Some("已完成增量上下文下发与资源列表上限控制。".repeat(30)),
+    }];
+
+    let budget = 260usize;
+    let packet = lokiro_core::context::build_context_packet_with_hierarchy(
+        &task, Some("run-cjk"), &[], vec![], vec![], vec![], ancestors, siblings, None, Some("parent-cn".to_string()), Some(budget),
+    );
+    assert!(packet.total_estimated_tokens <= budget, "CJK packet exceeded budget: {} > {budget}", packet.total_estimated_tokens);
+    assert_eq!(packet.total_estimated_tokens, packet.section_tokens.total());
+    // Both ancestors survive because UTF-8 byte compaction did not overshoot 3x!
+    assert_eq!(packet.ancestor_chain.len(), 2, "both CJK ancestors should survive byte-accurate compaction");
+    assert!(packet.truncated_sections.contains(&"ancestor_chain".to_string()));
+}
+
+#[test]
+fn markdown_slicing_preserves_boundaries_and_reports_truncated_and_omitted_docs() {
+    let md = "# Overview\n\nWAL persistence guarantees crash recovery across restarts.\n\n## Code Example\n```rust\nfn very_long_code_block() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let f = 6;\n    let g = 7;\n    let h = 8;\n}\n```\n\n## Footer\nTail notes.";
+    let sliced = lokiro_core::context::slice_markdown_to_token_budget(md, 30);
+    assert!(estimate_tokens(&sliced) <= 30, "sliced markdown exceeded budget: {}", estimate_tokens(&sliced));
+    assert!(sliced.contains("WAL persistence guarantees crash recovery"));
+    // Must not leave an unclosed triple-backtick code fence
+    assert_eq!(sliced.matches("```").count() % 2, 0, "must not leave unclosed code fence:\n{sliced}");
+
+    // Multiple high-relevance scoped docs: 2nd doc gets a summary slice when enough budget remains, 3rd omitted doc reported in omitted_doc_ids.
+    let mut task = make_task("leaf-md", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/core/**"]);
+    task.context_doc_ids = vec!["doc-s1".to_string(), "doc-s2".to_string(), "doc-s3".to_string()];
+    let docs = vec![
+        MasterContextDoc {
+            id: "doc-s1".to_string(), workspace_id: "ws-1".to_string(), slug: "01-first".to_string(), title: "First Spec".to_string(),
+            content: "# First\n\nCompact primary contract.".to_string(), version: 1, pinned: false, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
+        },
+        MasterContextDoc {
+            id: "doc-s2".to_string(), workspace_id: "ws-1".to_string(), slug: "02-second".to_string(), title: "Second Spec".to_string(),
+            content: "# Second\n\nKey paragraph for second scoped document.\n\n## Extra\n".to_string() + &"Long filler text here. ".repeat(80),
+            version: 1, pinned: false, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
+        },
+        MasterContextDoc {
+            id: "doc-s3".to_string(), workspace_id: "ws-1".to_string(), slug: "03-third".to_string(), title: "Third Spec".to_string(),
+            content: "# Third\n\n".to_string() + &"Third document body content. ".repeat(80),
+            version: 1, pinned: false, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
+        },
+    ];
+
+    // Budget ~110 leaves ~90 tokens after task_core + doc-s1 -> enough to slice doc-s2 (>= 48 tok), not enough for doc-s3!
+    let packet = build_context_packet(&task, Some("run-md"), &docs, vec![], vec![], vec![], Some(110));
+    assert!(packet.total_estimated_tokens <= 110);
+    assert_eq!(packet.scoped_docs.len(), 2, "second scoped doc should keep a summary slice instead of being dropped");
+    assert_eq!(packet.scoped_docs[0].id, "doc-s1");
+    assert_eq!(packet.scoped_docs[1].id, "doc-s2");
+    assert!(packet.scoped_docs[1].content.contains("Key paragraph for second scoped document."));
+    assert!(packet.truncated_sections.contains(&"scoped_docs".to_string()));
+    assert_eq!(packet.omitted_doc_ids, vec!["doc-s3".to_string()]);
+}
+
+#[test]
+fn score_doc_relevance_matches_untagged_docs_by_slug_and_markdown_headings() {
+    let mut task = make_task("t-score", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/lokiro-mcp/src/tools.rs"]);
+    task.title = "Optimize Context Slicing Pipeline".to_string();
+    task.read_scope = vec!["crates/lokiro-core/src/context.rs".to_string()];
+
+    let slug_matched = MasterContextDoc {
+        id: "doc-slug".to_string(), workspace_id: "ws-1".to_string(), slug: "lokiro-mcp/tools-guide".to_string(), title: "Untagged MCP".to_string(),
+        content: "Plain prose without headings.".to_string(), version: 1, pinned: false, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
+    };
+    let heading_matched = MasterContextDoc {
+        id: "doc-heading".to_string(), workspace_id: "ws-1".to_string(), slug: "general-notes".to_string(), title: "General Notes".to_string(),
+        content: "# Workspace Guide\n\n## Slicing Strategy\nDetails about slicing.".to_string(), version: 1, pinned: false, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
+    };
+    let unrelated = MasterContextDoc {
+        id: "doc-unrelated".to_string(), workspace_id: "ws-1".to_string(), slug: "marketing-faq".to_string(), title: "Marketing".to_string(),
+        content: "# Brand Colors\n\n## Typography\nUse clean fonts.".to_string(), version: 1, pinned: false, tags: vec![], updated_by: "human".to_string(), created_at: ts(1), updated_at: ts(1),
+    };
+
+    assert_eq!(score_doc_relevance(&slug_matched, &task), 25);
+    assert_eq!(score_doc_relevance(&heading_matched, &task), 15);
+    assert_eq!(score_doc_relevance(&unrelated, &task), 0);
+}

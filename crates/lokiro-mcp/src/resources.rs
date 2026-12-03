@@ -12,7 +12,7 @@ use rmcp::model::{ ListResourceTemplatesResult, ListResourcesResult, ReadResourc
 use serde::Serialize;
 
 use lokiro_core::compiler::scopes_overlap;
-use lokiro_core::context::{ AncestorContextSlice, ContextPacket, SiblingTaskSlice, UpstreamHandoffSlice, build_context_packet };
+use lokiro_core::context::{ AncestorContextSlice, ContextPacket, SiblingTaskSlice, UpstreamHandoffSlice, build_context_packet_with_hierarchy };
 use lokiro_core::policy::can_access_channel;
 use lokiro_core::{ EdgeKind, LokiroError, LokiroResult, MasterContextDoc, RunStatus, TaskNode, TaskStatus };
 use lokiro_store::Store;
@@ -20,6 +20,12 @@ use lokiro_store::Store;
 pub const URI_TEMPLATE_MASTER_CONTEXT: &str = "lokiro://workspaces/{id}/master-context";
 pub const URI_TEMPLATE_RUN_PLAN: &str = "lokiro://runs/{id}/plan";
 pub const URI_TEMPLATE_TASK_PACKET: &str = "lokiro://tasks/{task_id}/packet";
+
+/// Maximum concrete run resources advertised per workspace in `resources/list`.
+pub const MAX_LISTED_RUN_RESOURCES_PER_WORKSPACE: usize = 20;
+
+/// Maximum concrete task resources advertised per workspace in `resources/list`.
+pub const MAX_LISTED_TASK_RESOURCES_PER_WORKSPACE: usize = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LokiroResourceUri<'a> { WorkspaceMasterContext(&'a str), RunPlan(&'a str), TaskPacket(&'a str) }
@@ -49,8 +55,34 @@ pub fn list_resource_templates() -> ListResourceTemplatesResult {
     ListResourceTemplatesResult::with_all_items(templates)
 }
 
+fn run_activity_rank(status: RunStatus) -> u8 {
+    match status {
+        RunStatus::Running => 0,
+        RunStatus::WaitingApproval => 1,
+        RunStatus::Paused => 2,
+        RunStatus::Pending => 3,
+        RunStatus::Failed => 4,
+        RunStatus::Completed => 5,
+        RunStatus::Cancelled => 6,
+    }
+}
+
+fn task_activity_rank(status: TaskStatus) -> u8 {
+    match status {
+        TaskStatus::Running => 0,
+        TaskStatus::Claimed => 1,
+        TaskStatus::InReview => 2,
+        TaskStatus::Ready => 3,
+        TaskStatus::Blocked => 4,
+        TaskStatus::Backlog => 5,
+        TaskStatus::Failed => 6,
+        TaskStatus::Done => 7,
+        TaskStatus::Cancelled => 8,
+    }
+}
+
 /// Lists concrete resources from `store`, ensuring all 3 Lokiro resource patterns remain
-/// advertised even before concrete records exist.
+/// advertised even before concrete records exist, while bounding per-workspace run/task entries.
 pub async fn list_resources(store: &Store) -> LokiroResult<ListResourcesResult> {
     let workspaces = store.list_workspaces().await?;
     let mut resources = Vec::new();
@@ -69,8 +101,13 @@ pub async fn list_resources(store: &Store) -> LokiroResult<ListResourcesResult> 
             )).with_mime_type("application/json"),
         );
 
-        let runs = store.list_runs(&ws.id).await?;
-        for run in &runs {
+        let mut runs = store.list_runs(&ws.id).await?;
+        runs.sort_by(|a, b| {
+            run_activity_rank(a.status).cmp(&run_activity_rank(b.status))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for run in runs.iter().take(MAX_LISTED_RUN_RESOURCES_PER_WORKSPACE) {
             has_run = true;
             resources.push(
                 Resource::new(
@@ -82,8 +119,13 @@ pub async fn list_resources(store: &Store) -> LokiroResult<ListResourcesResult> 
             );
         }
 
-        let tasks = store.list_tasks(&ws.id, None).await?;
-        for task in &tasks {
+        let mut tasks = store.list_tasks(&ws.id, None).await?;
+        tasks.sort_by(|a, b| {
+            task_activity_rank(a.status).cmp(&task_activity_rank(b.status))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for task in tasks.iter().take(MAX_LISTED_TASK_RESOURCES_PER_WORKSPACE) {
             has_task = true;
             resources.push(
                 Resource::new(
@@ -215,9 +257,7 @@ pub async fn assemble_context_packet(store: &Store, workspace_id: &str, task_id:
         run.compiled_plan.channels.iter().filter(|ch| can_access_channel(&run.compiled_plan, task_id, &ch.name)).cloned().collect()
     } else { Vec::new() };
 
-    let packet = build_context_packet(&task, run_id, &all_docs, upstream_handoffs, active_leases, visible_channels, token_budget);
-
-    // Build ancestor chain (root -> ... -> parent) with cycle guard
+    // Build ancestor chain (root -> ... -> parent) with cycle guard before single-pass budget enforcement
     let mut ancestors_rev: Vec<AncestorContextSlice> = Vec::new();
     let mut visited_ancestors: BTreeSet<String> = BTreeSet::new();
     visited_ancestors.insert(task.id.clone());
@@ -288,7 +328,10 @@ pub async fn assemble_context_packet(store: &Store, workspace_id: &str, task_id:
         }
     }
 
-    Ok(packet.with_hierarchy_budgeted(ancestors_rev, sibling_tasks, shared_conversation_id, shared_context_group, token_budget))
+    Ok(build_context_packet_with_hierarchy(
+        &task, run_id, &all_docs, upstream_handoffs, active_leases, visible_channels,
+        ancestors_rev, sibling_tasks, shared_conversation_id, shared_context_group, token_budget,
+    ))
 }
 
 fn map_err(err: LokiroError) -> McpError {

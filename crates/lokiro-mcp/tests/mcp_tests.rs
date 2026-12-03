@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -336,7 +336,7 @@ async fn e2e_task_claim_next_context_packet_and_submit_handoff() {
     assert_eq!(claimed["context_packet"]["scoped_docs"][0]["id"], scoped_doc.id);
 
     // 4. context_get_packet matches
-    let pkt = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest { workspace_id: ws.id.clone(), task_id: "t2".to_string(), run_id: Some(run.id.clone()), token_budget: None })).await.unwrap());
+    let pkt = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest { workspace_id: ws.id.clone(), task_id: "t2".to_string(), run_id: Some(run.id.clone()), token_budget: None, known_packet_sha256: None, known_doc_versions: None })).await.unwrap());
     assert_eq!(pkt["packet_sha256"], claimed["context_packet"]["packet_sha256"]);
 
     // 5. context_read_doc & context_propose_patch
@@ -649,7 +649,7 @@ async fn mcp_cross_task_context_passing_handoff_patch_discussion_and_cross_run()
     // Agent 1 claims Leaf 1 -> inspects ContextPacket -> proposes patch (approved to v2) -> posts discussion -> submits handoff
     claim(&server, &ws.id, leaf1.id.clone(), "agent-l1", Some(&run.id)).await;
 
-    let pkt1 = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest { workspace_id: ws.id.clone(), task_id: leaf1.id.clone(), run_id: Some(run.id.clone()), token_budget: None })).await.unwrap());
+    let pkt1 = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest { workspace_id: ws.id.clone(), task_id: leaf1.id.clone(), run_id: Some(run.id.clone()), token_budget: None, known_packet_sha256: None, known_doc_versions: None })).await.unwrap());
     assert_eq!(pkt1["pinned_docs"][0]["version"], 1);
     assert_eq!(pkt1["scoped_docs"][0]["slug"], "storage-spec");
 
@@ -690,7 +690,7 @@ async fn mcp_cross_task_context_passing_handoff_patch_discussion_and_cross_run()
     claim(&server, &ws.id, root.id.clone(), "agent-r", Some(&run.id)).await;
 
     for opt_run in [Some(run.id.clone()), None] {
-        let root_pkt = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest { workspace_id: ws.id.clone(), task_id: root.id.clone(), run_id: opt_run.clone(), token_budget: None })).await.unwrap());
+        let root_pkt = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest { workspace_id: ws.id.clone(), task_id: root.id.clone(), run_id: opt_run.clone(), token_budget: None, known_packet_sha256: None, known_doc_versions: None })).await.unwrap());
         assert_eq!(root_pkt["pinned_docs"][0]["version"], 2);
         assert_eq!(root_pkt["pinned_docs"][0]["content"], "v2 pinned context updated by Leaf 1");
         let handoffs = root_pkt["upstream_handoffs"].as_array().unwrap();
@@ -757,4 +757,106 @@ async fn mcp_create_subtask_enforces_git_worktree_and_conflict_channel_allows_bo
     // Non-participant task is still rejected
     let outsider_res = post_msg(&server, &ws.id, &conflict_ch.id, "ag-outsider", Some(&run.id), Some("root-human-wt"), "Should fail").await;
     assert!(outsider_res.is_err());
+}
+
+#[tokio::test]
+async fn context_get_packet_supports_known_sha_short_circuit_and_known_doc_versions_elision() {
+    let store = Store::in_memory().await.unwrap();
+    let server = LokiroMcpServer::from_store(store.clone());
+    let ws = setup_workspace(&store, "/tmp/lokiro-mcp-incremental").await;
+    let now = Utc::now();
+
+    store.create_context_doc(
+        MasterContextDoc {
+            id: "doc-p1".to_string(), workspace_id: ws.id.clone(), slug: "arch".to_string(), title: "Arch".to_string(),
+            content: "Large architecture specification body.".repeat(20), version: 1, pinned: true, tags: vec![], updated_by: "human".to_string(), created_at: now, updated_at: now,
+        },
+        "init",
+    ).await.unwrap();
+    store.create_context_doc(
+        MasterContextDoc {
+            id: "doc-s1".to_string(), workspace_id: ws.id.clone(), slug: "storage".to_string(), title: "Storage".to_string(),
+            content: "Large storage specification body.".repeat(20), version: 1, pinned: false, tags: vec!["storage".to_string()], updated_by: "human".to_string(), created_at: now, updated_at: now,
+        },
+        "init",
+    ).await.unwrap();
+
+    let task = make_task(&ws.id, "t-inc", "Storage Task", IsolationMode::GitWorktree, ApprovalPolicy::None, DiscoveryPolicy::default(), vec!["crates/storage/**"]);
+    store.create_task(task).await.unwrap();
+
+    // 1. Full initial fetch
+    let full = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest {
+        workspace_id: ws.id.clone(), task_id: "t-inc".to_string(), run_id: None, token_budget: None, known_packet_sha256: None, known_doc_versions: None,
+    })).await.unwrap());
+    let sha = full["packet_sha256"].as_str().unwrap().to_string();
+    assert!(!full["pinned_docs"][0]["content"].as_str().unwrap().is_empty());
+    assert!(!full["scoped_docs"][0]["content"].as_str().unwrap().is_empty());
+
+    // 2. Short-circuit when known_packet_sha256 matches
+    let unchanged = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest {
+        workspace_id: ws.id.clone(), task_id: "t-inc".to_string(), run_id: None, token_budget: None, known_packet_sha256: Some(sha.clone()), known_doc_versions: None,
+    })).await.unwrap());
+    assert_eq!(unchanged["unchanged"], true);
+    assert_eq!(unchanged["packet_sha256"], sha);
+    assert_eq!(unchanged["pinned_doc_count"], 1);
+    assert_eq!(unchanged["scoped_doc_count"], 1);
+    assert!(unchanged.get("pinned_docs").is_none(), "unchanged response must omit heavy doc payloads");
+
+    // 3. Bump scoped doc to v2; pass known_doc_versions={doc-p1:1, doc-s1:1} -> doc-p1 body elided, doc-s1 v2 delivered in full!
+    store.apply_context_revision("doc-s1", 1, "Updated storage v2 content", "v2 update", "human", None).await.unwrap();
+    let mut known_versions = BTreeMap::new();
+    known_versions.insert("doc-p1".to_string(), 1);
+    known_versions.insert("doc-s1".to_string(), 1);
+    let delta = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest {
+        workspace_id: ws.id.clone(), task_id: "t-inc".to_string(), run_id: None, token_budget: None, known_packet_sha256: Some(sha), known_doc_versions: Some(known_versions),
+    })).await.unwrap());
+    assert!(delta.get("unchanged").is_none(), "changed packet must not short-circuit");
+    assert_eq!(delta["pinned_docs"][0]["id"], "doc-p1");
+    assert_eq!(delta["pinned_docs"][0]["version"], 1);
+    assert_eq!(delta["pinned_docs"][0]["content"], "", "unchanged doc-p1 content must be elided");
+    assert_eq!(delta["scoped_docs"][0]["id"], "doc-s1");
+    assert_eq!(delta["scoped_docs"][0]["version"], 2);
+    assert_eq!(delta["scoped_docs"][0]["content"], "Updated storage v2 content", "updated doc-s1 v2 content must be delivered");
+    assert_eq!(delta["elided_unchanged_doc_ids"], json!(["doc-p1"]));
+
+    // Passing the returned canonical packet_sha256 back immediately hits unchanged short-circuit!
+    let next_sha = delta["packet_sha256"].as_str().unwrap().to_string();
+    let unchanged2 = parse_tool_json(server.context_get_packet(Parameters(ContextGetPacketRequest {
+        workspace_id: ws.id.clone(), task_id: "t-inc".to_string(), run_id: None, token_budget: None, known_packet_sha256: Some(next_sha), known_doc_versions: None,
+    })).await.unwrap());
+    assert_eq!(unchanged2["unchanged"], true);
+}
+
+#[tokio::test]
+async fn list_resources_caps_runs_and_tasks_per_workspace_prioritizing_active_items() {
+    let store = Store::in_memory().await.unwrap();
+    let ws = setup_workspace(&store, "/tmp/lokiro-mcp-cap").await;
+
+    // Seed 45 tasks (40 Done + 5 Running) and 25 runs.
+    let mut created_tasks = Vec::new();
+    for i in 0..45 {
+        let mut t = make_task(&ws.id, &format!("task-{i:02}"), &format!("Task {i:02}"), IsolationMode::ReadOnly, ApprovalPolicy::None, DiscoveryPolicy::default(), vec![]);
+        t.status = if i >= 40 { TaskStatus::Running } else { TaskStatus::Done };
+        store.create_task(t.clone()).await.unwrap();
+        created_tasks.push(t);
+    }
+
+    let plan = compile_workflow(&created_tasks[..1], &[], &["task-00".to_string()], &CompileOptions { entry_task_ids: vec!["task-00".to_string()], include_pinned_context: false }).unwrap();
+    for _ in 0..25 {
+        store.start_run(&ws.id, plan.clone(), "human").await.unwrap();
+    }
+
+    let res = lokiro_mcp::resources::list_resources(&store).await.unwrap();
+    let ws_count = res.resources.iter().filter(|r| r.uri.starts_with("lokiro://workspaces/")).count();
+    let run_count = res.resources.iter().filter(|r| r.uri.starts_with("lokiro://runs/")).count();
+    let task_uris: Vec<&str> = res.resources.iter().filter(|r| r.uri.starts_with("lokiro://tasks/")).map(|r| r.uri.as_str()).collect();
+
+    assert_eq!(ws_count, 1);
+    assert_eq!(run_count, lokiro_mcp::resources::MAX_LISTED_RUN_RESOURCES_PER_WORKSPACE);
+    assert_eq!(task_uris.len(), lokiro_mcp::resources::MAX_LISTED_TASK_RESOURCES_PER_WORKSPACE);
+    // All 5 active Running tasks must be prioritized ahead of Done tasks
+    for active_i in 40..45 {
+        let expected_uri = format!("lokiro://tasks/task-{active_i:02}/packet");
+        assert!(task_uris.contains(&expected_uri.as_str()), "missing active task URI {expected_uri}");
+    }
 }
