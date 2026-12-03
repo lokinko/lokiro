@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use serde_json::json;
+use sqlx::Row;
 use uuid::Uuid;
 
 use lokiro_core::{
@@ -10,7 +11,7 @@ use lokiro_core::{
 };
 
 use super::rows::{ RowExt, insert_approval_tx, insert_audit_tx, row_to_doc, row_to_proposal, row_to_revision, row_to_workspace, to_json_string };
-use super::{Store, WorkspaceUpdatePatch};
+use super::{Store, WorkspaceSummary, WorkspaceUpdatePatch};
 use crate::db::{begin_immediate, commit_tx, fmt_dt, map_sqlx_err, rollback_tx};
 
 fn clean_opt_str(val: Option<&str>) -> Option<String> { val.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string) }
@@ -268,6 +269,67 @@ impl Store {
     pub async fn list_workspaces(&self) -> LokiroResult<Vec<Workspace>> {
         let rows = sqlx::query("SELECT * FROM workspaces ORDER BY created_at ASC").fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
         rows.iter().map(row_to_workspace).collect()
+    }
+
+    pub async fn list_workspace_summaries(&self) -> LokiroResult<Vec<WorkspaceSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                w.id AS workspace_id,
+                COALESCE(t.total_tasks, 0) AS total_tasks,
+                COALESCE(t.running_tasks, 0) AS running_tasks,
+                COALESCE(t.in_review_tasks, 0) AS in_review_tasks,
+                COALESCE(t.done_tasks, 0) AS done_tasks,
+                COALESCE(r.active_runs, 0) AS active_runs,
+                COALESCE(a.pending_approvals, 0) AS pending_approvals
+            FROM workspaces w
+            LEFT JOIN (
+                SELECT
+                    workspace_id,
+                    COUNT(*) AS total_tasks,
+                    SUM(CASE WHEN status IN ('running', 'claimed') THEN 1 ELSE 0 END) AS running_tasks,
+                    SUM(CASE WHEN status = 'in_review' THEN 1 ELSE 0 END) AS in_review_tasks,
+                    SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_tasks
+                FROM tasks
+                GROUP BY workspace_id
+            ) t ON t.workspace_id = w.id
+            LEFT JOIN (
+                SELECT
+                    workspace_id,
+                    COUNT(*) AS active_runs
+                FROM workflow_runs
+                WHERE status IN ('running', 'waiting_approval')
+                GROUP BY workspace_id
+            ) r ON r.workspace_id = w.id
+            LEFT JOIN (
+                SELECT
+                    workspace_id,
+                    COUNT(*) AS pending_approvals
+                FROM approvals
+                WHERE status = 'pending'
+                GROUP BY workspace_id
+            ) a ON a.workspace_id = w.id
+            ORDER BY w.created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let now = Utc::now();
+        Ok(rows
+            .into_iter()
+            .map(|row| WorkspaceSummary {
+                workspace_id: row.s("workspace_id"),
+                total_tasks: row.get::<i64, _>("total_tasks").max(0) as u64,
+                running_tasks: row.get::<i64, _>("running_tasks").max(0) as u64,
+                in_review_tasks: row.get::<i64, _>("in_review_tasks").max(0) as u64,
+                done_tasks: row.get::<i64, _>("done_tasks").max(0) as u64,
+                active_runs: row.get::<i64, _>("active_runs").max(0) as u64,
+                pending_approvals: row.get::<i64, _>("pending_approvals").max(0) as u64,
+                updated_at: now,
+            })
+            .collect())
     }
 
     pub async fn delete_workspace(&self, workspace_id: &str) -> LokiroResult<()> {

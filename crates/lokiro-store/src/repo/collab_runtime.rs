@@ -666,6 +666,18 @@ impl Store {
         &self, workspace_id: &str, run_id: Option<&str>, after_seq: Option<i64>, event_type: Option<&str>, limit: Option<usize>,
     ) -> LokiroResult<Vec<AuditEvent>> { self.query_timeline(workspace_id, run_id, after_seq, event_type, limit, true).await }
 
+    pub async fn list_latest_task_timeline(
+        &self, workspace_id: &str, task_id: &str, limit: Option<usize>,
+    ) -> LokiroResult<Vec<AuditEvent>> {
+        let lim = limit.unwrap_or(200) as i64;
+        let rows = sqlx::query(
+            "SELECT * FROM audit_events WHERE workspace_id = ? AND task_id = ? ORDER BY seq DESC LIMIT ?",
+        ).bind(workspace_id).bind(task_id).bind(lim).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+        let mut events: Vec<AuditEvent> = rows.iter().map(row_to_audit_event).collect::<LokiroResult<_>>()?;
+        events.reverse();
+        Ok(events)
+    }
+
     pub async fn list_timeline_all(&self, run_id: Option<&str>, after_seq: Option<i64>, limit: Option<usize>) -> LokiroResult<Vec<AuditEvent>> {
         let after = after_seq.unwrap_or(0);
         let lim = limit.unwrap_or(500) as i64;
@@ -844,6 +856,13 @@ impl Store {
         rows.iter().map(row_to_runtime_job).collect()
     }
 
+    pub async fn list_active_runtime_jobs_for_workspace(&self, workspace_id: &str) -> LokiroResult<Vec<RuntimeJob>> {
+        let rows = sqlx::query(
+            "SELECT * FROM runtime_jobs WHERE workspace_id = ? AND status IN ('pending', 'running') ORDER BY started_at ASC",
+        ).bind(workspace_id).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_runtime_job).collect()
+    }
+
     pub async fn has_active_runtime_job_for_task(&self, task_id: &str, kind: RuntimeJobKind) -> LokiroResult<bool> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM runtime_jobs WHERE task_id = ? AND job_kind = ? AND status IN ('pending', 'running')",
@@ -903,6 +922,13 @@ impl Store {
 
     pub async fn list_pending_worktree_merges_for_run(&self, run_id: &str) -> LokiroResult<Vec<PendingWorktreeMergeRecord>> {
         let rows = sqlx::query("SELECT * FROM pending_worktree_merges WHERE run_id = ? ORDER BY created_at DESC").bind(run_id).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+        rows.iter().map(row_to_pending_worktree_merge).collect()
+    }
+
+    pub async fn list_pending_worktree_merges_for_workspace(&self, workspace_id: &str) -> LokiroResult<Vec<PendingWorktreeMergeRecord>> {
+        let rows = sqlx::query(
+            "SELECT p.* FROM pending_worktree_merges p INNER JOIN workflow_runs r ON r.id = p.run_id WHERE r.workspace_id = ? ORDER BY p.created_at DESC",
+        ).bind(workspace_id).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
         rows.iter().map(row_to_pending_worktree_merge).collect()
     }
 

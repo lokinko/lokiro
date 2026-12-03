@@ -18,6 +18,63 @@ use super::rows::{
 use super::{ ClaimedTaskResult, CreateSubtaskInput, CreateSubtaskResult, DeleteTaskOutcome, HandoffResult, StartRunOptions, StartRunResult, Store, TaskUpdatePatch };
 use crate::db::{fmt_dt, map_sqlx_err};
 
+const SQLITE_IN_CHUNK_SIZE: usize = 400;
+
+async fn load_task_statuses_by_ids_tx(
+    conn: &mut SqliteConnection, workspace_id: Option<&str>, task_ids: &[String],
+) -> LokiroResult<HashMap<String, String>> {
+    let mut out = HashMap::with_capacity(task_ids.len());
+    if task_ids.is_empty() { return Ok(out); }
+
+    let mut unique_ids: Vec<&str> = Vec::with_capacity(task_ids.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(task_ids.len());
+    for tid in task_ids {
+        if seen.insert(tid.as_str()) { unique_ids.push(tid.as_str()); }
+    }
+
+    for chunk in unique_ids.chunks(SQLITE_IN_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(", ");
+        let sql = if workspace_id.is_some() {
+            format!("SELECT id, status FROM tasks WHERE workspace_id = ? AND id IN ({placeholders})")
+        } else {
+            format!("SELECT id, status FROM tasks WHERE id IN ({placeholders})")
+        };
+        let mut q = sqlx::query(&sql);
+        if let Some(ws) = workspace_id { q = q.bind(ws); }
+        for tid in chunk { q = q.bind(*tid); }
+        for row in q.fetch_all(&mut *conn).await.map_err(map_sqlx_err)? {
+            out.insert(row.s("id"), row.s("status"));
+        }
+    }
+    Ok(out)
+}
+
+async fn load_tasks_with_pending_completion_approval_tx(
+    conn: &mut SqliteConnection, task_ids: &[String],
+) -> LokiroResult<HashSet<String>> {
+    let mut out = HashSet::new();
+    if task_ids.is_empty() { return Ok(out); }
+
+    let mut unique_ids: Vec<&str> = Vec::with_capacity(task_ids.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(task_ids.len());
+    for tid in task_ids {
+        if seen.insert(tid.as_str()) { unique_ids.push(tid.as_str()); }
+    }
+
+    for chunk in unique_ids.chunks(SQLITE_IN_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT DISTINCT task_id FROM approvals WHERE task_id IN ({placeholders}) AND kind = 'task_completion' AND status = 'pending'"
+        );
+        let mut q = sqlx::query_scalar::<_, Option<String>>(&sql);
+        for tid in chunk { q = q.bind(*tid); }
+        for tid in q.fetch_all(&mut *conn).await.map_err(map_sqlx_err)?.into_iter().flatten() {
+            out.insert(tid);
+        }
+    }
+    Ok(out)
+}
+
 async fn insert_task_tx(conn: &mut SqliteConnection, task: &TaskNode) -> LokiroResult<()> {
     sqlx::query(
         "INSERT INTO tasks ( id, workspace_id, title, description, status, priority, isolation_mode, approval_policy, discovery_policy_json, write_scope_json, read_scope_json, context_doc_ids_json, assigned_agent_id, preferred_provider, created_by_type, created_by_id, parent_task_id, kanban_column, position_x, position_y, version, metadata_json, created_at, updated_at ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -559,24 +616,29 @@ impl Store {
         let compiled_plan_json = to_json_string(&plan)?;
 
         let (run, channels, superseded_run_ids) = in_tx!(self, conn, events, {
+            let plan_task_ids: Vec<String> = plan.tasks.iter().map(|p| p.task_id.clone()).collect();
+
             // Identify non-entry InReview tasks with pending task_completion approvals before any superseding cleanup.
             let mut preserved_in_review_ids: HashSet<String> = HashSet::new();
-            if options.resume_from_checkpoint {
-                for planned in &plan.tasks {
-                    if entry_set.contains(planned.task_id.as_str()) { continue; }
-                    let task_status_opt: Option<String> = sqlx::query_scalar(
-                        "SELECT status FROM tasks WHERE id = ? AND workspace_id = ?",
-                    ).bind(&planned.task_id).bind(workspace_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?;
-                    if task_status_opt.as_deref() == Some("in_review") {
-                        let pending_count: i64 = sqlx::query_scalar(
-                            "SELECT COUNT(*) FROM approvals WHERE task_id = ? AND kind = 'task_completion' AND status = 'pending'",
-                        ).bind(&planned.task_id).fetch_one(&mut *conn).await.map_err(map_sqlx_err)?;
-                        if pending_count > 0 {
-                            preserved_in_review_ids.insert(planned.task_id.clone());
-                        }
-                    }
+            let preloaded_task_statuses = if options.resume_from_checkpoint {
+                let status_map = load_task_statuses_by_ids_tx(&mut conn, Some(workspace_id), &plan_task_ids).await?;
+                let in_review_candidates: Vec<String> = plan
+                    .tasks
+                    .iter()
+                    .filter(|planned| {
+                        !entry_set.contains(planned.task_id.as_str())
+                            && status_map.get(&planned.task_id).map(String::as_str) == Some("in_review")
+                    })
+                    .map(|planned| planned.task_id.clone())
+                    .collect();
+                if !in_review_candidates.is_empty() {
+                    preserved_in_review_ids =
+                        load_tasks_with_pending_completion_approval_tx(&mut conn, &in_review_candidates).await?;
                 }
-            }
+                Some(status_map)
+            } else {
+                None
+            };
 
             let run = WorkflowRun {
                 id: run_id.clone(), workspace_id: workspace_id.to_string(), plan_hash: plan.plan_hash.clone(), compiled_plan: plan.clone(),
@@ -639,11 +701,18 @@ impl Store {
                 }
             }
 
+            // Reuse preloaded task statuses when no active runs were superseded; otherwise refresh in a single batch query.
+            let task_status_map = match preloaded_task_statuses {
+                Some(map) if superseded_run_ids.is_empty() => map,
+                _ => load_task_statuses_by_ids_tx(&mut conn, Some(workspace_id), &plan_task_ids).await?,
+            };
+
             let mut status_updates = Vec::new();
             for planned in &plan.tasks {
-                let task_row = sqlx::query("SELECT status FROM tasks WHERE id = ? AND workspace_id = ?").bind(&planned.task_id).bind(workspace_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?
+                let status_str = task_status_map
+                    .get(&planned.task_id)
                     .ok_or_else(|| LokiroError::NotFound(format!("task '{}'", planned.task_id)))?;
-                let current_status = TaskStatus::from_str(task_row.s("status").as_str())?;
+                let current_status = TaskStatus::from_str(status_str.as_str())?;
 
                 let is_already_done =
                     current_status == TaskStatus::Done && !entry_set.contains(planned.task_id.as_str());
@@ -877,12 +946,16 @@ impl Store {
 
             sqlx::query("DELETE FROM run_steps WHERE run_id = ?").bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
 
+            let plan_task_ids: Vec<String> = new_plan.tasks.iter().map(|p| p.task_id.clone()).collect();
+            let task_status_map = load_task_statuses_by_ids_tx(&mut conn, Some(&existing.workspace_id), &plan_task_ids).await?;
+
             let mut step_status_by_task: HashMap<String, TaskStatus> = HashMap::with_capacity(new_plan.tasks.len());
             let mut status_updates = Vec::new();
             for planned in &new_plan.tasks {
-                let task_row =
-                    sqlx::query("SELECT status FROM tasks WHERE id = ? AND workspace_id = ?").bind(&planned.task_id).bind(&existing.workspace_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?.ok_or_else(|| LokiroError::NotFound(format!("task '{}'", planned.task_id)))?;
-                let current_status = TaskStatus::from_str(task_row.s("status").as_str())?;
+                let status_str = task_status_map
+                    .get(&planned.task_id)
+                    .ok_or_else(|| LokiroError::NotFound(format!("task '{}'", planned.task_id)))?;
+                let current_status = TaskStatus::from_str(status_str.as_str())?;
 
                 let preserved = existing_steps.get(&planned.task_id).filter(|prev| { matches!(prev.status, TaskStatus::Claimed | TaskStatus::Running | TaskStatus::InReview | TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled) });
 
@@ -981,19 +1054,38 @@ impl Store {
     pub async fn latest_task_handoffs(&self, workspace_id: &str, task_ids: &[String]) -> LokiroResult<HashMap<String, (Option<String>, Option<String>)>> {
         let mut out = HashMap::new();
         if task_ids.is_empty() { return Ok(out); }
-        let target_set: HashSet<&str> = task_ids.iter().map(String::as_str).collect();
-        let rows = sqlx::query(
-            "SELECT rs.task_id, rs.handoff_summary, rs.diff_summary FROM run_steps rs JOIN workflow_runs wr ON wr.id = rs.run_id WHERE wr.workspace_id = ? AND (rs.handoff_summary IS NOT NULL OR rs.diff_summary IS NOT NULL) ORDER BY COALESCE(rs.finished_at, rs.started_at, wr.created_at) DESC, rs.id DESC",
-        ).bind(workspace_id).fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
 
-        for row in rows {
-            let tid: String = row.try_get("task_id").map_err(map_sqlx_err)?;
-            if !target_set.contains(tid.as_str()) || out.contains_key(&tid) { continue; }
-            let handoff_summary: Option<String> =
-                row.try_get("handoff_summary").map_err(map_sqlx_err)?;
-            let diff_summary: Option<String> =
-                row.try_get("diff_summary").map_err(map_sqlx_err)?;
-            out.insert(tid, (handoff_summary, diff_summary));
+        let mut unique_ids: Vec<&str> = Vec::with_capacity(task_ids.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(task_ids.len());
+        for tid in task_ids {
+            if seen.insert(tid.as_str()) { unique_ids.push(tid.as_str()); }
+        }
+
+        for chunk in unique_ids.chunks(SQLITE_IN_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(", ");
+            // CROSS JOIN locks join order so SQLite always drives from idx_run_steps_task(task_id)
+            // rather than scanning all historical workflow_runs in the workspace.
+            let sql = format!(
+                "SELECT rs.task_id, rs.handoff_summary, rs.diff_summary \
+                 FROM run_steps rs \
+                 CROSS JOIN workflow_runs wr ON wr.id = rs.run_id \
+                 WHERE rs.task_id IN ({placeholders}) \
+                   AND wr.workspace_id = ? \
+                   AND (rs.handoff_summary IS NOT NULL OR rs.diff_summary IS NOT NULL) \
+                 ORDER BY COALESCE(rs.finished_at, rs.started_at, wr.created_at) DESC, rs.id DESC"
+            );
+            let mut q = sqlx::query(&sql);
+            for tid in chunk { q = q.bind(*tid); }
+            q = q.bind(workspace_id);
+
+            let rows = q.fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+            for row in rows {
+                let tid: String = row.try_get("task_id").map_err(map_sqlx_err)?;
+                if out.contains_key(&tid) { continue; }
+                let handoff_summary: Option<String> = row.try_get("handoff_summary").map_err(map_sqlx_err)?;
+                let diff_summary: Option<String> = row.try_get("diff_summary").map_err(map_sqlx_err)?;
+                out.insert(tid, (handoff_summary, diff_summary));
+            }
         }
         Ok(out)
     }
@@ -1043,192 +1135,216 @@ impl Store {
             let mut newly_unlocked: Vec<String> = Vec::new();
             let mut unlocked_seen: HashSet<String> = HashSet::new();
 
-            loop {
-                let run = load_run_tx(&mut conn, run_id).await?;
-                if !matches!(run.status, RunStatus::Running | RunStatus::WaitingApproval) {
-                    return Ok((run, newly_unlocked));
-                }
+            let run = load_run_tx(&mut conn, run_id).await?;
+            if !matches!(run.status, RunStatus::Running | RunStatus::WaitingApproval) {
+                return Ok((run, newly_unlocked));
+            }
 
-                let steps: Vec<RunStep> = sqlx::query(
-                    "SELECT * FROM run_steps WHERE run_id = ? ORDER BY rowid ASC",
-                ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?.iter().map(row_to_run_step).collect::<LokiroResult<_>>()?;
+            let mut steps: Vec<RunStep> = sqlx::query(
+                "SELECT * FROM run_steps WHERE run_id = ? ORDER BY rowid ASC",
+            ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?.iter().map(row_to_run_step).collect::<LokiroResult<_>>()?;
 
-                if steps.iter().any(|s| s.status == TaskStatus::Failed) {
-                    let now_str = fmt_dt(Utc::now());
-                    sqlx::query("UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?").bind(&now_str).bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
-                    super::rows::cleanup_terminated_run_tx(&mut conn, &run, RunStatus::Failed, "system", &now_str, &mut events).await?;
-                    events.push(insert_audit_tx(&mut conn, &run.workspace_id, Some(run_id), None, None, "run.failed", "system", json!({ "status": RunStatus::Failed })).await?);
-                    return Ok((load_run_tx(&mut conn, run_id).await?, newly_unlocked));
-                }
-
-                let pending_merge_task_ids: HashSet<String> = sqlx::query_scalar(
-                    "SELECT task_id FROM pending_worktree_merges WHERE run_id = ?",
-                ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?.into_iter().collect();
-
-                let conflict_rows: Vec<(String, String)> = sqlx::query_as(
-                    "SELECT incoming_task_id, status FROM worktree_merge_conflicts WHERE run_id = ? AND status IN ('resolving', 'escalated')",
-                ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?;
-                let mut resolving_conflict_tasks: HashSet<String> = HashSet::new();
-                let mut escalated_conflict_tasks: HashSet<String> = HashSet::new();
-                for (incoming_task_id, status) in conflict_rows {
-                    match status.as_str() {
-                        "resolving" => { resolving_conflict_tasks.insert(incoming_task_id); }
-                        "escalated" => { escalated_conflict_tasks.insert(incoming_task_id); }
-                        _ => {}
-                    }
-                }
-
-                let pending_override_rows: Vec<Option<String>> = sqlx::query_scalar(
-                    "SELECT task_id FROM approvals WHERE run_id = ? AND kind = 'file_conflict_override' AND status = 'pending'",
-                ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?;
-                let has_pending_conflict_override = !pending_override_rows.is_empty();
-                let has_unscoped_conflict_override = pending_override_rows.iter().any(|t| t.is_none());
-                let pending_override_tasks: HashSet<String> = pending_override_rows.into_iter().flatten().collect();
-
-                let is_task_merge_or_conflict_blocked = |tid: &str| -> bool {
-                    has_unscoped_conflict_override
-                        || pending_merge_task_ids.contains(tid)
-                        || resolving_conflict_tasks.contains(tid)
-                        || escalated_conflict_tasks.contains(tid)
-                        || pending_override_tasks.contains(tid)
-                };
-
-                let active_decomposing_jobs: HashSet<String> = sqlx::query_scalar(
-                    "SELECT task_id FROM runtime_jobs WHERE run_id = ? AND job_kind = 'decompose' AND status IN ('pending', 'running')",
-                ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?.into_iter().collect();
-                let blocked_by_decomposing = expand_blocked_by_decomposing_tx(&mut conn, &run.workspace_id, &active_decomposing_jobs).await?;
-
-                let run_decomposing: bool = sqlx::query_scalar::<_, i64>(
-                    "SELECT decomposing FROM run_runtime_state WHERE run_id = ?",
-                ).bind(run_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?.is_some_and(|v| v != 0);
-
-                let step_by_task: HashMap<&str, &RunStep> = steps.iter().map(|s| (s.task_id.as_str(), s)).collect();
-                let mut prereqs_by_task: HashMap<String, BTreeSet<String>> = HashMap::with_capacity(steps.len());
-                for s in &steps { prereqs_by_task.insert(s.task_id.clone(), BTreeSet::new()); }
-                for planned in &run.compiled_plan.tasks {
-                    if let Some(set) = prereqs_by_task.get_mut(&planned.task_id) {
-                        for dep in &planned.depends_on_task_ids {
-                            if step_by_task.contains_key(dep.as_str()) { set.insert(dep.clone()); }
-                        }
-                    }
-                }
-                for row in sqlx::query(
-                    "SELECT from_task_id, to_task_id FROM task_edges WHERE workspace_id = ?",
-                ).bind(&run.workspace_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)? {
-                    let parent_id = row.s("from_task_id");
-                    let child_id = row.s("to_task_id");
-                    if step_by_task.contains_key(parent_id.as_str()) && step_by_task.contains_key(child_id.as_str())
-                        && let Some(set) = prereqs_by_task.get_mut(&parent_id)
-                    { set.insert(child_id); }
-                }
-                for row in sqlx::query(
-                    "SELECT id, parent_task_id FROM tasks WHERE workspace_id = ? AND status <> 'cancelled' AND parent_task_id IS NOT NULL",
-                ).bind(&run.workspace_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)? {
-                    let child_id = row.s("id");
-                    if let Some(parent_id) = row.os("parent_task_id")
-                        && step_by_task.contains_key(parent_id.as_str()) && step_by_task.contains_key(child_id.as_str())
-                        && let Some(set) = prereqs_by_task.get_mut(&parent_id)
-                    { set.insert(child_id); }
-                }
-
+            if steps.iter().any(|s| s.status == TaskStatus::Failed) {
                 let now_str = fmt_dt(Utc::now());
-                let mut made_progress = false;
-                for step in &steps {
-                    if !matches!(step.status, TaskStatus::Blocked | TaskStatus::Backlog) { continue; }
-                    if step.started_at.is_some() { continue; }
-                    if blocked_by_decomposing.contains(&step.task_id) { continue; }
+                sqlx::query("UPDATE workflow_runs SET status = 'failed', finished_at = ? WHERE id = ?").bind(&now_str).bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                super::rows::cleanup_terminated_run_tx(&mut conn, &run, RunStatus::Failed, "system", &now_str, &mut events).await?;
+                events.push(insert_audit_tx(&mut conn, &run.workspace_id, Some(run_id), None, None, "run.failed", "system", json!({ "status": RunStatus::Failed })).await?);
+                return Ok((load_run_tx(&mut conn, run_id).await?, newly_unlocked));
+            }
 
-                    let all_prereqs_ready = prereqs_by_task.get(&step.task_id).is_none_or(|deps| {
+            let pending_merge_task_ids: HashSet<String> = sqlx::query_scalar(
+                "SELECT task_id FROM pending_worktree_merges WHERE run_id = ?",
+            ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?.into_iter().collect();
+
+            let conflict_rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT incoming_task_id, status FROM worktree_merge_conflicts WHERE run_id = ? AND status IN ('resolving', 'escalated')",
+            ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?;
+            let mut resolving_conflict_tasks: HashSet<String> = HashSet::new();
+            let mut escalated_conflict_tasks: HashSet<String> = HashSet::new();
+            for (incoming_task_id, status) in conflict_rows {
+                match status.as_str() {
+                    "resolving" => { resolving_conflict_tasks.insert(incoming_task_id); }
+                    "escalated" => { escalated_conflict_tasks.insert(incoming_task_id); }
+                    _ => {}
+                }
+            }
+
+            let pending_override_rows: Vec<Option<String>> = sqlx::query_scalar(
+                "SELECT task_id FROM approvals WHERE run_id = ? AND kind = 'file_conflict_override' AND status = 'pending'",
+            ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?;
+            let has_pending_conflict_override = !pending_override_rows.is_empty();
+            let has_unscoped_conflict_override = pending_override_rows.iter().any(|t| t.is_none());
+            let pending_override_tasks: HashSet<String> = pending_override_rows.into_iter().flatten().collect();
+
+            let is_task_merge_or_conflict_blocked = |tid: &str| -> bool {
+                has_unscoped_conflict_override
+                    || pending_merge_task_ids.contains(tid)
+                    || resolving_conflict_tasks.contains(tid)
+                    || escalated_conflict_tasks.contains(tid)
+                    || pending_override_tasks.contains(tid)
+            };
+
+            let active_decomposing_jobs: HashSet<String> = sqlx::query_scalar(
+                "SELECT task_id FROM runtime_jobs WHERE run_id = ? AND job_kind = 'decompose' AND status IN ('pending', 'running')",
+            ).bind(run_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)?.into_iter().collect();
+            let blocked_by_decomposing = expand_blocked_by_decomposing_tx(&mut conn, &run.workspace_id, &active_decomposing_jobs).await?;
+
+            let run_decomposing: bool = sqlx::query_scalar::<_, i64>(
+                "SELECT decomposing FROM run_runtime_state WHERE run_id = ?",
+            ).bind(run_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?.is_some_and(|v| v != 0);
+
+            let step_index_by_task: HashMap<String, usize> = steps
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| (s.task_id.clone(), idx))
+                .collect();
+            let mut prereqs_by_task: HashMap<String, BTreeSet<String>> = HashMap::with_capacity(steps.len());
+            for s in &steps { prereqs_by_task.insert(s.task_id.clone(), BTreeSet::new()); }
+            for planned in &run.compiled_plan.tasks {
+                if let Some(set) = prereqs_by_task.get_mut(&planned.task_id) {
+                    for dep in &planned.depends_on_task_ids {
+                        if step_index_by_task.contains_key(dep.as_str()) { set.insert(dep.clone()); }
+                    }
+                }
+            }
+            for row in sqlx::query(
+                "SELECT from_task_id, to_task_id FROM task_edges WHERE workspace_id = ?",
+            ).bind(&run.workspace_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)? {
+                let parent_id = row.s("from_task_id");
+                let child_id = row.s("to_task_id");
+                if step_index_by_task.contains_key(parent_id.as_str()) && step_index_by_task.contains_key(child_id.as_str())
+                    && let Some(set) = prereqs_by_task.get_mut(&parent_id)
+                { set.insert(child_id); }
+            }
+            for row in sqlx::query(
+                "SELECT id, parent_task_id FROM tasks WHERE workspace_id = ? AND status <> 'cancelled' AND parent_task_id IS NOT NULL",
+            ).bind(&run.workspace_id).fetch_all(&mut *conn).await.map_err(map_sqlx_err)? {
+                let child_id = row.s("id");
+                if let Some(parent_id) = row.os("parent_task_id")
+                    && step_index_by_task.contains_key(parent_id.as_str()) && step_index_by_task.contains_key(child_id.as_str())
+                    && let Some(set) = prereqs_by_task.get_mut(&parent_id)
+                { set.insert(child_id); }
+            }
+
+            // Batch-load task statuses once for all Blocked/Backlog candidate steps to eliminate N+1 reads.
+            let candidate_task_ids: Vec<String> = steps
+                .iter()
+                .filter(|s| matches!(s.status, TaskStatus::Blocked | TaskStatus::Backlog) && s.started_at.is_none())
+                .map(|s| s.task_id.clone())
+                .collect();
+            let candidate_task_statuses = if candidate_task_ids.is_empty() {
+                HashMap::new()
+            } else {
+                load_task_statuses_by_ids_tx(&mut conn, None, &candidate_task_ids).await?
+            };
+
+            let now_str = fmt_dt(Utc::now());
+            loop {
+                let mut made_progress = false;
+                let mut status_transitions: Vec<(usize, TaskStatus)> = Vec::new();
+                for idx in 0..steps.len() {
+                    let step_status = steps[idx].status;
+                    if !matches!(step_status, TaskStatus::Blocked | TaskStatus::Backlog) { continue; }
+                    if steps[idx].started_at.is_some() { continue; }
+                    if blocked_by_decomposing.contains(&steps[idx].task_id) { continue; }
+
+                    let all_prereqs_ready = prereqs_by_task.get(&steps[idx].task_id).is_none_or(|deps| {
                         deps.iter().all(|dep| {
-                            step_by_task.get(dep.as_str()).is_none_or(|dep_step| {
-                                matches!(dep_step.status, TaskStatus::Done | TaskStatus::Cancelled)
+                            step_index_by_task.get(dep.as_str()).is_none_or(|&dep_idx| {
+                                matches!(steps[dep_idx].status, TaskStatus::Done | TaskStatus::Cancelled)
                                     && !is_task_merge_or_conflict_blocked(dep)
                             })
                         })
                     });
                     if !all_prereqs_ready { continue; }
 
-                    let task_status_opt: Option<String> =
-                        sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?").bind(&step.task_id).fetch_optional(&mut *conn).await.map_err(map_sqlx_err)?;
-                    if let Some(ref ts) = task_status_opt
-                        && matches!(ts.as_str(), "done" | "cancelled")
+                    let step_id = steps[idx].id.clone();
+                    let task_id = steps[idx].task_id.clone();
+                    let task_status_opt = candidate_task_statuses.get(&task_id).map(String::as_str);
+                    if let Some(ts) = task_status_opt
+                        && matches!(ts, "done" | "cancelled")
                     {
                         sqlx::query(
                             "UPDATE run_steps SET status = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?",
-                        ).bind(ts).bind(&now_str).bind(&step.id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                        ).bind(ts).bind(&now_str).bind(&step_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
                         events.push(
                             insert_audit_tx(
-                                &mut conn, &run.workspace_id, Some(run_id), Some(&step.task_id), None, "task.updated", "system",
-                                json!({ "status": ts, "previous_status": step.status, "reason": "prerequisites_unlocked" }),
+                                &mut conn, &run.workspace_id, Some(run_id), Some(&task_id), None, "task.updated", "system",
+                                json!({ "status": ts, "previous_status": step_status, "reason": "prerequisites_unlocked" }),
                             ).await?,
                         );
+                        let next_status = if ts == "done" { TaskStatus::Done } else { TaskStatus::Cancelled };
+                        status_transitions.push((idx, next_status));
                         made_progress = true;
                         continue;
                     }
 
                     let step_upd = sqlx::query(
                         "UPDATE run_steps SET status = 'ready' WHERE id = ? AND status IN ('blocked', 'backlog')",
-                    ).bind(&step.id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                    ).bind(&step_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
                     if step_upd.rows_affected() > 0 {
                         let task_upd = sqlx::query(
                             "UPDATE tasks SET status = 'ready', kanban_column = 'ready', assigned_agent_id = NULL, version = version + 1, updated_at = ? WHERE id = ? AND status IN ('blocked', 'backlog', 'ready')",
-                        ).bind(&now_str).bind(&step.task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
-                        let prev_task_status = task_status_opt.as_deref();
-                        if (task_upd.rows_affected() > 0 && prev_task_status != Some("ready")) || step_upd.rows_affected() > 0 {
-                            let prev_status = prev_task_status.filter(|s| *s != "ready").unwrap_or(step.status.as_str());
+                        ).bind(&now_str).bind(&task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                        if (task_upd.rows_affected() > 0 && task_status_opt != Some("ready")) || step_upd.rows_affected() > 0 {
+                            let prev_status = task_status_opt.filter(|s| *s != "ready").unwrap_or(step_status.as_str());
                             events.push(
                                 insert_audit_tx(
-                                    &mut conn, &run.workspace_id, Some(run_id), Some(&step.task_id), None, "task.updated", "system",
+                                    &mut conn, &run.workspace_id, Some(run_id), Some(&task_id), None, "task.updated", "system",
                                     json!({ "status": TaskStatus::Ready, "previous_status": prev_status, "reason": "prerequisites_unlocked" }),
                                 ).await?,
                             );
                         }
-                        if unlocked_seen.insert(step.task_id.clone()) { newly_unlocked.push(step.task_id.clone()); }
+                        if unlocked_seen.insert(task_id.clone()) { newly_unlocked.push(task_id); }
+                        status_transitions.push((idx, TaskStatus::Ready));
                         made_progress = true;
                     }
                 }
 
-                if made_progress { continue; }
-
-                let all_done = steps.iter().all(|s| matches!(s.status, TaskStatus::Done | TaskStatus::Cancelled));
-                let has_pending_merge = !pending_merge_task_ids.is_empty();
-                let has_resolving_conflict = !resolving_conflict_tasks.is_empty();
-                let has_escalated_conflict = !escalated_conflict_tasks.is_empty();
-
-                if all_done && !has_pending_merge && !has_resolving_conflict && !has_escalated_conflict && !has_pending_conflict_override && !run_decomposing {
-                    sqlx::query("UPDATE workflow_runs SET status = 'completed', finished_at = ? WHERE id = ?").bind(fmt_dt(Utc::now())).bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
-                    events.push(insert_audit_tx(&mut conn, &run.workspace_id, Some(run_id), None, None, "run.completed", "system", json!({ "task_count": run.compiled_plan.included_task_ids.len() })).await?);
-                    return Ok((load_run_tx(&mut conn, run_id).await?, newly_unlocked));
+                for (idx, next_status) in status_transitions {
+                    steps[idx].status = next_status;
                 }
+                if !made_progress { break; }
+            }
 
-                let has_runnable = steps.iter().any(|s| matches!(s.status, TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running));
-                let has_in_review = steps.iter().any(|s| s.status == TaskStatus::InReview);
-                let has_active_done_merge = pending_merge_task_ids.iter().any(|tid| {
-                    step_by_task.get(tid.as_str()).is_some_and(|s| s.status == TaskStatus::Done)
-                });
+            let all_done = steps.iter().all(|s| matches!(s.status, TaskStatus::Done | TaskStatus::Cancelled));
+            let has_pending_merge = !pending_merge_task_ids.is_empty();
+            let has_resolving_conflict = !resolving_conflict_tasks.is_empty();
+            let has_escalated_conflict = !escalated_conflict_tasks.is_empty();
 
-                if !has_runnable && !has_resolving_conflict {
-                    if has_escalated_conflict || has_pending_conflict_override {
-                        if run.status != RunStatus::WaitingApproval {
-                            let updated = transition_run_status_tx(&mut conn, &run, RunStatus::WaitingApproval, Some("worktree_merge_conflict"), &mut events).await?;
-                            return Ok((updated, newly_unlocked));
-                        }
-                    } else if has_in_review && !has_active_done_merge {
-                        if run.status != RunStatus::WaitingApproval {
-                            let updated = transition_run_status_tx(&mut conn, &run, RunStatus::WaitingApproval, None, &mut events).await?;
-                            return Ok((updated, newly_unlocked));
-                        }
-                    } else if run.status == RunStatus::WaitingApproval {
-                        let updated = transition_run_status_tx(&mut conn, &run, RunStatus::Running, None, &mut events).await?;
+            if all_done && !has_pending_merge && !has_resolving_conflict && !has_escalated_conflict && !has_pending_conflict_override && !run_decomposing {
+                sqlx::query("UPDATE workflow_runs SET status = 'completed', finished_at = ? WHERE id = ?").bind(fmt_dt(Utc::now())).bind(run_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                events.push(insert_audit_tx(&mut conn, &run.workspace_id, Some(run_id), None, None, "run.completed", "system", json!({ "task_count": run.compiled_plan.included_task_ids.len() })).await?);
+                return Ok((load_run_tx(&mut conn, run_id).await?, newly_unlocked));
+            }
+
+            let has_runnable = steps.iter().any(|s| matches!(s.status, TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running));
+            let has_in_review = steps.iter().any(|s| s.status == TaskStatus::InReview);
+            let has_active_done_merge = pending_merge_task_ids.iter().any(|tid| {
+                step_index_by_task.get(tid.as_str()).is_some_and(|&idx| steps[idx].status == TaskStatus::Done)
+            });
+
+            if !has_runnable && !has_resolving_conflict {
+                if has_escalated_conflict || has_pending_conflict_override {
+                    if run.status != RunStatus::WaitingApproval {
+                        let updated = transition_run_status_tx(&mut conn, &run, RunStatus::WaitingApproval, Some("worktree_merge_conflict"), &mut events).await?;
+                        return Ok((updated, newly_unlocked));
+                    }
+                } else if has_in_review && !has_active_done_merge {
+                    if run.status != RunStatus::WaitingApproval {
+                        let updated = transition_run_status_tx(&mut conn, &run, RunStatus::WaitingApproval, None, &mut events).await?;
                         return Ok((updated, newly_unlocked));
                     }
                 } else if run.status == RunStatus::WaitingApproval {
                     let updated = transition_run_status_tx(&mut conn, &run, RunStatus::Running, None, &mut events).await?;
                     return Ok((updated, newly_unlocked));
                 }
-
-                return Ok((run, newly_unlocked));
+            } else if run.status == RunStatus::WaitingApproval {
+                let updated = transition_run_status_tx(&mut conn, &run, RunStatus::Running, None, &mut events).await?;
+                return Ok((updated, newly_unlocked));
             }
+
+            Ok((run, newly_unlocked))
         })
     }
 
@@ -1374,16 +1490,19 @@ impl Store {
 
             let effective_run_id =
                 resolve_active_run_for_task_tx(&mut conn, workspace_id, task_id, run_id, false).await?;
-            let upd = sqlx::query(
-                "UPDATE tasks SET status = 'running', kanban_column = 'running', version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ? AND status = 'claimed'",
-            ).bind(&now_str).bind(task_id).bind(workspace_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
-            let transitioned_to_running = upd.rows_affected() > 0;
-
-            if let Some(ref rid) = effective_run_id {
-                sqlx::query(
-                    "UPDATE run_steps SET status = 'running', started_at = COALESCE(started_at, ?) WHERE run_id = ? AND task_id = ? AND status = 'claimed'",
-                ).bind(&now_str).bind(rid).bind(task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
-            }
+            let transitioned_to_running = if current_status == TaskStatus::Claimed {
+                let upd = sqlx::query(
+                    "UPDATE tasks SET status = 'running', kanban_column = 'running', version = version + 1, updated_at = ? WHERE id = ? AND workspace_id = ? AND status = 'claimed'",
+                ).bind(&now_str).bind(task_id).bind(workspace_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                if let Some(ref rid) = effective_run_id {
+                    sqlx::query(
+                        "UPDATE run_steps SET status = 'running', started_at = COALESCE(started_at, ?) WHERE run_id = ? AND task_id = ? AND status = 'claimed'",
+                    ).bind(&now_str).bind(rid).bind(task_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                }
+                upd.rows_affected() > 0
+            } else {
+                false
+            };
 
             sqlx::query("UPDATE agents SET last_heartbeat_at = ? WHERE id = ?").bind(&now_str).bind(agent_id).execute(&mut *conn).await.map_err(map_sqlx_err)?;
 

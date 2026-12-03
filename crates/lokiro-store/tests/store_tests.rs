@@ -2332,3 +2332,244 @@ async fn reopen_run_for_resume_reopens_failed_and_cancelled_runs_preserving_done
     let err = store.reopen_run_for_resume(&run.id, "human_director").await.unwrap_err();
     assert!(matches!(err, LokiroError::Conflict(_)));
 }
+
+#[tokio::test]
+async fn migration_0011_exec_efficiency_indexes_and_explain_query_plan() {
+    let store = Store::in_memory().await.unwrap();
+
+    let expected_indexes = vec![
+        "idx_agents_current_task",
+        "idx_approvals_run_kind_status",
+        "idx_approvals_task_kind_status",
+        "idx_file_leases_run_released",
+        "idx_file_leases_task_released",
+        "idx_pending_worktree_merges_task_created",
+        "idx_run_steps_task",
+        "idx_runtime_jobs_ws_task_kind_updated",
+        "idx_tasks_ws_parent",
+        "idx_workflow_runs_status",
+        "idx_workflow_runs_ws_status",
+    ];
+    let index_names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (
+            'idx_tasks_ws_parent', 'idx_run_steps_task',
+            'idx_file_leases_task_released', 'idx_file_leases_run_released',
+            'idx_agents_current_task',
+            'idx_approvals_task_kind_status', 'idx_approvals_run_kind_status',
+            'idx_pending_worktree_merges_task_created',
+            'idx_workflow_runs_status', 'idx_workflow_runs_ws_status',
+            'idx_runtime_jobs_ws_task_kind_updated'
+        ) ORDER BY name",
+    ).fetch_all(store.pool()).await.unwrap();
+    assert_eq!(index_names, expected_indexes);
+
+    let explain = |sql: &str| {
+        let pool = store.pool().clone();
+        let query = format!("EXPLAIN QUERY PLAN {sql}");
+        async move {
+            let rows = sqlx::query(&query).fetch_all(&pool).await.unwrap();
+            rows.iter().map(|r| r.get::<String, _>("detail")).collect::<Vec<_>>().join(" | ")
+        }
+    };
+
+    let plan_children = explain("SELECT COUNT(*) FROM tasks WHERE workspace_id = 'ws-1' AND parent_task_id = 'p-1'").await;
+    assert!(plan_children.contains("idx_tasks_ws_parent"), "expected idx_tasks_ws_parent: {plan_children}");
+
+    let plan_non_null_parent = explain("SELECT id, parent_task_id FROM tasks WHERE workspace_id = 'ws-1' AND status <> 'cancelled' AND parent_task_id IS NOT NULL").await;
+    assert!(plan_non_null_parent.contains("idx_tasks_ws_parent"), "expected idx_tasks_ws_parent: {plan_non_null_parent}");
+
+    let plan_handoffs = explain(
+        "SELECT rs.task_id, rs.handoff_summary, rs.diff_summary FROM run_steps rs CROSS JOIN workflow_runs wr ON wr.id = rs.run_id WHERE rs.task_id IN ('t-1', 't-2') AND wr.workspace_id = 'ws-1' AND (rs.handoff_summary IS NOT NULL OR rs.diff_summary IS NOT NULL) ORDER BY COALESCE(rs.finished_at, rs.started_at, wr.created_at) DESC, rs.id DESC",
+    ).await;
+    assert!(plan_handoffs.contains("idx_run_steps_task"), "expected idx_run_steps_task: {plan_handoffs}");
+
+    let plan_lease_task = explain("SELECT id FROM file_leases WHERE task_id = 't-1' AND released_at IS NULL").await;
+    assert!(plan_lease_task.contains("idx_file_leases_task_released"), "expected idx_file_leases_task_released: {plan_lease_task}");
+
+    let plan_lease_run = explain("SELECT id FROM file_leases WHERE run_id = 'r-1' AND released_at IS NULL").await;
+    assert!(plan_lease_run.contains("idx_file_leases_run_released"), "expected idx_file_leases_run_released: {plan_lease_run}");
+
+    let plan_agent_task = explain("SELECT id FROM agents WHERE current_task_id = 't-1'").await;
+    assert!(plan_agent_task.contains("idx_agents_current_task"), "expected idx_agents_current_task: {plan_agent_task}");
+
+    let plan_approvals_task = explain("SELECT COUNT(*) FROM approvals WHERE task_id = 't-1' AND kind = 'task_completion' AND status = 'pending'").await;
+    assert!(plan_approvals_task.contains("idx_approvals_task_kind_status"), "expected idx_approvals_task_kind_status: {plan_approvals_task}");
+
+    let plan_approvals_run = explain("SELECT task_id FROM approvals WHERE run_id = 'r-1' AND kind = 'file_conflict_override' AND status = 'pending'").await;
+    assert!(plan_approvals_run.contains("idx_approvals_run_kind_status"), "expected idx_approvals_run_kind_status: {plan_approvals_run}");
+
+    let plan_pending_wt = explain("SELECT * FROM pending_worktree_merges WHERE task_id = 't-1' ORDER BY created_at DESC LIMIT 1").await;
+    assert!(plan_pending_wt.contains("idx_pending_worktree_merges_task_created"), "expected idx_pending_worktree_merges_task_created: {plan_pending_wt}");
+    assert!(!plan_pending_wt.contains("TEMP B-TREE"), "unexpected TEMP B-TREE for pending_worktree_merges: {plan_pending_wt}");
+
+    let plan_active_runs = explain("SELECT * FROM workflow_runs WHERE status IN ('running', 'waiting_approval') ORDER BY created_at ASC").await;
+    assert!(plan_active_runs.contains("idx_workflow_runs_status"), "expected idx_workflow_runs_status: {plan_active_runs}");
+
+    let plan_ws_active_runs = explain("SELECT * FROM workflow_runs WHERE workspace_id = 'ws-1' AND id != 'r-new' AND status IN ('running', 'waiting_approval', 'paused')").await;
+    assert!(plan_ws_active_runs.contains("idx_workflow_runs_ws_status"), "expected idx_workflow_runs_ws_status: {plan_ws_active_runs}");
+
+    let plan_latest_job_typed = explain("SELECT * FROM runtime_jobs WHERE workspace_id = 'ws-1' AND task_id = 't-1' AND job_kind = 'step' ORDER BY updated_at DESC, started_at DESC LIMIT 1").await;
+    assert!(plan_latest_job_typed.contains("idx_runtime_jobs_ws_task_kind_updated"), "expected idx_runtime_jobs_ws_task_kind_updated: {plan_latest_job_typed}");
+    assert!(!plan_latest_job_typed.contains("TEMP B-TREE"), "unexpected TEMP B-TREE for latest runtime job: {plan_latest_job_typed}");
+
+    let plan_latest_job_any = explain("SELECT * FROM runtime_jobs WHERE workspace_id = 'ws-1' AND task_id = 't-1' ORDER BY updated_at DESC, started_at DESC LIMIT 1").await;
+    assert!(plan_latest_job_any.contains("idx_runtime_jobs_ws_task_kind_updated"), "expected idx_runtime_jobs_ws_task_kind_updated: {plan_latest_job_any}");
+
+    // Verify tuned SQLite pool pragmas on a file-backed DB.
+    let tmp_dir = std::env::temp_dir().join(format!("lokiro-store-pragmas-{}", uuid::Uuid::new_v4()));
+    let db_path = tmp_dir.join("tuned.db");
+    let file_store = Store::connect_path(&db_path).await.unwrap();
+    let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size").fetch_one(file_store.pool()).await.unwrap();
+    let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store").fetch_one(file_store.pool()).await.unwrap();
+    let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(file_store.pool()).await.unwrap();
+    assert_eq!(cache_size, -2048);
+    assert_eq!(temp_store, 2, "temp_store=MEMORY should report 2");
+    assert_eq!(journal_mode.to_lowercase(), "wal");
+    file_store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn advance_run_with_unlocked_multi_hop_transitive_propagation() {
+    let store = seed_ws("ws-mhop", "/tmp/ws-mhop", &[]).await;
+    reg_agent(&store, "ag-mhop", "ws-mhop").await;
+
+    for tid in ["t1", "t2", "t3", "t4"] {
+        let mut t = make_task(tid, "ws-mhop", TaskStatus::Ready, IsolationMode::SharedLock, &[&format!("src/{tid}.rs")]);
+        t.approval_policy = ApprovalPolicy::None;
+        store.create_task(t).await.unwrap();
+    }
+    // Dependency chain: t4 depends on t3 -> t3 depends on t2 -> t2 depends on t1.
+    add_edge(&store, "e-43", "ws-mhop", "t4", "t3", EdgeKind::HardDependency).await;
+    add_edge(&store, "e-32", "ws-mhop", "t3", "t2", EdgeKind::HardDependency).await;
+    add_edge(&store, "e-21", "ws-mhop", "t2", "t1", EdgeKind::HardDependency).await;
+
+    let tasks = store.list_tasks("ws-mhop", None).await.unwrap();
+    let edges = store.list_edges("ws-mhop").await.unwrap();
+    let plan = compile_workflow(&tasks, &edges, &["t4".to_string()], &compile_opts(&["t4"])).unwrap();
+    let (run, _, _) = store.start_run("ws-mhop", plan, "human_director").await.unwrap();
+
+    // Mark t1 done directly on run_steps and t2=done, t3=cancelled on tasks while their run_steps remain blocked.
+    sqlx::query("UPDATE run_steps SET status = 'done' WHERE run_id = ? AND task_id = 't1'").bind(&run.id).execute(store.pool()).await.unwrap();
+    sqlx::query("UPDATE tasks SET status = 'done' WHERE id IN ('t1', 't2')").execute(store.pool()).await.unwrap();
+    sqlx::query("UPDATE tasks SET status = 'cancelled' WHERE id = 't3'").execute(store.pool()).await.unwrap();
+
+    // A single advance_run_with_unlocked call must propagate t1(Done) -> t2(Done) -> t3(Cancelled) -> t4(Ready).
+    let (updated_run, newly_unlocked) = store.advance_run_with_unlocked(&run.id).await.unwrap();
+    assert_eq!(updated_run.status, RunStatus::Running);
+    assert_eq!(newly_unlocked, vec!["t4".to_string()]);
+
+    let steps = store.list_run_steps(&run.id).await.unwrap();
+    let status_of = |tid: &str| steps.iter().find(|s| s.task_id == tid).unwrap().status;
+    assert_eq!(status_of("t1"), TaskStatus::Done);
+    assert_eq!(status_of("t2"), TaskStatus::Done);
+    assert_eq!(status_of("t3"), TaskStatus::Cancelled);
+    assert_eq!(status_of("t4"), TaskStatus::Ready);
+    assert_eq!(store.get_task("t4").await.unwrap().status, TaskStatus::Ready);
+
+    // Now test multi-hop propagation all the way to RunStatus::Completed in one call.
+    sqlx::query("UPDATE run_steps SET status = 'blocked' WHERE run_id = ? AND task_id IN ('t2', 't3', 't4')").bind(&run.id).execute(store.pool()).await.unwrap();
+    sqlx::query("UPDATE tasks SET status = 'done' WHERE id = 't4'").execute(store.pool()).await.unwrap();
+    let (completed_run, unlocked2) = store.advance_run_with_unlocked(&run.id).await.unwrap();
+    assert_eq!(completed_run.status, RunStatus::Completed);
+    assert!(unlocked2.is_empty());
+    let final_steps = store.list_run_steps(&run.id).await.unwrap();
+    assert!(final_steps.iter().all(|s| matches!(s.status, TaskStatus::Done | TaskStatus::Cancelled)));
+}
+
+#[tokio::test]
+async fn latest_task_handoffs_targeted_multi_run_and_large_batch() {
+    let store = seed_ws("ws-h1", "/tmp/ws-h1", &[]).await;
+    store.create_workspace(make_workspace("ws-h2", "/tmp/ws-h2")).await.unwrap();
+
+    // Seed 430 tasks (> SQLITE_IN_CHUNK_SIZE=400) in ws-h1 to exercise chunked IN (...) queries.
+    let now = Utc::now();
+    let mut all_ids = Vec::with_capacity(430);
+    for i in 0..430 {
+        let tid = format!("th-{i:03}");
+        all_ids.push(tid.clone());
+        let t = make_task(&tid, "ws-h1", TaskStatus::Ready, IsolationMode::SharedLock, &[]);
+        store.create_task(t).await.unwrap();
+    }
+    let other_ws_task = make_task("th-other-ws", "ws-h2", TaskStatus::Ready, IsolationMode::SharedLock, &[]);
+    store.create_task(other_ws_task).await.unwrap();
+
+    // Insert 2 historical runs in ws-h1 and 1 in ws-h2 directly to test ordering across multiple runs.
+    let t_old = (now - chrono::Duration::seconds(60)).to_rfc3339();
+    let t_new = now.to_rfc3339();
+    let empty_plan = "{}";
+    for (rid, ws, created) in [("run-old", "ws-h1", &t_old), ("run-new", "ws-h1", &t_new), ("run-ws2", "ws-h2", &t_new)] {
+        sqlx::query(
+            "INSERT INTO workflow_runs (id, workspace_id, plan_hash, compiled_plan_json, status, triggered_by, started_at, finished_at, created_at) VALUES (?, ?, 'h', ?, 'completed', 'test', ?, ?, ?)",
+        ).bind(rid).bind(ws).bind(empty_plan).bind(created).bind(created).bind(created).execute(store.pool()).await.unwrap();
+    }
+
+    // th-000 has older handoff in run-old and newer handoff in run-new -> must return run-new.
+    sqlx::query(
+        "INSERT INTO run_steps (id, run_id, task_id, status, handoff_summary, diff_summary, finished_at) VALUES ('s-old-0', 'run-old', 'th-000', 'done', 'old summary', 'old diff', ?)",
+    ).bind(&t_old).execute(store.pool()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO run_steps (id, run_id, task_id, status, handoff_summary, diff_summary, finished_at) VALUES ('s-new-0', 'run-new', 'th-000', 'done', 'new summary', 'new diff', ?)",
+    ).bind(&t_new).execute(store.pool()).await.unwrap();
+
+    // th-425 lives in the 2nd chunk (> 400) and only has diff_summary.
+    sqlx::query(
+        "INSERT INTO run_steps (id, run_id, task_id, status, handoff_summary, diff_summary, finished_at) VALUES ('s-new-425', 'run-new', 'th-425', 'done', NULL, 'chunk2 diff', ?)",
+    ).bind(&t_new).execute(store.pool()).await.unwrap();
+
+    // th-010 has neither handoff nor diff -> must be excluded.
+    sqlx::query(
+        "INSERT INTO run_steps (id, run_id, task_id, status, handoff_summary, diff_summary, finished_at) VALUES ('s-empty-10', 'run-new', 'th-010', 'done', NULL, NULL, ?)",
+    ).bind(&t_new).execute(store.pool()).await.unwrap();
+
+    // th-other-ws belongs to ws-h2 -> must not leak into ws-h1 query.
+    sqlx::query(
+        "INSERT INTO run_steps (id, run_id, task_id, status, handoff_summary, diff_summary, finished_at) VALUES ('s-ws2', 'run-ws2', 'th-other-ws', 'done', 'ws2 summary', NULL, ?)",
+    ).bind(&t_new).execute(store.pool()).await.unwrap();
+
+    // Query with duplicates + cross-workspace id + >400 ids.
+    let mut query_ids = all_ids.clone();
+    query_ids.push("th-000".to_string());
+    query_ids.push("th-other-ws".to_string());
+
+    let map = store.latest_task_handoffs("ws-h1", &query_ids).await.unwrap();
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.get("th-000"), Some(&(Some("new summary".to_string()), Some("new diff".to_string()))));
+    assert_eq!(map.get("th-425"), Some(&(None, Some("chunk2 diff".to_string()))));
+    assert!(!map.contains_key("th-010"));
+    assert!(!map.contains_key("th-other-ws"));
+}
+
+#[tokio::test]
+async fn report_task_progress_running_fast_path_skips_redundant_transition() {
+    let store = seed_ws("ws-prog", "/tmp/ws-prog", &[]).await;
+    reg_agent(&store, "ag-prog", "ws-prog").await;
+
+    let mut t = make_task("t-prog", "ws-prog", TaskStatus::Ready, IsolationMode::SharedLock, &["src/p.rs"]);
+    t.approval_policy = ApprovalPolicy::None;
+    store.create_task(t).await.unwrap();
+
+    let tasks = store.list_tasks("ws-prog", None).await.unwrap();
+    let plan = compile_workflow(&tasks, &[], &["t-prog".to_string()], &compile_opts(&["t-prog"])).unwrap();
+    let (run, _, _) = store.start_run("ws-prog", plan, "human_director").await.unwrap();
+
+    let claimed = store.claim_task_atomic("ws-prog", Some(&run.id), "t-prog", "ag-prog", Some(120)).await.unwrap();
+    assert_eq!(claimed.task.status, TaskStatus::Claimed);
+    let claimed_version = claimed.task.version;
+
+    // First progress call transitions Claimed -> Running and increments task version.
+    let ev1 = store.report_task_progress("ws-prog", Some(&run.id), "t-prog", "ag-prog", Some(10), "started").await.unwrap();
+    assert_eq!(ev1.payload.get("transitioned_to_running").and_then(|v| v.as_bool()), Some(true));
+    let after_first = store.get_task("t-prog").await.unwrap();
+    assert_eq!(after_first.status, TaskStatus::Running);
+    assert_eq!(after_first.version, claimed_version + 1);
+
+    // Subsequent progress calls in Running state take the fast path: no status/version mutation on tasks,
+    // while still recording task.progress audit events and updating agent heartbeat.
+    let ev2 = store.report_task_progress("ws-prog", Some(&run.id), "t-prog", "ag-prog", Some(50), "halfway").await.unwrap();
+    assert!(ev2.payload.get("transitioned_to_running").is_none());
+    assert_eq!(ev2.payload.get("percent").and_then(|v| v.as_u64()), Some(50));
+    let after_second = store.get_task("t-prog").await.unwrap();
+    assert_eq!(after_second.status, TaskStatus::Running);
+    assert_eq!(after_second.version, after_first.version, "running fast path must skip redundant task UPDATE");
+}

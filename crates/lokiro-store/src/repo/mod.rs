@@ -64,6 +64,19 @@ pub struct WorkspaceUpdatePatch {
     pub antigravity_project_id: Option<Option<String>>,
 }
 
+/// Lightweight SQL-aggregated per-workspace summary counters.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceSummary {
+    pub workspace_id: String,
+    pub total_tasks: u64,
+    pub running_tasks: u64,
+    pub in_review_tasks: u64,
+    pub done_tasks: u64,
+    pub active_runs: u64,
+    pub pending_approvals: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Patch payload for updating an existing [`lokiro_core::ConnectorProfile`].
 #[derive(Debug, Clone, Default)]
 pub struct ConnectorProfilePatch {
@@ -302,6 +315,38 @@ impl Store {
     /// Runs a passive WAL checkpoint and shrinks SQLite's page-cache memory allocation.
     pub async fn compact_memory(&self) {
         let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(&self.pool).await;
+        let _ = sqlx::query("PRAGMA shrink_memory").execute(&self.pool).await;
+    }
+
+    /// Flushes and truncates the SQLite WAL journal and shrinks page-cache memory before graceful shutdown.
+    ///
+    /// Retries briefly if `PRAGMA wal_checkpoint(TRUNCATE)` reports `busy != 0` while recently aborted
+    /// background queries release their pooled SQLite reader handles.
+    pub async fn shutdown_checkpoint(&self) {
+        for attempt in 0..8 {
+            match sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(TRUNCATE)")
+                .fetch_one(&self.pool)
+                .await
+            {
+                Ok((0, _, _)) => break,
+                Ok((busy, log, checkpointed)) => {
+                    if attempt == 7 {
+                        tracing::warn!(
+                            busy,
+                            log,
+                            checkpointed,
+                            "SQLite shutdown WAL checkpoint (TRUNCATE) remained busy after retries"
+                        );
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "SQLite shutdown WAL checkpoint (TRUNCATE) failed");
+                    break;
+                }
+            }
+        }
         let _ = sqlx::query("PRAGMA shrink_memory").execute(&self.pool).await;
     }
 

@@ -42,11 +42,20 @@ pub async fn init_sqlite_pool(database_url: &str) -> LokiroResult<SqlitePool> {
         || database_url.contains("mode=memory");
 
     let mut opts = SqliteConnectOptions::from_str(database_url).map_err(|e| LokiroError::Storage(format!("invalid sqlite url '{database_url}': {e}")))?
-        .create_if_missing(true).synchronous(SqliteSynchronous::Normal).foreign_keys(true).busy_timeout(Duration::from_millis(5000)).statement_cache_capacity(16).pragma("cache_size", "-256").pragma("mmap_size", "0").pragma("temp_store", "FILE").pragma("journal_size_limit", "2097152").pragma("wal_autocheckpoint", "500");
+        .create_if_missing(true)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_millis(5000))
+        .statement_cache_capacity(128)
+        .pragma("cache_size", "-2048")
+        .pragma("mmap_size", "0")
+        .pragma("temp_store", "MEMORY")
+        .pragma("journal_size_limit", "2097152")
+        .pragma("wal_autocheckpoint", "500");
 
     if !is_memory { opts = opts.journal_mode(SqliteJournalMode::Wal); }
 
-    let max_conns = if is_memory { 1 } else { 4 };
+    let max_conns = if is_memory { 1 } else { 8 };
 
     let pool = SqlitePoolOptions::new().max_connections(max_conns).min_connections(1).idle_timeout(Duration::from_secs(60)).connect_with(opts).await.map_err(map_sqlx_err)?;
 
