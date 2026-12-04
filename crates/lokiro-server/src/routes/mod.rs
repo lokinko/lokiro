@@ -16,7 +16,7 @@ pub(super) use uuid::Uuid;
 pub(super) use lokiro_core::{
     AgentInfo, AgentProvider, AgentTransport, AntigravityProjectDescriptor, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan, CompilerDiagnostic,
     ConnectorProfile, ContextPatchProposal, DashboardQueryOptions, DashboardSnapshot, DiagnosticSeverity, DiscoveryPolicy, DiscussionChannel, DiscussionMessage, EdgeKind, FileLease,
-    IsolationMode, LlmUsageRecord, LokiroError, MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, PatchStatus, ReasoningEffort, RunStatus, RunStep, SenderType,
+    IsolationMode, LlmUsageRecord, LokiroError, MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, PatchStatus, ReasoningEffort, RunMode, RunStatus, RunStep, SenderType,
     TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs, read_nonempty_json_str,
 };
 pub(super) use lokiro_runtime::{
@@ -89,6 +89,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}/compile", post(compile_workspace))
         .route("/api/v1/workspaces/{id}/runs", get(list_runs).post(start_run))
         .route("/api/v1/runs/{run_id}", get(get_run_detail))
+        .route("/api/v1/runs/{run_id}/mode", axum::routing::patch(update_run_mode))
         .route("/api/v1/runs/{run_id}/pause", post(pause_run))
         .route("/api/v1/runs/{run_id}/resume", post(resume_run))
         .route("/api/v1/runs/{run_id}/cancel", post(cancel_run))

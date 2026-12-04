@@ -12,7 +12,7 @@ pub use lokiro_core::{
     default_workspace_name_from_path, normalize_workspace_root_path, workspace_path_key,
 };
 use lokiro_core::{
-    AntigravityProjectDescriptor, IsolationMode, LokiroError, LokiroResult, Workspace,
+    AntigravityProjectDescriptor, IsolationMode, LokiroError, LokiroResult, RunMode, Workspace,
     WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus,
 };
 pub use lokiro_runtime::normalize_antigravity_project_path;
@@ -271,6 +271,7 @@ pub async fn resolve_or_create_workspace_in_store(
     name: Option<&str>,
     description: Option<&str>,
     default_isolation: Option<IsolationMode>,
+    default_run_mode: Option<RunMode>,
     antigravity_project_id: Option<&str>,
 ) -> LokiroResult<(Workspace, bool, String)> {
     let normalized = resolve_local_workspace_root_path(raw_path);
@@ -309,6 +310,7 @@ pub async fn resolve_or_create_workspace_in_store(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
         default_isolation: default_isolation.unwrap_or(IsolationMode::GitWorktree),
+        default_run_mode: default_run_mode.unwrap_or_default(),
         antigravity_project_id: clean_pid,
         created_at: now,
         updated_at: now,

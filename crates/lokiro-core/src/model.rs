@@ -40,6 +40,13 @@ pub struct WorkspaceAntigravityBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub warning: Option<String>,
 }
 
+/// Execution approval & merge mode for a workspace or workflow run.
+///
+/// - `Default`: human-in-the-loop review gates remain active.
+/// - `Turbo`: AI model automatically reviews pending approvals and drives overall worktree merging.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "snake_case")] pub enum RunMode { #[default] Default, Turbo }
+
 /// A collaborative Lokiro working space bound to a repository root.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct Workspace {
@@ -48,6 +55,7 @@ pub struct Workspace {
     pub root_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub description: Option<String>,
     pub default_isolation: IsolationMode,
+    #[serde(default)] pub default_run_mode: RunMode,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub antigravity_project_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -331,6 +339,7 @@ pub struct WorkflowRun {
     pub plan_hash: String,
     pub compiled_plan: CompiledPlan,
     pub status: RunStatus,
+    #[serde(default)] pub run_mode: RunMode,
     pub triggered_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub finished_at: Option<DateTime<Utc>>,
@@ -588,3 +597,5 @@ impl_snake_enum_conv!(ApprovalStatus, Pending => "pending", Approved => "approve
 impl_snake_enum_conv!(TaskAuthorType, Human => "human", Agent => "agent");
 
 impl_snake_enum_conv!(ExecutionOrder, TopDown => "top_down", BottomUp => "bottom_up");
+
+impl_snake_enum_conv!(RunMode, Default => "default", Turbo => "turbo");

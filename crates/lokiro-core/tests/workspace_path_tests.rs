@@ -1,7 +1,7 @@
 use chrono::Utc;
 use lokiro_core::{
     AgentProvider, AgentTransport, AntigravityProjectDescriptor, ApprovalPolicy, DiscoveryPolicy,
-    IsolationMode, ResolveWorkspaceResult, TaskAuthorType, TaskNode, TaskSessionSummary, TaskStatus, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus,
+    IsolationMode, ResolveWorkspaceResult, RunMode, TaskAuthorType, TaskNode, TaskSessionSummary, TaskStatus, WorkflowRun, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus,
     WorkspaceSessionGroup, WorkspaceTaskCounts, default_workspace_name_from_path, normalize_workspace_root_path, workspace_path_key,
 };
 use serde_json::json;
@@ -80,7 +80,7 @@ fn workspace_session_dtos_roundtrip_json_and_schema() {
     let now = Utc::now();
     let ws = Workspace {
         id: "ws-1".to_string(), name: "lokiro".to_string(), root_path: "D:/workspace/lokiro".to_string(), description: None, default_isolation: IsolationMode::GitWorktree,
-        antigravity_project_id: Some("proj-lokiro".to_string()), created_at: now, updated_at: now,
+        default_run_mode: RunMode::Default, antigravity_project_id: Some("proj-lokiro".to_string()), created_at: now, updated_at: now,
     };
     let task = TaskNode {
         id: "task-1".to_string(), workspace_id: "ws-1".to_string(), title: "Implement sessions".to_string(), description: "Desc".to_string(), status: TaskStatus::Running,
@@ -116,4 +116,52 @@ fn workspace_session_dtos_roundtrip_json_and_schema() {
     let _ = schemars::schema_for!(AntigravityProjectDescriptor);
     let _ = schemars::schema_for!(WorkspaceAntigravityBinding);
     let _ = schemars::schema_for!(WorkspaceProjectBindingStatus);
+    let _ = schemars::schema_for!(RunMode);
+}
+
+#[test]
+fn run_mode_serialization_parsing_and_serde_defaults() {
+    assert_eq!(RunMode::default(), RunMode::Default);
+    assert_eq!(RunMode::Default.as_str(), "default");
+    assert_eq!(RunMode::Turbo.as_str(), "turbo");
+    assert_eq!(serde_json::to_string(&RunMode::Default).unwrap(), "\"default\"");
+    assert_eq!(serde_json::to_string(&RunMode::Turbo).unwrap(), "\"turbo\"");
+    assert_eq!(serde_json::from_str::<RunMode>("\"default\"").unwrap(), RunMode::Default);
+    assert_eq!(serde_json::from_str::<RunMode>("\"turbo\"").unwrap(), RunMode::Turbo);
+    assert_eq!("default".parse::<RunMode>().unwrap(), RunMode::Default);
+    assert_eq!("turbo".parse::<RunMode>().unwrap(), RunMode::Turbo);
+    assert!("fast".parse::<RunMode>().is_err());
+
+    let now = Utc::now().to_rfc3339();
+    // Legacy Workspace JSON without default_run_mode deserializes to RunMode::Default.
+    let legacy_ws: Workspace = serde_json::from_value(json!({
+        "id": "ws-legacy",
+        "name": "legacy",
+        "root_path": "/tmp/legacy",
+        "default_isolation": "git_worktree",
+        "created_at": now,
+        "updated_at": now
+    }))
+    .unwrap();
+    assert_eq!(legacy_ws.default_run_mode, RunMode::Default);
+
+    // Legacy WorkflowRun JSON without run_mode deserializes to RunMode::Default.
+    let legacy_run: WorkflowRun = serde_json::from_value(json!({
+        "id": "run-legacy",
+        "workspace_id": "ws-legacy",
+        "plan_hash": "hash-1",
+        "compiled_plan": {
+            "plan_hash": "hash-1",
+            "workspace_id": "ws-legacy",
+            "entry_task_ids": [],
+            "included_task_ids": [],
+            "has_errors": false,
+            "compiled_at": now
+        },
+        "status": "running",
+        "triggered_by": "human_director",
+        "created_at": now
+    }))
+    .unwrap();
+    assert_eq!(legacy_run.run_mode, RunMode::Default);
 }

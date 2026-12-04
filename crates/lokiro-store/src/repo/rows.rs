@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use lokiro_core::{
     AgentInfo, ApprovalRequest, AuditEvent, ConnectorProfile, ContextPatchProposal, DiscussionChannel, DiscussionMessage, FileLease, LlmUsageRecord, LokiroError, LokiroResult,
-    MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, RunStatus, RunStep, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, Workspace,
+    MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, RunMode, RunStatus, RunStep, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, Workspace,
 };
 
 use super::{ PendingWorktreeMergeRecord, RunRuntimeState, RuntimeJob, SharedSessionRecord, WorktreeMergeConflictRecord };
@@ -212,10 +212,18 @@ pub(super) async fn resolve_active_run_for_task_tx(
 }
 
 pub(super) fn row_to_workspace(row: &SqliteRow) -> LokiroResult<Workspace> {
+    let default_run_mode = row
+        .try_get::<Option<String>, _>("default_run_mode")
+        .ok()
+        .flatten()
+        .as_deref()
+        .map(RunMode::from_str)
+        .transpose()?
+        .unwrap_or_default();
     let antigravity_project_id = row.try_get::<Option<String>, _>("antigravity_project_id").ok().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     Ok(Workspace {
         id: row.s("id"), name: row.s("name"), root_path: row.s("root_path"), description: row.os("description"), default_isolation: row.parsed("default_isolation")?,
-        antigravity_project_id, created_at: row.dt("created_at")?, updated_at: row.dt("updated_at")?,
+        default_run_mode, antigravity_project_id, created_at: row.dt("created_at")?, updated_at: row.dt("updated_at")?,
     })
 }
 
@@ -254,9 +262,17 @@ pub(super) fn row_to_edge(row: &SqliteRow) -> LokiroResult<TaskEdge> {
 }
 
 pub(super) fn row_to_run(row: &SqliteRow) -> LokiroResult<WorkflowRun> {
+    let run_mode = row
+        .try_get::<Option<String>, _>("run_mode")
+        .ok()
+        .flatten()
+        .as_deref()
+        .map(RunMode::from_str)
+        .transpose()?
+        .unwrap_or_default();
     Ok(WorkflowRun {
         id: row.s("id"), workspace_id: row.s("workspace_id"), plan_hash: row.s("plan_hash"), compiled_plan: row.json("compiled_plan_json")?, status: row.parsed("status")?,
-        triggered_by: row.s("triggered_by"), started_at: row.odt("started_at")?, finished_at: row.odt("finished_at")?, created_at: row.dt("created_at")?,
+        run_mode, triggered_by: row.s("triggered_by"), started_at: row.odt("started_at")?, finished_at: row.odt("finished_at")?, created_at: row.dt("created_at")?,
     })
 }
 
