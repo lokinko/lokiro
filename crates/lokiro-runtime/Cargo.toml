@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
-futures.workspace = true
 globset.workspace = true
 lokiro-core.workspace = true
 reqwest.workspace = true
