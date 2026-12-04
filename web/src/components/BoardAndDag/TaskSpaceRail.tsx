@@ -1,13 +1,13 @@
 import { useMemo, useState } from "react";
-import {
-  CheckSquare, CornerDownRight, GitBranch, ListTodo, Loader2, PanelLeftClose, PanelLeftOpen, Plus,
-} from "lucide-react";
+import { ChevronRight, GitBranch, ListTree, Loader2, PanelLeftClose, PanelLeftOpen, Plus, Shield } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { getWorkspaceAccent } from "../../state/workspaceSync";
 import type { TaskNode, TaskStatus } from "../../types";
+import { buildTaskMap } from "../../utils/format";
 import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { TASK_STATUS_META } from "../shared/StatusBadges";
+import { matchesTaskSearch } from "./TaskTreeView";
 
 interface TaskSpaceRailProps {
   store: LokiroStore;
@@ -21,21 +21,13 @@ interface TaskSpaceRailProps {
 type TaskFilterBucket = "all" | "active" | "done";
 
 const STATUS_SORT_RANK: Record<TaskStatus, number> = {
-  running: 0,
-  claimed: 1,
-  in_review: 2,
-  ready: 3,
-  blocked: 4,
-  backlog: 5,
-  failed: 6,
-  done: 7,
-  cancelled: 8,
+  running: 0, claimed: 1, in_review: 2, ready: 3, blocked: 4, backlog: 5, failed: 6, done: 7, cancelled: 8,
 };
 
+const isDoneStatus = (status: TaskStatus) => status === "done" || status === "cancelled";
+
 function isTaskInBucket(status: TaskStatus, bucket: TaskFilterBucket): boolean {
-  if (bucket === "all") return true;
-  if (bucket === "done") return status === "done" || status === "cancelled";
-  return status !== "done" && status !== "cancelled";
+  return bucket === "all" ? true : bucket === "done" ? isDoneStatus(status) : !isDoneStatus(status);
 }
 
 interface OrderedTaskItem {
@@ -45,77 +37,50 @@ interface OrderedTaskItem {
 }
 
 function buildOrderedTaskItems(tasks: readonly TaskNode[]): OrderedTaskItem[] {
-  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const byId = buildTaskMap(tasks);
   const childrenByParent = new Map<string, TaskNode[]>();
   const roots: TaskNode[] = [];
 
   for (const task of tasks) {
     if (task.parent_task_id && byId.has(task.parent_task_id) && task.parent_task_id !== task.id) {
-      const list = childrenByParent.get(task.parent_task_id) ?? [];
-      list.push(task);
-      childrenByParent.set(task.parent_task_id, list);
+      (childrenByParent.get(task.parent_task_id) ?? (childrenByParent.set(task.parent_task_id, []), childrenByParent.get(task.parent_task_id)!)).push(task);
     } else {
       roots.push(task);
     }
   }
 
   const sortByRank = (list: TaskNode[]) =>
-    list.sort((a, b) => {
-      const ra = STATUS_SORT_RANK[a.status] ?? 99;
-      const rb = STATUS_SORT_RANK[b.status] ?? 99;
-      if (ra !== rb) return ra - rb;
-      return b.priority - a.priority;
-    });
+    list.sort((a, b) => (STATUS_SORT_RANK[a.status] ?? 99) - (STATUS_SORT_RANK[b.status] ?? 99) || b.priority - a.priority);
 
   sortByRank(roots);
-  for (const list of childrenByParent.values()) {
-    sortByRank(list);
-  }
+  childrenByParent.forEach(sortByRank);
 
   const ordered: OrderedTaskItem[] = [];
   const visited = new Set<string>();
-
   const visit = (task: TaskNode, depth: number) => {
     if (visited.has(task.id)) return;
     visited.add(task.id);
     const children = childrenByParent.get(task.id) ?? [];
     ordered.push({ task, depth, childCount: children.length });
-    for (const child of children) {
-      visit(child, Math.min(depth + 1, 3));
-    }
+    children.forEach((child) => visit(child, Math.min(depth + 1, 3)));
   };
 
-  for (const root of roots) {
-    visit(root, 0);
-  }
-  for (const task of tasks) {
-    if (!visited.has(task.id)) {
-      visit(task, 0);
-    }
-  }
-
+  roots.forEach((root) => visit(root, 0));
+  tasks.forEach((task) => visit(task, 0));
   return ordered;
 }
 
 export function TaskSpaceRail({
-  store,
-  collapsed,
-  onToggleCollapse,
-  onCreateTask,
-  searchQuery = "",
-  onSearchChange,
+  store, collapsed, onToggleCollapse, onCreateTask, searchQuery = "", onSearchChange,
 }: TaskSpaceRailProps) {
   const { t, taskStatusLabel } = useI18n();
   const [statusBucket, setStatusBucket] = useState<TaskFilterBucket>("all");
-
   const activeAccent = getWorkspaceAccent(store.activeWorkspace?.id ?? store.activeWorkspaceId);
 
   const pendingApprovalsByTaskId = useMemo(() => {
     const map: Record<string, number> = {};
     for (const appr of store.approvals) {
-      if (appr.status === "pending" && appr.task_id) {
-        map[appr.task_id] = (map[appr.task_id] ?? 0) + 1;
-      }
+      if (appr.status === "pending" && appr.task_id) map[appr.task_id] = (map[appr.task_id] ?? 0) + 1;
     }
     return map;
   }, [store.approvals]);
@@ -125,47 +90,33 @@ export function TaskSpaceRail({
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q && statusBucket === "all") return orderedTasks;
-
     const matchingIds = new Set<string>();
-    const parentById = new Map(store.tasks.map((t) => [t.id, t.parent_task_id ?? null]));
+    const parentById = new Map(store.tasks.map((item) => [item.id, item.parent_task_id ?? null]));
 
     for (const { task } of orderedTasks) {
-      if (!isTaskInBucket(task.status, statusBucket)) continue;
-      if (q) {
-        const readable = resolveReadableTaskTitle(task);
-        const hay = `${readable.displayTitle} ${readable.fullTitle} ${task.description} ${task.id}`.toLowerCase();
-        if (!hay.includes(q)) continue;
-      }
+      if (!isTaskInBucket(task.status, statusBucket) || !matchesTaskSearch(task, q)) continue;
       matchingIds.add(task.id);
-      // Include ancestor chain so matched subtasks remain nested coherently
-      let curParent = task.parent_task_id ?? null;
       const guard = new Set<string>();
-      while (curParent && !guard.has(curParent)) {
-        guard.add(curParent);
-        matchingIds.add(curParent);
-        curParent = parentById.get(curParent) ?? null;
+      for (let cur = task.parent_task_id ?? null; cur && !guard.has(cur); cur = parentById.get(cur) ?? null) {
+        guard.add(cur);
+        matchingIds.add(cur);
       }
     }
-
     return orderedTasks.filter((item) => matchingIds.has(item.task.id));
   }, [orderedTasks, store.tasks, statusBucket, searchQuery]);
 
   const counts = useMemo(() => {
-    let active = 0;
-    let done = 0;
-    for (const task of store.tasks) {
-      if (task.status === "done" || task.status === "cancelled") done += 1;
-      else active += 1;
-    }
-    return { all: store.tasks.length, active, done };
+    const done = store.tasks.filter((task) => isDoneStatus(task.status)).length;
+    return { all: store.tasks.length, active: store.tasks.length - done, done };
   }, [store.tasks]);
+
+  const railBg = "hidden shrink-0 flex-col border-r border-zinc-200/80 bg-white/80 dark:border-zinc-800/80 dark:bg-zinc-950/80 lg:flex";
 
   return (
     <>
-      {/* Narrow-screen compact top task strip */}
       <div className="flex shrink-0 items-center gap-1.5 border-b border-zinc-200/80 bg-white/85 px-3 py-1.5 backdrop-blur-xs lg:hidden dark:border-zinc-800/80 dark:bg-zinc-950/85">
-        <div className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-          <ListTodo className="h-3.5 w-3.5" />
+        <div className="flex shrink-0 items-center gap-1 lk-muted font-medium">
+          <ListTree className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">{t("任务", "Tasks")}</span>
           <span className="rounded bg-zinc-100 px-1 font-mono text-[10px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
             {store.tasks.length}
@@ -178,7 +129,6 @@ export function TaskSpaceRail({
             const meta = TASK_STATUS_META[task.status] ?? TASK_STATUS_META.backlog;
             const readable = resolveReadableTaskTitle(task);
             const pendingCount = pendingApprovalsByTaskId[task.id] ?? 0;
-
             return (
               <button
                 key={task.id}
@@ -195,7 +145,7 @@ export function TaskSpaceRail({
                 <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} />
                 <span className="max-w-[140px] truncate">{readable.displayTitle}</span>
                 {pendingCount > 0 && (
-                  <span className="inline-flex items-center rounded-full bg-violet-500/15 px-1.5 py-0.25 font-mono text-[10px] font-semibold text-violet-700 dark:bg-violet-500/25 dark:text-violet-300">
+                  <span className="lk-badge bg-violet-500/15 px-1.5 font-mono font-semibold text-violet-700 dark:bg-violet-500/25 dark:text-violet-300">
                     {pendingCount}
                   </span>
                 )}
@@ -212,35 +162,25 @@ export function TaskSpaceRail({
           onClick={onCreateTask}
           title={t("新建任务", "New Task")}
           aria-label={t("新建任务", "New Task")}
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          className="lk-btn-secondary shrink-0 gap-1 px-2 py-1 text-[11px]"
         >
           <Plus className="h-3 w-3" />
           <span className="hidden sm:inline">{t("新建", "New")}</span>
         </button>
       </div>
 
-      {/* Desktop collapsible vertical task rail */}
       {collapsed ? (
-        <aside aria-label={t("任务列表栏", "Tasks Rail")} className="hidden w-13 shrink-0 flex-col items-center border-r border-zinc-200/80 bg-white/80 py-2 dark:border-zinc-800/80 dark:bg-zinc-950/80 lg:flex">
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            title={t("展开任务列表", "Expand Tasks")}
-            aria-label={t("展开任务列表", "Expand Tasks")}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
-          >
+        <aside aria-label={t("任务列表栏", "Tasks Rail")} className={`${railBg} w-13 items-center py-2`}>
+          <button type="button" onClick={onToggleCollapse} title={t("展开任务列表", "Expand Tasks")} aria-label={t("展开任务列表", "Expand Tasks")} className="lk-icon-btn h-8 w-8">
             <PanelLeftOpen className="h-4 w-4" />
           </button>
-
           <div className="my-2 h-px w-7 bg-zinc-200/80 dark:bg-zinc-800" />
-
           <div className="flex w-full flex-1 flex-col items-center gap-2 overflow-y-auto px-1.5 py-1">
             {orderedTasks.map(({ task }, index) => {
               const isSelected = task.id === store.selectedTaskId;
               const meta = TASK_STATUS_META[task.status] ?? TASK_STATUS_META.backlog;
               const readable = resolveReadableTaskTitle(task);
               const pendingCount = pendingApprovalsByTaskId[task.id] ?? 0;
-
               return (
                 <button
                   key={task.id}
@@ -266,82 +206,65 @@ export function TaskSpaceRail({
               );
             })}
           </div>
-
-          <div className="mt-2 flex flex-col items-center gap-1 pt-1">
+          <div className="mt-2 pt-1">
             <button
               type="button"
               onClick={onCreateTask}
               title={t("新建任务", "New Task")}
               aria-label={t("新建任务", "New Task")}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-dashed border-zinc-300 text-zinc-500 transition hover:border-indigo-400 hover:bg-indigo-50/50 hover:text-indigo-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-500/10 dark:hover:text-indigo-300"
+              className="lk-icon-btn h-8 w-8 border border-dashed border-zinc-300 hover:border-indigo-400 hover:bg-indigo-50/50 hover:text-indigo-600 dark:border-zinc-700 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-500/10 dark:hover:text-indigo-300"
             >
               <Plus className="h-4 w-4" />
             </button>
           </div>
         </aside>
       ) : (
-        <aside aria-label={t("任务列表栏", "Tasks Rail")} className="hidden w-64 shrink-0 flex-col border-r border-zinc-200/80 bg-white/80 dark:border-zinc-800/80 dark:bg-zinc-950/80 lg:flex">
-          {/* Rail header */}
-          <div className="flex items-center justify-between gap-2 border-b border-zinc-200/80 px-3 py-2.5 dark:border-zinc-800/80">
+        <aside aria-label={t("任务列表栏", "Tasks Rail")} className={`${railBg} w-64`}>
+          <div className="lk-row-between border-b border-zinc-200/80 px-3 py-2.5 dark:border-zinc-800/80">
             <div className="flex min-w-0 items-center gap-1.5">
-              <ListTodo className="h-3.5 w-3.5 shrink-0 text-zinc-500 dark:text-zinc-400" />
+              <ListTree className="h-3.5 w-3.5 shrink-0 text-zinc-500 dark:text-zinc-400" />
               <span className="truncate text-xs font-semibold text-zinc-800 dark:text-zinc-100">{t("任务列表", "Tasks")}</span>
-              <span className="rounded-full bg-zinc-100 px-1.5 py-0.25 font-mono text-[10px] font-medium text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+              <span className="rounded-full bg-zinc-100 px-1.5 font-mono text-[10px] font-medium text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
                 {store.tasks.length}
               </span>
             </div>
-
             <div className="flex shrink-0 items-center gap-0.5">
-              <button
-                type="button"
-                onClick={onCreateTask}
-                title={t("新建任务", "New Task")}
-                aria-label={t("新建任务", "New Task")}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-              >
+              <button type="button" onClick={onCreateTask} title={t("新建任务", "New Task")} aria-label={t("新建任务", "New Task")} className="lk-icon-btn h-6 w-6 rounded-md">
                 <Plus className="h-3.5 w-3.5" />
               </button>
-              <button
-                type="button"
-                onClick={onToggleCollapse}
-                title={t("折叠任务列表", "Collapse Tasks")}
-                aria-label={t("折叠任务列表", "Collapse Tasks")}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-              >
+              <button type="button" onClick={onToggleCollapse} title={t("折叠任务列表", "Collapse Tasks")} aria-label={t("折叠任务列表", "Collapse Tasks")} className="lk-icon-btn h-6 w-6 rounded-md">
                 <PanelLeftClose className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
 
-          {/* Ultra-compact status bucket filter (search unified with workbench toolbar) */}
           {store.tasks.length > 0 && (
             <div className="border-b border-zinc-200/70 px-2 py-1.5 dark:border-zinc-800/70">
               <div className="grid grid-cols-3 gap-0.5 rounded-lg bg-zinc-100/90 p-0.5 text-[10px] dark:bg-zinc-900">
                 {(
                   [
-                    { id: "all", label: `${t("全部", "All")} ${counts.all}` },
-                    { id: "active", label: `${t("进行中", "Open")} ${counts.active}` },
-                    { id: "done", label: `${t("已完成", "Done")} ${counts.done}` },
+                    ["all", `${t("全部", "All")} ${counts.all}`],
+                    ["active", `${t("进行中", "Open")} ${counts.active}`],
+                    ["done", `${t("已完成", "Done")} ${counts.done}`],
                   ] as const
-                ).map((tab) => (
+                ).map(([id, label]) => (
                   <button
-                    key={tab.id}
+                    key={id}
                     type="button"
-                    onClick={() => setStatusBucket(tab.id)}
+                    onClick={() => setStatusBucket(id)}
                     className={`rounded-md px-1 py-0.5 text-center font-medium transition ${
-                      statusBucket === tab.id
+                      statusBucket === id
                         ? "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100"
                         : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
                     }`}
                   >
-                    {tab.label}
+                    {label}
                   </button>
                 ))}
               </div>
             </div>
           )}
 
-          {/* Compact single-line task list */}
           <div className="flex-1 space-y-0.5 overflow-y-auto p-1.5">
             {store.isWorkspaceLoading ? (
               <div className="flex items-center justify-center gap-1.5 py-8 text-xs text-zinc-400">
@@ -350,26 +273,13 @@ export function TaskSpaceRail({
               </div>
             ) : filteredItems.length === 0 ? (
               <div className="rounded-xl border border-dashed border-zinc-200 px-3 py-6 text-center text-[11px] text-zinc-400 dark:border-zinc-800">
-                <div>
-                  {store.tasks.length === 0
-                    ? t("当前工作区暂无任务", "No tasks in this workspace yet")
-                    : t("没有匹配的任务", "No matching tasks")}
-                </div>
+                <div>{store.tasks.length === 0 ? t("当前工作区暂无任务", "No tasks in this workspace yet") : t("没有匹配的任务", "No matching tasks")}</div>
                 {store.tasks.length === 0 ? (
-                  <button
-                    type="button"
-                    onClick={onCreateTask}
-                    className="mt-2.5 inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-indigo-500"
-                  >
-                    <Plus className="h-3 w-3" />
-                    {t("新建任务", "New Task")}
+                  <button type="button" onClick={onCreateTask} className="lk-btn-primary mt-2.5 px-2.5 py-1 text-[11px]">
+                    <Plus className="h-3 w-3" /> {t("新建任务", "New Task")}
                   </button>
                 ) : searchQuery.trim() && onSearchChange ? (
-                  <button
-                    type="button"
-                    onClick={() => onSearchChange("")}
-                    className="mt-2 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                  >
+                  <button type="button" onClick={() => onSearchChange("")} className="mt-2 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">
                     {t("清空筛选", "Clear filter")}
                   </button>
                 ) : null}
@@ -379,8 +289,7 @@ export function TaskSpaceRail({
                 const isSelected = task.id === store.selectedTaskId;
                 const meta = TASK_STATUS_META[task.status] ?? TASK_STATUS_META.backlog;
                 const readable = resolveReadableTaskTitle(task);
-                const act = store.taskActivityById[task.id];
-                const isLiveActive = Boolean(act?.active) || Boolean(store.decomposingTaskIds[task.id]);
+                const isLiveActive = Boolean(store.taskActivityById[task.id]?.active) || Boolean(store.decomposingTaskIds[task.id]);
                 const pendingCount = pendingApprovalsByTaskId[task.id] ?? 0;
 
                 return (
@@ -392,47 +301,27 @@ export function TaskSpaceRail({
                     onClick={() => store.setSelectedTaskId(task.id)}
                     style={depth > 0 ? { paddingLeft: `${8 + depth * 12}px` } : undefined}
                     className={`group relative flex w-full items-center justify-between gap-1.5 overflow-hidden rounded-lg border px-2 py-1.5 text-left transition ${
-                      isSelected
-                        ? `${activeAccent.activeCardClass} shadow-2xs`
-                        : "border-transparent bg-transparent hover:bg-zinc-100/80 dark:hover:bg-zinc-900/75"
+                      isSelected ? `${activeAccent.activeCardClass} shadow-2xs` : "border-transparent hover:bg-zinc-100/80 dark:hover:bg-zinc-900/75"
                     }`}
                   >
-                    <span
-                      className={`absolute bottom-1 left-0 top-1 w-0.5 rounded-r-full transition-opacity ${activeAccent.barClass} ${
-                        isSelected ? "opacity-100" : "opacity-0 group-hover:opacity-60"
-                      }`}
-                    />
-
+                    <span className={`absolute bottom-1 left-0 top-1 w-0.5 rounded-r-full transition-opacity ${activeAccent.barClass} ${isSelected ? "opacity-100" : "opacity-0 group-hover:opacity-60"}`} />
                     <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      {depth > 0 && <CornerDownRight className="h-2.5 w-2.5 shrink-0 text-zinc-400" />}
-                      {isLiveActive ? (
-                        <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin text-indigo-500" />
-                      ) : (
-                        <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} />
-                      )}
-                      <span
-                        className={`line-clamp-1 truncate text-xs leading-snug ${
-                          isSelected
-                            ? "font-semibold text-zinc-900 dark:text-zinc-50"
-                            : "font-medium text-zinc-700 group-hover:text-zinc-900 dark:text-zinc-200 dark:group-hover:text-zinc-50"
-                        }`}
-                      >
+                      {depth > 0 && <ChevronRight className="h-2.5 w-2.5 shrink-0 text-zinc-400" />}
+                      {isLiveActive ? <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin text-indigo-500" /> : <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} />}
+                      <span className={`line-clamp-1 truncate text-xs leading-snug ${isSelected ? "font-semibold text-zinc-900 dark:text-zinc-50" : "font-medium text-zinc-700 group-hover:text-zinc-900 dark:text-zinc-200 dark:group-hover:text-zinc-50"}`}>
                         {readable.displayTitle}
                       </span>
                     </div>
-
                     {(childCount > 0 || pendingCount > 0) && (
                       <div className="flex shrink-0 items-center gap-1 text-[10px]">
                         {childCount > 0 && (
                           <span className="inline-flex items-center gap-0.5 font-mono text-zinc-400 dark:text-zinc-500">
-                            <GitBranch className="h-2.5 w-2.5" />
-                            {childCount}
+                            <GitBranch className="h-2.5 w-2.5" /> {childCount}
                           </span>
                         )}
                         {pendingCount > 0 && (
-                          <span className="inline-flex items-center gap-0.5 rounded-full bg-violet-500/15 px-1.5 py-0.25 font-mono font-semibold text-violet-700 dark:bg-violet-500/25 dark:text-violet-300">
-                            <CheckSquare className="h-2.5 w-2.5" />
-                            {pendingCount}
+                          <span className="lk-badge bg-violet-500/15 px-1.5 font-mono font-semibold text-violet-700 dark:bg-violet-500/25 dark:text-violet-300">
+                            <Shield className="h-2.5 w-2.5" /> {pendingCount}
                           </span>
                         )}
                       </div>
