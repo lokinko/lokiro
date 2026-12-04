@@ -1,5 +1,6 @@
-import type { AgentStatus, ApprovalStatus, AuditEvent, RunStatus, TaskActivityPhase, TaskMergeStage, TaskStatus } from "../types";
+import type { AgentStatus, ApprovalStatus, AuditEvent, RunMode, RunStatus, TaskActivityPhase, TaskMergeStage, TaskStatus } from "../types";
 import { extractModelTelemetryFromEvent, mergeTelemetryFields, readStr } from "../utils/modelPresets";
+import { normalizeRunMode } from "../utils/runMode";
 
 export interface ReplayTaskSnapshot {
   id: string;
@@ -25,6 +26,14 @@ export interface ReplayStateSnapshot {
   seq: number;
   timestamp: string;
   runStatus: RunStatus;
+  runMode?: RunMode;
+  lastTurboReview?: {
+    stage: "started" | "decided" | "escalated";
+    approvalId?: string;
+    decision?: string;
+    reviewer?: string;
+    reason?: string;
+  };
   tasks: Record<string, ReplayTaskSnapshot>;
   activeLeases: Record<
     string,
@@ -46,7 +55,7 @@ export function createInitialReplaySnapshot(
   const tasks: Record<string, ReplayTaskSnapshot> = {};
   for (const t of taskSeed) { tasks[t.id] = { id: t.id, title: t.title, status: t.status ?? "backlog" }; }
   return {
-    seq: 0, timestamp: "", runStatus: "pending", tasks, activeLeases: {}, pendingApprovals: {}, agents: {}, discussionCount: 0, contextVersion: {}, recentEventTypes: [],
+    seq: 0, timestamp: "", runStatus: "pending", runMode: "default", tasks, activeLeases: {}, pendingApprovals: {}, agents: {}, discussionCount: 0, contextVersion: {}, recentEventTypes: [],
   };
 }
 
@@ -90,7 +99,16 @@ export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEv
   };
 
   switch (ev.event_type) {
-    case "run.started": case "run.resumed": next.runStatus = "running";
+    case "run.started":
+      next.runStatus = "running";
+      if (payload.run_mode !== undefined) {
+        next.runMode = normalizeRunMode(payload.run_mode);
+      }
+      break;
+    case "run.mode_changed":
+      next.runMode = normalizeRunMode(payload.run_mode);
+      break;
+    case "run.resumed": next.runStatus = "running";
       break;
     case "run.paused": next.runStatus = "paused";
       break;
@@ -230,6 +248,42 @@ export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEv
       if (taskId && next.tasks[taskId] && (explicitTaskStatus || kind === "task_completion")) {
         const resolvedStatus = explicitTaskStatus ?? (isSupplement ? "ready" : decision === "rejected" ? "blocked" : "done");
         next.tasks[taskId] = { ...next.tasks[taskId], status: resolvedStatus, assigned_agent_id: resolvedStatus === "done" ? next.tasks[taskId].assigned_agent_id : null };
+      }
+      break;
+    }
+    case "turbo.review_started": {
+      const appId = readStr(payload.approval_id);
+      next.lastTurboReview = { stage: "started", approvalId: appId };
+      if (taskId && next.tasks[taskId]) {
+        next.tasks[taskId] = { ...next.tasks[taskId], last_progress: "Turbo AI reviewing approval..." };
+      }
+      break;
+    }
+    case "turbo.review_decided": {
+      const appId = readStr(payload.approval_id);
+      const decision = readStr(payload.decision);
+      const reviewer = readStr(payload.reviewer);
+      const reason = readStr(payload.reason) ?? readStr(payload.conclusion);
+      next.lastTurboReview = { stage: "decided", approvalId: appId, decision, reviewer, reason };
+      if (taskId && next.tasks[taskId]) {
+        next.tasks[taskId] = {
+          ...next.tasks[taskId],
+          last_progress: reason
+            ? `Turbo AI (${decision ?? "decided"}): ${reason}`
+            : `Turbo AI ${decision ?? "decided"}`,
+        };
+      }
+      break;
+    }
+    case "turbo.review_escalated": {
+      const appId = readStr(payload.approval_id);
+      const reason = readStr(payload.reason);
+      next.lastTurboReview = { stage: "escalated", approvalId: appId, reason };
+      if (taskId && next.tasks[taskId]) {
+        next.tasks[taskId] = {
+          ...next.tasks[taskId],
+          last_progress: reason ? `Turbo escalated: ${reason}` : "Turbo escalated for human review",
+        };
       }
       break;
     }

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCheck, CheckCircle2, FileDiff, GitBranch, GitPullRequest, Loader2, MessageSquare, MessagesSquare, RefreshCw, Send, ShieldAlert, Sparkles, Terminal, X } from "lucide-react";
+import { AlertTriangle, Check, CheckCheck, CheckCircle2, FileDiff, GitBranch, GitPullRequest, Loader2, MessageSquare, MessagesSquare, RefreshCw, Send, ShieldAlert, ShieldCheck, Sparkles, Terminal, X, Zap } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import type { AgentProvider, ApprovalAiSummary, ApprovalKind, ApprovalRequest } from "../../types";
+import type { AgentProvider, ApprovalAiSummary, ApprovalKind, ApprovalRequest, RunMode } from "../../types";
 import { formatRelativeTime } from "../../utils/diff";
+import { isTurboReviewer, normalizeRunMode, parseTurboReviewerLabel } from "../../utils/runMode";
 import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { DiffViewer } from "../shared/DiffViewer";
 
@@ -50,6 +51,7 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmBatchApprove, setConfirmBatchApprove] = useState(false);
   const [batchApproving, setBatchApproving] = useState(false);
+  const [switchingMode, setSwitchingMode] = useState(false);
   const [summaryModelKey, setSummaryModelKey] = useState<string>("antigravity:gemini-pro-orchestrator-neon");
   const inputRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
 
@@ -100,6 +102,31 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
     () => items.filter((a) => a.status === "pending" && a.kind === "task_completion"),
     [items]
   );
+
+  const controllableRun = useMemo(() => {
+    const isActive = (st: string) => st === "running" || st === "waiting_approval" || st === "paused";
+    if (store.activeRun && isActive(store.activeRun.status)) return store.activeRun;
+    return store.runs.find((r) => isActive(r.status)) ?? null;
+  }, [store.activeRun, store.runs]);
+
+  const activeRunMode: RunMode = controllableRun
+    ? normalizeRunMode(controllableRun.run_mode ?? store.activeWorkspace?.default_run_mode)
+    : normalizeRunMode(store.activeWorkspace?.default_run_mode);
+
+  const handleToggleActiveRunMode = async (nextMode: RunMode) => {
+    if (!controllableRun || switchingMode) return;
+    setSwitchingMode(true);
+    try {
+      await store.updateRunMode(controllableRun.id, nextMode);
+    } catch (err) {
+      store.notify(
+        "error",
+        err instanceof Error ? err.message : t("切换运行模式失败", "Failed to switch run mode")
+      );
+    } finally {
+      setSwitchingMode(false);
+    }
+  };
 
   useEffect(() => {
     if (pendingCompletionItems.length < 2 && confirmBatchApprove) {
@@ -221,6 +248,55 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
         </div>
       </div>
 
+      {/* Turbo / Default Mode Banner */}
+      {controllableRun && activeRunMode === "turbo" && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-400/35 bg-amber-500/10 px-5 py-2 text-xs text-amber-950 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-100">
+          <div className="flex items-center gap-2">
+            <Zap className="h-3.5 w-3.5 shrink-0 fill-current text-amber-500" />
+            <span>
+              <span className="font-semibold">{t("Turbo 自动评审合并模式运行中", "Turbo Auto-Review & Merge Active")}</span>
+              {" · "}
+              {t(
+                "模型将自动审查待审批项、同意通过并整体合并子分支（遇到拒绝或高风险项会保留在此等待您处理）。",
+                "AI automatically reviews, approves, and merges branches (rejected or risky items remain here for manual review)."
+              )}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={switchingMode}
+            onClick={() => void handleToggleActiveRunMode("default")}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-500/40 bg-white/90 px-2.5 py-1 text-[11px] font-medium text-amber-900 transition hover:bg-white disabled:opacity-50 dark:border-amber-400/40 dark:bg-zinc-900 dark:text-amber-200 dark:hover:bg-zinc-800"
+          >
+            {switchingMode ? <Loader2 className="h-3 w-3 animate-spin" /> : <ShieldCheck className="h-3 w-3" />}
+            {t("切回默认模式", "Switch to Default")}
+          </button>
+        </div>
+      )}
+
+      {controllableRun && activeRunMode === "default" && store.pendingApprovalsCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-200/70 bg-indigo-50/60 px-5 py-2 text-xs text-indigo-950 dark:border-indigo-500/25 dark:bg-indigo-950/30 dark:text-indigo-100">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+            <span>
+              {t(
+                "当前为默认人工评审模式，可逐项确认，或一键切换为 Turbo 由模型自动评审并整体合并。",
+                "Running in Default manual-review mode. Review below or switch to Turbo for AI auto-review and branch merge."
+              )}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={switchingMode}
+            onClick={() => void handleToggleActiveRunMode("turbo")}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-white shadow-2xs transition hover:bg-amber-400 disabled:opacity-50 dark:text-zinc-950"
+          >
+            {switchingMode ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3 fill-current" />}
+            {t("切换为 Turbo 自动评审并合并", "Switch to Turbo Auto-Review & Merge")}
+          </button>
+        </div>
+      )}
+
       {/* Approval Kind Filter & Batch Approve Sub-bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/70 bg-white/50 px-5 py-2 dark:border-zinc-800/70 dark:bg-zinc-950/50">
         <div className="flex flex-wrap items-center gap-1">
@@ -324,6 +400,8 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
             const isSummarizing = Boolean(store.summarizingApprovalIds[app.id]);
             const recInfo = aiSummary ? recommendationBadge(aiSummary.recommendation, t) : null;
             const isContinued = payload.resolution_action === "continue_with_supplement";
+            const turboReviewed = isTurboReviewer(app.decided_by);
+            const turboReviewerLabel = parseTurboReviewerLabel(app.decided_by);
 
             const descTrimmed = app.description?.trim() ?? "";
             const handoffTrimmed = typeof payload.handoff_summary === "string" ? payload.handoff_summary.trim() : "";
@@ -341,6 +419,24 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                       {app.status !== "pending" && (
                         <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${ app.status === "approved" ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-300" : isContinued ? "bg-indigo-500/10 text-indigo-600 dark:text-indigo-300" : "bg-rose-500/10 text-rose-600 dark:text-rose-300" }`}>
                           {app.status === "approved" ? t("已批准", "Approved") : isContinued ? t("已补充继续推进", "Continued with Feedback") : app.status === "expired" ? t("已过期", "Expired") : t("已拒绝", "Rejected")}
+                        </span>
+                      )}
+                      {turboReviewed && (
+                        <span
+                          title={app.decided_by ?? undefined}
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/20 dark:text-amber-200"
+                        >
+                          <Zap className="h-2.5 w-2.5 shrink-0 fill-current" />
+                          <span>
+                            {app.status === "approved"
+                              ? t("Turbo AI 自动同意", "Turbo AI Auto-Approved")
+                              : t("Turbo AI 自动评审", "Turbo AI Reviewed")}
+                          </span>
+                          {turboReviewerLabel && (
+                            <span className="font-mono text-[9px] font-normal opacity-80">
+                              {turboReviewerLabel}
+                            </span>
+                          )}
                         </span>
                       )}
                       <span className="text-[11px] text-zinc-400">{formatRelativeTime(app.created_at)}</span>

@@ -20,6 +20,8 @@ export const MAX_CHILDREN_PER_PARENT = 3;
 
 export type RunStatus = "pending" | "running" | "paused" | "waiting_approval" | "completed" | "failed" | "cancelled";
 
+export type RunMode = "default" | "turbo";
+
 export type AgentProvider = "antigravity" | "codex" | "gemini" | "claude" | "custom" | "mock";
 
 export type AgentTransport = | "mcp_streamable_http"
@@ -61,7 +63,7 @@ export interface AntigravityProjectsResponse { available: boolean; host_project_
   projects: AntigravityProjectInfo[]; workspace_bindings: WorkspaceAntigravityBinding[]; }
 
 export interface Workspace { id: string; name: string; root_path: string; description?: string | null; default_isolation: IsolationMode;
-  antigravity_project_id?: string | null; created_at: string; updated_at: string; }
+  default_run_mode?: RunMode; antigravity_project_id?: string | null; created_at: string; updated_at: string; }
 
 export interface MasterContextDoc { id: string; workspace_id: string; slug: string; title: string; content: string; version: number; pinned: boolean; tags: string[];
   updated_by: string; created_at: string; updated_at: string; }
@@ -114,7 +116,7 @@ export interface CompiledPlan { plan_hash: string; workspace_id: string; entry_t
   context_plan: ContextPlanEntry[]; diagnostics: CompilerDiagnostic[]; has_errors: boolean; compiled_at: string; }
 
 export interface WorkflowRun { id: string; workspace_id: string; plan_hash: string; compiled_plan: CompiledPlan; status: RunStatus;
-  triggered_by: string; started_at?: string | null; finished_at?: string | null; created_at: string; }
+  run_mode?: RunMode; triggered_by: string; started_at?: string | null; finished_at?: string | null; created_at: string; }
 
 export interface RunStep { id: string; run_id: string; task_id: string; agent_id?: string | null; status: TaskStatus;
   worktree_path?: string | null; diff_summary?: string | null; handoff_summary?: string | null; error_message?: string | null; started_at?: string | null;
@@ -152,12 +154,13 @@ export interface AuditEvent { seq: number; id: string; workspace_id: string; run
 export interface HealthResponse { status: string; sqlite_wal?: boolean; version?: string; }
 
 export interface CreateWorkspaceRequest { name: string; root_path: string; description?: string; default_isolation?: IsolationMode;
-  antigravity_project_id?: string | null; resolve_existing?: boolean; }
+  default_run_mode?: RunMode; antigravity_project_id?: string | null; resolve_existing?: boolean; }
 
 export interface UpdateWorkspaceRequest { name?: string; root_path?: string; description?: string | null; default_isolation?: IsolationMode;
-  antigravity_project_id?: string | null; }
+  default_run_mode?: RunMode; antigravity_project_id?: string | null; }
 
-export interface ResolveWorkspaceRequest { root_path: string; name?: string; description?: string; default_isolation?: IsolationMode; antigravity_project_id?: string | null; }
+export interface ResolveWorkspaceRequest { root_path: string; name?: string; description?: string; default_isolation?: IsolationMode;
+  default_run_mode?: RunMode; antigravity_project_id?: string | null; }
 
 export interface ResolveWorkspaceProjectRequest { antigravity_project_id?: string | null; create_if_missing?: boolean; }
 
@@ -192,7 +195,7 @@ export interface WorkspaceSessionGroup { workspace: Workspace; normalized_root_p
 export interface WorkspaceSessionsResponse { workspaces: WorkspaceSessionGroup[]; }
 
 export interface CreateTaskByPathRequest extends CreateTaskRequest { working_path: string; workspace_name?: string; workspace_description?: string;
-  default_isolation?: IsolationMode; antigravity_project_id?: string | null; }
+  default_isolation?: IsolationMode; default_run_mode?: RunMode; antigravity_project_id?: string | null; }
 
 export interface CreateTaskByPathResponse { workspace: Workspace; workspace_created: boolean; normalized_root_path?: string; task: TaskNode; }
 
@@ -334,7 +337,9 @@ export interface CreateEdgeRequest { from_task_id: string; to_task_id: string; k
 
 export interface StartRunRequest { entry_task_ids: string[]; include_pinned_context?: boolean; triggered_by?: string;
   dispatch_mock_agents?: boolean; dispatch_live_agents?: boolean; reset_done_tasks?: boolean; resume_from_checkpoint?: boolean; supersede_active_runs?: boolean;
-  default_provider?: AgentProvider | null; default_model?: string | null; default_effort?: ReasoningEffort | null; }
+  default_provider?: AgentProvider | null; default_model?: string | null; default_effort?: ReasoningEffort | null; run_mode?: RunMode; }
+
+export interface UpdateRunModeRequest { run_mode: RunMode; actor?: string; }
 
 export interface RecoverRunOptions { force?: boolean; }
 

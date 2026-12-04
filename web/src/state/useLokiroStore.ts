@@ -33,6 +33,7 @@ import {
   type ResolveWorkspaceProjectResponse,
   type ResolveWorkspaceRequest,
   type ResolveWorkspaceResult,
+  type RunMode,
   type RunStep,
   type StartRunRequest,
   type SummarizeApprovalRequest,
@@ -60,6 +61,7 @@ import {
 } from "../utils/workspacePath";
 import { collectCascadeDeleteTaskIds } from "../utils/taskHierarchy";
 import { compactLocalTaskTitle, mergePreservedTaskDescription } from "../utils/taskTitle";
+import { normalizeRunMode } from "../utils/runMode";
 import { applyAuditEventToRunSteps, applyAuditEventToTasks, applyOfflineResumeRunState, deriveTaskActivities, sumRecoveryReportActions } from "./taskActivity";
 import {
   computeWorkspaceSummary, createWorkspaceSwitchResetState, DEFAULT_MAX_CACHED_AUDIT_EVENTS, mergeWorkspaceAuditEvents, persistActiveWorkspaceId, pruneWorkspaceSummaries, readPersistedWorkspaceId, readTabFromSearch, readTaskIdFromSearch, readWorkspaceIdFromSearch, resolveInitialWorkspaceId, syncNavigationStateToUrl, syncWorkspaceIdToUrl, WorkspaceSwitchCoordinator, type WorkspaceSummary,
@@ -103,9 +105,9 @@ function upsertById<T extends { id: string }>(prev: T[], incoming: readonly T[])
 
 const TASK_REFRESH_EVENTS = new Set([
   "orchestrator.step_dispatched", "task.created", "task.subtask_created", "task.updated", "task.deleted", "task.edge_deleted", "task.claimed", "task.handoff", "task.completed", "task.released", "task.failed", "task.decompose_completed", "task.decompose_failed", "approval.requested", "approval.resolved",
-  "approval.summarized", "approval.continued", "worktree.merge_started", "worktree.merged", "worktree.merge_conflict", "worktree.merge_conflict_resolved", "worktree.merge_conflict_escalated", "worktree.merge_failed", "worktree.removed",
+  "approval.summarized", "approval.continued", "turbo.review_started", "turbo.review_decided", "turbo.review_escalated", "worktree.merge_started", "worktree.merged", "worktree.merge_conflict", "worktree.merge_conflict_resolved", "worktree.merge_conflict_escalated", "worktree.merge_failed", "worktree.removed",
 ]);
-const APPROVAL_REFRESH_EVENTS = new Set(["worktree.merge_conflict_escalated", "worktree.merge_conflict_resolved", "task.updated", "task.deleted", "run.started", "run.cancelled", "run.failed"]);
+const APPROVAL_REFRESH_EVENTS = new Set(["worktree.merge_conflict_escalated", "worktree.merge_conflict_resolved", "task.updated", "task.deleted", "run.started", "run.mode_changed", "run.cancelled", "run.failed", "turbo.review_started", "turbo.review_decided", "turbo.review_escalated"]);
 const LEASE_AGENT_REFRESH_EVENTS = new Set(["task.claimed", "task.handoff", "task.completed", "task.released", "task.failed", "task.updated", "task.deleted", "run.step_recovered", "run.started", "run.cancelled", "run.failed", "run.completed"]);
 const DASHBOARD_REFRESH_EVENTS = new Set(["telemetry.usage_recorded", "run.completed", "task.handoff", "task.completed"]);
 
@@ -832,6 +834,38 @@ export function useLokiroStore() {
         if (curRunFinished && curRunId !== ev.run_id) { activeRunIdRef.current = ev.run_id; setActiveRunId(ev.run_id); }
       }
 
+      if (et === "run.mode_changed" && ev.run_id) {
+        const nextMode = normalizeRunMode(ev.payload?.run_mode);
+        setRuns((prev) => prev.map((r) => (r.id === ev.run_id ? { ...r, run_mode: nextMode } : r)));
+        notify(
+          "info",
+          nextMode === "turbo"
+            ? tr(`运行 #${ev.run_id.slice(0, 8)} 已切换为 Turbo 自动评审合并模式。`, `Run #${ev.run_id.slice(0, 8)} switched to Turbo auto-review & merge mode.`)
+            : tr(`运行 #${ev.run_id.slice(0, 8)} 已切回默认人工评审模式。`, `Run #${ev.run_id.slice(0, 8)} switched to Default human-review mode.`)
+        );
+      } else if (et === "turbo.review_decided") {
+        const decision = typeof ev.payload?.decision === "string" ? ev.payload.decision : "approve";
+        const conclusion = typeof ev.payload?.conclusion === "string" ? ev.payload.conclusion : "";
+        notify(
+          decision === "approve" ? "success" : "info",
+          decision === "approve"
+            ? tr(
+                `Turbo AI 已自动同意评审并触发合并${conclusion ? `：${conclusion.slice(0, 60)}` : "。"}`,
+                `Turbo AI auto-approved and triggered merge${conclusion ? `: ${conclusion.slice(0, 60)}` : "."}`
+              )
+            : tr("Turbo AI 已提交补充修正意见，任务将自动重跑。", "Turbo AI requested a supplemental revision pass.")
+        );
+      } else if (et === "turbo.review_escalated") {
+        const reason = typeof ev.payload?.reason === "string" ? ev.payload.reason : "";
+        notify(
+          "error",
+          tr(
+            `Turbo 自动评审已升级为人工处理${reason ? `：${reason.slice(0, 80)}` : "，请前往审批队列查看。"}`,
+            `Turbo review escalated to human approval${reason ? `: ${reason.slice(0, 80)}` : " — check Approvals queue."}`
+          )
+        );
+      }
+
       // Immediately patch task & runStep state from authoritative lifecycle events so the DAG
       // updates synchronously without waiting for the debounced REST refresh.
       setTasks((prev) => applyAuditEventToTasks(prev, ev));
@@ -1180,7 +1214,7 @@ export function useLokiroStore() {
       const nowIso = new Date().toISOString();
       const ws: Workspace = {
         id: makeId("ws"), name: req.name.trim() || deriveWorkspaceNameFromPath(normalized), root_path: normalized || req.root_path.trim(), description: req.description ?? null,
-        default_isolation: req.default_isolation ?? "git_worktree", antigravity_project_id: normalizedProjectId, created_at: nowIso, updated_at: nowIso,
+        default_isolation: req.default_isolation ?? "git_worktree", default_run_mode: normalizeRunMode(req.default_run_mode), antigravity_project_id: normalizedProjectId, created_at: nowIso, updated_at: nowIso,
       };
       const nextSlices = { ...demoSlicesRef.current, [ws.id]: emptyDemoSlice() };
       demoSlicesRef.current = nextSlices;
@@ -1247,6 +1281,7 @@ export function useLokiroStore() {
           : target.antigravity_project_id ?? null;
       const updated: Workspace = {
         ...target, name: payload.name !== undefined ? payload.name.trim() || target.name : target.name, root_path: normalizedRoot ?? target.root_path, description: payload.description !== undefined ? payload.description : target.description, default_isolation: payload.default_isolation ?? target.default_isolation,
+        default_run_mode: payload.default_run_mode !== undefined ? normalizeRunMode(payload.default_run_mode) : normalizeRunMode(target.default_run_mode),
         antigravity_project_id: nextProjectId, updated_at: new Date().toISOString(),
       };
       setWorkspaces((prev) => prev.map((w) => (w.id === id ? updated : w)));
@@ -1356,6 +1391,7 @@ export function useLokiroStore() {
               root_path: normalized,
               description: req.description,
               default_isolation: req.default_isolation ?? "git_worktree",
+              default_run_mode: req.default_run_mode,
               antigravity_project_id: normalizedProjectId,
               resolve_existing: true,
             });
@@ -1400,6 +1436,7 @@ export function useLokiroStore() {
         root_path: normalized,
         description: req.description ?? null,
         default_isolation: req.default_isolation ?? "git_worktree",
+        default_run_mode: normalizeRunMode(req.default_run_mode),
         antigravity_project_id: normalizedProjectId,
         created_at: nowIso,
         updated_at: nowIso,
@@ -2053,12 +2090,16 @@ export function useLokiroStore() {
       const isDepsSatisfied = (pt: (typeof plannedTasks)[number], completed: Set<string>) =>
         (pt.depends_on_task_ids ?? []).every((depId) => completed.has(depId) || !plannedIdSet.has(depId));
 
+      const activeWsObj = workspaces.find((w) => w.id === activeWorkspaceId);
+      const effectiveRunMode: RunMode = normalizeRunMode(req.run_mode ?? activeWsObj?.default_run_mode);
+
       const newRun: WorkflowRun = {
         id: runId,
         workspace_id: activeWorkspaceId,
         plan_hash: plan.plan_hash,
         compiled_plan: plan,
         status: "running",
+        run_mode: effectiveRunMode,
         triggered_by: req.triggered_by ?? "human_director",
         started_at: nowIso,
         created_at: nowIso,
@@ -2110,9 +2151,79 @@ export function useLokiroStore() {
       appendLocalAudit(
         "run.started",
         "human_director",
-        { entry_task_ids: req.entry_task_ids, plan_hash: plan.plan_hash, superseded_run_ids: supersededRunIds },
+        { entry_task_ids: req.entry_task_ids, plan_hash: plan.plan_hash, run_mode: effectiveRunMode, superseded_run_ids: supersededRunIds },
         { run_id: runId }
       );
+
+      if (effectiveRunMode === "turbo") {
+        // Offline Turbo mode: auto-review and approve pending workspace approvals linked to included tasks.
+        const demoReviewer = "turbo_reviewer:demo/auto";
+        const turboNowIso = new Date().toISOString();
+        const matchingPending = approvals.filter(
+          (a) =>
+            a.status === "pending" &&
+            (a.kind === "task_completion" || a.kind === "context_patch" || a.kind === "command_execution") &&
+            (!a.task_id || includedSet.has(a.task_id))
+        );
+        if (matchingPending.length > 0) {
+          const approvedTaskIds = new Set<string>();
+          setApprovals((prev) =>
+            prev.map((a) => {
+              if (!matchingPending.some((m) => m.id === a.id)) return a;
+              if (a.kind === "task_completion" && a.task_id) approvedTaskIds.add(a.task_id);
+              const aiSummary: ApprovalAiSummary = {
+                conclusion: tr("Turbo 演示评审通过，已自动合并并推进下游任务。", "Turbo demo review passed; auto-merged and advanced downstream tasks."),
+                highlights: [a.title],
+                verification: tr("演示校验通过", "Demo verification passed"),
+                risks: [],
+                recommendation: "approve",
+                recommendation_reason: tr("交付清晰且无阻塞风险，Turbo 自动同意。", "Deliverable clear with no blockers; Turbo auto-approved."),
+                provider: "demo",
+                model: "auto",
+                generated_at: turboNowIso,
+              };
+              return {
+                ...a,
+                run_id: runId,
+                status: "approved" as const,
+                decided_by: demoReviewer,
+                decision_note: `[Turbo AI Review] ${aiSummary.conclusion}`,
+                decided_at: turboNowIso,
+                payload: { ...(a.payload ?? {}), ai_summary: aiSummary },
+              };
+            })
+          );
+          if (approvedTaskIds.size > 0) {
+            for (const tid of approvedTaskIds) doneTaskIds.add(tid);
+            setTasks((prev) =>
+              prev.map((t) => (approvedTaskIds.has(t.id) ? { ...t, status: "done", kanban_column: "done" } : t))
+            );
+            setRunSteps((prev) =>
+              prev.map((s) =>
+                s.run_id === runId && approvedTaskIds.has(s.task_id)
+                  ? { ...s, status: "done", finished_at: turboNowIso }
+                  : s
+              )
+            );
+          }
+          for (const app of matchingPending) {
+            appendLocalAudit("turbo.review_started", "system:turbo_reviewer", { approval_id: app.id, kind: app.kind, task_id: app.task_id }, { run_id: runId, task_id: app.task_id, agent_id: app.agent_id });
+            appendLocalAudit(
+              "turbo.review_decided",
+              demoReviewer,
+              {
+                approval_id: app.id,
+                decision: "approve",
+                reviewer: demoReviewer,
+                model: "auto",
+                conclusion: tr("Turbo 演示评审通过，已自动合并并推进下游任务。", "Turbo demo review passed; auto-merged and advanced downstream tasks."),
+                reason: "auto-approved in demo turbo mode",
+              },
+              { run_id: runId, task_id: app.task_id, agent_id: app.agent_id }
+            );
+          }
+        }
+      }
 
       if (req.dispatch_mock_agents) {
         notify("info", tr("演示运行已启动 —— 正在按 DAG 依赖调度模拟 Agent...", "Demo run started — dispatching simulated Mock Agents along the DAG..."));
@@ -2243,6 +2354,46 @@ export function useLokiroStore() {
                       { task_status: "done", provider, actual_model: model, effective_model: model, handoff_summary: handoffSummary },
                       { run_id: runId, task_id: pt.task_id, agent_id: "agent-mock-1" }
                     );
+                    if (effectiveRunMode === "turbo" && pt.is_leaf) {
+                      const autoAppId = makeId("app");
+                      const autoNow = new Date().toISOString();
+                      const autoSummary: ApprovalAiSummary = {
+                        conclusion: handoffSummary,
+                        highlights: [`${pt.write_scope[0] ?? "workspace"} | 42 +++`],
+                        verification: tr("Turbo 演示自动验证通过", "Demo Turbo verification passed"),
+                        risks: [],
+                        recommendation: "approve",
+                        recommendation_reason: tr("模型自动审查通过并合并分支。", "Auto-approved and merged by Turbo reviewer."),
+                        provider: "demo",
+                        model: "auto",
+                        generated_at: autoNow,
+                      };
+                      setApprovals((prev) => [
+                        {
+                          id: autoAppId,
+                          workspace_id: activeWorkspaceId,
+                          run_id: runId,
+                          task_id: pt.task_id,
+                          agent_id: "agent-mock-1",
+                          kind: "task_completion",
+                          title: `Handoff Review: ${taskNode?.title ?? pt.task_id}`,
+                          description: handoffSummary,
+                          payload: { handoff_summary: handoffSummary, diff_summary: `${pt.write_scope[0] ?? "workspace"} | 42 +++`, ai_summary: autoSummary },
+                          status: "approved",
+                          decided_by: "turbo_reviewer:demo/auto",
+                          decision_note: `[Turbo AI Review] ${autoSummary.conclusion}`,
+                          created_at: autoNow,
+                          decided_at: autoNow,
+                        },
+                        ...prev,
+                      ]);
+                      appendLocalAudit(
+                        "turbo.review_decided",
+                        "turbo_reviewer:demo/auto",
+                        { approval_id: autoAppId, decision: "approve", reviewer: "turbo_reviewer:demo/auto", model: "auto", conclusion: autoSummary.conclusion, reason: autoSummary.recommendation_reason },
+                        { run_id: runId, task_id: pt.task_id, agent_id: "agent-mock-1" }
+                      );
+                    }
                     if (taskNode?.parent_task_id) {
                       mergeableItems.push(pt);
                       const pid = taskNode.parent_task_id;
@@ -2375,7 +2526,180 @@ export function useLokiroStore() {
 
       return newRun;
     },
-    [activeWorkspaceId, appendLocalAudit, backendMode, docs, edges, loadWorkspaceData, notify, runs, tasks]
+    [activeWorkspaceId, appendLocalAudit, approvals, backendMode, docs, edges, loadWorkspaceData, notify, runs, tasks, workspaces]
+  );
+
+  const updateRunMode = useCallback(
+    async (runId: string, runMode: RunMode): Promise<WorkflowRun> => {
+      const normalized = normalizeRunMode(runMode);
+      if (backendMode === "live") {
+        const reqWsId = activeWorkspaceId;
+        const reqSwitchGen = wsSyncRef.current.switchGen;
+        const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
+        const updated = await lokiroApi.updateRunMode(runId, { run_mode: normalized, actor: "human_director" });
+        if (!isCurrentWs()) return updated;
+        setRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
+        notify(
+          "success",
+          normalized === "turbo"
+            ? tr("已切换为 Turbo 模式，模型将自动评审并整体合并。", "Switched to Turbo mode — AI will auto-review and merge.")
+            : tr("已切回默认模式（用户自行评审）。", "Switched to Default mode (manual review).")
+        );
+        if (normalized === "turbo" && reqWsId) {
+          void loadWorkspaceData(reqWsId);
+        }
+        return updated;
+      }
+
+      const targetRun = runs.find((r) => r.id === runId);
+      if (!targetRun) {
+        throw new ApiError(tr("未找到目标工作流运行。", "Workflow run not found."), 404, "NOT_FOUND");
+      }
+      if (targetRun.status === "completed" || targetRun.status === "failed" || targetRun.status === "cancelled") {
+        throw new ApiError(tr("已结束的运行无法修改运行模式。", "Cannot change run mode on a finished run."), 409, "CONFLICT");
+      }
+
+      const prevMode = normalizeRunMode(targetRun.run_mode);
+      const updatedRun: WorkflowRun = { ...targetRun, run_mode: normalized };
+      setRuns((prev) => prev.map((r) => (r.id === runId ? updatedRun : r)));
+      appendLocalAudit(
+        "run.mode_changed",
+        "human_director",
+        { run_mode: normalized, previous_run_mode: prevMode },
+        { run_id: runId }
+      );
+
+      if (normalized === "turbo") {
+        const nowIso = new Date().toISOString();
+        const demoReviewer = "turbo_reviewer:demo/auto";
+        const pendingForRun = approvals.filter(
+          (a) =>
+            a.status === "pending" &&
+            (!a.run_id || a.run_id === runId) &&
+            (a.kind === "task_completion" || a.kind === "context_patch" || a.kind === "command_execution")
+        );
+        if (pendingForRun.length > 0) {
+          const pendingIds = new Set(pendingForRun.map((a) => a.id));
+          const approvedTaskIds = new Set(
+            pendingForRun
+              .filter((a) => a.kind === "task_completion" && a.task_id)
+              .map((a) => a.task_id as string)
+          );
+          setApprovals((prev) =>
+            prev.map((a) => {
+              if (!pendingIds.has(a.id)) return a;
+              const aiSummary: ApprovalAiSummary = {
+                conclusion: tr("Turbo 模式自动审查通过，已触发合并与父任务推进。", "Turbo auto-review approved; merging and advancing parent task."),
+                highlights: [a.title],
+                verification: tr("演示自动校验通过", "Demo auto-verification passed"),
+                risks: [],
+                recommendation: "approve",
+                recommendation_reason: tr("无明显阻塞风险，自动同意并合并。", "No blockers detected; auto-approved and merged."),
+                provider: "demo",
+                model: "auto",
+                generated_at: nowIso,
+              };
+              return {
+                ...a,
+                status: "approved" as const,
+                decided_by: demoReviewer,
+                decision_note: `[Turbo AI Review] ${aiSummary.conclusion}`,
+                decided_at: nowIso,
+                payload: { ...(a.payload ?? {}), ai_summary: aiSummary },
+              };
+            })
+          );
+
+          if (approvedTaskIds.size > 0) {
+            const nextTasksSnapshot = tasks.map((t) =>
+              approvedTaskIds.has(t.id) ? { ...t, status: "done" as const, kanban_column: "done" } : t
+            );
+            const doneSet = new Set(nextTasksSnapshot.filter((t) => t.status === "done" || t.status === "cancelled").map((t) => t.id));
+            const unlockedParentIds = new Set<string>();
+            for (const t of nextTasksSnapshot) {
+              if (t.status === "blocked" || t.status === "backlog") {
+                const children = nextTasksSnapshot.filter((c) => c.parent_task_id === t.id && c.status !== "cancelled");
+                if (children.length > 0 && children.some((c) => approvedTaskIds.has(c.id)) && children.every((c) => doneSet.has(c.id))) {
+                  unlockedParentIds.add(t.id);
+                }
+              }
+            }
+            setTasks(
+              nextTasksSnapshot.map((t) =>
+                unlockedParentIds.has(t.id)
+                  ? { ...t, status: "ready" as const, kanban_column: "ready", assigned_agent_id: null }
+                  : t
+              )
+            );
+            setRunSteps((prev) =>
+              prev.map((s) =>
+                s.run_id === runId && approvedTaskIds.has(s.task_id)
+                  ? { ...s, status: "done" as const, finished_at: nowIso }
+                  : s.run_id === runId && unlockedParentIds.has(s.task_id)
+                  ? { ...s, status: "ready" as const }
+                  : s
+              )
+            );
+            setRuns((prev) =>
+              prev.map((r) => (r.id === runId && r.status === "waiting_approval" ? { ...r, status: "running" } : r))
+            );
+          }
+
+          for (const app of pendingForRun) {
+            appendLocalAudit("turbo.review_started", "system:turbo_reviewer", { approval_id: app.id, kind: app.kind, task_id: app.task_id }, { run_id: runId, task_id: app.task_id, agent_id: app.agent_id });
+            appendLocalAudit(
+              "turbo.review_decided",
+              demoReviewer,
+              {
+                approval_id: app.id,
+                decision: "approve",
+                reviewer: demoReviewer,
+                model: "auto",
+                conclusion: tr("Turbo 模式自动审查通过，已触发合并与父任务推进。", "Turbo auto-review approved; merging and advancing parent task."),
+                reason: "auto-approved on switch to turbo",
+              },
+              { run_id: runId, task_id: app.task_id, agent_id: app.agent_id }
+            );
+            appendLocalAudit(
+              "approval.resolved",
+              demoReviewer,
+              { approval_id: app.id, kind: app.kind, status: "approved", task_status: app.kind === "task_completion" ? "done" : undefined },
+              { run_id: runId, task_id: app.task_id, agent_id: app.agent_id }
+            );
+          }
+        }
+      }
+
+      notify(
+        "success",
+        normalized === "turbo"
+          ? tr("演示运行已切换为 Turbo 自动评审合并模式。", "Demo run switched to Turbo auto-review & merge mode.")
+          : tr("演示运行已切回默认人工评审模式。", "Demo run switched to Default human-review mode.")
+      );
+      return updatedRun;
+    },
+    [activeWorkspaceId, appendLocalAudit, approvals, backendMode, loadWorkspaceData, notify, runs, tasks]
+  );
+
+  const setWorkspaceRunMode = useCallback(
+    async (runMode: RunMode, options: { syncActiveRun?: boolean } = {}) => {
+      const normalized = normalizeRunMode(runMode);
+      if (!activeWorkspaceId) return;
+      await updateWorkspace(activeWorkspaceId, { default_run_mode: normalized });
+      if (options.syncActiveRun !== false) {
+        const isControllable = (status: string) =>
+          status === "running" || status === "waiting_approval" || status === "paused";
+        const currentRun = activeRunId ? runs.find((r) => r.id === activeRunId) ?? null : null;
+        const targetRun =
+          currentRun && isControllable(currentRun.status)
+            ? currentRun
+            : runs.find((r) => isControllable(r.status)) ?? null;
+        if (targetRun && normalizeRunMode(targetRun.run_mode) !== normalized) {
+          await updateRunMode(targetRun.id, normalized);
+        }
+      }
+    },
+    [activeRunId, activeWorkspaceId, runs, updateRunMode, updateWorkspace]
   );
 
   const controlRun = useCallback(
@@ -3066,7 +3390,7 @@ export function useLokiroStore() {
     refreshWorkspaceSessions, loadTaskSession, postTaskSessionMessage, tasks, edges, docs, revisionsByDoc, proposals, runs, activeRun, activeRunId, selectRun, runSteps, agents, leases,
     channels, messagesByChannel, focusedChannelId, setFocusedChannelId, approvals, worktreeConflicts, pendingApprovalsCount, pendingProposalsCount, auditEvents, taskActivityById, runTaskActivityByKey, decomposingTaskIds,
     connectors, selectedTaskId, setSelectedTaskId, navigateToTask, openDiscussionChannel, compileModalEntryIds, setCompileModalEntryIds, lastCompiledPlan, connectOrRetry, createTask, createSubtask, generateTaskTitle,
-    decomposeTask, decomposeTasksBatch, updateTask, deleteTask, createEdge, deleteEdge, compileWorkflow, startWorkflowRun, controlRun, recoverRun, createContextDoc, updateContextDoc,
+    decomposeTask, decomposeTasksBatch, updateTask, deleteTask, createEdge, deleteEdge, compileWorkflow, startWorkflowRun, controlRun, updateRunMode, setWorkspaceRunMode, recoverRun, createContextDoc, updateContextDoc,
     loadDocRevisions, loadWorkspaceArchMap, loadTaskContextPacket, resolveProposal, loadChannelMessages, postHumanDirective, resolveApproval, summarizeApproval, summarizePendingApprovals, summarizingApprovalIds, summarizingAllApprovals, retryWorktreeConflict, releaseLease, initConnectors, createConnectorProfile, updateConnectorProfile, deleteConnectorProfile,
   };
 }

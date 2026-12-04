@@ -78,8 +78,8 @@ export function createDemoSnapshot(): DemoSnapshot {
   const ws2Id = "ws-atlas-payments";
 
   const workspaces: Workspace[] = [
-    { id: wsId, name: "lokiro-core-workspace", root_path: "D:/workspace/lokiro", description: "Multi-agent collaborative working space (Rust + rmcp + Axum + SQLite WAL + React DAG Console)", default_isolation: "git_worktree", created_at: iso(-7200), updated_at: iso(-120) },
-    { id: ws2Id, name: "atlas-payments", root_path: "D:/workspace/atlas-payments", description: "Payments settlement microservice & checkout SDK isolated in its own working directory", default_isolation: "git_worktree", created_at: iso(-5400), updated_at: iso(-60) },
+    { id: wsId, name: "lokiro-core-workspace", root_path: "D:/workspace/lokiro", description: "Multi-agent collaborative working space (Rust + rmcp + Axum + SQLite WAL + React DAG Console)", default_isolation: "git_worktree", default_run_mode: "default", created_at: iso(-7200), updated_at: iso(-120) },
+    { id: ws2Id, name: "atlas-payments", root_path: "D:/workspace/atlas-payments", description: "Payments settlement microservice & checkout SDK isolated in its own working directory", default_isolation: "git_worktree", default_run_mode: "default", created_at: iso(-5400), updated_at: iso(-60) },
   ];
 
   const docs: MasterContextDoc[] = [
@@ -127,8 +127,8 @@ export function createDemoSnapshot(): DemoSnapshot {
   const runId = "run-demo-01";
   const historyRunId = "run-demo-00";
   const runs: WorkflowRun[] = [
-    { id: runId, workspace_id: wsId, plan_hash: initialPlan.plan_hash, compiled_plan: initialPlan, status: "running", triggered_by: "human_director", started_at: iso(-600), finished_at: null, created_at: iso(-610) },
-    { id: historyRunId, workspace_id: wsId, plan_hash: historyPlan.plan_hash, compiled_plan: historyPlan, status: "completed", triggered_by: "human_director", started_at: iso(-5350), finished_at: iso(-2400), created_at: iso(-5380) },
+    { id: runId, workspace_id: wsId, plan_hash: initialPlan.plan_hash, compiled_plan: initialPlan, status: "running", run_mode: "default", triggered_by: "human_director", started_at: iso(-600), finished_at: null, created_at: iso(-610) },
+    { id: historyRunId, workspace_id: wsId, plan_hash: historyPlan.plan_hash, compiled_plan: historyPlan, status: "completed", run_mode: "default", triggered_by: "human_director", started_at: iso(-5350), finished_at: iso(-2400), created_at: iso(-5380) },
   ];
 
   const runSteps: Record<string, RunStep[]> = {
@@ -248,7 +248,7 @@ export function createDemoSnapshot(): DemoSnapshot {
 
   const ws2Plan = compilePlanLocally(ws2Id, ws2Tasks, ws2Edges, ws2Docs, { entry_task_ids: ["t-atlas-ledger"], include_pinned_context: true });
   const ws2RunId = "run-atlas-01";
-  const ws2Runs: WorkflowRun[] = [{ id: ws2RunId, workspace_id: ws2Id, plan_hash: ws2Plan.plan_hash, compiled_plan: ws2Plan, status: "running", triggered_by: "human_director", started_at: iso(-420), finished_at: null, created_at: iso(-430) }];
+  const ws2Runs: WorkflowRun[] = [{ id: ws2RunId, workspace_id: ws2Id, plan_hash: ws2Plan.plan_hash, compiled_plan: ws2Plan, status: "running", run_mode: "default", triggered_by: "human_director", started_at: iso(-420), finished_at: null, created_at: iso(-430) }];
   const ws2Channels: DiscussionChannel[] = [{ id: "ch-atlas-ledger", workspace_id: ws2Id, run_id: ws2RunId, name: "task:t-atlas-ledger", topic: "Session channel for Idempotent Ledger Settlement Pipeline", participant_task_ids: ["t-atlas-ledger", "t-atlas-webhook"], message_budget: 50, created_at: iso(-400) }];
   const ws2Messages: Record<string, DiscussionMessage[]> = {
     "ch-atlas-ledger": [

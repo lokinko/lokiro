@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, Link2, ListTodo, MessageSquare, MessagesSquare, Moon, MoreHorizontal, Pause, Play, Plug, Plus, RefreshCw, Settings2, Square, Sun,
+  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, Link2, ListTodo, MessageSquare, MessagesSquare, Moon, MoreHorizontal, Pause, Play, Plug, Plus, RefreshCw, Settings2, ShieldCheck, Square, Sun, Zap,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { formatWorkspacePathSummary, getWorkspaceAccent } from "../../state/workspaceSync";
-import type { ConsoleTab, Workspace } from "../../types";
+import type { ConsoleTab, RunMode, Workspace } from "../../types";
+import { normalizeRunMode } from "../../utils/runMode";
 import { deriveWorkspaceAntigravityBinding, normalizeWorkingPath, type DerivedWorkspaceAntigravityBinding } from "../../utils/workspacePath";
 import { WorkspaceCreateModal, WorkspaceSettingsModal } from "../shared/WorkspaceModals";
 
@@ -19,6 +20,7 @@ export function Header({ store }: HeaderProps) {
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [showNewWs, setShowNewWs] = useState(false);
   const [editingWsId, setEditingWsId] = useState<string | null>(null);
+  const [switchingRunMode, setSwitchingRunMode] = useState(false);
 
   const activeAccent = getWorkspaceAccent(store.activeWorkspace?.id ?? store.activeWorkspaceId);
   const activePathSummary = formatWorkspacePathSummary(store.activeWorkspace?.root_path, 2);
@@ -130,6 +132,25 @@ export function Header({ store }: HeaderProps) {
     store.activeRun && isControllableStatus(store.activeRun.status)
       ? store.activeRun
       : store.runs.find((r) => isControllableStatus(r.status)) ?? null;
+
+  const effectiveRunMode: RunMode = liveOrPausedRun
+    ? normalizeRunMode(liveOrPausedRun.run_mode ?? store.activeWorkspace?.default_run_mode)
+    : normalizeRunMode(store.activeWorkspace?.default_run_mode);
+
+  const handleSelectRunMode = async (mode: RunMode) => {
+    if (switchingRunMode || !store.activeWorkspace || effectiveRunMode === mode) return;
+    setSwitchingRunMode(true);
+    try {
+      await store.setWorkspaceRunMode(mode, { syncActiveRun: true });
+    } catch (err) {
+      store.notify(
+        "error",
+        err instanceof Error ? err.message : t("切换运行模式失败", "Failed to switch run mode")
+      );
+    } finally {
+      setSwitchingRunMode(false);
+    }
+  };
 
   const handleQuickControlRun = async (action: "pause" | "resume" | "cancel") => {
     if (!liveOrPausedRun) return;
@@ -431,8 +452,53 @@ export function Header({ store }: HeaderProps) {
             </div>
           </nav>
 
-          {/* Right: Active run, connection, language & theme */}
+          {/* Right: Run mode toggle, active run, connection, language & theme */}
           <div className="order-2 flex shrink-0 items-center gap-1.5 lg:order-3">
+            {store.activeWorkspace && (
+              <div
+                role="group"
+                aria-label={t("运行模式切换", "Run mode switcher")}
+                className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-zinc-100/80 p-0.5 text-[11px] dark:border-zinc-800 dark:bg-zinc-900/90"
+              >
+                <button
+                  type="button"
+                  disabled={switchingRunMode}
+                  aria-pressed={effectiveRunMode === "default"}
+                  onClick={() => void handleSelectRunMode("default")}
+                  title={t(
+                    "默认模式：用户自行评审确认后再合并分支并推进父任务",
+                    "Default mode: human review and approval before merging branches"
+                  )}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition disabled:opacity-60 ${
+                    effectiveRunMode === "default"
+                      ? "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100"
+                      : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  <ShieldCheck className="h-3 w-3 shrink-0" />
+                  <span className="hidden sm:inline">{t("默认", "Default")}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={switchingRunMode}
+                  aria-pressed={effectiveRunMode === "turbo"}
+                  onClick={() => void handleSelectRunMode("turbo")}
+                  title={t(
+                    "Turbo 模式：模型自动评审、同意并整体合并分支，自动推进父任务汇总",
+                    "Turbo mode: AI automatically reviews, approves, and merges branches"
+                  )}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition disabled:opacity-60 ${
+                    effectiveRunMode === "turbo"
+                      ? "bg-amber-500 text-white shadow-2xs dark:bg-amber-500 dark:text-zinc-950"
+                      : "text-zinc-500 hover:text-amber-600 dark:text-zinc-400 dark:hover:text-amber-300"
+                  }`}
+                >
+                  <Zap className={`h-3 w-3 shrink-0 ${effectiveRunMode === "turbo" ? "fill-current" : ""}`} />
+                  <span>Turbo</span>
+                </button>
+              </div>
+            )}
+
             {liveOrPausedRun && (
               <div
                 className={`hidden items-center gap-0.5 rounded-full border px-1.5 py-0.5 text-[11px] font-medium lg:inline-flex ${

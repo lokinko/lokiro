@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle, ChevronDown, FolderKanban, Link2, Loader2, RefreshCw, Search, Settings2, Sparkles, X,
+  AlertTriangle, ChevronDown, FolderKanban, Link2, Loader2, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, X, Zap,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import type { AntigravityProjectInfo, IsolationMode, Workspace } from "../../types";
+import type { AntigravityProjectInfo, IsolationMode, RunMode, Workspace } from "../../types";
+import { normalizeRunMode } from "../../utils/runMode";
 import {
   ANTIGRAVITY_STANDALONE_PROJECT_ID,
   antigravityProjectPathMatches,
@@ -215,6 +216,7 @@ export function WorkspaceCreateModal({ open, onClose, store }: WorkspaceCreateMo
   const [wsNameManuallyEdited, setWsNameManuallyEdited] = useState(false);
   const [wsDesc, setWsDesc] = useState("");
   const [wsIso, setWsIso] = useState<IsolationMode>("git_worktree");
+  const [wsRunMode, setWsRunMode] = useState<RunMode>("default");
   const [wsProjectId, setWsProjectId] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -286,6 +288,7 @@ export function WorkspaceCreateModal({ open, onClose, store }: WorkspaceCreateMo
         name: wsName.trim() || undefined,
         description: wsDesc.trim() || undefined,
         default_isolation: wsIso,
+        default_run_mode: wsRunMode,
         antigravity_project_id: wsProjectId.trim() || null,
       });
       setWsName("");
@@ -293,6 +296,7 @@ export function WorkspaceCreateModal({ open, onClose, store }: WorkspaceCreateMo
       setWsPath("");
       setWsDesc("");
       setWsIso("git_worktree");
+      setWsRunMode("default");
       setWsProjectId("");
       setShowAdvanced(false);
       onClose();
@@ -422,6 +426,48 @@ export function WorkspaceCreateModal({ open, onClose, store }: WorkspaceCreateMo
           )}
         </div>
 
+        <div>
+          <label className="mb-1.5 block font-medium text-zinc-700 dark:text-zinc-300">
+            {t("默认运行模式", "Default Run Mode")}
+          </label>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setWsRunMode("default")}
+              className={`rounded-xl border p-2.5 text-left transition ${
+                wsRunMode === "default"
+                  ? "border-indigo-500 bg-indigo-500/8 text-zinc-900 dark:border-indigo-400 dark:bg-indigo-500/15 dark:text-zinc-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <ShieldCheck className="h-3.5 w-3.5 text-indigo-500" />
+                <span>{t("默认模式 (Default)", "Default")}</span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug opacity-80">
+                {t("用户自行评审确认后再合并分支。", "Human reviews & approves before merging.")}
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWsRunMode("turbo")}
+              className={`rounded-xl border p-2.5 text-left transition ${
+                wsRunMode === "turbo"
+                  ? "border-amber-500 bg-amber-500/10 text-zinc-900 dark:border-amber-400 dark:bg-amber-500/15 dark:text-zinc-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Zap className="h-3.5 w-3.5 text-amber-500" />
+                <span>{t("Turbo 自动模式", "Turbo Auto")}</span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug opacity-80">
+                {t("模型自动同意评审并整体合并分支。", "AI auto-reviews, approves & merges branches.")}
+              </p>
+            </button>
+          </div>
+        </div>
+
         <button type="button" onClick={() => setShowAdvanced((v) => !v)} className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200">
           <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showAdvanced ? "rotate-180" : ""}`} />
           {t("更多选项（隔离模式、简介）", "More options (isolation, description)")}
@@ -466,6 +512,7 @@ export function WorkspaceSettingsModal({ workspace, onClose, store }: WorkspaceS
   const [editPath, setEditPath] = useState("");
   const [editDesc, setEditDesc] = useState("");
   const [editIso, setEditIso] = useState<IsolationMode>("git_worktree");
+  const [editRunMode, setEditRunMode] = useState<RunMode>("default");
   const [editProjectId, setEditProjectId] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
   const [syncingEdit, setSyncingEdit] = useState(false);
@@ -476,6 +523,7 @@ export function WorkspaceSettingsModal({ workspace, onClose, store }: WorkspaceS
     setEditPath(workspace.root_path);
     setEditDesc(workspace.description ?? "");
     setEditIso(workspace.default_isolation);
+    setEditRunMode(normalizeRunMode(workspace.default_run_mode));
     setEditProjectId(workspace.antigravity_project_id ?? "");
     void store.refreshAntigravityProjects({ silent: true });
 
@@ -516,6 +564,7 @@ export function WorkspaceSettingsModal({ workspace, onClose, store }: WorkspaceS
         root_path: editPath.trim(),
         description: editDesc.trim() || null,
         default_isolation: editIso,
+        default_run_mode: editRunMode,
         antigravity_project_id: editProjectId.trim() || null,
       });
       onClose();
@@ -578,6 +627,48 @@ export function WorkspaceSettingsModal({ workspace, onClose, store }: WorkspaceS
               <option value="shared_lock">{t("共享文件锁", "Shared Lock")}</option>
               <option value="read_only">{t("只读", "Read Only")}</option>
             </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1.5 block font-medium text-zinc-700 dark:text-zinc-300">
+            {t("默认运行模式", "Default Run Mode")}
+          </label>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setEditRunMode("default")}
+              className={`rounded-xl border p-2.5 text-left transition ${
+                editRunMode === "default"
+                  ? "border-indigo-500 bg-indigo-500/8 text-zinc-900 dark:border-indigo-400 dark:bg-indigo-500/15 dark:text-zinc-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <ShieldCheck className="h-3.5 w-3.5 text-indigo-500" />
+                <span>{t("默认模式 (Default)", "Default")}</span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug opacity-80">
+                {t("用户自行评审确认后再合并分支。", "Human reviews & approves before merging.")}
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditRunMode("turbo")}
+              className={`rounded-xl border p-2.5 text-left transition ${
+                editRunMode === "turbo"
+                  ? "border-amber-500 bg-amber-500/10 text-zinc-900 dark:border-amber-400 dark:bg-amber-500/15 dark:text-zinc-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Zap className="h-3.5 w-3.5 text-amber-500" />
+                <span>{t("Turbo 自动模式", "Turbo Auto")}</span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug opacity-80">
+                {t("模型自动同意评审并整体合并分支。", "AI auto-reviews, approves & merges branches.")}
+              </p>
+            </button>
           </div>
         </div>
 

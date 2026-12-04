@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import type { ApprovalKind, ApprovalPolicy, DiscoveryMode, EdgeKind, IsolationMode, RunStatus, TaskAuthorType, TaskStatus } from "../types";
+import type { ApprovalKind, ApprovalPolicy, DiscoveryMode, EdgeKind, IsolationMode, RunMode, RunStatus, TaskAuthorType, TaskStatus } from "../types";
 
 export type Locale = "zh" | "en";
 
@@ -12,6 +12,8 @@ interface I18nContextValue {
   taskStatusLabel: (status: TaskStatus, short?: boolean) => string;
   taskPhaseLabel: (phase: string, mergeStatus?: string) => string;
   runStatusLabel: (status: RunStatus) => string;
+  runModeLabel: (mode?: RunMode | null) => string;
+  runModeDescription: (mode?: RunMode | null) => string;
   isolationLabel: (mode: IsolationMode) => string;
   edgeKindLabel: (kind: EdgeKind) => string;
   discoveryModeLabel: (mode: DiscoveryMode) => string;
@@ -76,6 +78,14 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     return locale === "zh" ? pair[0] : pair[1];
   };
 
+  const runModeLabel = (mode?: RunMode | null): string =>
+    mode === "turbo" ? t("Turbo 模式", "Turbo") : t("默认模式", "Default");
+
+  const runModeDescription = (mode?: RunMode | null): string =>
+    mode === "turbo"
+      ? t("模型自动同意评审并整体合并", "AI auto-reviews, approves & merges branches")
+      : t("用户自行评审确认", "Human review before merging");
+
   const isolationLabel = (mode: IsolationMode): string => { if (mode === "git_worktree") return t("Git 工作树", "GitWorktree"); if (mode === "read_only") return t("只读", "ReadOnly"); return t("共享文件锁", "SharedLock"); };
 
   const edgeKindLabel = (kind: EdgeKind): string => { if (kind === "artifact_handoff") return t("产物交接", "ArtifactHandoff"); if (kind === "soft_context") return t("软上下文", "SoftContext"); return t("硬依赖", "HardDep"); };
@@ -104,7 +114,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const wsStateLabel = (state: string): string => { if (state === "connected") return t("实时", "Live"); if (state === "connecting") return t("连接中...", "Connecting..."); if (state === "reconnecting") return t("重连中...", "Reconnecting..."); return t("已断开", "Disconnected"); };
 
-  return (<I18nContext.Provider value={{ locale, setLocale, toggleLocale, t, tr: t, taskStatusLabel, taskPhaseLabel, runStatusLabel, isolationLabel, edgeKindLabel, discoveryModeLabel, approvalPolicyLabel, approvalKindLabel, authorLabel, wsStateLabel, }} > {children} </I18nContext.Provider>);
+  return (<I18nContext.Provider value={{ locale, setLocale, toggleLocale, t, tr: t, taskStatusLabel, taskPhaseLabel, runStatusLabel, runModeLabel, runModeDescription, isolationLabel, edgeKindLabel, discoveryModeLabel, approvalPolicyLabel, approvalKindLabel, authorLabel, wsStateLabel, }} > {children} </I18nContext.Provider>);
 }
 
 export function useI18n(): I18nContextValue {

@@ -10,9 +10,9 @@ import type {
   ResolvePatchProposalRequest, ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest,
   ResolveWorkspaceResult, RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse,
   SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskContextPacketPreview, TaskEdge, TaskNode,
-  TaskSessionDetail, UpdateConnectorProfileRequest, UpdateContextDocRequest, UpdateTaskRequest, UpdateWorkspaceRequest,
-  WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse, WorkspaceSessionGroup,
-  WorkspaceSessionsResponse, WorktreeMergeConflict,
+  TaskSessionDetail, UpdateConnectorProfileRequest, UpdateContextDocRequest, UpdateRunModeRequest, UpdateTaskRequest,
+  UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse,
+  WorkspaceSessionGroup, WorkspaceSessionsResponse, WorktreeMergeConflict,
 } from "../types";
 import { computeWorkspaceSummary, type WorkspaceSummary } from "../state/workspaceSync";
 
@@ -232,6 +232,7 @@ export const lokiroApi = {
     return { run: flat, steps: flat.steps ?? [] };
   },
   pauseRun: (runId: string) => post<WorkflowRun>(`/api/v1/runs/${enc(runId)}/pause`),
+  updateRunMode: (runId: string, payload: UpdateRunModeRequest) => patch<WorkflowRun>(`/api/v1/runs/${enc(runId)}/mode`, payload),
   resumeRun: (runId: string) => post<WorkflowRun>(`/api/v1/runs/${enc(runId)}/resume`),
   cancelRun: (runId: string) => post<WorkflowRun>(`/api/v1/runs/${enc(runId)}/cancel`),
   recoverRun: (runId: string, options?: { force?: boolean }) =>
