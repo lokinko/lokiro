@@ -1046,13 +1046,18 @@ pub(super) async fn coalesced_advance_and_dispatch(
         }
 
         if advance {
-            if !is_run_decomposing(&state.store, run_id).await && !run_has_in_flight_merges(state, run_id).await {
-                if let Err(err) = state.store.advance_run(run_id).await {
+            let has_in_flight_merges = run_has_in_flight_merges(state, run_id).await;
+            if !is_run_decomposing(&state.store, run_id).await {
+                if !has_in_flight_merges
+                    && let Err(err) = state.store.advance_run(run_id).await
+                {
                     tracing::debug!(run_id = %run_id, context = %cur_context, error = %err, "coalesced advance_run failed");
                 }
                 if let Some(ref ws_id) = workspace_id {
                     state.reconcile_workspace_leases(ws_id).await;
                 }
+                // Even while one branch has an in-flight merge, immediately dispatch any
+                // independent branches whose steps are already Ready.
                 let mode = run_dispatch_mode(&state.store, run_id).await;
                 dispatch_run_for_mode(state, run_id, mode, &cur_context).await;
             }
@@ -1113,8 +1118,10 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                     state.in_flight_steps.lock().await.contains(&(rid.clone(), tid.clone()))
                 } else { false };
                 if defer_to_in_flight_worker { return; }
-                if run_has_in_flight_merges(state, rid).await { return; }
-                coalesced_advance_and_dispatch(state, rid, !is_decomposing, None, &ev.event_type).await;
+                let has_in_flight_merges = run_has_in_flight_merges(state, rid).await;
+                // Do not let an in-flight merge on one branch block dispatching independent Ready branches.
+                let should_advance = !is_decomposing && !has_in_flight_merges;
+                coalesced_advance_and_dispatch(state, rid, should_advance, None, &ev.event_type).await;
             }
         }
         "task.updated" => {
@@ -1272,7 +1279,10 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
                 let _ = state.store.advance_run(rid).await;
                 state.reconcile_workspace_leases(&approval.workspace_id).await;
             }
-        } else { state.reconcile_workspace_leases(&approval.workspace_id).await; }
+        } else {
+            state.reconcile_workspace_leases(&approval.workspace_id).await;
+            coalesced_advance_and_dispatch(state, rid, false, Some(approval.workspace_id.clone()), "approval.resolved_while_merging").await;
+        }
     } else if approval.kind == ApprovalKind::FileConflictOverride
         && let Some(conflict_id) = approval.payload.get("conflict_id").and_then(Value::as_str)
     {

@@ -122,12 +122,14 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn remove(&self, key: &K) {
         if let Ok(mut guard) = self.inner.write() {
             guard.remove(key);
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn clear(&self) {
         if let Ok(mut guard) = self.inner.write() {
             guard.clear();

@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection, SqliteExecutor};
 use uuid::Uuid;
@@ -13,7 +13,6 @@ use lokiro_core::{
     DiscussionChannel, DiscussionMessage, FileLease, LlmUsageRecord, LokiroError, LokiroResult,
     MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, RunStatus, RunStep,
     TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, Workspace,
-    compiler::scopes_overlap,
 };
 
 use super::{
@@ -71,21 +70,8 @@ pub(super) fn clean_opt_str(val: Option<&str>) -> Option<String> {
     val.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
 }
 
-pub(super) fn json_object_map(val: Value) -> Map<String, Value> {
-    match val { Value::Object(map) => map, _ => Map::new() }
-}
-
 pub(super) fn truncate_repo_text(input: &str, max_bytes: usize) -> String {
     lokiro_core::truncate_utf8_bytes(input, max_bytes, "... [truncated]")
-}
-
-pub(super) fn dedup_strs(ids: &[String]) -> Vec<&str> {
-    let mut seen = HashSet::with_capacity(ids.len());
-    ids.iter().map(String::as_str).filter(|id| seen.insert(*id)).collect()
-}
-
-pub(super) fn sql_placeholders(n: usize) -> String {
-    std::iter::repeat_n("?", n).collect::<Vec<_>>().join(", ")
 }
 
 // -------------------------------------------------------------------------
@@ -189,59 +175,6 @@ pub(super) async fn insert_approval_tx(conn: &mut SqliteConnection, req: &Approv
     .bind(req.status.as_str()).bind(&req.decided_by).bind(&req.decision_note)
     .bind(fmt_dt(req.created_at)).bind(req.decided_at.map(fmt_dt))
     .execute(conn).await.map_err(map_sqlx_err)?;
-    Ok(())
-}
-
-pub(super) async fn insert_edge_tx(conn: &mut SqliteConnection, edge: &TaskEdge) -> LokiroResult<()> {
-    sqlx::query(
-        "INSERT INTO task_edges (id, workspace_id, from_task_id, to_task_id, kind, condition, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&edge.id).bind(&edge.workspace_id).bind(&edge.from_task_id).bind(&edge.to_task_id)
-    .bind(edge.kind.as_str()).bind(&edge.condition).bind(fmt_dt(edge.created_at))
-    .execute(conn).await.map_err(map_sqlx_err)?;
-    Ok(())
-}
-
-pub(super) async fn insert_lease_tx(conn: &mut SqliteConnection, lease: &FileLease) -> LokiroResult<()> {
-    sqlx::query(
-        "INSERT INTO file_leases (id, workspace_id, run_id, task_id, agent_id, glob_pattern, exclusive, acquired_at, expires_at, released_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-    )
-    .bind(&lease.id).bind(&lease.workspace_id).bind(&lease.run_id).bind(&lease.task_id)
-    .bind(&lease.agent_id).bind(&lease.glob_pattern).bind(i64::from(lease.exclusive))
-    .bind(fmt_dt(lease.acquired_at)).bind(fmt_dt(lease.expires_at))
-    .execute(conn).await.map_err(map_sqlx_err)?;
-    Ok(())
-}
-
-pub(super) async fn check_lease_conflicts_tx(
-    conn: &mut SqliteConnection, workspace_id: &str, task_id: &str, patterns: &[String], exclusive: bool, now_str: &str,
-) -> LokiroResult<()> {
-    let active = list_mapped(
-        &mut *conn,
-        "SELECT * FROM file_leases WHERE workspace_id = ? AND task_id <> ? AND released_at IS NULL AND expires_at > ?",
-        &[workspace_id, task_id, now_str],
-        row_to_lease,
-    ).await?;
-    for other in active {
-        if (exclusive || other.exclusive) && scopes_overlap(patterns, std::slice::from_ref(&other.glob_pattern)) {
-            return Err(LokiroError::LeaseDenied(format!(
-                "pattern {:?} conflicts with active lease '{}' owned by agent '{}' on task '{}'",
-                patterns, other.glob_pattern, other.agent_id, other.task_id
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub(super) async fn upsert_pending_worktree_merge_tx<'e, E: SqliteExecutor<'e>>(
-    exec: E, rec: &PendingWorktreeMergeRecord,
-) -> LokiroResult<()> {
-    sqlx::query(
-        "INSERT INTO pending_worktree_merges (run_id, task_id, repo_root, worktree_path, branch, target_branch, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, task_id) DO UPDATE SET repo_root = excluded.repo_root, worktree_path = excluded.worktree_path, branch = excluded.branch, target_branch = excluded.target_branch, created_at = excluded.created_at",
-    )
-    .bind(&rec.run_id).bind(&rec.task_id).bind(&rec.repo_root).bind(&rec.worktree_path)
-    .bind(&rec.branch).bind(&rec.target_branch).bind(fmt_dt(rec.created_at))
-    .execute(exec).await.map_err(map_sqlx_err)?;
     Ok(())
 }
 

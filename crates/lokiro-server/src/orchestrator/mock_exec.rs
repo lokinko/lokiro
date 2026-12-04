@@ -226,7 +226,11 @@ impl MockRuntimeCallbacks for StoreMockCallbacks {
             let pre_registered_merge = worktree.as_ref().map(|(wt_info, target_branch)| { PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.clone(), task_id: task_id.clone() } });
             if has_commit
                 && let Some(ref merge_item) = pre_registered_merge
-            { let _ = persist_pending_worktree_merge(&state.store, merge_item).await; }
+            {
+                let _ = persist_pending_worktree_merge(&state.store, merge_item).await;
+            } else if !has_commit && pre_registered_merge.is_some() {
+                let _ = take_pending_worktree_merge_item(&state.store, &run_id, &task_id).await;
+            }
 
             let handoff = match state.store.submit_task_handoff(&workspace_id, Some(&run_id), &task_id, &agent_id, &summary, diff_summary.as_deref(), false).await
             {

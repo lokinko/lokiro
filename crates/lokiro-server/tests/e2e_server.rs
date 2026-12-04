@@ -610,30 +610,28 @@ async fn e2e_root_to_two_branches_antigravity_live_dispatch() {
     let steps = detail["steps"].as_array().unwrap(); assert_eq!(steps.len(), 7); assert!(steps.iter().all(|s| s["status"] == "done"));
 
     // Stage 1: 3 Top-Down conversations (t0, t1a, t1b)
-    // Stage 2: 2 shared sibling leaf conversations (t1a leaves + t1b leaves) + 2 branches (t1a, t1b) + 1 root (t0) = 8
-    assert_eq!(create_count.load(Ordering::SeqCst), 8);
+    // Stage 2: 4 parallel sibling leaf conversations (2 under t1a + 2 under t1b) + 2 branches (t1a, t1b) + 1 root (t0) = 10
+    assert_eq!(create_count.load(Ordering::SeqCst), 10);
 
-    // Verify sibling leaves under t1a & t1b shared one conversation per parent
+    // Verify sibling leaves under t1a & t1b executed in independent parallel conversations by default
     let timeline = api_get(addr, &format!("/api/v1/runs/{run_id}/timeline")).await;
     let events = timeline.as_array().unwrap();
-    let mut convs_by_parent: std::collections::HashMap<String, std::collections::BTreeSet<String>> = std::collections::HashMap::new();
-    let mut shared_tasks = std::collections::BTreeSet::new();
+    let leaf_ids_set: std::collections::HashSet<String> = detail["run"]["compiled_plan"]["leaf_task_ids"]
+        .as_array().unwrap().iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect();
+    let mut leaf_convs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for ev in events {
         if ev["event_type"] == "task.conversation_state"
             && ev["payload"]["phase"] == "executing"
-            && ev["payload"]["shared_conversation"] == true
-            && let (Some(pid), Some(cid), Some(tid)) = (
-                ev["payload"]["shared_parent_task_id"].as_str(), ev["payload"]["conversation_id"].as_str(), ev["task_id"].as_str(),
-            )
+            && let (Some(tid), Some(cid)) = (ev["task_id"].as_str(), ev["payload"]["conversation_id"].as_str())
+            && leaf_ids_set.contains(tid)
         {
-            convs_by_parent.entry(pid.to_string()).or_default().insert(cid.to_string());
-            shared_tasks.insert(tid.to_string());
+            assert_ne!(ev["payload"]["shared_conversation"], true, "default Antigravity siblings must run independently: {ev}");
+            leaf_convs.insert(tid.to_string(), cid.to_string());
         }
     }
-    assert_eq!(shared_tasks.len(), 4, "expected all 4 leaves in shared sibling conversations: {timeline}");
-    assert_eq!(convs_by_parent.get(t1a).map(|s| s.len()), Some(1));
-    assert_eq!(convs_by_parent.get(t1b).map(|s| s.len()), Some(1));
-    assert_ne!(convs_by_parent.get(t1a), convs_by_parent.get(t1b), "different parents should still use separate shared conversations");
+    assert_eq!(leaf_convs.len(), 4, "expected all 4 leaves to execute independently: {timeline}");
+    let unique_convs: std::collections::HashSet<&String> = leaf_convs.values().collect();
+    assert_eq!(unique_convs.len(), 4, "each sibling leaf should have its own parallel conversation: {leaf_convs:?}");
     // .agents/mcp_config.json was automatically written for the workspace
     assert!(temp_ws.path.join(".agents").join("mcp_config.json").exists());
 
@@ -1106,7 +1104,7 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
     // Verify CreateConversation calls for the run all received model="flash" and Root prompt got full context
     {
         let calls = recorded_creates.lock().unwrap();
-        assert_eq!(calls.len(), 2, "expected 2 CreateConversation calls (1 shared sibling leaf batch + 1 Root), got {}", calls.len());
+        assert_eq!(calls.len(), 3, "expected 3 CreateConversation calls (2 independent parallel leaves + 1 Root), got {}", calls.len());
         for c in calls.iter() { assert_eq!(c["model"], "flash", "expected run-level flash override: {c}"); }
         let root_call = calls.iter().find(|c| {
                 c["prompt"][0]["text"].as_str().is_some_and(|p| p.contains(&format!("You are executing Lokiro workflow task `{root_id}`")))
@@ -1131,11 +1129,11 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
     let exec_conv_states: Vec<&Value> = events.iter()
         .filter(|e| { e["event_type"] == "task.conversation_state" && e["payload"]["phase"] == "executing" }).collect();
     assert!(!exec_conv_states.is_empty(), "expected executing task.conversation_state events in run timeline: {timeline}");
-    let l1_conv = exec_conv_states.iter().find(|e| e["task_id"] == leaf1_id && e["payload"]["shared_conversation"] == true)
-        .and_then(|e| e["payload"]["conversation_id"].as_str()).expect("expected leaf1 shared_conversation event");
-    let l2_conv = exec_conv_states.iter().find(|e| e["task_id"] == leaf2_id && e["payload"]["shared_conversation"] == true)
-        .and_then(|e| e["payload"]["conversation_id"].as_str()).expect("expected leaf2 shared_conversation event");
-    assert_eq!(l1_conv, l2_conv, "expected sibling leaves l1 & l2 to share one conversation_id");
+    let l1_conv = exec_conv_states.iter().find(|e| e["task_id"] == leaf1_id)
+        .and_then(|e| e["payload"]["conversation_id"].as_str()).expect("expected leaf1 conversation event");
+    let l2_conv = exec_conv_states.iter().find(|e| e["task_id"] == leaf2_id)
+        .and_then(|e| e["payload"]["conversation_id"].as_str()).expect("expected leaf2 conversation event");
+    assert_ne!(l1_conv, l2_conv, "expected sibling leaves l1 & l2 to run in independent parallel conversations by default");
 
     // 2. Test DecomposeTaskRequest provider/model override ("antigravity" / "pro")
     let fresh_id = create_task_id(addr, &ws_id, json!({ "title": "Fresh Human Feature", "description": "Needs Antigravity Pro decomposition", "status": "ready" })).await;
@@ -1568,12 +1566,14 @@ async fn e2e_context_inheritance_and_batch_parallel_decompose() {
     let _ = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/context/docs"), json!({ "slug": "arch-spec", "title": "Architecture Spec", "content": "Always share token validation across services.", "pinned": true }), 201).await;
 
     let mut tids = Vec::new();
-    for (title, scope) in [
-        ("Build Service", "crates/root/**"), ("Branch A", "crates/a/**"), ("Branch B", "crates/b/**"),
+    for (title, scope, meta) in [
+        ("Build Service", "crates/root/**", json!({})),
+        ("Branch A", "crates/a/**", json!({ "shared_conversation_mode": "shared_batch" })),
+        ("Branch B", "crates/b/**", json!({})),
     ] {
         let t = http_request(
             addr, "POST", &format!("/api/v1/workspaces/{ws_id}/tasks"),
-            Some(json!({ "title": title, "description": format!("Implement {title}"), "status": "ready", "isolation_mode": "shared_lock", "preferred_provider": "antigravity", "write_scope": [scope] })),
+            Some(json!({ "title": title, "description": format!("Implement {title}"), "status": "ready", "isolation_mode": "shared_lock", "preferred_provider": "antigravity", "write_scope": [scope], "metadata": meta })),
         ).await;
         assert_eq!(t.status, 201);
         tids.push(t.json()["id"].as_str().unwrap().to_owned());
@@ -3584,7 +3584,7 @@ async fn e2e_retry_worktree_conflict_endpoint_settles_override_approval_and_unlo
 
     let deadline_m1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
     loop {
-        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap_or_default();
         if content.contains(expected_first_marker) { break; }
         assert!(Instant::now() < deadline_m1);
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -4337,7 +4337,10 @@ async fn e2e_concise_titles_native_generation_backfill_and_generate_endpoint() {
         })).await;
 
     // Create a shared-group parent with two disjoint sibling subtasks (both approval_policy=none)
-    let sg_parent_id = create_task_id(addr, &ws_id, json!({ "title": "这个共享父任务本身有一个非常非常长而且超过四十四宽度单位的原始标题用于在共享会话执行时验证标题回填能力", "description": "", "isolation_mode": "shared_lock", "approval_policy": "none", "preferred_provider": "antigravity" })).await;
+    let sg_parent_id = create_task_id(addr, &ws_id, json!({
+            "title": "这个共享父任务本身有一个非常非常长而且超过四十四宽度单位的原始标题用于在共享会话执行时验证标题回填能力", "description": "", "isolation_mode": "shared_lock", "approval_policy": "none", "preferred_provider": "antigravity",
+            "metadata": { "shared_conversation_mode": "shared_batch" }
+        })).await;
 
     for (title, scope) in [
         ("Sibling One", "crates/s1/**"), ("Sibling Two", "crates/s2/**"),
@@ -5569,4 +5572,94 @@ async fn run_mode_rest_endpoints_workspace_defaults_inheritance_override_and_ter
     )
     .await;
     assert_eq!(err_body["code"], "CONFLICT");
+}
+
+#[tokio::test]
+async fn e2e_antigravity_explicit_shared_batch_mode_batches_siblings() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (ls_listener, ls_addr) = bind_mock().await;
+    let create_count = Arc::new(AtomicUsize::new(0));
+    let create_count_srv = Arc::clone(&create_count);
+    let ls_server = tokio::spawn(async move {
+        let mut seq = 0usize;
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else { break; };
+            let create_ref = Arc::clone(&create_count_srv);
+            seq += 1;
+            let local_seq = seq;
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let Ok(n) = sock.read(&mut buf).await else { return; };
+                if n == 0 { return; }
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp_body = if req_text.contains("CreateConversation") {
+                    let idx = create_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    conv_json(format!("conv-sb-{idx}"), "RUN_STATE_RUNNING", "")
+                } else {
+                    let body_part = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let cid = serde_json::from_str::<Value>(body_part).ok()
+                        .and_then(|v| v.get("conversationId").and_then(Value::as_str).map(ToString::to_string))
+                        .unwrap_or_else(|| format!("conv-sb-{local_seq}"));
+                    conv_json(cid, "RUN_STATE_IDLE", "Shared batch completed")
+                };
+                write_http_json(&mut sock, 200, &resp_body).await;
+            });
+        }
+    });
+
+    let temp_ws = TempDirGuard::new("lokiro-e2e-shared-batch");
+    let db_path = temp_ws.path.join("test.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"), "test-csrf", Some("proj-sb".to_string()),
+        ).with_poll_interval(Duration::from_millis(15)),
+    );
+
+    let ws_id = create_ws_body(addr, json!({ "name": "sb-ws", "root_path": temp_ws.path.to_string_lossy(), "default_isolation": "shared_lock" })).await;
+    let root_id = create_task_id(addr, &ws_id, json!({
+        "title": "Shared Batch Parent", "status": "ready", "preferred_provider": "antigravity",
+        "metadata": { "shared_conversation_mode": "shared_batch" }
+    })).await;
+
+    let mut leaf_ids = Vec::new();
+    for (title, scope) in [("Batch Leaf A", "src/a.rs"), ("Batch Leaf B", "src/b.rs")] {
+        let sub = api_post(addr, &format!("/api/v1/tasks/{root_id}/subtasks"), json!({
+            "title": title, "description": "Explicit shared_batch sibling", "created_by_type": "agent",
+            "created_by_id": "planner", "approval_policy": "on_complete", "preferred_provider": "antigravity",
+            "write_scope": [scope]
+        }), 201).await;
+        // Parent's `shared_conversation_mode` must automatically inherit to child subtasks!
+        assert_eq!(sub["task"]["metadata"]["shared_conversation_mode"], "shared_batch");
+        leaf_ids.push(jid(&sub["task"]));
+    }
+
+    let start = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({
+        "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true
+    }), 201).await;
+    let run_id = jid(&start["run"]);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let d = api_get(addr, &format!("/api/v1/runs/{run_id}")).await;
+        let in_rev = d["steps"].as_array().unwrap().iter().filter(|s| s["status"] == "in_review").count();
+        if in_rev == 2 { break; }
+        assert!(Instant::now() < deadline, "timed out waiting for shared_batch leaves in_review: {d}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Only 1 CreateConversation call was issued for both siblings in explicit `shared_batch` mode!
+    assert_eq!(create_count.load(Ordering::SeqCst), 1);
+    let timeline = api_get(addr, &format!("/api/v1/runs/{run_id}/timeline")).await;
+    let events = timeline.as_array().unwrap();
+    let c0 = events.iter().find(|e| e["event_type"] == "task.conversation_state" && e["task_id"] == leaf_ids[0] && e["payload"]["shared_conversation"] == true)
+        .and_then(|e| e["payload"]["conversation_id"].as_str()).expect("leaf 0 shared conv");
+    let c1 = events.iter().find(|e| e["event_type"] == "task.conversation_state" && e["task_id"] == leaf_ids[1] && e["payload"]["shared_conversation"] == true)
+        .and_then(|e| e["payload"]["conversation_id"].as_str()).expect("leaf 1 shared conv");
+    assert_eq!(c0, c1, "explicit shared_batch siblings must share one conversation");
+
+    ls_server.abort();
 }

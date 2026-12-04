@@ -3697,3 +3697,151 @@ async fn list_and_prune_stale_worktrees_respects_protection_and_dry_run() {
     let after = mgr.list_lokiro_worktrees(&repo).await.unwrap();
     assert_eq!(after.len(), 2, "only protected entries should remain: {after:?}");
 }
+
+#[tokio::test]
+async fn subagent_assist_policy_flows_through_antigravity_and_codex_adapters_with_fallback() {
+    use lokiro_core::SubagentAssistPolicy;
+    use tokio::sync::Mutex;
+
+    // 1. ExecutionContext::subagent_policy default + ctx.metadata precedence
+    let mut task = sample_task("t-sub-rt", vec!["crates/lokiro-runtime/**"], IsolationMode::GitWorktree);
+    let mut ctx = sample_ctx(PathBuf::from("/tmp/repo"), task.clone());
+    assert_eq!(ctx.subagent_policy(), SubagentAssistPolicy::default());
+
+    task.metadata = json!({ "subagent_assist": true, "subagent_max_parallel": 6 });
+    ctx.task = task.clone();
+    assert!(ctx.subagent_policy().enabled);
+    assert_eq!(ctx.subagent_policy().max_parallel_subagents, 6);
+
+    ctx.metadata = json!({ "subagent_assist": false });
+    assert!(!ctx.subagent_policy().enabled);
+
+    // 2. Antigravity bootstrap & worker instructions include default subagent guidance and honor disable
+    let bootstrap = AntigravityConnector::render_agent_bootstrap_prompt(
+        "ws-1", "worker", AgentProvider::Antigravity, AgentTransport::McpStreamableHttp, None, None, &[], "http://127.0.0.1:7420/mcp",
+    );
+    assert!(bootstrap.contains("Subagent Parallel Assistance"));
+    let instr_enabled = AntigravityConnector::render_worker_instructions("ws-1", &task, 7420);
+    assert!(instr_enabled.contains("Subagent Parallel Assist: enabled (max 6 parallel subagents"));
+    let mut disabled_task = task.clone();
+    disabled_task.metadata = json!({ "subagent_assist": false });
+    let instr_disabled = AntigravityConnector::render_worker_instructions("ws-1", &disabled_task, 7420);
+    assert!(instr_disabled.contains("Subagent Parallel Assist: disabled"));
+
+    // 3. Codex CLI args, App-Server handshake config, and compatibility fallback builder
+    let enabled_ctx = sample_ctx(PathBuf::from("/tmp/repo"), task.clone());
+    let exec_args = CodexExecAdapter::build_args(&enabled_ctx);
+    assert!(exec_args.contains(&"features.multi_agent=true".to_string()));
+    assert!(exec_args.contains(&"agents.max_threads=6".to_string()));
+
+    let compat_args = CodexExecAdapter::build_args_with_subagent_config(&enabled_ctx, false);
+    assert!(!compat_args.iter().any(|a| a.contains("multi_agent") || a.contains("max_threads")));
+
+    let disabled_ctx = sample_ctx(PathBuf::from("/tmp/repo"), disabled_task.clone());
+    let disabled_args = CodexExecAdapter::build_args(&disabled_ctx);
+    assert!(disabled_args.contains(&"features.multi_agent=false".to_string()));
+    assert!(!disabled_args.iter().any(|a| a.contains("max_threads")));
+
+    let (_, _, start_req) = CodexAppServerAdapter::build_handshake_requests(&enabled_ctx);
+    assert_eq!(start_req["params"]["config"]["features"]["multi_agent"], true);
+    assert_eq!(start_req["params"]["config"]["agents"]["max_threads"], 6);
+    let (_, _, compat_req) = CodexAppServerAdapter::build_handshake_requests_with_subagent_config(&enabled_ctx, false);
+    assert!(compat_req["params"].get("config").is_none());
+
+    // 4. Codex JSONL & App-Server subagent/collab event parsing
+    let collab_evt = CodexExecAdapter::parse_jsonl_line(
+        "step-sub",
+        r#"{"type":"item.started","item":{"type":"collab_tool_call","tool":"spawn_agent","receiver_thread_ids":["th-sub-1"]}}"#,
+    )
+    .expect("collab item event");
+    assert!(matches!(collab_evt, AdapterEvent::ToolCall { ref tool_name, .. } if tool_name == "subagent:spawn_agent"));
+
+    let subagent_prog = CodexExecAdapter::parse_jsonl_line(
+        "step-sub",
+        r#"{"type":"subagent.completed","summary":"worker finished unit tests"}"#,
+    )
+    .expect("subagent progress event");
+    assert!(matches!(subagent_prog, AdapterEvent::Progress { ref message, .. } if message.contains("worker finished unit tests")));
+
+    let notif_tool = parse_codex_notification(
+        "step-sub",
+        "item/collabToolCall/started",
+        &json!({ "tool": "wait_agent", "receiver_thread_ids": ["th-sub-1"] }),
+    )
+    .expect("collab notification");
+    assert!(matches!(notif_tool, AdapterEvent::ToolCall { ref tool_name, .. } if tool_name == "subagent:wait_agent"));
+
+    let notif_prog = parse_codex_notification(
+        "step-sub",
+        "subagent/status",
+        &json!({ "message": "subagent running checks" }),
+    )
+    .expect("subagent status notification");
+    assert!(matches!(notif_prog, AdapterEvent::Progress { ref message, .. } if message.contains("subagent running checks")));
+
+    // 5. AntigravityConversationAdapter tags + telemetry_output reflect subagent policy
+    let recorded_tags: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_tags_srv = recorded_tags.clone();
+    let seq = Arc::new(AtomicUsize::new(0));
+    let seq_srv = seq.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break; };
+            let tags_ref = recorded_tags_srv.clone();
+            let seq_ref = seq_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let Ok(n) = sock.read(&mut buf).await else { return; };
+                if n == 0 { return; }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let body: serde_json::Value = serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
+                let resp = if req.contains("CreateConversation") {
+                    let tags: Vec<String> = body["tags"]
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+                        .unwrap_or_default();
+                    tags_ref.lock().await.push(tags);
+                    let id = format!("conv-sub-{}", seq_ref.fetch_add(1, Ordering::SeqCst));
+                    json!({
+                        "conversation": { "id": id, "state": { "runState": "RUN_STATE_RUNNING", "summary": "running" } }
+                    })
+                } else {
+                    let cid = body["conversationId"].as_str().unwrap_or("conv-sub");
+                    json!({
+                        "conversation": { "id": cid, "state": { "runState": "RUN_STATE_IDLE", "summary": "done" } }
+                    })
+                };
+                let resp_text = resp.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_text.len(),
+                    resp_text
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-sub", None)
+        .with_poll_interval(Duration::from_millis(5));
+    let (tx1, _rx1) = mpsc::channel(32);
+    let out_enabled = adapter.execute(enabled_ctx, tx1).await.unwrap();
+    let raw_enabled = out_enabled.raw_output.unwrap();
+    assert_eq!(raw_enabled["subagent_assist"], true);
+    assert_eq!(raw_enabled["subagent_max_parallel"], 6);
+
+    let (tx2, _rx2) = mpsc::channel(32);
+    let out_disabled = adapter.execute(disabled_ctx, tx2).await.unwrap();
+    let raw_disabled = out_disabled.raw_output.unwrap();
+    assert_eq!(raw_disabled["subagent_assist"], false);
+
+    let seen_tags = recorded_tags.lock().await;
+    assert_eq!(seen_tags.len(), 2);
+    assert!(seen_tags[0].iter().any(|t| t == "subagents-enabled"));
+    assert!(seen_tags[1].iter().any(|t| t == "subagents-disabled"));
+
+    srv.abort();
+}

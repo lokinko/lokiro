@@ -656,7 +656,8 @@ pub fn build_dashboard_snapshot(
     let mut model_acc: HashMap<String, UsageAcc> = HashMap::new();
     let mut provider_acc: HashMap<AgentProvider, UsageAcc> = HashMap::new();
     let mut task_acc: HashMap<String, UsageAcc> = HashMap::new();
-    let mut session_groups: HashMap<String, Vec<(&LlmUsageRecord, Option<f64>, Option<f64>)>> = HashMap::new();
+    type SessionUsageGroup<'a> = Vec<(&'a LlmUsageRecord, Option<f64>, Option<f64>)>;
+    let mut session_groups: HashMap<String, SessionUsageGroup<'_>> = HashMap::new();
 
     for &r in &scoped_records {
         let (rec_cost, rec_savings) = record_cost_and_savings(r);

@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use lokiro_core::{
     AgentProvider, AgentTransport, ApprovalKind, LlmUsageStats, LokiroError, LokiroResult,
-    ReasoningEffort, TaskNode,
+    ReasoningEffort, SubagentAssistPolicy, TaskNode,
 };
 
 use crate::{TtlCache, env_nonempty, non_empty_trimmed};
@@ -156,6 +156,25 @@ pub struct ExecutionContext {
 impl ExecutionContext {
     pub(crate) fn effective_model<'a>(&'a self, default: &'a str) -> &'a str {
         self.model.as_deref().and_then(non_empty_trimmed).unwrap_or(default)
+    }
+
+    /// Resolves the effective in-task [`SubagentAssistPolicy`] from execution/task metadata.
+    ///
+    /// Defaults to enabled (`max_parallel_subagents = 4`) unless explicitly disabled.
+    /// When both `self.task.metadata` and `self.metadata` are JSON objects, keys in
+    /// `self.metadata` take precedence over `self.task.metadata`.
+    pub fn subagent_policy(&self) -> SubagentAssistPolicy {
+        match (&self.task.metadata, &self.metadata) {
+            (Value::Object(task_map), Value::Object(ctx_map)) => {
+                let mut merged = task_map.clone();
+                for (k, v) in ctx_map {
+                    merged.insert(k.clone(), v.clone());
+                }
+                SubagentAssistPolicy::from_task_metadata(&Value::Object(merged))
+            }
+            (_, Value::Object(_)) => SubagentAssistPolicy::from_task_metadata(&self.metadata),
+            _ => SubagentAssistPolicy::from_task_metadata(&self.task.metadata),
+        }
     }
 }
 

@@ -854,3 +854,88 @@ fn score_doc_relevance_matches_untagged_docs_by_slug_and_markdown_headings() {
     assert_eq!(score_doc_relevance(&heading_matched, &task), 15);
     assert_eq!(score_doc_relevance(&unrelated, &task), 0);
 }
+
+#[test]
+fn subagent_assist_policy_defaults_enabled_clamps_bounds_and_is_volatile_for_relevance() {
+    use lokiro_core::{
+        DEFAULT_SUBAGENT_MAX_PARALLEL, MAX_SUBAGENT_MAX_PARALLEL, MIN_SUBAGENT_MAX_PARALLEL,
+        SubagentAssistPolicy,
+    };
+
+    // Default enabled for empty/null/legacy metadata
+    let default_null = SubagentAssistPolicy::from_task_metadata(&serde_json::Value::Null);
+    let default_empty = SubagentAssistPolicy::from_task_metadata(&serde_json::json!({}));
+    assert_eq!(default_null, SubagentAssistPolicy::default());
+    assert_eq!(default_empty, SubagentAssistPolicy::default());
+    assert!(default_empty.enabled);
+    assert_eq!(default_empty.max_parallel_subagents, DEFAULT_SUBAGENT_MAX_PARALLEL);
+    assert!(default_empty.allow_write_delegation);
+    assert_eq!(default_empty.preferred_model, None);
+
+    // Explicit disable via top-level boolean and string
+    let disabled_bool = SubagentAssistPolicy::from_task_metadata(&serde_json::json!({
+        "subagent_assist": false
+    }));
+    assert!(!disabled_bool.enabled);
+    let disabled_str = SubagentAssistPolicy::from_task_metadata(&serde_json::json!({
+        "subagent_assist": "off"
+    }));
+    assert!(!disabled_str.enabled);
+
+    // Clamping lower and upper bounds
+    let clamped_low = SubagentAssistPolicy::from_task_metadata(&serde_json::json!({
+        "subagent_max_parallel": 0
+    }));
+    assert_eq!(clamped_low.max_parallel_subagents, MIN_SUBAGENT_MAX_PARALLEL);
+    let clamped_neg = SubagentAssistPolicy::from_task_metadata(&serde_json::json!({
+        "subagent_max_parallel": -5
+    }));
+    assert_eq!(clamped_neg.max_parallel_subagents, MIN_SUBAGENT_MAX_PARALLEL);
+    let clamped_high = SubagentAssistPolicy::from_task_metadata(&serde_json::json!({
+        "subagent_max_parallel": 64
+    }));
+    assert_eq!(clamped_high.max_parallel_subagents, MAX_SUBAGENT_MAX_PARALLEL);
+
+    // Nested `subagent_policy` with top-level flat override precedence
+    let merged = SubagentAssistPolicy::from_task_metadata(&serde_json::json!({
+        "subagent_policy": {
+            "enabled": false,
+            "max_parallel_subagents": 2,
+            "allow_write_delegation": false,
+            "preferred_model": "flash"
+        },
+        "subagent_assist": true,
+        "subagent_max_parallel": 6,
+        "subagent_model": "  pro  "
+    }));
+    assert!(merged.enabled);
+    assert_eq!(merged.max_parallel_subagents, 6);
+    assert!(!merged.allow_write_delegation);
+    assert_eq!(merged.preferred_model.as_deref(), Some("pro"));
+
+    // Volatile metadata keys must NOT pollute context doc relevance scoring or prefix stability
+    let task_a = make_task("t-sub-a", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/core/**"]);
+    let mut task_b = task_a.clone();
+    task_b.metadata = serde_json::json!({
+        "subagent_assist": true,
+        "subagent_max_parallel": 6,
+        "subagent_allow_write": true,
+        "subagent_model": "billing",
+        "subagent_policy": { "enabled": true, "preferred_model": "billing" }
+    });
+    let billing_doc = MasterContextDoc {
+        id: "doc-billing".to_string(),
+        workspace_id: "ws-1".to_string(),
+        slug: "billing".to_string(),
+        title: "Billing Rules".to_string(),
+        content: "Billing subsystem".to_string(),
+        version: 1,
+        pinned: false,
+        tags: vec!["billing".to_string()],
+        updated_by: "human".to_string(),
+        created_at: ts(1),
+        updated_at: ts(1),
+    };
+    assert_eq!(score_doc_relevance(&billing_doc, &task_a), 0);
+    assert_eq!(score_doc_relevance(&billing_doc, &task_b), 0);
+}

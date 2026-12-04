@@ -210,7 +210,9 @@ impl Store {
 
             let mut merged_meta = match input.metadata { Some(Value::Object(map)) => map, _ => serde_json::Map::new() };
             for key in [
-                "model", "effort", "connector_profile_id", "runtime_hint", "shared_conversation", "decomposition_summary",
+                "model", "effort", "connector_profile_id", "runtime_hint", "shared_conversation",
+                "shared_conversation_mode", "subagent_assist", "subagent_max_parallel",
+                "subagent_allow_write", "subagent_model", "subagent_policy", "decomposition_summary",
             ] {
                 if !merged_meta.contains_key(key)
                     && let Some(val) = parent.metadata.get(key)

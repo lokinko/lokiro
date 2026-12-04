@@ -215,7 +215,7 @@ pub fn slice_markdown_to_token_budget(text: &str, max_tokens: usize) -> String {
         let is_punct = matches!(ch, '。' | '！' | '？' | '；')
             || (matches!(ch, '.' | '!' | '?' | ';') && window[end..].chars().next().is_none_or(char::is_whitespace));
         (is_punct && end >= min_preferred).then_some(end)
-    }).last();
+    }).next_back();
 
     for cut in [sentence_cut, window.rfind(char::is_whitespace).filter(|&i| i >= min_preferred)].into_iter().flatten() {
         if let Some(out) = try_suffix(window, cut) { return out; }
@@ -406,6 +406,7 @@ const VOLATILE_METADATA_KEYS: &[&str] = &[
     "shared_conversation_provider", "shared_conversation_transport", "shared_context_group", "sibling_task_ids",
     "fallback_full_prompt", "model", "effort", "connector_profile_id", "runtime_hint", "decomposed_by",
     "case_index", "shared_conversation", "shared_conversation_mode", "conversation_title", "conversation_tags",
+    "subagent_assist", "subagent_max_parallel", "subagent_allow_write", "subagent_model", "subagent_policy",
 ];
 
 fn semantic_metadata_text(metadata: &serde_json::Value) -> String {

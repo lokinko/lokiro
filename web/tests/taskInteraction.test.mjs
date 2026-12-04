@@ -204,6 +204,10 @@ test("isTaskFormDirty detects edits across scalar, metadata, discovery, and arra
   assert.equal(isTaskFormDirty(task, { ...baseDraft, maxMessages: 50 }), true);
   assert.equal(isTaskFormDirty(task, { ...baseDraft, allowedRoles: ["reviewer", "qa"] }), true);
   assert.equal(isTaskFormDirty(task, { ...baseDraft, allowDirectPeer: true }), true);
+  assert.equal(baseDraft.subagentAssist, true);
+  assert.equal(baseDraft.subagentMaxParallel, 4);
+  assert.equal(isTaskFormDirty(task, { ...baseDraft, subagentAssist: false }), true);
+  assert.equal(isTaskFormDirty(task, { ...baseDraft, subagentMaxParallel: 6 }), true);
 
   // Restoring to baseline clears dirty state
   assert.equal(

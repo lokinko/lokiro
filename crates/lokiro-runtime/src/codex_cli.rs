@@ -44,6 +44,28 @@ fn extract_text_field(val: &Value) -> String {
     read_first_nonempty_json_str(val, &["text", "summary", "message"]).unwrap_or_default()
 }
 
+fn is_unsupported_subagent_config_error(err: &LokiroError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("multi_agent")
+        || lower.contains("max_threads")
+        || lower.contains("unknown field")
+        || lower.contains("unknown config")
+        || lower.contains("invalid config")
+        || lower.contains("unrecognized")
+        || lower.contains("unexpected argument")
+        || lower.contains("invalid params")
+        || lower.contains("did not match any variant")
+}
+
+fn is_subagent_item_type(item_type: &str) -> bool {
+    let lower = item_type.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "collab_tool_call" | "subagent_call" | "spawn_agent" | "send_input" | "wait_agent" | "close_agent" | "agent_spawn"
+    ) || lower.contains("subagent")
+        || lower.contains("collab")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finalize_codex_outcome(
     ctx: &ExecutionContext,
@@ -121,6 +143,10 @@ impl CodexExecAdapter {
     }
 
     pub fn build_args(ctx: &ExecutionContext) -> Vec<String> {
+        Self::build_args_with_subagent_config(ctx, true)
+    }
+
+    pub fn build_args_with_subagent_config(ctx: &ExecutionContext, include_subagent_config: bool) -> Vec<String> {
         let mut args = vec!["exec".to_string()];
         match &ctx.session_continuation {
             Some(SessionContinuation::Resume { .. }) => args.extend(["resume".into(), "--json".into()]),
@@ -141,6 +167,19 @@ impl CodexExecAdapter {
         }
         if let Some(mcp_url) = ctx.mcp_server_url.as_deref().and_then(non_empty_trimmed) {
             args.extend(["-c".into(), format!("mcp_servers.lokiro.url=\"{mcp_url}\"")]);
+        }
+        if include_subagent_config {
+            let policy = ctx.subagent_policy();
+            if policy.enabled {
+                args.extend([
+                    "-c".into(),
+                    "features.multi_agent=true".into(),
+                    "-c".into(),
+                    format!("agents.max_threads={}", policy.max_parallel_subagents),
+                ]);
+            } else {
+                args.extend(["-c".into(), "features.multi_agent=false".into()]);
+            }
         }
         if let Some(ref cont) = ctx.session_continuation {
             args.push(cont.session_id().to_string());
@@ -228,6 +267,20 @@ impl CodexExecAdapter {
                             summary: item.get("summary").and_then(Value::as_str).unwrap_or("file modified").into(),
                         });
                     }
+                    other if is_subagent_item_type(other) => {
+                        let tool = read_first_nonempty_json_str(item, &["tool", "name", "action"]).unwrap_or_else(|| other.to_string());
+                        return Some(AdapterEvent::ToolCall {
+                            step_id: step_id.into(),
+                            tool_name: format!("subagent:{tool}"),
+                            arguments: json!({
+                                "phase": event_type,
+                                "item_type": other,
+                                "status": item.get("status").cloned().unwrap_or(Value::Null),
+                                "receiver_thread_ids": item.get("receiver_thread_ids").cloned().unwrap_or(Value::Null),
+                                "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
+                            }),
+                        });
+                    }
                     _ => {}
                 }
                 Some(AdapterEvent::Progress {
@@ -245,6 +298,23 @@ impl CodexExecAdapter {
                 step_id: step_id.into(),
                 error: extract_json_error_message(&val).unwrap_or_else(|| "codex exec failed".into()),
             }),
+            other if other.starts_with("collab.") || other.starts_with("subagent.") || matches!(other, "agent.spawned" | "agent.completed" | "agent.progress") => {
+                if other.contains("spawn") || other.contains("call") {
+                    let tool = read_first_nonempty_json_str(&val, &["tool", "name", "action"]).unwrap_or_else(|| other.to_string());
+                    Some(AdapterEvent::ToolCall {
+                        step_id: step_id.into(),
+                        tool_name: format!("subagent:{tool}"),
+                        arguments: val,
+                    })
+                } else {
+                    let detail = extract_text_field(&val);
+                    Some(AdapterEvent::Progress {
+                        step_id: step_id.into(),
+                        percent: None,
+                        message: if detail.is_empty() { other.to_string() } else { format!("{other}: {detail}") },
+                    })
+                }
+            }
             _ => Some(AdapterEvent::Progress {
                 step_id: step_id.into(),
                 percent: None,
@@ -253,10 +323,16 @@ impl CodexExecAdapter {
         }
     }
 
-    async fn execute_once(&self, ctx: &ExecutionContext, sink: EventSink<'_>) -> LokiroResult<ExecutionOutcome> {
+    async fn execute_once(
+        &self,
+        ctx: &ExecutionContext,
+        sink: EventSink<'_>,
+        include_subagent_config: bool,
+    ) -> LokiroResult<ExecutionOutcome> {
         let started_at = Instant::now();
         let mut cmd = Command::new(&self.codex_bin);
-        cmd.args(Self::build_args(ctx)).current_dir(&ctx.working_dir);
+        cmd.args(Self::build_args_with_subagent_config(ctx, include_subagent_config))
+            .current_dir(&ctx.working_dir);
         let stream = run_streaming_cli_child(
             cmd,
             &self.codex_bin,
@@ -293,6 +369,25 @@ impl CodexExecAdapter {
         )
         .await)
     }
+
+    async fn execute_with_config_fallback(
+        &self,
+        ctx: &ExecutionContext,
+        sink: EventSink<'_>,
+    ) -> LokiroResult<ExecutionOutcome> {
+        match self.execute_once(ctx, sink, true).await {
+            Ok(outcome) => Ok(outcome),
+            Err(first_err) if is_unsupported_subagent_config_error(&first_err) => {
+                sink.progress(
+                    None,
+                    format!("codex exec did not recognize subagent config flags ({first_err}); retrying without multi-agent config"),
+                )
+                .await;
+                self.execute_once(ctx, sink, false).await
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl RuntimeAdapter for CodexExecAdapter {
@@ -307,11 +402,11 @@ impl RuntimeAdapter for CodexExecAdapter {
         Box::pin(async move {
             let sink = EventSink::new(&events, &ctx.step_id);
             sink.started(AgentProvider::Codex, AgentTransport::CodexExec).await;
-            let res = match self.execute_once(&ctx, sink).await {
+            let res = match self.execute_with_config_fallback(&ctx, sink).await {
                 Ok(outcome) => Ok(outcome),
                 Err(first_err) if ctx.session_continuation.is_some() => {
                     sink.progress(None, format!("codex exec session continuation failed ({first_err}); falling back to fresh session")).await;
-                    self.execute_once(&build_fallback_ctx(&ctx), sink).await
+                    self.execute_with_config_fallback(&build_fallback_ctx(&ctx), sink).await
                 }
                 Err(err) => Err(err),
             };
@@ -380,13 +475,48 @@ pub fn parse_codex_notification(step_id: &str, method: &str, params: &Value) -> 
             stream: if method.contains("commandExecution") { "command" } else { "assistant" }.into(),
             text: params.get("delta").or_else(|| params.get("text")).and_then(Value::as_str).unwrap_or("").into(),
         }),
-        "item/completed" => {
+        "item/started" | "item/completed" => {
+            if let Some(item) = params.get("item")
+                && let Some(item_type) = item.get("type").and_then(Value::as_str)
+                && is_subagent_item_type(item_type)
+            {
+                let tool = read_first_nonempty_json_str(item, &["tool", "name", "action"]).unwrap_or_else(|| item_type.to_string());
+                return Some(AdapterEvent::ToolCall {
+                    step_id: step_id.into(),
+                    tool_name: format!("subagent:{tool}"),
+                    arguments: json!({
+                        "method": method,
+                        "item_type": item_type,
+                        "item": item,
+                    }),
+                });
+            }
+            if method == "item/started" {
+                return Some(AdapterEvent::Progress { step_id: step_id.into(), percent: None, message: "codex item started".into() });
+            }
             let summary = extract_text_field(params);
             Some(if summary.is_empty() {
                 AdapterEvent::Progress { step_id: step_id.into(), percent: None, message: "codex item completed".into() }
             } else {
                 AdapterEvent::OutputDelta { step_id: step_id.into(), stream: "assistant".into(), text: summary }
             })
+        }
+        other if other.starts_with("item/collab") || other.starts_with("collab/") || other.starts_with("subagent/") || other.contains("subagent") => {
+            if other.contains("ToolCall") || other.contains("spawn") || other.contains("call") {
+                let tool = read_first_nonempty_json_str(params, &["tool", "name", "action"]).unwrap_or_else(|| other.to_string());
+                Some(AdapterEvent::ToolCall {
+                    step_id: step_id.into(),
+                    tool_name: format!("subagent:{tool}"),
+                    arguments: params.clone(),
+                })
+            } else {
+                let detail = extract_text_field(params);
+                Some(AdapterEvent::Progress {
+                    step_id: step_id.into(),
+                    percent: None,
+                    message: if detail.is_empty() { other.to_string() } else { format!("{other}: {detail}") },
+                })
+            }
         }
         "turn/completed" => Some(AdapterEvent::Completed {
             step_id: step_id.into(),
@@ -417,11 +547,29 @@ impl CodexAppServerAdapter {
     }
 
     pub fn build_handshake_requests(ctx: &ExecutionContext) -> (Value, Value, Value) {
+        Self::build_handshake_requests_with_subagent_config(ctx, true)
+    }
+
+    pub fn build_handshake_requests_with_subagent_config(
+        ctx: &ExecutionContext,
+        include_subagent_config: bool,
+    ) -> (Value, Value, Value) {
         let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "lokiro", "version": env!("CARGO_PKG_VERSION") } } });
         let initialized = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
         let mut thread_params = json!({ "cwd": ctx.working_dir.to_string_lossy().into_owned(), "sandbox": sandbox_for(ctx.task.isolation_mode) });
         if let Some(model) = ctx.model.as_deref().and_then(non_empty_trimmed) {
             thread_params["model"] = json!(model);
+        }
+        if include_subagent_config {
+            let policy = ctx.subagent_policy();
+            thread_params["config"] = if policy.enabled {
+                json!({
+                    "features": { "multi_agent": true },
+                    "agents": { "max_threads": policy.max_parallel_subagents }
+                })
+            } else {
+                json!({ "features": { "multi_agent": false } })
+            };
         }
         let thread_method = match &ctx.session_continuation {
             Some(SessionContinuation::Resume { session_id }) => { thread_params["threadId"] = json!(session_id); "thread/resume" }
@@ -456,7 +604,12 @@ impl CodexAppServerAdapter {
         json!({ "jsonrpc": "2.0", "id": 3, "method": "turn/start", "params": params })
     }
 
-    async fn execute_once(&self, ctx: &ExecutionContext, sink: EventSink<'_>) -> LokiroResult<ExecutionOutcome> {
+    async fn execute_once(
+        &self,
+        ctx: &ExecutionContext,
+        sink: EventSink<'_>,
+        include_subagent_config: bool,
+    ) -> LokiroResult<ExecutionOutcome> {
         let mut child = Command::new(&self.codex_bin)
             .args(["app-server", "--stdio"])
             .current_dir(&ctx.working_dir)
@@ -472,7 +625,8 @@ impl CodexAppServerAdapter {
         let stdout = child.stdout.take().ok_or_else(|| LokiroError::Runtime("codex app-server stdout unavailable".into()))?;
         let mut lines = BufReader::new(stdout).lines();
 
-        let (init_req, initialized_notif, thread_req) = Self::build_handshake_requests(ctx);
+        let (init_req, initialized_notif, thread_req) =
+            Self::build_handshake_requests_with_subagent_config(ctx, include_subagent_config);
         write_jsonrpc_line(&mut stdin, &init_req).await?;
         let _ = wait_for_response(&mut lines, &Value::from(1)).await?;
         write_jsonrpc_line(&mut stdin, &initialized_notif).await?;
@@ -585,6 +739,24 @@ impl CodexAppServerAdapter {
         )
         .await)
     }
+    async fn execute_with_config_fallback(
+        &self,
+        ctx: &ExecutionContext,
+        sink: EventSink<'_>,
+    ) -> LokiroResult<ExecutionOutcome> {
+        match self.execute_once(ctx, sink, true).await {
+            Ok(outcome) => Ok(outcome),
+            Err(first_err) if is_unsupported_subagent_config_error(&first_err) => {
+                sink.progress(
+                    None,
+                    format!("codex app-server rejected subagent config ({first_err}); retrying without multi-agent config"),
+                )
+                .await;
+                self.execute_once(ctx, sink, false).await
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl RuntimeAdapter for CodexAppServerAdapter {
@@ -599,11 +771,11 @@ impl RuntimeAdapter for CodexAppServerAdapter {
         Box::pin(async move {
             let sink = EventSink::new(&events, &ctx.step_id);
             sink.started(AgentProvider::Codex, AgentTransport::CodexAppServer).await;
-            match self.execute_once(&ctx, sink).await {
+            match self.execute_with_config_fallback(&ctx, sink).await {
                 Ok(outcome) => Ok(outcome),
                 Err(first_err) if ctx.session_continuation.is_some() => {
                     sink.progress(None, format!("codex app-server session continuation failed ({first_err}); falling back to thread/start")).await;
-                    self.execute_once(&build_fallback_ctx(&ctx), sink).await
+                    self.execute_with_config_fallback(&build_fallback_ctx(&ctx), sink).await
                 }
                 Err(err) => Err(err),
             }

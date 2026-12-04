@@ -1,5 +1,19 @@
 use super::*;
 
+const INHERITED_DECOMPOSE_METADATA_KEYS: &[&str] = &[
+    "model",
+    "effort",
+    "connector_profile_id",
+    "runtime_hint",
+    "shared_conversation",
+    "shared_conversation_mode",
+    "subagent_assist",
+    "subagent_max_parallel",
+    "subagent_allow_write",
+    "subagent_model",
+    "subagent_policy",
+];
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DecomposeTaskOutcome { pub parent_task_id: String, pub created_tasks: Vec<TaskNode>, pub created_edges: Vec<TaskEdge>, pub remaining_child_slots: usize, pub summary: String }
 
@@ -154,7 +168,7 @@ pub(super) async fn run_top_down_decompose_phase_inner(
     let _ = state.store.replan_run_preserving_progress(run_id, run.compiled_plan.clone(), &still_decomposing).await;
     if use_mock { let _ = dispatch_mock_run(state, run_id).await; } else { let _ = dispatch_live_run(state, run_id).await; }
 
-    let sem = Arc::new(Semaphore::new(MAX_PARALLEL_DECOMPOSES));
+    let sem = Arc::new(Semaphore::new(max_parallel_decomposes_from_env()));
     let mut join_set: JoinSet<(String, LokiroResult<DecomposeTaskOutcome>)> = JoinSet::new();
 
     for (target, job_id) in queued_targets {
@@ -227,7 +241,8 @@ pub async fn decompose_tasks_batch(
     for tid in task_ids { let clean = tid.trim(); if !clean.is_empty() && seen.insert(clean.to_string()) { unique_ids.push(clean.to_string()); } }
 
     let total_requested = unique_ids.len();
-    let concurrency = max_parallel.unwrap_or(MAX_PARALLEL_DECOMPOSES).clamp(1, MAX_PARALLEL_DECOMPOSES);
+    let max_cap = max_parallel_decomposes_from_env();
+    let concurrency = max_parallel.unwrap_or(max_cap).clamp(1, max_cap);
     let sem = Arc::new(Semaphore::new(concurrency));
     let mut join_set: JoinSet<(usize, String, LokiroResult<DecomposeTaskOutcome>)> = JoinSet::new();
 
@@ -335,8 +350,8 @@ pub(super) async fn decompose_task_top_down_inner(
         for idx in 1..=target_count {
             let ordinal = existing_count + idx;
             let mut child_meta = serde_json::Map::new();
-            for key in ["model", "effort", "connector_profile_id", "runtime_hint"] {
-                if let Some(val) = parent.metadata.get(key) { child_meta.insert(key.to_string(), val.clone()); }
+            for key in INHERITED_DECOMPOSE_METADATA_KEYS {
+                if let Some(val) = parent.metadata.get(key) { child_meta.insert((*key).to_string(), val.clone()); }
             }
             child_meta.insert("decomposed_by".to_string(), Value::String("top_down_planner".to_string()));
             child_meta.insert("case_index".to_string(), json!(ordinal));
@@ -436,7 +451,7 @@ pub(super) async fn decompose_task_top_down_inner(
          \nRules:\n\
          1. Do NOT implement code edits yet — only decompose into concrete bottom-level optimization cases that can later run Bottom-Up.\n\
          2. Maximum {MAX_CHILDREN_PER_PARENT} total children per layer; create at most {target_count} child case(s), strictly one layer under `{parent_task_id}`.\n\
-         3. All implementation subtasks MUST use `isolation_mode=\"git_worktree\"` (each subtask runs inside its own isolated Git worktree; any merge conflicts on integration will be resolved jointly by both conflicting agents). Assign disjoint `write_scope` globs across siblings when possible so they execute concurrently without merge overlap and share a single conversation context.\n\
+         3. All implementation subtasks MUST use `isolation_mode=\"git_worktree\"` (each subtask runs inside its own isolated Git worktree; any merge conflicts on integration will be resolved jointly by both conflicting agents). Assign disjoint `write_scope` globs across siblings when possible so they execute concurrently in parallel worktrees without merge overlap while sharing a byte-stable cacheable context prefix.\n\
          4. Use the Workspace Architecture & Hot-File Map above to name the exact target file paths, key functions/structs, and `write_scope`/`read_scope` globs inside each subtask's description so downstream workers jump straight to target code instead of re-scanning the repository.\n\
          5. Keep every subtask `title` short and scannable (Chinese <= 18 chars or English <= 48 chars): use a crisp verb-object phrase describing the core action. Do NOT copy the parent title, do NOT append crate/module parenthetical suffixes or long comma-separated lists — put all paths, symbols, and acceptance criteria inside `description`.\n\
          6. Either call MCP tool `task_create_subtask(workspace_id=\"{workspace_id}\", parent_task_id=\"{parent_task_id}\", agent_id=\"{agent_id}\", ...)` for each case, OR return JSON strictly matching: {{\"subtasks\": [{{\"title\": \"...\", \"description\": \"...\", \"write_scope\": [\"...\"]}}]}}.{antigravity_mcp_note}",
@@ -557,8 +572,8 @@ pub(super) async fn finalize_decompose_outcome(params: FinalizeDecomposeParams<'
         for spec in parsed.into_iter().take(target_count) {
             if spec.title.trim().is_empty() { continue; }
             let mut child_meta = serde_json::Map::new();
-            for key in ["model", "effort", "connector_profile_id", "runtime_hint"] {
-                if let Some(val) = parent.metadata.get(key) { child_meta.insert(key.to_string(), val.clone()); }
+            for key in INHERITED_DECOMPOSE_METADATA_KEYS {
+                if let Some(val) = parent.metadata.get(key) { child_meta.insert((*key).to_string(), val.clone()); }
             }
             child_meta.insert("decomposed_by".to_string(), Value::String("top_down_planner".to_string()));
 
@@ -623,7 +638,7 @@ pub(super) async fn finalize_decompose_outcome(params: FinalizeDecomposeParams<'
     for ct in &mut created_tasks {
         let mut child_patch = vec![("inherited_parent_title", json!(parent.title)), ("inherited_parent_description", json!(parent.description)), ("shared_context_group", json!(parent_task_id)), ("sibling_task_ids", json!(sibling_ids))];
         if !clean_summary.is_empty() { child_patch.push(("decomposition_summary", json!(clean_summary))); }
-        for key in ["model", "effort", "connector_profile_id", "runtime_hint"] {
+        for key in INHERITED_DECOMPOSE_METADATA_KEYS {
             if !ct.metadata.get(key).is_some_and(|v| !v.is_null())
                 && let Some(val) = parent.metadata.get(key)
             { child_patch.push((key, val.clone())); }

@@ -18,6 +18,7 @@ import type {
 } from "../types";
 import { DEFAULT_PROVIDER_PRESETS, findProviderPreset, readStr } from "./modelPresets";
 import { normalizeRunMode } from "./runMode";
+import { normalizeSubagentAssist, normalizeSubagentMaxParallel } from "./taskInteraction";
 import { resolveReadableTaskTitle } from "./taskTitle";
 
 export type PreviewLocale = "zh" | "en";
@@ -100,6 +101,8 @@ export interface TaskPreviewItem {
   dependsOn: TaskRefSummary[];
   unlocks: TaskRefSummary[];
   effectiveModel: EffectiveModelConfig;
+  subagentAssistEnabled: boolean;
+  subagentMaxParallel: number;
   pinnedDocCount: number;
   scopedDocCount: number;
   totalContextDocCount: number;
@@ -1018,6 +1021,8 @@ export function buildCompiledPlanPreview(
       dependsOn: (dependsOnIdsByTask.get(pt.task_id) ?? []).map(toTaskRef),
       unlocks: (unlocksIdsByTask.get(pt.task_id) ?? []).map(toTaskRef),
       effectiveModel,
+      subagentAssistEnabled: normalizeSubagentAssist(task?.metadata),
+      subagentMaxParallel: normalizeSubagentMaxParallel(task?.metadata),
       pinnedDocCount,
       scopedDocCount,
       totalContextDocCount: uniqueDocsForTask.size,

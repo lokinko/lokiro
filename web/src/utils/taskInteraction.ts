@@ -1,10 +1,48 @@
-import type { AgentProvider, ApprovalPolicy, DiscoveryMode, IsolationMode, MasterContextDoc, ReasoningEffort, TaskNode, TaskStatus } from "../types";
+import type { AgentProvider, ApprovalPolicy, DiscoveryMode, IsolationMode, MasterContextDoc, ReasoningEffort, TaskMetadata, TaskNode, TaskStatus } from "../types";
 export { isEditableElement as isEditableKeyboardTarget } from "./keyboardNav";
 
 export const CANVAS_ZOOM_MIN = 0.6;
 export const CANVAS_ZOOM_MAX = 1.3;
 export const CANVAS_ZOOM_DEFAULT = 1.0;
 export const CANVAS_ZOOM_STEP = 0.1;
+
+export const DEFAULT_SUBAGENT_MAX_PARALLEL = 4;
+export const MIN_SUBAGENT_MAX_PARALLEL = 1;
+export const MAX_SUBAGENT_MAX_PARALLEL = 8;
+
+export function normalizeSubagentAssist(meta?: TaskMetadata | null): boolean {
+  if (!meta) return true;
+  const raw: unknown = meta.subagent_assist;
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    const v = raw.trim().toLowerCase();
+    if (["false", "0", "no", "off", "disabled"].includes(v)) return false;
+    if (["true", "1", "yes", "on", "enabled"].includes(v)) return true;
+  }
+  const nested = meta.subagent_policy;
+  if (nested && typeof nested === "object" && typeof nested.enabled === "boolean") {
+    return nested.enabled;
+  }
+  return true;
+}
+
+export function clampSubagentMaxParallel(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_SUBAGENT_MAX_PARALLEL;
+  return Math.min(MAX_SUBAGENT_MAX_PARALLEL, Math.max(MIN_SUBAGENT_MAX_PARALLEL, Math.round(num)));
+}
+
+export function normalizeSubagentMaxParallel(meta?: TaskMetadata | null): number {
+  if (!meta) return DEFAULT_SUBAGENT_MAX_PARALLEL;
+  if (meta.subagent_max_parallel !== undefined && meta.subagent_max_parallel !== null) {
+    return clampSubagentMaxParallel(meta.subagent_max_parallel);
+  }
+  const nested = meta.subagent_policy;
+  if (nested && typeof nested === "object" && nested.max_parallel_subagents !== undefined && nested.max_parallel_subagents !== null) {
+    return clampSubagentMaxParallel(nested.max_parallel_subagents);
+  }
+  return DEFAULT_SUBAGENT_MAX_PARALLEL;
+}
 
 export interface TaskFormDraft {
   title: string;
@@ -28,6 +66,8 @@ export interface TaskFormDraft {
   maxMessages: number;
   allowedRoles: string[];
   allowDirectPeer: boolean;
+  subagentAssist: boolean;
+  subagentMaxParallel: number;
 }
 
 export interface ContextDocDraft { title: string; content: string; tags?: string[]; }
@@ -99,6 +139,8 @@ export function taskNodeToFormDraft(task: TaskNode): TaskFormDraft {
     contextDocIds: [...task.context_doc_ids], discMode: task.discovery_policy.mode, groupId: String(meta.group_id ?? ""),
     maxMessages: task.discovery_policy.max_messages_per_run, allowedRoles: Array.isArray(meta.allowed_roles) ? [...(meta.allowed_roles as string[])] : [],
     allowDirectPeer: task.discovery_policy.allow_direct_peer_messaging,
+    subagentAssist: normalizeSubagentAssist(meta),
+    subagentMaxParallel: normalizeSubagentMaxParallel(meta),
   };
 }
 
@@ -106,11 +148,12 @@ export function isTaskFormDirty(task: TaskNode, draft: TaskFormDraft): boolean {
   const base = taskNodeToFormDraft(task);
   const scalars: Array<keyof TaskFormDraft> = [
     "title", "description", "acceptanceCriteria", "roleTag", "runtimeHint", "connectorProfileId", "modelOverride", "effortOverride",
-    "status", "isolationMode", "approvalPolicy", "preferredProvider", "discMode", "groupId", "allowDirectPeer",
+    "status", "isolationMode", "approvalPolicy", "preferredProvider", "discMode", "groupId", "allowDirectPeer", "subagentAssist",
   ];
   return scalars.some((k) => draft[k] !== base[k]) ||
     normNum(draft.priority, 0) !== normNum(base.priority, 0) ||
     normNum(draft.maxMessages, 20) !== normNum(base.maxMessages, 20) ||
+    clampSubagentMaxParallel(draft.subagentMaxParallel) !== clampSubagentMaxParallel(base.subagentMaxParallel) ||
     !strArrEq(draft.writeScope, base.writeScope) || !strArrEq(draft.readScope, base.readScope) ||
     !strArrEq(draft.contextDocIds, base.contextDocIds) || !strArrEq(draft.allowedRoles, base.allowedRoles);
 }

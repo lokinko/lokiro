@@ -16,7 +16,7 @@ pub(super) use uuid::Uuid;
 pub(super) use lokiro_core::{
     AgentInfo, AgentProvider, AgentStatus, AgentTransport, AncestorContextSlice, ApprovalKind, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan,
     DiscussionChannel, DiscussionMessage, EdgeKind, IsolationMode, LlmUsageRecord, LlmUsageStats, LokiroError, LokiroResult, MAX_CHILDREN_PER_PARENT, MasterContextDoc, PatchStatus,
-    ReasoningEffort, SenderType, SiblingTaskSlice, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, UpstreamHandoffSlice, build_context_packet, compile_workflow_with_docs,
+    ReasoningEffort, SenderType, SiblingTaskSlice, SubagentAssistPolicy, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, UpstreamHandoffSlice, build_context_packet, compile_workflow_with_docs,
     compiler::scopes_overlap, default_context_window, estimate_tokens, policy::{allowed_channels, allowed_peers}, read_nonempty_json_str, sha256_hex, short_sha256, truncate_text_bounded, truncate_to_token_budget,
 };
 pub(super) use lokiro_store::{ CreateSubtaskInput, PendingWorktreeMergeRecord, RunDispatchMode, RunRuntimeState, RuntimeJob, RuntimeJobKind, RuntimeJobStatus, SharedSessionRecord, TaskUpdatePatch, WorktreeConflictStatus, WorktreeMergeConflictRecord };
@@ -31,8 +31,18 @@ pub(super) use crate::state::{ AppState, OrchestratorCommand, OrchestratorModelO
 /// Default interval for sweeping expired file leases and running the recovery watchdog (15 seconds).
 pub const LEASE_REAPER_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Maximum number of concurrent top-down task decompositions across branches/batches (`< 16`).
-pub const MAX_PARALLEL_DECOMPOSES: usize = 8;
+/// Default maximum number of concurrent top-down task decompositions across branches/batches (`< 16`).
+pub const MAX_PARALLEL_DECOMPOSES: usize = 12;
+
+/// Reads the effective concurrent top-down decomposition limit from
+/// `LOKIRO_MAX_PARALLEL_DECOMPOSES` (default `12`, clamped to `1..=15`).
+pub fn max_parallel_decomposes_from_env() -> usize {
+    std::env::var("LOKIRO_MAX_PARALLEL_DECOMPOSES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 15))
+        .unwrap_or(MAX_PARALLEL_DECOMPOSES)
+}
 
 /// Maximum automatic crash/error recovery attempts per task/job before failing cleanly.
 pub const MAX_RECOVERY_ATTEMPTS: u32 = 2;

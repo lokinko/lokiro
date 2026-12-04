@@ -647,3 +647,29 @@ test("compilePlanLocally: emits flat Bottom-Up PlannedTask[] sorted by depth, pr
   assert.deepEqual(plan.tasks[3].depends_on_task_ids, ["leaf-early", "leaf-late", "leaf_hi!@1234"]);
   assert.ok(plan.diagnostics.some((d) => d.code === "WORKTREE_MERGE_OVERLAP"));
 });
+
+test("buildCompiledPlanPreview: exposes default-enabled subagent assist policy and clamps custom overrides", () => {
+  const tDefault = makeTask("t-sub-def", { title: "Default Subagent", metadata: {} });
+  const tDisabled = makeTask("t-sub-off", {
+    title: "Disabled Subagent",
+    metadata: { subagent_assist: false, subagent_max_parallel: 99 },
+  });
+  const tCustom = makeTask("t-sub-custom", {
+    title: "Custom Subagent",
+    metadata: { subagent_assist: true, subagent_max_parallel: 6 },
+  });
+
+  const plan = compilePlanLocally("ws-alpha", [tDefault, tDisabled, tCustom], [], [], {
+    entry_task_ids: ["t-sub-def", "t-sub-off", "t-sub-custom"],
+    include_pinned_context: false,
+  });
+  const preview = buildCompiledPlanPreview({ plan, tasks: [tDefault, tDisabled, tCustom], docs: [], locale: "en" });
+  const byId = new Map(preview.tasks.map((item) => [item.taskId, item]));
+
+  assert.equal(byId.get("t-sub-def").subagentAssistEnabled, true);
+  assert.equal(byId.get("t-sub-def").subagentMaxParallel, 4);
+  assert.equal(byId.get("t-sub-off").subagentAssistEnabled, false);
+  assert.equal(byId.get("t-sub-off").subagentMaxParallel, 8);
+  assert.equal(byId.get("t-sub-custom").subagentAssistEnabled, true);
+  assert.equal(byId.get("t-sub-custom").subagentMaxParallel, 6);
+});

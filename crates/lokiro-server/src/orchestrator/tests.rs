@@ -977,3 +977,114 @@ fn earlier() -> Result<(), ()> {
         assert!(!resumed_bundle.delta_prompt.contains("Keep prefix static"), "already-seen channel message must not be re-sent on resume");
         assert_eq!(resumed_bundle.prefix_sha256, group.prefix_sha256);
     }
+
+    #[tokio::test]
+    async fn parallel_defaults_shared_batch_slot_accounting_and_nonblocking_merge_dispatch() {
+        use crate::state::DEFAULT_MAX_PARALLEL_STEPS;
+
+        // 1. Verify elevated concurrency defaults remain strictly < 16.
+        assert_eq!(DEFAULT_MAX_PARALLEL_STEPS, 12);
+        assert_eq!(MAX_PARALLEL_DECOMPOSES, 12);
+        assert_eq!(MAX_CONCURRENT_CONFLICT_RESOLUTIONS, 4);
+        const { assert!(DEFAULT_MAX_PARALLEL_STEPS < 16) };
+        const { assert!(MAX_PARALLEL_DECOMPOSES < 16) };
+
+        // 2. Verify shared_batch secondary slot accounting counts a multi-sibling batch as 1 slot
+        //    and immediately wakes throttled runs upon completion.
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state_raw, mut cmd_rx) = AppState::new(store);
+        let state = state_raw.with_max_parallel_steps(2);
+        let now = Utc::now();
+
+        state.store.create_workspace(Workspace {
+            id: "ws-par".into(), name: "Parallel WS".into(), root_path: "/tmp/par-ws".into(),
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        {
+            let mut in_flight = state.in_flight_steps.lock().await;
+            let mut batch_extra = state.shared_batch_extra_steps.lock().await;
+            in_flight.insert(("r1".into(), "sb-1".into()));
+            in_flight.insert(("r1".into(), "sb-2".into()));
+            in_flight.insert(("r1".into(), "sb-3".into()));
+            batch_extra.insert(("r1".into(), "sb-2".into()));
+            batch_extra.insert(("r1".into(), "sb-3".into()));
+            assert_eq!(AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra), 1);
+            in_flight.insert(("r1".into(), "ind-1".into()));
+            assert_eq!(AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra), 2);
+        }
+        state.mark_run_throttled("r-wait").await;
+        // Releasing ind-1 drops effective slots from 2 -> 1 (< max_parallel_steps=2), waking r-wait even though 3 batch keys remain in `in_flight_steps`!
+        state.finish_in_flight_steps(&[("r1".into(), "ind-1".into())]).await;
+        match cmd_rx.try_recv() {
+            Ok(OrchestratorCommand::RunResumed { run_id }) => assert_eq!(run_id, "r-wait"),
+            other => panic!("expected throttled run wakeup after freeing 1 slot alongside 3-task shared batch, got {other:?}"),
+        }
+        state.finish_in_flight_steps(&[("r1".into(), "sb-1".into()), ("r1".into(), "sb-2".into()), ("r1".into(), "sb-3".into())]).await;
+        assert!(state.shared_batch_extra_steps.lock().await.is_empty());
+
+        // 3. Verify an in-flight merge on branch A does NOT block dispatching independent Ready branch B!
+        let mut t_branch_a = sample_task_node("t-merge-a", "ws-par", "Merging Branch A");
+        t_branch_a.isolation_mode = IsolationMode::SharedLock;
+        t_branch_a.preferred_provider = Some(AgentProvider::Mock);
+        t_branch_a.write_scope = vec!["src/a.rs".into()];
+        let mut t_branch_b = sample_task_node("t-ready-b", "ws-par", "Independent Ready Branch B");
+        t_branch_b.isolation_mode = IsolationMode::SharedLock;
+        t_branch_b.preferred_provider = Some(AgentProvider::Mock);
+        t_branch_b.write_scope = vec!["src/b.rs".into()];
+        let t_a = state.store.create_task(t_branch_a).await.unwrap();
+        let t_b = state.store.create_task(t_branch_b).await.unwrap();
+
+        let plan = compile_workflow(
+            &[t_a.clone(), t_b.clone()], &[], &[t_a.id.clone(), t_b.id.clone()],
+            &CompileOptions { entry_task_ids: vec![t_a.id.clone(), t_b.id.clone()], include_pinned_context: false },
+        ).unwrap();
+        let (run, _, _) = state.store.start_run("ws-par", plan, "human_director").await.unwrap();
+        ensure_run_runtime_state(&state.store, &run.id, "ws-par", RunDispatchMode::Live).await.unwrap();
+
+        // Simulate branch A already done with an in-flight worktree merge.
+        state.store.register_agent(AgentInfo {
+            id: "ag-a".into(), workspace_id: "ws-par".into(), name: "A".into(), provider: AgentProvider::Mock,
+            transport: AgentTransport::InProcess, status: AgentStatus::Idle, capabilities: vec![],
+            current_task_id: None, last_heartbeat_at: now, metadata: json!({}), registered_at: now,
+        }).await.unwrap();
+        state.store.claim_task_atomic("ws-par", Some(&run.id), &t_a.id, "ag-a", Some(120)).await.unwrap();
+        state.store.submit_task_handoff("ws-par", Some(&run.id), &t_a.id, "ag-a", "done A", None, false).await.unwrap();
+        mark_approval_merge_pending(&run.id, &t_a.id).await;
+        assert!(run_has_in_flight_merges(&state, &run.id).await);
+
+        // Trigger coalesced_advance_and_dispatch while branch A is merging -> branch B must dispatch immediately!
+        coalesced_advance_and_dispatch(&state, &run.id, true, Some("ws-par".into()), "test_merge_nonblocking").await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let b_now = state.store.get_task(&t_b.id).await.unwrap();
+            if matches!(b_now.status, TaskStatus::Claimed | TaskStatus::Running | TaskStatus::InReview | TaskStatus::Done) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "independent Ready branch B was blocked by branch A's in-flight merge (status={:?})", b_now.status);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        clear_approval_merge_pending(&run.id, &t_a.id).await;
+
+        // 4. Verify decompose propagates shared_conversation_mode & subagent_* metadata keys onto child subtasks.
+        let mut parent = sample_task_node("p-inherit", "ws-par", "Parent With Subagent Meta");
+        parent.metadata = json!({
+            "shared_conversation_mode": "shared_batch",
+            "subagent_assist": true,
+            "subagent_max_parallel": 6,
+            "subagent_allow_write": false,
+            "subagent_model": "flash"
+        });
+        state.store.create_task(parent).await.unwrap();
+        let dec = decompose_task_top_down(&state, "ws-par", "p-inherit", Some(2), None, true, None).await.unwrap();
+        assert_eq!(dec.created_tasks.len(), 2);
+        for ct in &dec.created_tasks {
+            assert_eq!(ct.metadata["shared_conversation_mode"], "shared_batch");
+            assert_eq!(ct.metadata["subagent_assist"], true);
+            assert_eq!(ct.metadata["subagent_max_parallel"], 6);
+            assert_eq!(ct.metadata["subagent_allow_write"], false);
+            assert_eq!(ct.metadata["subagent_model"], "flash");
+        }
+    }
