@@ -343,16 +343,22 @@ pub(super) fn extract_fallback_fields(
     } else if is_en { "No explicit test or verification log mentioned.".to_string() } else { "未在交付文本中检测到明确的测试/构建验证记录。".to_string() };
 
     let mut risks = Vec::new();
-    let looks_like_echo = raw_handoff.starts_with("You are executing Lokiro workflow task")
-        || raw_handoff.len() < 30;
+    let trimmed_handoff = raw_handoff.trim();
+    let has_diff = diff_summary.map(str::trim).is_some_and(|s| !s.is_empty());
+    let handoff_chars = trimmed_handoff.chars().count();
+    let looks_like_echo = trimmed_handoff.starts_with("You are executing Lokiro workflow task")
+        || trimmed_handoff.starts_with("Lokiro Workspace `");
+    let looks_too_sparse = !has_diff && handoff_chars < 6;
     if looks_like_echo {
-        risks.push(if is_en { "Agent handoff summary appears incomplete or echoes task prompt." } else { "交付内容过短或疑似回显提示词，建议确认实际产出。" }.to_string());
+        risks.push(if is_en { "Agent handoff summary appears to echo the task prompt." } else { "交付内容疑似回显任务提示词，建议确认实际产出。" }.to_string());
+    } else if looks_too_sparse {
+        risks.push(if is_en { "Agent handoff summary is very sparse with no captured diff." } else { "交付摘要过短且未捕获代码变更，建议确认实际产出。" }.to_string());
     }
     if lower_all.contains("fail") || lower_all.contains("error") || lower_all.contains("panic") {
         risks.push(if is_en { "Failure or error keywords detected in payload." } else { "交付文本中出现失败/错误关键词，请重点核对。" }.to_string());
     }
 
-    let (recommendation, reason) = if looks_like_echo || !risks.is_empty() {
+    let (recommendation, reason) = if looks_like_echo || looks_too_sparse || !risks.is_empty() {
         ("continue".to_string(), if is_en { "Recommend reviewing details or requesting a supplemental pass before final approval." } else { "建议补充具体验收/修改要求后继续推进，或核对原始详情。" }.to_string())
     } else { ( "approve".to_string(), if is_en { "Deliverable summary is clear with no obvious blockers." } else { "交付结论清晰且未发现明显阻塞风险，可确认批准。" }.to_string(), ) };
 

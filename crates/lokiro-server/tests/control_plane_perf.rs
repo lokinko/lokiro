@@ -132,6 +132,7 @@ async fn workspace_summaries_sql_aggregation_is_exact_across_multiple_workspaces
             lokiro_store::StartRunOptions {
                 resume_from_checkpoint: true,
                 supersede_active_runs: false,
+                ..Default::default()
             },
         )
         .await
@@ -149,6 +150,7 @@ async fn workspace_summaries_sql_aggregation_is_exact_across_multiple_workspaces
             lokiro_store::StartRunOptions {
                 resume_from_checkpoint: true,
                 supersede_active_runs: false,
+                ..Default::default()
             },
         )
         .await

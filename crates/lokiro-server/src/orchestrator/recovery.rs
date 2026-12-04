@@ -599,17 +599,44 @@ pub async fn recover_run_with_options(state: &AppState, run_id: &str, force: boo
 
     if !spawned_bg_decompose
         && let Ok(refreshed_run) = state.store.get_run(run_id).await
-        && refreshed_run.status == lokiro_core::RunStatus::Running
     {
-        let effective_mode = if rt_state.dispatch_mode == RunDispatchMode::None {
-            resolve_dispatch_mode_for_resume(state, run_id).await
-        } else {
-            rt_state.dispatch_mode
-        };
-        if effective_mode != RunDispatchMode::None {
-            mark_ready_steps_deferred_if_in_flight(state, run_id).await;
+        if refreshed_run.status == lokiro_core::RunStatus::Running {
+            let effective_mode = if rt_state.dispatch_mode == RunDispatchMode::None {
+                resolve_dispatch_mode_for_resume(state, run_id).await
+            } else {
+                rt_state.dispatch_mode
+            };
+            if effective_mode != RunDispatchMode::None {
+                mark_ready_steps_deferred_if_in_flight(state, run_id).await;
+            }
+            dispatch_run_for_mode(state, run_id, effective_mode, if force { "recover_run_force" } else { "recover_run" }).await;
         }
-        dispatch_run_for_mode(state, run_id, effective_mode, if force { "recover_run_force" } else { "recover_run" }).await;
+        if matches!(refreshed_run.status, lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval)
+            && is_run_turbo_mode(state, &refreshed_run.workspace_id, run_id).await
+        {
+            let pending = state
+                .store
+                .list_approvals(&refreshed_run.workspace_id, Some(ApprovalStatus::Pending))
+                .await
+                .unwrap_or_default();
+            let mut has_actionable_turbo_approval = false;
+            for app in pending {
+                if app.run_id.as_deref() == Some(run_id)
+                    && is_turbo_reviewable_kind(app.kind)
+                    && !state.is_turbo_approval_escalated(&app.id).await
+                {
+                    has_actionable_turbo_approval = true;
+                    break;
+                }
+            }
+            if has_actionable_turbo_approval {
+                let state_c = state.clone();
+                let rid_c = run_id.to_string();
+                tokio::spawn(async move {
+                    sweep_turbo_pending_approvals_for_run(&state_c, &rid_c).await;
+                });
+            }
+        }
     }
 
     Ok(report)
@@ -798,6 +825,32 @@ pub(super) async fn run_watchdog_tick(state: &AppState) {
                     if has_ready_steps || !has_pending_run_approval {
                         advance_and_dispatch_run(state, &run.workspace_id, &run.id).await;
                     }
+                }
+            }
+
+            if is_run_turbo_mode(state, &run.workspace_id, &run.id).await {
+                let pending = state
+                    .store
+                    .list_approvals(&run.workspace_id, Some(ApprovalStatus::Pending))
+                    .await
+                    .unwrap_or_default();
+                let mut needs_turbo_sweep = false;
+                for app in pending {
+                    if app.run_id.as_deref() == Some(run.id.as_str())
+                        && is_turbo_reviewable_kind(app.kind)
+                        && !state.is_turbo_approval_escalated(&app.id).await
+                        && !state.in_flight_turbo_reviews.lock().await.contains(&app.id)
+                    {
+                        needs_turbo_sweep = true;
+                        break;
+                    }
+                }
+                if needs_turbo_sweep {
+                    let state_c = state.clone();
+                    let rid_c = run.id.clone();
+                    tokio::spawn(async move {
+                        sweep_turbo_pending_approvals_for_run(&state_c, &rid_c).await;
+                    });
                 }
             }
         }
@@ -1090,6 +1143,33 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                     }
                     coalesced_advance_and_dispatch(state, rid, false, None, &ev.event_type).await;
                 }
+            }
+        }
+        "run.started" | "run.mode_changed" => {
+            if let Some(ref rid) = ev.run_id
+                && let Some(mode) = ev.payload.get("run_mode").and_then(Value::as_str)
+            {
+                let is_turbo = mode.eq_ignore_ascii_case("turbo");
+                state.set_run_turbo_mode(rid, is_turbo).await;
+                if is_turbo {
+                    let state_c = state.clone();
+                    let rid_c = rid.clone();
+                    tokio::spawn(async move {
+                        sweep_turbo_pending_approvals_for_run(&state_c, &rid_c).await;
+                    });
+                }
+            }
+        }
+        "approval.requested" => {
+            if let Some(ref rid) = ev.run_id
+                && let Some(approval_id) = ev.payload.get("approval_id").and_then(Value::as_str)
+                && is_run_turbo_mode(state, &ev.workspace_id, rid).await
+            {
+                let state_c = state.clone();
+                let aid = approval_id.to_string();
+                tokio::spawn(async move {
+                    review_and_settle_approval_turbo(&state_c, &aid).await;
+                });
             }
         }
         "approval.resolved" => {

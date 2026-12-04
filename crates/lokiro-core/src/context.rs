@@ -6,18 +6,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::model::{ CompiledChannelSpec, EdgeKind, FileLease, IsolationMode, MasterContextDoc, TaskNode, TaskStatus };
+use crate::model::{
+    CompiledChannelSpec, EdgeKind, FileLease, IsolationMode, MasterContextDoc, TaskNode, TaskStatus,
+};
+use crate::utils::sha256_hex;
 
 /// Default token budget enforced when assembling a bounded [`ContextPacket`].
 pub const DEFAULT_CONTEXT_TOKEN_BUDGET: usize = 8_192;
 
-/// Maximum tokens kept per sibling `handoff_summary` during context packing.
 const MAX_SIBLING_HANDOFF_TOKENS: usize = 160;
-
-/// Minimum content token budget required before slicing a 2nd+ scoped doc into a summary excerpt.
 const MIN_ADDITIONAL_SCOPED_DOC_SLICE_TOKENS: usize = 48;
-
-/// Minimum per-document token share before applying multi-doc fair-share capping on pinned docs.
 const MIN_PINNED_DOC_FAIR_SHARE_TOKENS: usize = 32;
 
 /// Per-section estimated token breakdown for a [`ContextPacket`].
@@ -33,12 +31,15 @@ pub struct ContextSectionTokens {
 }
 
 impl ContextSectionTokens {
-    /// Returns `true` when all section token counts are zero.
     pub fn is_zero(&self) -> bool { self.total() == 0 }
 
-    /// Returns the sum of estimated tokens across all context sections.
     pub fn total(&self) -> usize {
-        self.task_core.saturating_add(self.pinned_docs).saturating_add(self.ancestor_chain).saturating_add(self.upstream_handoffs).saturating_add(self.scoped_docs).saturating_add(self.sibling_tasks).saturating_add(self.leases_and_channels)
+        [
+            self.task_core, self.pinned_docs, self.ancestor_chain, self.upstream_handoffs,
+            self.scoped_docs, self.sibling_tasks, self.leases_and_channels,
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
     }
 }
 
@@ -105,26 +106,39 @@ pub struct ContextPacket {
 /// Estimates token count using the `ceil(bytes / 4)` heuristic from Spec 01.
 pub fn estimate_tokens(text: &str) -> usize { text.len().div_ceil(4) }
 
-/// Deterministically truncates `text` along valid UTF-8 character boundaries so that
-/// `estimate_tokens(&result) <= max_tokens`.
+/// Deterministically truncates `text` along valid UTF-8 boundaries so `estimate_tokens(&res) <= max_tokens`.
 pub fn truncate_to_token_budget(text: &str, max_tokens: usize) -> String {
     if max_tokens == 0 || text.is_empty() { return String::new(); }
     let max_bytes = max_tokens.saturating_mul(4);
     if text.len() <= max_bytes { return text.to_string(); }
     if max_bytes <= 3 {
-        let mut end = max_bytes.min(text.len());
-        while end > 0 && !text.is_char_boundary(end) { end -= 1; }
-        return text[..end].to_string();
+        return text[..text.floor_char_boundary(max_bytes)].to_string();
     }
-    let target = (max_bytes - 3).min(text.len());
-    let mut end = target;
-    while end > 0 && !text.is_char_boundary(end) { end -= 1; }
+    let end = text.floor_char_boundary(max_bytes - 3);
     let prefix = text[..end].trim_end();
     if prefix.is_empty() { text[..end].to_string() } else { format!("{prefix}...") }
 }
 
-/// Deterministically slices Markdown `text` to fit within `max_tokens` (`estimate_tokens(&res) <= max_tokens`),
-/// preferring heading, paragraph, line, and sentence boundaries while avoiding cutting inside fenced code blocks.
+fn update_fence_state(trimmed: &str, in_fence: &mut Option<(char, usize)>) -> bool {
+    if let Some((fc, flen)) = *in_fence {
+        let count = trimmed.chars().take_while(|&c| c == fc).count();
+        if count >= flen && trimmed[count..].trim().is_empty() {
+            *in_fence = None;
+            return true;
+        }
+        false
+    } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        let fc = trimmed.as_bytes()[0] as char;
+        let count = trimmed.chars().take_while(|&c| c == fc).count();
+        *in_fence = Some((fc, count));
+        true
+    } else {
+        false
+    }
+}
+
+/// Deterministically slices Markdown `text` to fit within `max_tokens`, preferring heading,
+/// paragraph, line, and sentence boundaries while avoiding unclosed fenced code blocks.
 pub fn slice_markdown_to_token_budget(text: &str, max_tokens: usize) -> String {
     if max_tokens == 0 || text.is_empty() { return String::new(); }
     let max_bytes = max_tokens.saturating_mul(4);
@@ -137,89 +151,56 @@ pub fn slice_markdown_to_token_budget(text: &str, max_tokens: usize) -> String {
 
     let content_limit = max_bytes - SUFFIX.len();
     let mut in_fence: Option<(char, usize)> = None;
-    let mut best_section_boundary: Option<usize> = None;
-    let mut best_line_boundary: Option<usize> = None;
-    let mut best_inside_fence_line: Option<(usize, String)> = None;
+    let (mut best_section, mut best_line) = (None, None);
+    let mut best_fence_line: Option<(usize, String)> = None;
     let mut offset = 0usize;
 
     for segment in text.split_inclusive('\n') {
-        let line_start = offset;
-        let line_end = offset + segment.len();
-        let line = segment.trim_end_matches(['\r', '\n']);
-        let trimmed = line.trim_start();
-
+        let (line_start, line_end) = (offset, offset + segment.len());
+        let trimmed = segment.trim_end_matches(['\r', '\n']).trim_start();
         let was_in_fence = in_fence.is_some();
-        let mut is_fence_toggle = false;
-        if let Some((fc, flen)) = in_fence {
-            if trimmed.starts_with(fc) {
-                let count = trimmed.chars().take_while(|&c| c == fc).count();
-                if count >= flen && trimmed[count..].trim().is_empty() {
-                    in_fence = None;
-                    is_fence_toggle = true;
-                }
-            }
-        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fc = trimmed.chars().next().unwrap_or('`');
-            let count = trimmed.chars().take_while(|&c| c == fc).count();
-            in_fence = Some((fc, count));
-            is_fence_toggle = true;
-        }
+        let toggled = update_fence_state(trimmed, &mut in_fence);
 
-        if !was_in_fence && !is_fence_toggle && line_start > 0 && line_start <= content_limit && trimmed.starts_with('#') {
+        if !was_in_fence && !toggled && line_start > 0 && line_start <= content_limit && trimmed.starts_with('#') {
             let hashes = trimmed.chars().take_while(|&c| c == '#').count();
             if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
                 let prev = text[..line_start].trim_end();
-                if !prev.is_empty() { best_section_boundary = Some(prev.len()); }
+                if !prev.is_empty() { best_section = Some(prev.len()); }
             }
         }
 
-        if line_end <= content_limit {
-            if in_fence.is_none() {
-                let prefix_trimmed = text[..line_end].trim_end();
-                if !prefix_trimmed.is_empty() {
-                    best_line_boundary = Some(prefix_trimmed.len());
-                    if trimmed.is_empty() || is_fence_toggle {
-                        best_section_boundary = Some(prefix_trimmed.len());
-                    }
-                }
-            } else if let Some((fc, flen)) = in_fence {
-                let closing = fc.to_string().repeat(flen);
-                let reserve = 1 + closing.len();
-                if line_end + reserve <= content_limit {
-                    best_inside_fence_line = Some((line_end, closing));
-                }
+        if line_end > content_limit { break; }
+        if let Some((fc, flen)) = in_fence {
+            let closing = fc.to_string().repeat(flen);
+            if line_end + 1 + closing.len() <= content_limit {
+                best_fence_line = Some((line_end, closing));
             }
         } else {
-            break;
+            let prefix = text[..line_end].trim_end();
+            if !prefix.is_empty() {
+                best_line = Some(prefix.len());
+                if trimmed.is_empty() || toggled { best_section = Some(prefix.len()); }
+            }
         }
-
         offset = line_end;
     }
 
     let min_preferred = (content_limit * 35) / 100;
+    let try_suffix = |src: &str, cut: usize| -> Option<String> {
+        let p = src[..cut].trim_end();
+        (!p.is_empty()).then(|| format!("{p}{SUFFIX}")).filter(|o| o.len() <= max_bytes)
+    };
 
-    if let Some(cut) = best_section_boundary
-        && (cut >= min_preferred || in_fence.is_some())
-    {
-        let prefix = text[..cut].trim_end();
-        if !prefix.is_empty() {
-            let out = format!("{prefix}{SUFFIX}");
-            if out.len() <= max_bytes { return out; }
-        }
-    }
-
-    if let Some(cut) = best_line_boundary
-        && (cut >= min_preferred || in_fence.is_some())
-    {
-        let prefix = text[..cut].trim_end();
-        if !prefix.is_empty() {
-            let out = format!("{prefix}{SUFFIX}");
-            if out.len() <= max_bytes { return out; }
+    for candidate in [best_section, best_line].into_iter().flatten() {
+        if (candidate >= min_preferred || in_fence.is_some())
+            && let Some(out) = try_suffix(text, candidate)
+        {
+            return out;
         }
     }
 
     if in_fence.is_some()
-        && let Some((cut, closing)) = best_inside_fence_line
+        && let Some((cut, closing)) = best_fence_line
     {
         let prefix = text[..cut].trim_end_matches(['\r', '\n']);
         if !prefix.is_empty() {
@@ -228,251 +209,216 @@ pub fn slice_markdown_to_token_budget(text: &str, max_tokens: usize) -> String {
         }
     }
 
-    let mut limit = content_limit.min(text.len());
-    while limit > 0 && !text.is_char_boundary(limit) { limit -= 1; }
-    let window = &text[..limit];
-
-    let mut sentence_cut: Option<usize> = None;
-    for (idx, ch) in window.char_indices() {
+    let window = &text[..text.floor_char_boundary(content_limit)];
+    let sentence_cut = window.char_indices().filter_map(|(idx, ch)| {
         let end = idx + ch.len_utf8();
-        let is_cjk_punct = matches!(ch, '。' | '！' | '？' | '；');
-        let is_ascii_punct = matches!(ch, '.' | '!' | '?' | ';')
-            && window[end..].chars().next().is_none_or(char::is_whitespace);
-        if (is_cjk_punct || is_ascii_punct) && end >= min_preferred {
-            sentence_cut = Some(end);
-        }
-    }
-    if let Some(cut) = sentence_cut {
-        let prefix = window[..cut].trim_end();
-        if !prefix.is_empty() {
-            let out = format!("{prefix}{SUFFIX}");
-            if out.len() <= max_bytes { return out; }
-        }
-    }
+        let is_punct = matches!(ch, '。' | '！' | '？' | '；')
+            || (matches!(ch, '.' | '!' | '?' | ';') && window[end..].chars().next().is_none_or(char::is_whitespace));
+        (is_punct && end >= min_preferred).then_some(end)
+    }).last();
 
-    if let Some(ws_idx) = window.rfind(char::is_whitespace)
-        && ws_idx >= min_preferred
-    {
-        let prefix = window[..ws_idx].trim_end();
-        if !prefix.is_empty() {
-            let out = format!("{prefix}{SUFFIX}");
-            if out.len() <= max_bytes { return out; }
-        }
+    for cut in [sentence_cut, window.rfind(char::is_whitespace).filter(|&i| i >= min_preferred)].into_iter().flatten() {
+        if let Some(out) = try_suffix(window, cut) { return out; }
     }
 
     truncate_to_token_budget(text, max_tokens)
 }
 
-fn is_prompt_echo_line(lower: &str) -> bool {
-    const ECHO_PREFIXES: &[&str] = &[
-        "lokiro workspace ", "you are executing lokiro", "you are performing top-down planning", "you are collaborating inside lokiro", "workflow execution order:",
-        "lokiro mcp server url:", "mcp server url:", "working directory:", "required handoff call:", "inherited parent understanding: lokiro workspace",
-        "- inherited parent understanding: lokiro workspace", "inherited parent understanding: you are executing lokiro", "- inherited parent understanding: you are executing lokiro",
-    ];
-    ECHO_PREFIXES.iter().any(|p| lower.starts_with(p))
-}
+const ECHO_PREFIXES: &[&str] = &[
+    "lokiro workspace ", "you are executing lokiro", "you are performing top-down planning",
+    "you are collaborating inside lokiro", "workflow execution order:", "lokiro mcp server url:",
+    "mcp server url:", "working directory:", "required handoff call:",
+    "inherited parent understanding: lokiro workspace", "- inherited parent understanding: lokiro workspace",
+    "inherited parent understanding: you are executing lokiro", "- inherited parent understanding: you are executing lokiro",
+];
 
-fn is_prompt_echo_heading(lower: &str) -> bool {
-    const ECHO_HEADINGS: &[&str] = &[
-        "## master context", "## inherited ancestor", "## shared sibling plan", "## shared sibling execution batch", "## shared batch instructions",
-        "## workspace architecture", "## task", "## task-scoped context", "## instructions", "## upstream handoffs", "## recent visible channel messages", "### sibling subtask",
-    ];
-    ECHO_HEADINGS.iter().any(|h| lower.starts_with(h))
-}
+const ECHO_HEADINGS: &[&str] = &[
+    "## master context", "## inherited ancestor", "## shared sibling plan",
+    "## shared sibling execution batch", "## shared batch instructions", "## workspace architecture",
+    "## task", "## task-scoped context", "## instructions", "## upstream handoffs",
+    "## recent visible channel messages", "### sibling subtask",
+];
 
-/// Strips echoed Lokiro prompt boilerplate (such as `"Lokiro Workspace "` or
-/// `"You are executing Lokiro"`) from persisted summaries and bounds the cleaned result
-/// to at most `max_tokens` (UTF-8 safe).
+/// Strips echoed Lokiro prompt boilerplate from persisted summaries and bounds to `max_tokens`.
 pub fn sanitize_context_summary(raw: &str, max_tokens: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || max_tokens == 0 { return String::new(); }
 
-    let mut kept_lines: Vec<&str> = Vec::new();
-    let mut skipping_echo_section = false;
-    let mut prev_blank = false;
+    let mut kept: Vec<&str> = Vec::new();
+    let (mut skipping, mut prev_blank) = (false, false);
 
     for line in trimmed.lines() {
         let t = line.trim();
+        if t.is_empty() {
+            if !skipping && !kept.is_empty() && !prev_blank {
+                kept.push("");
+                prev_blank = true;
+            }
+            continue;
+        }
         let lower = t.to_ascii_lowercase();
-
-        if t.is_empty() { if !skipping_echo_section && !kept_lines.is_empty() && !prev_blank { kept_lines.push(""); prev_blank = true; } continue; }
-
-        if is_prompt_echo_line(&lower) { continue; }
-
-        if is_prompt_echo_heading(&lower) { skipping_echo_section = true; continue; }
-
-        if skipping_echo_section { if t.starts_with("## ") { skipping_echo_section = false; } else { continue; } }
-
-        kept_lines.push(t);
+        if ECHO_PREFIXES.iter().any(|p| lower.starts_with(p)) { continue; }
+        if ECHO_HEADINGS.iter().any(|h| lower.starts_with(h)) { skipping = true; continue; }
+        if skipping {
+            if t.starts_with("## ") { skipping = false; } else { continue; }
+        }
+        kept.push(t);
         prev_blank = false;
     }
 
-    while kept_lines.last().is_some_and(|l| l.is_empty()) { kept_lines.pop(); }
-
-    let cleaned = kept_lines.join("\n");
-    if cleaned.trim().is_empty() { return String::new(); }
-
-    truncate_to_token_budget(cleaned.trim(), max_tokens)
+    while kept.last().is_some_and(|l| l.is_empty()) { kept.pop(); }
+    let cleaned = kept.join("\n");
+    if cleaned.trim().is_empty() { String::new() } else { truncate_to_token_budget(cleaned.trim(), max_tokens) }
 }
 
-/// Derives a deterministic `<= 64`-character `prompt_cache_key` (`lokiro:<ws8>:<prefix16>`)
-/// from `workspace_id` and `stable_prefix_sha256`.
+/// Derives a deterministic `<= 64`-character `prompt_cache_key` (`lokiro:<ws8>:<prefix16>`).
 pub fn derive_prompt_cache_key(workspace_id: &str, stable_prefix_sha256: &str) -> String {
     let ws8: String = workspace_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(8).collect();
     let ws_tag = if ws8.is_empty() { "ws" } else { ws8.as_str() };
-
     let hex_source = stable_prefix_sha256.strip_prefix("sha256:").unwrap_or(stable_prefix_sha256);
     let prefix16: String = hex_source.chars().filter(|c| c.is_ascii_hexdigit()).take(16).collect();
-    let prefix_tag = if prefix16.len() == 16 { prefix16 } else {
-        let digest = Sha256::digest(format!("{workspace_id}\n{stable_prefix_sha256}").as_bytes());
-        format!("{digest:x}")[..16].to_string()
+    let prefix_tag = if prefix16.len() == 16 {
+        prefix16
+    } else {
+        sha256_hex(format!("{workspace_id}\n{stable_prefix_sha256}").as_bytes())[..16].to_string()
     };
-
     format!("lokiro:{ws_tag}:{prefix_tag}")
 }
 
-/// Renders a [`ContextPacket`] into `(stable_prefix, volatile_delta)` so upstream
-/// orchestrators can keep KV-cache prefixes byte-identical while isolating volatile updates.
-pub fn render_layered_context_sections(packet: &ContextPacket) -> (String, String) {
-    let mut stable_parts = Vec::new();
-    stable_parts.push(format!("Lokiro Workspace `{}`", packet.workspace_id));
+fn render_docs_md(docs: &[MasterContextDoc]) -> String {
+    docs.iter().map(|d| format!("### {} ({})\n{}", d.title, d.slug, d.content)).collect::<Vec<_>>().join("\n\n")
+}
 
+fn format_scope_list(scope: &[String]) -> String {
+    if scope.is_empty() { "unrestricted".to_string() } else { scope.join(", ") }
+}
+
+/// Renders a [`ContextPacket`] into `(stable_prefix, volatile_delta)` for KV-cache prefix reuse.
+pub fn render_layered_context_sections(packet: &ContextPacket) -> (String, String) {
+    let mut stable_parts = vec![format!("Lokiro Workspace `{}`", packet.workspace_id)];
     let mut pinned_sorted = packet.pinned_docs.clone();
     pinned_sorted.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
-    let master_body = if pinned_sorted.is_empty() { "(No pinned context docs)".to_string() } else { pinned_sorted.iter().map(|d| format!("### {} ({})\n{}", d.title, d.slug, d.content)).collect::<Vec<_>>().join("\n\n") };
+    let master_body = if pinned_sorted.is_empty() { "(No pinned context docs)".to_string() } else { render_docs_md(&pinned_sorted) };
     stable_parts.push(format!("## Master Context\n{master_body}"));
 
     if !packet.ancestor_chain.is_empty() {
-        let anc_lines: Vec<String> = packet.ancestor_chain.iter().map(|a| format!("- `{}` **{}**: {}", a.task_id, a.title, a.description)).collect();
-        stable_parts.push(format!("## Inherited Ancestor Context\n{}", anc_lines.join("\n")));
+        let lines: Vec<String> = packet.ancestor_chain.iter().map(|a| format!("- `{}` **{}**: {}", a.task_id, a.title, a.description)).collect();
+        stable_parts.push(format!("## Inherited Ancestor Context\n{}", lines.join("\n")));
     }
 
-    let stable_prefix = stable_parts.join("\n\n");
-
     let mut volatile_parts = Vec::new();
-
     let anc_summaries: Vec<String> = packet.ancestor_chain.iter().filter_map(|a| {
-            let clean = a.decomposition_summary.as_deref().map(|s| sanitize_context_summary(s, 256)).filter(|s| !s.is_empty())?;
-            Some(format!("- `{}` Understanding: {clean}", a.task_id))
-        }).collect();
-    if !anc_summaries.is_empty() { volatile_parts.push(format!("## Ancestor Planning Notes\n{}", anc_summaries.join("\n"))); }
+        let clean = a.decomposition_summary.as_deref().map(|s| sanitize_context_summary(s, 256)).filter(|s| !s.is_empty())?;
+        Some(format!("- `{}` Understanding: {clean}", a.task_id))
+    }).collect();
+    if !anc_summaries.is_empty() {
+        volatile_parts.push(format!("## Ancestor Planning Notes\n{}", anc_summaries.join("\n")));
+    }
 
     if !packet.scoped_docs.is_empty() {
-        let scoped_body = packet.scoped_docs.iter().map(|d| format!("### {} ({})\n{}", d.title, d.slug, d.content)).collect::<Vec<_>>().join("\n\n");
-        volatile_parts.push(format!("## Task-Scoped Context\n{scoped_body}"));
+        volatile_parts.push(format!("## Task-Scoped Context\n{}", render_docs_md(&packet.scoped_docs)));
     }
 
     if !packet.sibling_tasks.is_empty() {
-        let sib_lines: Vec<String> = packet.sibling_tasks.iter().map(|s| {
-                let scope = if s.write_scope.is_empty() { "unrestricted".to_string() } else { s.write_scope.join(", ") };
-                let mut line = format!("- `{}` **{}** [{:?}] (scope: {})", s.task_id, s.title, s.status, scope);
-                if let Some(ref h) = s.handoff_summary {
-                    let clean = sanitize_context_summary(h, MAX_SIBLING_HANDOFF_TOKENS);
-                    if !clean.is_empty() { line.push_str(&format!(" — Handoff: {clean}")); }
-                }
-                line
-            }).collect();
-        volatile_parts.push(format!("## Shared Sibling Plan\n{}", sib_lines.join("\n")));
+        let lines: Vec<String> = packet.sibling_tasks.iter().map(|s| {
+            let mut line = format!("- `{}` **{}** [{:?}] (scope: {})", s.task_id, s.title, s.status, format_scope_list(&s.write_scope));
+            if let Some(clean) = s.handoff_summary.as_deref().map(|h| sanitize_context_summary(h, MAX_SIBLING_HANDOFF_TOKENS)).filter(|c| !c.is_empty()) {
+                line.push_str(&format!(" — Handoff: {clean}"));
+            }
+            line
+        }).collect();
+        volatile_parts.push(format!("## Shared Sibling Plan\n{}", lines.join("\n")));
     }
 
     if !packet.upstream_handoffs.is_empty() {
-        let up_lines: Vec<String> = packet.upstream_handoffs.iter().map(|u| {
-                let mut details = Vec::new();
-                if let Some(ref h) = u.handoff_summary { details.push(format!("Handoff: {h}")); }
-                if let Some(ref d) = u.diff_summary { details.push(format!("Diff: {d}")); }
-                if details.is_empty() {
-                    format!("- `{}` **{}** ({:?})", u.task_id, u.task_title, u.edge_kind)
-                } else { format!("- `{}` **{}** ({:?}): {}", u.task_id, u.task_title, u.edge_kind, details.join(" | ")) }
-            }).collect();
-        volatile_parts.push(format!("## Upstream Handoffs\n{}", up_lines.join("\n")));
+        let lines: Vec<String> = packet.upstream_handoffs.iter().map(|u| {
+            let mut details = Vec::new();
+            if let Some(ref h) = u.handoff_summary { details.push(format!("Handoff: {h}")); }
+            if let Some(ref d) = u.diff_summary { details.push(format!("Diff: {d}")); }
+            if details.is_empty() {
+                format!("- `{}` **{}** ({:?})", u.task_id, u.task_title, u.edge_kind)
+            } else {
+                format!("- `{}` **{}** ({:?}): {}", u.task_id, u.task_title, u.edge_kind, details.join(" | "))
+            }
+        }).collect();
+        volatile_parts.push(format!("## Upstream Handoffs\n{}", lines.join("\n")));
     }
 
     if !packet.active_leases.is_empty() || !packet.visible_channels.is_empty() {
-        let mut coord_lines = Vec::new();
-        for lease in &packet.active_leases {
-            coord_lines.push(format!("- Lease `{}` (task `{}`, exclusive={})", lease.glob_pattern, lease.task_id, lease.exclusive));
-        }
-        for ch in &packet.visible_channels { coord_lines.push(format!("- Channel `#{}`: {}", ch.name, ch.topic)); }
-        volatile_parts.push(format!("## Active Leases & Channels\n{}", coord_lines.join("\n")));
+        let mut lines: Vec<String> = packet.active_leases.iter()
+            .map(|l| format!("- Lease `{}` (task `{}`, exclusive={})", l.glob_pattern, l.task_id, l.exclusive))
+            .collect();
+        lines.extend(packet.visible_channels.iter().map(|c| format!("- Channel `#{}`: {}", c.name, c.topic)));
+        volatile_parts.push(format!("## Active Leases & Channels\n{}", lines.join("\n")));
     }
 
     let run_line = packet.run_id.as_deref().map(|r| format!("\nRun: `{r}`")).unwrap_or_default();
-    let scope_line = if packet.write_scope.is_empty() { "unrestricted".to_string() } else { packet.write_scope.join(", ") };
-    volatile_parts.push(format!("## Task\nID: `{}`{run_line}\nTitle: {}\nDescription: {}\nWrite Scope: {scope_line}", packet.task_id, packet.task_title, packet.task_description));
+    volatile_parts.push(format!(
+        "## Task\nID: `{}`{run_line}\nTitle: {}\nDescription: {}\nWrite Scope: {}",
+        packet.task_id, packet.task_title, packet.task_description, format_scope_list(&packet.write_scope),
+    ));
 
-    (stable_prefix, volatile_parts.join("\n\n"))
+    (stable_parts.join("\n\n"), volatile_parts.join("\n\n"))
 }
 
 /// Computes a deterministic 12-character hex SHA-256 prefix for cache keys and fingerprints.
 pub fn short_sha256(text: &str) -> String {
-    let digest = Sha256::digest(text.as_bytes());
-    let hex = format!("{digest:x}");
-    hex.chars().take(12).collect()
+    sha256_hex(text.as_bytes())[..12].to_string()
 }
 
 /// Truncates `text` to at most `max_chars` Unicode scalar values while preserving head and tail context.
 pub fn truncate_text_bounded(text: &str, max_chars: usize) -> String {
     let char_count = text.chars().count();
     if char_count <= max_chars { return text.to_string(); }
-    if max_chars <= 32 { return text.chars().take(max_chars).collect(); }
-
     const MARKER: &str = "\n...[truncated]...\n";
     let marker_chars = MARKER.chars().count();
-    if max_chars <= marker_chars + 4 { return text.chars().take(max_chars).collect(); }
-
+    if max_chars <= 32.max(marker_chars + 4) {
+        return text.chars().take(max_chars).collect();
+    }
     let usable = max_chars - marker_chars;
     let head_chars = ((usable * 70) / 100).max(1);
     let tail_chars = usable.saturating_sub(head_chars);
-
     let head: String = text.chars().take(head_chars).collect();
     if tail_chars == 0 { return format!("{head}{MARKER}"); }
-
-    let tail_start_char = char_count.saturating_sub(tail_chars);
-    let tail: String = text.chars().skip(tail_start_char).collect();
+    let tail: String = text.chars().skip(char_count.saturating_sub(tail_chars)).collect();
     format!("{head}{MARKER}{tail}")
 }
 
+fn opt_tokens(opt: &Option<String>) -> usize { opt.as_deref().map_or(0, estimate_tokens) }
 fn estimate_doc_tokens(doc: &MasterContextDoc) -> usize { estimate_tokens(&doc.title) + estimate_tokens(&doc.content) }
-
 fn estimate_ancestor_tokens(anc: &AncestorContextSlice) -> usize {
-    estimate_tokens(&anc.title)
-        + estimate_tokens(&anc.description)
-        + anc.decomposition_summary.as_deref().map(estimate_tokens).unwrap_or(0)
+    estimate_tokens(&anc.title) + estimate_tokens(&anc.description) + opt_tokens(&anc.decomposition_summary)
 }
-
 fn estimate_handoff_tokens(h: &UpstreamHandoffSlice) -> usize {
-    estimate_tokens(&h.task_title)
-        + h.handoff_summary.as_deref().map(estimate_tokens).unwrap_or(0)
-        + h.diff_summary.as_deref().map(estimate_tokens).unwrap_or(0)
+    estimate_tokens(&h.task_title) + opt_tokens(&h.handoff_summary) + opt_tokens(&h.diff_summary)
 }
-
 fn estimate_sibling_tokens(sib: &SiblingTaskSlice) -> usize {
-    estimate_tokens(&sib.title)
-        + sib.write_scope.iter().map(|s| estimate_tokens(s)).sum::<usize>()
-        + sib.handoff_summary.as_deref().map(estimate_tokens).unwrap_or(0)
+    estimate_tokens(&sib.title) + sib.write_scope.iter().map(|s| estimate_tokens(s)).sum::<usize>() + opt_tokens(&sib.handoff_summary)
 }
-
-fn estimate_lease_tokens(lease: &FileLease) -> usize {
-    estimate_tokens(&lease.glob_pattern)
-        + estimate_tokens(&lease.task_id)
-        + estimate_tokens(&lease.agent_id)
+fn estimate_lease_tokens(l: &FileLease) -> usize {
+    estimate_tokens(&l.glob_pattern) + estimate_tokens(&l.task_id) + estimate_tokens(&l.agent_id)
 }
-
 fn estimate_channel_tokens(ch: &CompiledChannelSpec) -> usize { estimate_tokens(&ch.name) + estimate_tokens(&ch.topic) }
 
 const VOLATILE_METADATA_KEYS: &[&str] = &[
-    "decomposition_summary", "inherited_parent_title", "inherited_parent_description", "human_supplements", "latest_human_supplement", "shared_conversation_id",
-    "parent_conversation_id", "decomposition_conversation_id", "shared_conversation_provider", "shared_conversation_transport", "shared_context_group", "sibling_task_ids",
-    "fallback_full_prompt", "model", "effort", "connector_profile_id", "runtime_hint", "decomposed_by", "case_index", "shared_conversation", "shared_conversation_mode", "conversation_title", "conversation_tags",
+    "decomposition_summary", "inherited_parent_title", "inherited_parent_description", "human_supplements",
+    "latest_human_supplement", "shared_conversation_id", "parent_conversation_id", "decomposition_conversation_id",
+    "shared_conversation_provider", "shared_conversation_transport", "shared_context_group", "sibling_task_ids",
+    "fallback_full_prompt", "model", "effort", "connector_profile_id", "runtime_hint", "decomposed_by",
+    "case_index", "shared_conversation", "shared_conversation_mode", "conversation_title", "conversation_tags",
 ];
 
 fn semantic_metadata_text(metadata: &serde_json::Value) -> String {
     match metadata {
         serde_json::Value::Object(map) => {
-            let filtered: serde_json::Map<String, serde_json::Value> = map.iter().filter(|(k, _)| !VOLATILE_METADATA_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let filtered: serde_json::Map<_, _> = map.iter()
+                .filter(|(k, _)| !VOLATILE_METADATA_KEYS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             if filtered.is_empty() { String::new() } else { serde_json::Value::Object(filtered).to_string().to_lowercase() }
         }
-        serde_json::Value::Null => String::new(), other => other.to_string().to_lowercase(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string().to_lowercase(),
     }
 }
 
@@ -487,145 +433,106 @@ fn is_cjk_char(c: char) -> bool {
 }
 
 fn normalize_scope_prefix(scope: &str) -> String {
-    let mut s = scope.trim().replace('\\', "/").to_ascii_lowercase();
-    while let Some(stripped) = s.strip_prefix("./") { s = stripped.to_string(); }
-    s = s.trim_start_matches('/').to_string();
-    loop {
-        if let Some(p) = s.strip_suffix("/**") { s = p.to_string(); }
-        else if let Some(p) = s.strip_suffix("/*") { s = p.to_string(); }
-        else if let Some(p) = s.strip_suffix('*') { s = p.to_string(); }
-        else if let Some(p) = s.strip_suffix('/') { s = p.to_string(); }
-        else { break; }
-    }
-    s
+    let replaced = scope.trim().replace('\\', "/").to_ascii_lowercase();
+    let mut s = replaced.as_str();
+    while let Some(stripped) = s.strip_prefix("./") { s = stripped; }
+    s.trim_start_matches('/').trim_end_matches(['/', '*']).to_string()
 }
 
 fn extract_semantic_tokens(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut current_is_cjk = false;
+    let (mut out, mut buf, mut cur_cjk) = (Vec::new(), String::new(), false);
     let flush = |buf: &mut String, is_cjk: bool, dest: &mut Vec<String>| {
         if buf.is_empty() { return; }
         let tok = buf.to_lowercase();
         buf.clear();
-        if GENERIC_RELEVANCE_STOPWORDS.contains(&tok.as_str()) { return; }
         let clen = tok.chars().count();
-        if ((is_cjk && clen >= 2) || (!is_cjk && clen >= 3 && !tok.chars().all(|c| c.is_ascii_digit())))
-            && !dest.contains(&tok)
-        {
-            dest.push(tok);
-        }
+        let valid = !GENERIC_RELEVANCE_STOPWORDS.contains(&tok.as_str())
+            && ((is_cjk && clen >= 2) || (!is_cjk && clen >= 3 && !tok.chars().all(|c| c.is_ascii_digit())));
+        if valid && !dest.contains(&tok) { dest.push(tok); }
     };
     for ch in text.chars() {
         if is_cjk_char(ch) {
-            if !current.is_empty() && !current_is_cjk { flush(&mut current, false, &mut out); }
-            current_is_cjk = true;
-            current.push(ch);
+            if !buf.is_empty() && !cur_cjk { flush(&mut buf, false, &mut out); }
+            cur_cjk = true;
+            buf.push(ch);
         } else if ch.is_ascii_alphanumeric() {
-            if !current.is_empty() && current_is_cjk { flush(&mut current, true, &mut out); }
-            current_is_cjk = false;
-            current.push(ch);
+            if !buf.is_empty() && cur_cjk { flush(&mut buf, true, &mut out); }
+            cur_cjk = false;
+            buf.push(ch);
         } else {
-            flush(&mut current, current_is_cjk, &mut out);
+            flush(&mut buf, cur_cjk, &mut out);
         }
     }
-    flush(&mut current, current_is_cjk, &mut out);
+    flush(&mut buf, cur_cjk, &mut out);
     out
 }
 
 fn extract_markdown_heading_keywords(content: &str) -> Vec<String> {
     let mut keywords = Vec::new();
     let mut in_fence: Option<(char, usize)> = None;
-
     for line in content.lines() {
         let trimmed = line.trim();
-        if let Some((fc, flen)) = in_fence {
-            if trimmed.starts_with(fc) {
-                let count = trimmed.chars().take_while(|&c| c == fc).count();
-                if count >= flen && trimmed[count..].trim().is_empty() { in_fence = None; }
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fc = trimmed.chars().next().unwrap_or('`');
-            let count = trimmed.chars().take_while(|&c| c == fc).count();
-            in_fence = Some((fc, count));
-            continue;
-        }
-        let heading_text = if let Some(rest) = trimmed.strip_prefix("## ") { rest }
-            else if let Some(rest) = trimmed.strip_prefix("# ") { rest }
-            else { continue; };
-
-        for tok in extract_semantic_tokens(heading_text) {
+        if update_fence_state(trimmed, &mut in_fence) || in_fence.is_some() { continue; }
+        let Some(heading) = trimmed.strip_prefix("## ").or_else(|| trimmed.strip_prefix("# ")) else { continue; };
+        for tok in extract_semantic_tokens(heading) {
             if !keywords.contains(&tok) { keywords.push(tok); }
         }
     }
-
     keywords
+}
+
+fn token_matches_scopes(tok: &str, scope_tokens: &[String], normalized_scopes: &[String]) -> bool {
+    scope_tokens.iter().any(|st| st == tok)
+        || normalized_scopes.iter().any(|sc| sc.split('/').any(|part| part == tok || part.contains(tok)))
 }
 
 /// Scores a non-pinned [`MasterContextDoc`] against a [`TaskNode`]'s scopes, explicit doc IDs,
 /// tags, slug path segments, Markdown headings, and semantic metadata.
 pub fn score_doc_relevance(doc: &MasterContextDoc, task: &TaskNode) -> i32 {
-    let mut score = 0i32;
-
-    if task.context_doc_ids.iter().any(|id| id == &doc.id) { score += 100; }
-
+    let mut score = if task.context_doc_ids.iter().any(|id| id == &doc.id) { 100 } else { 0 };
     let metadata_text = semantic_metadata_text(&task.metadata);
     let title_desc_lower = format!("{} {}", task.title, task.description).to_lowercase();
 
     for raw_tag in &doc.tags {
         let tag = raw_tag.trim().to_lowercase();
         if tag.is_empty() { continue; }
-        let matches_scope = task.write_scope.iter().chain(task.read_scope.iter()).any(|scope| {
-                let s = scope.trim().to_lowercase();
-                s.contains(&tag)
-                    || tag.contains(s.trim_matches('*')) && !s.trim_matches('*').is_empty()
-            });
-        let matches_meta = metadata_text.contains(&tag) || title_desc_lower.contains(&tag);
-        if matches_scope || matches_meta { score += 50; }
+        let matches_scope = task.write_scope.iter().chain(&task.read_scope).any(|scope| {
+            let s = scope.trim().to_lowercase();
+            let stripped = s.trim_matches('*');
+            s.contains(&tag) || (!stripped.is_empty() && tag.contains(stripped))
+        });
+        if matches_scope || metadata_text.contains(&tag) || title_desc_lower.contains(&tag) {
+            score += 50;
+        }
     }
 
-    // Secondary signal 1 (+25): doc.slug path segments matching normalized write_scope / read_scope prefixes.
-    let normalized_scopes: Vec<String> = task.write_scope.iter().chain(task.read_scope.iter())
-        .map(|s| normalize_scope_prefix(s))
-        .filter(|s| !s.is_empty())
-        .collect();
+    let normalized_scopes: Vec<String> = task.write_scope.iter().chain(&task.read_scope)
+        .map(|s| normalize_scope_prefix(s)).filter(|s| !s.is_empty()).collect();
     let scope_tokens: Vec<String> = normalized_scopes.iter().flat_map(|s| extract_semantic_tokens(s)).collect();
+
     if !normalized_scopes.is_empty() {
         let slug_norm = normalize_scope_prefix(&doc.slug);
-        let slug_tokens = extract_semantic_tokens(&doc.slug);
         let slug_prefix_match = !slug_norm.is_empty()
             && !GENERIC_RELEVANCE_STOPWORDS.contains(&slug_norm.as_str())
             && normalized_scopes.iter().any(|sc| sc.starts_with(&slug_norm) || sc.ends_with(&slug_norm) || slug_norm.starts_with(sc));
-        let slug_seg_match = slug_tokens.iter().any(|seg| {
-            scope_tokens.iter().any(|st| st == seg)
-                || normalized_scopes.iter().any(|sc| sc.split('/').any(|part| part == seg || part.contains(seg)))
-        });
-        if slug_prefix_match || slug_seg_match {
+        if slug_prefix_match || extract_semantic_tokens(&doc.slug).iter().any(|seg| token_matches_scopes(seg, &scope_tokens, &normalized_scopes)) {
             score += 25;
         }
     }
 
-    // Secondary signal 2 (+15): Markdown `#` / `##` heading keywords matching task title or scopes.
     let heading_keywords = extract_markdown_heading_keywords(&doc.content);
     if !heading_keywords.is_empty() {
         let title_lower = task.title.to_lowercase();
         let title_tokens = extract_semantic_tokens(&task.title);
         let heading_matches = heading_keywords.iter().any(|kw| {
-            let is_cjk = kw.chars().any(is_cjk_char);
-            let matches_title = if is_cjk {
+            let matches_title = if kw.chars().any(is_cjk_char) {
                 title_lower.contains(kw) || title_tokens.iter().any(|tt| tt.chars().any(is_cjk_char) && kw.contains(tt))
             } else {
                 title_tokens.iter().any(|tt| tt == kw)
             };
-            let matches_scope = scope_tokens.iter().any(|st| st == kw)
-                || normalized_scopes.iter().any(|sc| sc.split('/').any(|part| part == kw || part.contains(kw)));
-            matches_title || matches_scope
+            matches_title || token_matches_scopes(kw, &scope_tokens, &normalized_scopes)
         });
-        if heading_matches {
-            score += 15;
-        }
+        if heading_matches { score += 15; }
     }
 
     score
@@ -634,13 +541,17 @@ pub fn score_doc_relevance(doc: &MasterContextDoc, task: &TaskNode) -> i32 {
 /// Returns sorted doc IDs for a task's scoped (non-pinned) relevant docs.
 pub fn select_relevant_doc_ids(docs: &[MasterContextDoc], task: &TaskNode) -> Vec<String> {
     let mut ids: BTreeSet<String> = task.context_doc_ids.iter().cloned().collect();
-    for doc in docs { if !doc.pinned && score_doc_relevance(doc, task) > 0 { ids.insert(doc.id.clone()); } }
+    for doc in docs {
+        if !doc.pinned && score_doc_relevance(doc, task) > 0 { ids.insert(doc.id.clone()); }
+    }
     ids.into_iter().collect()
 }
 
 /// Builds a deterministic, full-section token-budgeted [`ContextPacket`] for a task.
 pub fn build_context_packet(
-    task: &TaskNode, run_id: Option<&str>, all_docs: &[MasterContextDoc], upstream_handoffs: Vec<UpstreamHandoffSlice>, active_leases: Vec<FileLease>, visible_channels: Vec<CompiledChannelSpec>, token_budget: Option<usize>,
+    task: &TaskNode, run_id: Option<&str>, all_docs: &[MasterContextDoc],
+    upstream_handoffs: Vec<UpstreamHandoffSlice>, active_leases: Vec<FileLease>,
+    visible_channels: Vec<CompiledChannelSpec>, token_budget: Option<usize>,
 ) -> ContextPacket {
     build_context_packet_with_hierarchy(
         task, run_id, all_docs, upstream_handoffs, active_leases, visible_channels,
@@ -652,26 +563,20 @@ pub fn build_context_packet(
 /// `ancestor_chain` and `sibling_tasks` already attached before enforcing priority budgets.
 #[allow(clippy::too_many_arguments)]
 pub fn build_context_packet_with_hierarchy(
-    task: &TaskNode,
-    run_id: Option<&str>,
-    all_docs: &[MasterContextDoc],
-    mut upstream_handoffs: Vec<UpstreamHandoffSlice>,
-    mut active_leases: Vec<FileLease>,
-    mut visible_channels: Vec<CompiledChannelSpec>,
-    mut ancestor_chain: Vec<AncestorContextSlice>,
-    mut sibling_tasks: Vec<SiblingTaskSlice>,
-    shared_conversation_id: Option<String>,
-    shared_context_group: Option<String>,
-    token_budget: Option<usize>,
+    task: &TaskNode, run_id: Option<&str>, all_docs: &[MasterContextDoc],
+    mut upstream_handoffs: Vec<UpstreamHandoffSlice>, mut active_leases: Vec<FileLease>,
+    mut visible_channels: Vec<CompiledChannelSpec>, ancestor_chain: Vec<AncestorContextSlice>,
+    mut sibling_tasks: Vec<SiblingTaskSlice>, shared_conversation_id: Option<String>,
+    shared_context_group: Option<String>, token_budget: Option<usize>,
 ) -> ContextPacket {
     let mut pinned_docs: Vec<MasterContextDoc> = all_docs.iter().filter(|d| d.pinned).cloned().collect();
     pinned_docs.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
 
-    let mut candidates: Vec<(i32, MasterContextDoc)> = all_docs.iter().filter(|d| !d.pinned).filter_map(|d| {
-            let score = score_doc_relevance(d, task);
-            if score > 0 { Some((score, d.clone())) } else { None }
-        }).collect();
-    candidates.sort_by(|a, b| { b.0.cmp(&a.0).then_with(|| a.1.slug.cmp(&b.1.slug)).then_with(|| a.1.id.cmp(&b.1.id)) });
+    let mut candidates: Vec<(i32, MasterContextDoc)> = all_docs.iter()
+        .filter(|d| !d.pinned)
+        .filter_map(|d| { let s = score_doc_relevance(d, task); (s > 0).then(|| (s, d.clone())) })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.slug.cmp(&b.1.slug)).then_with(|| a.1.id.cmp(&b.1.id)));
     let scoped_docs: Vec<MasterContextDoc> = candidates.into_iter().map(|(_, doc)| doc).collect();
 
     upstream_handoffs.sort_by(|a, b| a.task_id.cmp(&b.task_id));
@@ -680,39 +585,16 @@ pub fn build_context_packet_with_hierarchy(
     sibling_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
     deduplicate_sibling_handoffs(&upstream_handoffs, &mut sibling_tasks);
 
-    let effective_budget = token_budget.unwrap_or(DEFAULT_CONTEXT_TOKEN_BUDGET);
-    let mut pre_truncated_ancestors = false;
-    let mut pre_truncated_siblings = false;
-    if !ancestor_chain.is_empty() || !sibling_tasks.is_empty() {
-        let task_core_est = estimate_tokens(&task.title) + estimate_tokens(&task.description);
-        let after_core = effective_budget.saturating_sub(task_core_est);
-        let pinned_est: usize = pinned_docs.iter().map(estimate_doc_tokens).sum();
-        let anc_need: usize = ancestor_chain.iter().map(estimate_ancestor_tokens).sum();
-        let up_need: usize = upstream_handoffs.iter().map(estimate_handoff_tokens).sum();
-        let pinned_budget = compute_pinned_budget(after_core, anc_need, up_need);
-        let pinned_used_est = pinned_est.min(pinned_budget);
-        let after_pinned = after_core.saturating_sub(pinned_used_est);
-        let up_reserve = if up_need > 0 { up_need.min(after_pinned * 25 / 100) } else { 0 };
-        let hierarchy_budget = after_pinned.saturating_sub(up_reserve);
-        if estimate_hierarchy_tokens(&ancestor_chain, &sibling_tasks) > hierarchy_budget {
-            let (anc_c, sib_c) = compact_hierarchy_to_budget(&mut ancestor_chain, &mut sibling_tasks, hierarchy_budget);
-            pre_truncated_ancestors = anc_c;
-            pre_truncated_siblings = sib_c;
-        }
-    }
-
     let mut packet = ContextPacket {
-        workspace_id: task.workspace_id.clone(), run_id: run_id.map(ToOwned::to_owned), task_id: task.id.clone(), task_title: task.title.clone(),
-        task_description: task.description.clone(), isolation_mode: task.isolation_mode, write_scope: task.write_scope.clone(), read_scope: task.read_scope.clone(),
-        pinned_docs, scoped_docs, upstream_handoffs, active_leases, visible_channels, ancestor_chain, sibling_tasks, shared_conversation_id,
-        shared_context_group, token_budget, stable_prefix_sha256: None, prompt_cache_key: None, section_tokens: ContextSectionTokens::default(),
+        workspace_id: task.workspace_id.clone(), run_id: run_id.map(ToOwned::to_owned),
+        task_id: task.id.clone(), task_title: task.title.clone(), task_description: task.description.clone(),
+        isolation_mode: task.isolation_mode, write_scope: task.write_scope.clone(), read_scope: task.read_scope.clone(),
+        pinned_docs, scoped_docs, upstream_handoffs, active_leases, visible_channels,
+        ancestor_chain, sibling_tasks, shared_conversation_id, shared_context_group, token_budget,
+        stable_prefix_sha256: None, prompt_cache_key: None, section_tokens: ContextSectionTokens::default(),
         truncated_sections: Vec::new(), omitted_doc_ids: Vec::new(), total_estimated_tokens: 0, packet_sha256: String::new(),
     };
-
-    packet.enforce_section_budget(effective_budget);
-    if pre_truncated_ancestors { push_unique_str(&mut packet.truncated_sections, "ancestor_chain"); }
-    if pre_truncated_siblings { push_unique_str(&mut packet.truncated_sections, "sibling_tasks"); }
-    packet.recompute_sha256();
+    packet.finalize_budgeted(token_budget.unwrap_or(DEFAULT_CONTEXT_TOKEN_BUDGET));
     packet
 }
 
@@ -722,35 +604,62 @@ fn push_unique_str(list: &mut Vec<String>, item: &str) {
 
 fn deduplicate_sibling_handoffs(upstream_handoffs: &[UpstreamHandoffSlice], sibling_tasks: &mut [SiblingTaskSlice]) {
     for sib in sibling_tasks {
-        let already_in_upstream = upstream_handoffs.iter().any(|u| u.task_id == sib.task_id && u.handoff_summary.is_some());
-        if already_in_upstream { sib.handoff_summary = None; }
+        if upstream_handoffs.iter().any(|u| u.task_id == sib.task_id && u.handoff_summary.is_some()) {
+            sib.handoff_summary = None;
+        }
     }
 }
 
-fn compute_pinned_budget(remaining_after_core: usize, ancestor_tokens_need: usize, handoff_tokens_need: usize) -> usize {
-    let anc_reserve = if ancestor_tokens_need > 0 { ancestor_tokens_need.min(remaining_after_core * 25 / 100) } else { 0 };
-    let up_reserve = if handoff_tokens_need > 0 { handoff_tokens_need.min(remaining_after_core * 20 / 100) } else { 0 };
+fn compute_pinned_budget(remaining_after_core: usize, anc_need: usize, up_need: usize) -> usize {
+    let anc_reserve = anc_need.min(remaining_after_core * 25 / 100);
+    let up_reserve = up_need.min(remaining_after_core * 20 / 100);
     remaining_after_core.saturating_sub(anc_reserve.saturating_add(up_reserve))
 }
 
+fn clamp_str(s: &mut String, avail: &mut usize) -> (usize, bool) {
+    let truncated = estimate_tokens(s) > *avail;
+    if truncated { *s = truncate_to_token_budget(s, *avail); }
+    let tok = estimate_tokens(s);
+    *avail = avail.saturating_sub(tok);
+    (tok, truncated)
+}
+
+fn clamp_opt(opt: &mut Option<String>, avail: &mut usize) -> usize {
+    *opt = opt.take().and_then(|s| (*avail > 0).then(|| truncate_to_token_budget(&s, *avail)).filter(|t| !t.is_empty()));
+    let tok = opt_tokens(opt);
+    *avail = avail.saturating_sub(tok);
+    tok
+}
+
+fn keep_within_budget<T>(
+    items: Vec<T>, rem: &mut usize, used: &mut usize, trunc: &mut Vec<String>, label: &str, est: impl Fn(&T) -> usize,
+) -> Vec<T> {
+    let mut kept = Vec::new();
+    for item in items {
+        let tok = est(&item);
+        if tok <= *rem { *rem -= tok; *used += tok; kept.push(item); } else { push_unique_str(trunc, label); }
+    }
+    kept
+}
+
 #[derive(Serialize)]
-struct StablePrefixHashPayload<'a> { workspace_id: &'a str, pinned_docs: Vec<(&'a str, &'a str, &'a str, &'a str)>, ancestors: Vec<(&'a str, &'a str, &'a str)> }
+struct StablePrefixHashPayload<'a> {
+    workspace_id: &'a str,
+    pinned_docs: Vec<(&'a str, &'a str, &'a str, &'a str)>,
+    ancestors: Vec<(&'a str, &'a str, &'a str)>,
+}
 
 impl ContextPacket {
-    /// Computes the deterministic SHA-256 hash of the cache-stable prefix ONLY:
-    /// `workspace_id`, sorted `pinned_docs`, and immutable ancestor `task_id/title/description`.
-    /// Excludes `run_id`, `active_leases`, `visible_channels`, `scoped_docs`, `upstream_handoffs`,
-    /// and real-time `sibling_tasks` status/handoff summaries.
+    /// Computes the deterministic SHA-256 hash of the cache-stable prefix ONLY.
     pub fn compute_stable_prefix_sha256(&self) -> String {
         let mut pinned_refs: Vec<&MasterContextDoc> = self.pinned_docs.iter().collect();
         pinned_refs.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
-
         let payload = StablePrefixHashPayload {
-            workspace_id: &self.workspace_id, pinned_docs: pinned_refs.into_iter().map(|d| (d.id.as_str(), d.slug.as_str(), d.title.as_str(), d.content.as_str())).collect(),
+            workspace_id: &self.workspace_id,
+            pinned_docs: pinned_refs.into_iter().map(|d| (d.id.as_str(), d.slug.as_str(), d.title.as_str(), d.content.as_str())).collect(),
             ancestors: self.ancestor_chain.iter().map(|a| (a.task_id.as_str(), a.title.as_str(), a.description.as_str())).collect(),
         };
-        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let digest = Sha256::digest(&bytes);
+        let digest = Sha256::digest(serde_json::to_vec(&payload).unwrap_or_default());
         format!("sha256:{digest:x}")
     }
 
@@ -760,16 +669,32 @@ impl ContextPacket {
         let cache_key = derive_prompt_cache_key(&self.workspace_id, &stable_sha);
         self.stable_prefix_sha256 = Some(stable_sha);
         self.prompt_cache_key = Some(cache_key);
-
         self.packet_sha256.clear();
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        let digest = Sha256::digest(&bytes);
+        let digest = Sha256::digest(serde_json::to_vec(self).unwrap_or_default());
         self.packet_sha256 = format!("sha256:{digest:x}");
     }
 
-    /// Enforces the hard token budget across all context sections in priority order:
-    /// Task Core -> Pinned Docs -> Immutable Ancestors -> Upstream Handoffs ->
-    /// Scoped Docs -> Compact Sibling Summaries -> Active Leases & Channels.
+    fn finalize_budgeted(&mut self, effective_budget: usize) {
+        let (mut pre_anc, mut pre_sib) = (false, false);
+        let raw_hierarchy = estimate_hierarchy_tokens(&self.ancestor_chain, &self.sibling_tasks);
+        if raw_hierarchy > 0 {
+            let after_core = effective_budget.saturating_sub(estimate_tokens(&self.task_title) + estimate_tokens(&self.task_description));
+            let pinned_est: usize = self.pinned_docs.iter().map(estimate_doc_tokens).sum();
+            let anc_need: usize = self.ancestor_chain.iter().map(estimate_ancestor_tokens).sum();
+            let up_need: usize = self.upstream_handoffs.iter().map(estimate_handoff_tokens).sum();
+            let pinned_used_est = pinned_est.min(compute_pinned_budget(after_core, anc_need, up_need));
+            let after_pinned = after_core.saturating_sub(pinned_used_est);
+            let hierarchy_budget = after_pinned.saturating_sub(up_need.min(after_pinned * 25 / 100));
+            if raw_hierarchy > hierarchy_budget {
+                (pre_anc, pre_sib) = compact_hierarchy_to_budget(&mut self.ancestor_chain, &mut self.sibling_tasks, hierarchy_budget);
+            }
+        }
+        self.enforce_section_budget(effective_budget);
+        if pre_anc { push_unique_str(&mut self.truncated_sections, "ancestor_chain"); }
+        if pre_sib { push_unique_str(&mut self.truncated_sections, "sibling_tasks"); }
+        self.recompute_sha256();
+    }
+
     fn enforce_section_budget(&mut self, budget: usize) {
         let mut remaining = budget;
         let mut sections = ContextSectionTokens::default();
@@ -777,61 +702,47 @@ impl ContextPacket {
         self.omitted_doc_ids.clear();
 
         // 0. Task core (title + description)
-        if estimate_tokens(&self.task_title) > remaining {
-            self.task_title = truncate_to_token_budget(&self.task_title, remaining);
-            push_unique_str(&mut self.truncated_sections, "task_core");
-        }
-        let title_tok = estimate_tokens(&self.task_title);
-        remaining = remaining.saturating_sub(title_tok);
+        let (t_tok, t_tr) = clamp_str(&mut self.task_title, &mut remaining);
+        let (d_tok, d_tr) = clamp_str(&mut self.task_description, &mut remaining);
+        if t_tr || d_tr { push_unique_str(&mut self.truncated_sections, "task_core"); }
+        sections.task_core = t_tok + d_tok;
 
-        if estimate_tokens(&self.task_description) > remaining {
-            self.task_description = truncate_to_token_budget(&self.task_description, remaining);
-            push_unique_str(&mut self.truncated_sections, "task_core");
-        }
-        let desc_tok = estimate_tokens(&self.task_description);
-        remaining = remaining.saturating_sub(desc_tok);
-        sections.task_core = title_tok + desc_tok;
-
-        // 1. Pinned docs (sorted by slug, id) — reserves fair room for ancestor_chain & upstream_handoffs
-        //    so a single oversized pinned doc cannot starve higher-signal hierarchy/handoff sections.
+        // 1. Pinned docs (reserving room for ancestors & handoffs)
         self.pinned_docs.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
         let anc_need: usize = self.ancestor_chain.iter().map(estimate_ancestor_tokens).sum();
         let up_need: usize = self.upstream_handoffs.iter().map(estimate_handoff_tokens).sum();
         let mut pinned_rem = compute_pinned_budget(remaining, anc_need, up_need);
         let pinned_input = std::mem::take(&mut self.pinned_docs);
-        let pinned_tokens_list: Vec<usize> = pinned_input.iter().map(estimate_doc_tokens).collect();
-        let mut remaining_pinned_need: usize = pinned_tokens_list.iter().sum();
+        let pinned_tokens: Vec<usize> = pinned_input.iter().map(estimate_doc_tokens).collect();
+        let mut rem_pinned_need: usize = pinned_tokens.iter().sum();
         let mut kept_pinned = Vec::new();
 
         for (idx, mut doc) in pinned_input.into_iter().enumerate() {
-            let full_tok = pinned_tokens_list[idx];
-            let rem_docs = pinned_tokens_list.len() - idx;
+            let full_tok = pinned_tokens[idx];
+            let rem_docs = pinned_tokens.len() - idx;
+            let need_including_cur = rem_pinned_need;
+            rem_pinned_need = rem_pinned_need.saturating_sub(full_tok);
             if pinned_rem == 0 {
                 push_unique_str(&mut self.truncated_sections, "pinned_docs");
                 push_unique_str(&mut self.omitted_doc_ids, &doc.id);
-                remaining_pinned_need = remaining_pinned_need.saturating_sub(full_tok);
                 continue;
             }
-
-            let doc_cap = if rem_docs > 1 && remaining_pinned_need > pinned_rem {
+            let doc_cap = if rem_docs > 1 && need_including_cur > pinned_rem {
                 let share = pinned_rem / rem_docs;
                 if share >= MIN_PINNED_DOC_FAIR_SHARE_TOKENS { share } else { pinned_rem }
             } else {
                 pinned_rem
             };
-            remaining_pinned_need = remaining_pinned_need.saturating_sub(full_tok);
-
             if full_tok <= doc_cap {
                 pinned_rem -= full_tok;
                 sections.pinned_docs += full_tok;
                 kept_pinned.push(doc);
             } else {
                 push_unique_str(&mut self.truncated_sections, "pinned_docs");
-                if estimate_tokens(&doc.title) > doc_cap { doc.title = truncate_to_token_budget(&doc.title, doc_cap); }
-                let t_tok = estimate_tokens(&doc.title);
-                let content_budget = doc_cap.saturating_sub(t_tok);
-                doc.content = slice_markdown_to_token_budget(&doc.content, content_budget);
-                let used = t_tok + estimate_tokens(&doc.content);
+                let mut cap = doc_cap;
+                let (title_tok, _) = clamp_str(&mut doc.title, &mut cap);
+                doc.content = slice_markdown_to_token_budget(&doc.content, cap);
+                let used = title_tok + estimate_tokens(&doc.content);
                 if used > 0 && used <= pinned_rem {
                     pinned_rem -= used;
                     sections.pinned_docs += used;
@@ -844,16 +755,14 @@ impl ContextPacket {
         remaining = remaining.saturating_sub(sections.pinned_docs);
         self.pinned_docs = kept_pinned;
 
-        // 2. Immutable ancestor chain (preserves task_id/title/description before summary)
-        let mut kept_ancestors = Vec::new();
-        let mut anc_exhausted = false;
+        // 2. Immutable ancestor chain
+        let (mut kept_ancestors, mut anc_exhausted) = (Vec::new(), false);
         for mut anc in std::mem::take(&mut self.ancestor_chain) {
             if remaining == 0 || anc_exhausted {
                 push_unique_str(&mut self.truncated_sections, "ancestor_chain");
                 continue;
             }
             anc.decomposition_summary = anc.decomposition_summary.as_deref().map(|s| sanitize_context_summary(s, remaining)).filter(|s| !s.is_empty());
-
             let full_tok = estimate_ancestor_tokens(&anc);
             if full_tok <= remaining {
                 remaining -= full_tok;
@@ -861,34 +770,25 @@ impl ContextPacket {
                 kept_ancestors.push(anc);
             } else {
                 push_unique_str(&mut self.truncated_sections, "ancestor_chain");
-                if estimate_tokens(&anc.title) > remaining { anc.title = truncate_to_token_budget(&anc.title, remaining); }
-                let t_tok = estimate_tokens(&anc.title);
-                let mut avail = remaining.saturating_sub(t_tok);
-                if estimate_tokens(&anc.description) > avail { anc.description = truncate_to_token_budget(&anc.description, avail); }
-                let d_tok = estimate_tokens(&anc.description);
-                avail = avail.saturating_sub(d_tok);
-                anc.decomposition_summary = anc.decomposition_summary.and_then(|s| {
-                    if avail == 0 { None } else { let t = truncate_to_token_budget(&s, avail); (!t.is_empty()).then_some(t) }
-                });
-                let s_tok = anc.decomposition_summary.as_deref().map(estimate_tokens).unwrap_or(0);
-                let used = t_tok + d_tok + s_tok;
+                let mut avail = remaining;
+                let used = clamp_str(&mut anc.title, &mut avail).0
+                    + clamp_str(&mut anc.description, &mut avail).0
+                    + clamp_opt(&mut anc.decomposition_summary, &mut avail);
                 if used > 0 && used <= remaining { remaining -= used; sections.ancestor_chain += used; kept_ancestors.push(anc); }
                 anc_exhausted = true;
             }
         }
         self.ancestor_chain = kept_ancestors;
 
-        // 3. Upstream handoffs (sorted by task_id)
+        // 3. Upstream handoffs
         self.upstream_handoffs.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-        let mut kept_handoffs = Vec::new();
-        let mut handoffs_exhausted = false;
+        let (mut kept_handoffs, mut handoffs_exhausted) = (Vec::new(), false);
         for mut h in std::mem::take(&mut self.upstream_handoffs) {
             if remaining == 0 || handoffs_exhausted {
                 push_unique_str(&mut self.truncated_sections, "upstream_handoffs");
                 continue;
             }
             h.handoff_summary = h.handoff_summary.as_deref().map(|s| sanitize_context_summary(s, remaining)).filter(|s| !s.is_empty());
-
             let full_tok = estimate_handoff_tokens(&h);
             if full_tok <= remaining {
                 remaining -= full_tok;
@@ -896,26 +796,17 @@ impl ContextPacket {
                 kept_handoffs.push(h);
             } else {
                 push_unique_str(&mut self.truncated_sections, "upstream_handoffs");
-                if estimate_tokens(&h.task_title) > remaining { h.task_title = truncate_to_token_budget(&h.task_title, remaining); }
-                let t_tok = estimate_tokens(&h.task_title);
-                let mut avail = remaining.saturating_sub(t_tok);
-                h.handoff_summary = h.handoff_summary.and_then(|s| {
-                    if avail == 0 { None } else { let t = truncate_to_token_budget(&s, avail); (!t.is_empty()).then_some(t) }
-                });
-                let hs_tok = h.handoff_summary.as_deref().map(estimate_tokens).unwrap_or(0);
-                avail = avail.saturating_sub(hs_tok);
-                h.diff_summary = h.diff_summary.and_then(|d| {
-                    if avail == 0 { None } else { let t = truncate_to_token_budget(&d, avail); (!t.is_empty()).then_some(t) }
-                });
-                let ds_tok = h.diff_summary.as_deref().map(estimate_tokens).unwrap_or(0);
-                let used = t_tok + hs_tok + ds_tok;
+                let mut avail = remaining;
+                let used = clamp_str(&mut h.task_title, &mut avail).0
+                    + clamp_opt(&mut h.handoff_summary, &mut avail)
+                    + clamp_opt(&mut h.diff_summary, &mut avail);
                 if used > 0 && used <= remaining { remaining -= used; sections.upstream_handoffs += used; kept_handoffs.push(h); }
                 handoffs_exhausted = true;
             }
         }
         self.upstream_handoffs = kept_handoffs;
 
-        // 4. Scoped docs (already sorted by relevance score desc, slug asc, id asc)
+        // 4. Scoped docs (pre-sorted by relevance desc, slug asc, id asc)
         let scoped_input = std::mem::take(&mut self.scoped_docs);
         let scoped_len = scoped_input.len();
         let mut kept_scoped = Vec::new();
@@ -930,50 +821,46 @@ impl ContextPacket {
                 remaining -= full_tok;
                 sections.scoped_docs += full_tok;
                 kept_scoped.push(doc);
-            } else {
-                push_unique_str(&mut self.truncated_sections, "scoped_docs");
-                let t_tok = estimate_tokens(&doc.title);
-                let min_content = if kept_scoped.is_empty() { 4 } else { MIN_ADDITIONAL_SCOPED_DOC_SLICE_TOKENS };
-                if remaining >= t_tok.saturating_add(min_content) {
-                    let rem_docs = scoped_len - idx;
-                    let slice_cap = if rem_docs > 1 && remaining >= (t_tok + MIN_ADDITIONAL_SCOPED_DOC_SLICE_TOKENS) * 2 {
-                        let fair = remaining / rem_docs;
-                        fair.max(t_tok + MIN_ADDITIONAL_SCOPED_DOC_SLICE_TOKENS).min(remaining)
-                    } else {
-                        remaining
-                    };
-                    let content_budget = slice_cap.saturating_sub(t_tok);
-                    doc.content = slice_markdown_to_token_budget(&doc.content, content_budget);
-                    let used = t_tok + estimate_tokens(&doc.content);
-                    if used > 0 && used <= remaining {
-                        remaining -= used;
-                        sections.scoped_docs += used;
-                        kept_scoped.push(doc);
-                    } else {
-                        push_unique_str(&mut self.omitted_doc_ids, &doc.id);
-                    }
+                continue;
+            }
+            push_unique_str(&mut self.truncated_sections, "scoped_docs");
+            let t_tok = estimate_tokens(&doc.title);
+            let min_content = if kept_scoped.is_empty() { 4 } else { MIN_ADDITIONAL_SCOPED_DOC_SLICE_TOKENS };
+            if remaining >= t_tok.saturating_add(min_content) {
+                let rem_docs = scoped_len - idx;
+                let slice_cap = if rem_docs > 1 && remaining >= (t_tok + MIN_ADDITIONAL_SCOPED_DOC_SLICE_TOKENS) * 2 {
+                    (remaining / rem_docs).max(t_tok + MIN_ADDITIONAL_SCOPED_DOC_SLICE_TOKENS).min(remaining)
                 } else {
-                    push_unique_str(&mut self.omitted_doc_ids, &doc.id);
+                    remaining
+                };
+                doc.content = slice_markdown_to_token_budget(&doc.content, slice_cap.saturating_sub(t_tok));
+                let used = t_tok + estimate_tokens(&doc.content);
+                if used > 0 && used <= remaining {
+                    remaining -= used;
+                    sections.scoped_docs += used;
+                    kept_scoped.push(doc);
+                    continue;
                 }
             }
+            push_unique_str(&mut self.omitted_doc_ids, &doc.id);
         }
         self.scoped_docs = kept_scoped;
 
-        // 5. Compact sibling task summaries (sorted by task_id)
+        // 5. Compact sibling task summaries
         self.sibling_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-        let mut kept_siblings = Vec::new();
-        let mut sib_exhausted = false;
+        let (mut kept_siblings, mut sib_exhausted) = (Vec::new(), false);
         for mut sib in std::mem::take(&mut self.sibling_tasks) {
             if remaining == 0 || sib_exhausted {
                 push_unique_str(&mut self.truncated_sections, "sibling_tasks");
                 continue;
             }
-            let raw_sib_tok = sib.handoff_summary.as_deref().map(estimate_tokens).unwrap_or(0);
-            sib.handoff_summary = sib.handoff_summary.as_deref().map(|s| sanitize_context_summary(s, MAX_SIBLING_HANDOFF_TOKENS.min(remaining))).filter(|s| !s.is_empty());
-            if sib.handoff_summary.as_deref().map(estimate_tokens).unwrap_or(0) < raw_sib_tok {
+            let raw_tok = opt_tokens(&sib.handoff_summary);
+            sib.handoff_summary = sib.handoff_summary.as_deref()
+                .map(|s| sanitize_context_summary(s, MAX_SIBLING_HANDOFF_TOKENS.min(remaining)))
+                .filter(|s| !s.is_empty());
+            if opt_tokens(&sib.handoff_summary) < raw_tok {
                 push_unique_str(&mut self.truncated_sections, "sibling_tasks");
             }
-
             let full_tok = estimate_sibling_tokens(&sib);
             if full_tok <= remaining {
                 remaining -= full_tok;
@@ -984,15 +871,11 @@ impl ContextPacket {
                 let title_tok = estimate_tokens(&sib.title);
                 if title_tok > remaining { sib_exhausted = true; continue; }
                 let mut avail = remaining - title_tok;
-                let mut kept_scopes = Vec::new();
-                for sc in std::mem::take(&mut sib.write_scope) {
-                    let sc_tok = estimate_tokens(&sc);
-                    if sc_tok <= avail { avail -= sc_tok; kept_scopes.push(sc); }
-                }
-                sib.write_scope = kept_scopes;
-                sib.handoff_summary = sib.handoff_summary.and_then(|s| {
-                    if avail == 0 { None } else { let t = truncate_to_token_budget(&s, avail); (!t.is_empty()).then_some(t) }
-                });
+                sib.write_scope = std::mem::take(&mut sib.write_scope).into_iter().filter(|sc| {
+                    let tok = estimate_tokens(sc);
+                    if tok <= avail { avail -= tok; true } else { false }
+                }).collect();
+                let _ = clamp_opt(&mut sib.handoff_summary, &mut avail);
                 let used = estimate_sibling_tokens(&sib);
                 if used <= remaining { remaining -= used; sections.sibling_tasks += used; kept_siblings.push(sib); }
                 if remaining == 0 { sib_exhausted = true; }
@@ -1002,83 +885,50 @@ impl ContextPacket {
 
         // 6. Active leases & visible channels
         self.active_leases.sort_by(|a, b| a.glob_pattern.cmp(&b.glob_pattern).then_with(|| a.id.cmp(&b.id)));
-        let mut kept_leases = Vec::new();
-        for lease in std::mem::take(&mut self.active_leases) {
-            let tok = estimate_lease_tokens(&lease);
-            if tok <= remaining { remaining -= tok; sections.leases_and_channels += tok; kept_leases.push(lease); }
-            else { push_unique_str(&mut self.truncated_sections, "leases_and_channels"); }
-        }
-        self.active_leases = kept_leases;
-
+        self.active_leases = keep_within_budget(
+            std::mem::take(&mut self.active_leases), &mut remaining, &mut sections.leases_and_channels,
+            &mut self.truncated_sections, "leases_and_channels", estimate_lease_tokens,
+        );
         self.visible_channels.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut kept_channels = Vec::new();
-        for ch in std::mem::take(&mut self.visible_channels) {
-            let tok = estimate_channel_tokens(&ch);
-            if tok <= remaining { remaining -= tok; sections.leases_and_channels += tok; kept_channels.push(ch); }
-            else { push_unique_str(&mut self.truncated_sections, "leases_and_channels"); }
-        }
-        self.visible_channels = kept_channels;
+        self.visible_channels = keep_within_budget(
+            std::mem::take(&mut self.visible_channels), &mut remaining, &mut sections.leases_and_channels,
+            &mut self.truncated_sections, "leases_and_channels", estimate_channel_tokens,
+        );
 
         self.section_tokens = sections;
         self.total_estimated_tokens = self.section_tokens.total();
     }
 
-    /// Attaches ancestor context, sibling task summaries, and shared conversation metadata,
-    /// enforcing the full-section token budget and recomputing hashes and cache keys.
+    /// Attaches ancestor context, sibling task summaries, and shared conversation metadata.
     pub fn with_hierarchy(
-        self, ancestor_chain: Vec<AncestorContextSlice>, sibling_tasks: Vec<SiblingTaskSlice>, shared_conversation_id: Option<String>, shared_context_group: Option<String>,
-    ) -> Self { self.with_hierarchy_internal(ancestor_chain, sibling_tasks, shared_conversation_id, shared_context_group, None) }
+        self, ancestor_chain: Vec<AncestorContextSlice>, sibling_tasks: Vec<SiblingTaskSlice>,
+        shared_conversation_id: Option<String>, shared_context_group: Option<String>,
+    ) -> Self {
+        self.with_hierarchy_internal(ancestor_chain, sibling_tasks, shared_conversation_id, shared_context_group, None)
+    }
 
-    /// Attaches ancestor context, sibling task summaries, and shared conversation metadata
-    /// while deduplicating handoffs and compacting verbose fields to stay within `token_budget`.
+    /// Attaches hierarchy metadata while deduplicating handoffs and enforcing `token_budget`.
     pub fn with_hierarchy_budgeted(
-        self, ancestor_chain: Vec<AncestorContextSlice>, sibling_tasks: Vec<SiblingTaskSlice>, shared_conversation_id: Option<String>, shared_context_group: Option<String>, token_budget: Option<usize>,
+        self, ancestor_chain: Vec<AncestorContextSlice>, sibling_tasks: Vec<SiblingTaskSlice>,
+        shared_conversation_id: Option<String>, shared_context_group: Option<String>, token_budget: Option<usize>,
     ) -> Self {
         let budget = token_budget.unwrap_or(DEFAULT_CONTEXT_TOKEN_BUDGET);
         self.with_hierarchy_internal(ancestor_chain, sibling_tasks, shared_conversation_id, shared_context_group, Some(budget))
     }
 
     fn with_hierarchy_internal(
-        mut self, mut ancestor_chain: Vec<AncestorContextSlice>, mut sibling_tasks: Vec<SiblingTaskSlice>, shared_conversation_id: Option<String>, shared_context_group: Option<String>, budget: Option<usize>,
+        mut self, ancestor_chain: Vec<AncestorContextSlice>, mut sibling_tasks: Vec<SiblingTaskSlice>,
+        shared_conversation_id: Option<String>, shared_context_group: Option<String>, budget: Option<usize>,
     ) -> Self {
         sibling_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
         deduplicate_sibling_handoffs(&self.upstream_handoffs, &mut sibling_tasks);
-
         if budget.is_some() { self.token_budget = budget; }
         let effective_budget = budget.or(self.token_budget).unwrap_or(DEFAULT_CONTEXT_TOKEN_BUDGET);
-
-        // Compute remaining budget after ONLY higher-priority sections (task_core + pinned_docs + reserved upstream_handoffs)
-        // so lower-priority scoped_docs / leases / channels never starve ancestor_chain.
-        let mut pre_truncated_ancestors = false;
-        let mut pre_truncated_siblings = false;
-        let raw_hierarchy_tokens = estimate_hierarchy_tokens(&ancestor_chain, &sibling_tasks);
-        if raw_hierarchy_tokens > 0 {
-            let task_core_tok = estimate_tokens(&self.task_title) + estimate_tokens(&self.task_description);
-            let after_core = effective_budget.saturating_sub(task_core_tok);
-            let pinned_est: usize = self.pinned_docs.iter().map(estimate_doc_tokens).sum();
-            let anc_need: usize = ancestor_chain.iter().map(estimate_ancestor_tokens).sum();
-            let up_need: usize = self.upstream_handoffs.iter().map(estimate_handoff_tokens).sum();
-            let pinned_budget = compute_pinned_budget(after_core, anc_need, up_need);
-            let pinned_used_est = pinned_est.min(pinned_budget);
-            let after_pinned = after_core.saturating_sub(pinned_used_est);
-            let up_reserve = if up_need > 0 { up_need.min(after_pinned * 25 / 100) } else { 0 };
-            let hierarchy_budget = after_pinned.saturating_sub(up_reserve);
-            if raw_hierarchy_tokens > hierarchy_budget {
-                let (anc_c, sib_c) = compact_hierarchy_to_budget(&mut ancestor_chain, &mut sibling_tasks, hierarchy_budget);
-                pre_truncated_ancestors = anc_c;
-                pre_truncated_siblings = sib_c;
-            }
-        }
-
         self.ancestor_chain = ancestor_chain;
         self.sibling_tasks = sibling_tasks;
         self.shared_conversation_id = shared_conversation_id;
         self.shared_context_group = shared_context_group;
-
-        self.enforce_section_budget(effective_budget);
-        if pre_truncated_ancestors { push_unique_str(&mut self.truncated_sections, "ancestor_chain"); }
-        if pre_truncated_siblings { push_unique_str(&mut self.truncated_sections, "sibling_tasks"); }
-        self.recompute_sha256();
+        self.finalize_budgeted(effective_budget);
         self
     }
 }
@@ -1088,95 +938,61 @@ fn estimate_hierarchy_tokens(ancestor_chain: &[AncestorContextSlice], sibling_ta
         + sibling_tasks.iter().map(estimate_sibling_tokens).sum::<usize>()
 }
 
-fn compact_hierarchy_to_budget(ancestor_chain: &mut [AncestorContextSlice], sibling_tasks: &mut [SiblingTaskSlice], remaining_tokens: usize) -> (bool, bool) {
-    let mut ancestors_compacted = false;
-    let mut siblings_compacted = false;
+fn compact_opt_field(field: &mut Option<String>, cap: usize) -> bool {
+    let Some(s) = field.as_mut() else { return false; };
+    if cap == 0 { *field = None; true }
+    else if estimate_tokens(s) > cap { *s = truncate_to_token_budget(s, cap); true }
+    else { false }
+}
 
+fn compact_ancestor(anc: &mut AncestorContextSlice, budget: usize, min_desc: usize) -> (usize, bool) {
+    let mut compacted = false;
+    let desc_budget = if anc.decomposition_summary.is_some() { (budget / 2).max(min_desc.min(budget)) } else { budget };
+    if estimate_tokens(&anc.description) > desc_budget {
+        anc.description = truncate_to_token_budget(&anc.description, desc_budget);
+        compacted = true;
+    }
+    let desc_used = estimate_tokens(&anc.description);
+    compacted |= compact_opt_field(&mut anc.decomposition_summary, budget.saturating_sub(desc_used));
+    (desc_used + opt_tokens(&anc.decomposition_summary), compacted)
+}
+
+fn compact_hierarchy_to_budget(
+    ancestor_chain: &mut [AncestorContextSlice], sibling_tasks: &mut [SiblingTaskSlice], remaining_tokens: usize,
+) -> (bool, bool) {
+    let (mut ancestors_compacted, mut siblings_compacted) = (false, false);
     let fixed_tokens: usize = ancestor_chain.iter().map(|a| estimate_tokens(&a.title)).sum::<usize>()
         + sibling_tasks.iter().map(|s| estimate_tokens(&s.title) + s.write_scope.iter().map(|w| estimate_tokens(w)).sum::<usize>()).sum::<usize>();
-
     let mut flex_tokens = remaining_tokens.saturating_sub(fixed_tokens);
     let anc_len = ancestor_chain.len();
-    let sib_with_handoff: usize = sibling_tasks.iter().filter(|s| s.handoff_summary.is_some()).count();
+    let sib_with_handoff = sibling_tasks.iter().filter(|s| s.handoff_summary.is_some()).count();
 
-    // Reserve budget preferentially for the immediate parent (last ancestor), strictly in UTF-8 byte token units.
     if anc_len > 0 {
         let immediate_idx = anc_len - 1;
-        let has_other_hierarchy = anc_len > 1 || sib_with_handoff > 0;
-        let immediate_budget = if has_other_hierarchy {
+        let immediate_budget = if anc_len > 1 || sib_with_handoff > 0 {
             (flex_tokens / 2).max(flex_tokens.min(128)).min((flex_tokens * 60) / 100)
         } else {
             flex_tokens
         };
-        let anc = &mut ancestor_chain[immediate_idx];
-        let desc_budget = if anc.decomposition_summary.is_some() {
-            (immediate_budget / 2).max(16.min(immediate_budget))
-        } else {
-            immediate_budget
-        };
-        if estimate_tokens(&anc.description) > desc_budget {
-            anc.description = truncate_to_token_budget(&anc.description, desc_budget);
-            ancestors_compacted = true;
-        }
-        let desc_used = estimate_tokens(&anc.description);
-        if let Some(ref mut sum) = anc.decomposition_summary {
-            let sum_budget = immediate_budget.saturating_sub(desc_used);
-            if sum_budget == 0 {
-                anc.decomposition_summary = None;
-                ancestors_compacted = true;
-            } else if estimate_tokens(sum) > sum_budget {
-                *sum = truncate_to_token_budget(sum, sum_budget);
-                ancestors_compacted = true;
-            }
-        }
-        let used = estimate_tokens(&anc.description)
-            + anc.decomposition_summary.as_deref().map_or(0, estimate_tokens);
+        let (used, c) = compact_ancestor(&mut ancestor_chain[immediate_idx], immediate_budget, 16);
+        ancestors_compacted |= c;
         flex_tokens = flex_tokens.saturating_sub(used);
 
-        // Older ancestors get tighter slices, also strictly UTF-8 byte-budgeted.
         if anc_len > 1 {
             let older_pool = if sib_with_handoff > 0 { flex_tokens / 2 } else { flex_tokens };
-            let per_older_tokens = older_pool / (anc_len - 1);
+            let per_older = older_pool / (anc_len - 1);
             for old_anc in &mut ancestor_chain[..immediate_idx] {
-                let d_budget = if old_anc.decomposition_summary.is_some() {
-                    (per_older_tokens / 2).max(8.min(per_older_tokens))
-                } else {
-                    per_older_tokens
-                };
-                if estimate_tokens(&old_anc.description) > d_budget {
-                    old_anc.description = truncate_to_token_budget(&old_anc.description, d_budget);
-                    ancestors_compacted = true;
-                }
-                let d_used = estimate_tokens(&old_anc.description);
-                if let Some(ref mut sum) = old_anc.decomposition_summary {
-                    let s_budget = per_older_tokens.saturating_sub(d_used);
-                    if s_budget == 0 {
-                        old_anc.decomposition_summary = None;
-                        ancestors_compacted = true;
-                    } else if estimate_tokens(sum) > s_budget {
-                        *sum = truncate_to_token_budget(sum, s_budget);
-                        ancestors_compacted = true;
-                    }
-                }
-                let old_used = estimate_tokens(&old_anc.description)
-                    + old_anc.decomposition_summary.as_deref().map_or(0, estimate_tokens);
+                let (old_used, oc) = compact_ancestor(old_anc, per_older, 8);
+                ancestors_compacted |= oc;
                 flex_tokens = flex_tokens.saturating_sub(old_used);
             }
         }
     }
 
-    if let Some(tokens_per_sib) = flex_tokens.checked_div(sib_with_handoff) {
-        let sib_cap = tokens_per_sib.min(MAX_SIBLING_HANDOFF_TOKENS);
+    if let Some(per_sib) = flex_tokens.checked_div(sib_with_handoff) {
+        let sib_cap = per_sib.min(MAX_SIBLING_HANDOFF_TOKENS);
         for sib in sibling_tasks {
-            if let Some(ref mut sum) = sib.handoff_summary {
-                if sib_cap == 0 {
-                    sib.handoff_summary = None;
-                    siblings_compacted = true;
-                } else if estimate_tokens(sum) > sib_cap {
-                    *sum = truncate_to_token_budget(sum, sib_cap);
-                    siblings_compacted = true;
-                }
-            }
+            siblings_compacted |= compact_opt_field(&mut sib.handoff_summary, sib_cap);
         }
     }
 

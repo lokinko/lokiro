@@ -2197,7 +2197,7 @@ async fn restart_recovers_interrupted_decomposition_reattaches_conversation_and_
         let store = Store::connect_path(&db_path).await.unwrap();
         let now = Utc::now();
         store.create_workspace(Workspace {
-                id: ws_id.to_string(), name: "Recover Decomp".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, antigravity_project_id: None, created_at: now, updated_at: now,
+                id: ws_id.to_string(), name: "Recover Decomp".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
             }).await.unwrap();
         let mut parent = mk_task_node(parent_id, ws_id, "Parent Goal", TaskStatus::Ready, IsolationMode::SharedLock);
         parent.description = "Decompose cleanly".into(); parent.approval_policy = lokiro_core::ApprovalPolicy::None;
@@ -2271,7 +2271,7 @@ async fn restart_preserves_pending_worktree_merge_across_approval() {
         let now = Utc::now();
         store.create_workspace(Workspace {
                 id: ws_id.to_string(), name: "Recover Worktree".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None,
-                default_isolation: IsolationMode::GitWorktree, antigravity_project_id: None, created_at: now, updated_at: now,
+                default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
             }).await.unwrap();
         store.register_agent(mk_agent_info("ag-wt-1", ws_id, "Worker", AgentProvider::Mock, AgentTransport::InProcess)).await.unwrap();
         let mut task = mk_task_node(task_id, ws_id, "WT Task", TaskStatus::Ready, IsolationMode::GitWorktree);
@@ -2339,7 +2339,7 @@ async fn restart_recovers_interrupted_step_and_respects_retry_cap() {
     let task_id = "task-cap-1";
     let now = Utc::now();
     srv.state.store.create_workspace(Workspace {
-            id: ws_id.to_string(), name: "Recover Step Cap".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, antigravity_project_id: None, created_at: now, updated_at: now,
+            id: ws_id.to_string(), name: "Recover Step Cap".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
         }).await.unwrap();
     srv.state.store.register_agent(mk_agent_info("ag-cap-1", ws_id, "MCP Worker", AgentProvider::Claude, AgentTransport::McpStreamableHttp)).await.unwrap();
     let mut task = mk_task_node(task_id, ws_id, "Interrupted Step", TaskStatus::Ready, IsolationMode::SharedLock);
@@ -3241,7 +3241,7 @@ async fn delete_parent_task_cascades_children_and_cleans_runtime_resources() {
     let now = Utc::now();
     let ws_id = "ws-e2e-cascade";
     store.create_workspace(Workspace {
-            id: ws_id.to_string(), name: "Cascade Delete E2E".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, antigravity_project_id: None, created_at: now, updated_at: now,
+            id: ws_id.to_string(), name: "Cascade Delete E2E".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
         }).await.unwrap();
     store.register_agent(mk_agent_info("ag-e2e-child", ws_id, "Child Worker", AgentProvider::Codex, AgentTransport::McpStreamableHttp)).await.unwrap();
     let make_node = |id: &str, parent_task_id: Option<&str>, scope: &[&str]| {
@@ -5459,4 +5459,114 @@ async fn local_antigravity_and_codex_project_discovery_and_binding() {
     assert_eq!(res_mario["binding"]["status"], "bound");
 
     srv_handle.abort();
+}
+
+#[tokio::test]
+async fn run_mode_rest_endpoints_workspace_defaults_inheritance_override_and_terminal_rejection() {
+    let tmp = TempDirGuard::new("lokiro-e2e-run-mode");
+    let db_path = tmp.path.join("lokiro.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+
+    // 1. POST /api/v1/workspaces defaults default_run_mode to "default" when omitted.
+    let ws1 = api_post(
+        addr,
+        "/api/v1/workspaces",
+        json!({ "name": "ws-default-mode", "root_path": "/tmp/ws-default-mode" }),
+        201,
+    )
+    .await;
+    assert_eq!(ws1["default_run_mode"], "default");
+    let ws1_id = jid(&ws1);
+
+    // 2. PATCH /api/v1/workspaces/{id} updates default_run_mode to "turbo".
+    let ws1_patched = api_patch(
+        addr,
+        &format!("/api/v1/workspaces/{ws1_id}"),
+        json!({ "default_run_mode": "turbo" }),
+        200,
+    )
+    .await;
+    assert_eq!(ws1_patched["default_run_mode"], "turbo");
+
+    // 3. POST /api/v1/workspaces/resolve persists default_run_mode on creation.
+    let resolved = api_post(
+        addr,
+        "/api/v1/workspaces/resolve",
+        json!({ "root_path": "/tmp/ws-resolve-turbo", "name": "resolve-turbo", "default_run_mode": "turbo" }),
+        201,
+    )
+    .await;
+    assert_eq!(resolved["created"], true);
+    assert_eq!(resolved["workspace"]["default_run_mode"], "turbo");
+
+    // 4. POST /api/v1/tasks/by-path persists default_run_mode on workspace creation.
+    let by_path = api_post(
+        addr,
+        "/api/v1/tasks/by-path",
+        json!({
+            "working_path": "/tmp/ws-by-path-turbo",
+            "workspace_name": "by-path-turbo",
+            "default_run_mode": "turbo",
+            "title": "By Path Task"
+        }),
+        201,
+    )
+    .await;
+    assert_eq!(by_path["workspace_created"], true);
+    assert_eq!(by_path["workspace"]["default_run_mode"], "turbo");
+
+    // 5. POST /api/v1/workspaces/{id}/runs inherits workspace.default_run_mode when omitted.
+    let t1_id = create_task_id(addr, &ws1_id, json!({ "title": "Mode Inherit Task", "status": "ready" })).await;
+    let run1_detail = api_post(
+        addr,
+        &format!("/api/v1/workspaces/{ws1_id}/runs"),
+        json!({ "entry_task_ids": [t1_id] }),
+        201,
+    )
+    .await;
+    assert_eq!(run1_detail["run"]["run_mode"], "turbo");
+    let run1_id = jid(&run1_detail["run"]);
+
+    // run.started audit event carries run_mode.
+    let run1_timeline = api_get(addr, &format!("/api/v1/runs/{run1_id}/timeline?event_type=run.started")).await;
+    assert_eq!(run1_timeline[0]["payload"]["run_mode"], "turbo");
+
+    // 6. POST /api/v1/workspaces/{id}/runs allows explicit run_mode override.
+    let run2_detail = api_post(
+        addr,
+        &format!("/api/v1/workspaces/{ws1_id}/runs"),
+        json!({ "entry_task_ids": [t1_id], "run_mode": "default" }),
+        201,
+    )
+    .await;
+    assert_eq!(run2_detail["run"]["run_mode"], "default");
+    let run2_id = jid(&run2_detail["run"]);
+
+    // 7. PATCH /api/v1/runs/{run_id}/mode switches run_mode and emits run.mode_changed.
+    let patched_run = api_patch(
+        addr,
+        &format!("/api/v1/runs/{run2_id}/mode"),
+        json!({ "run_mode": "turbo", "actor": "operator_a" }),
+        200,
+    )
+    .await;
+    assert_eq!(patched_run["run_mode"], "turbo");
+
+    let changed_events = api_get(addr, &format!("/api/v1/runs/{run2_id}/timeline?event_type=run.mode_changed")).await;
+    assert_eq!(changed_events.as_array().unwrap().len(), 1);
+    assert_eq!(changed_events[0]["actor"], "operator_a");
+    assert_eq!(changed_events[0]["payload"]["run_mode"], "turbo");
+    assert_eq!(changed_events[0]["payload"]["previous_run_mode"], "default");
+
+    // 8. Terminal run (cancelled / completed) returns 409 Conflict on PATCH /mode.
+    let _ = api_post(addr, &format!("/api/v1/runs/{run2_id}/cancel"), json!({}), 200).await;
+    let err_body = api_patch(
+        addr,
+        &format!("/api/v1/runs/{run2_id}/mode"),
+        json!({ "run_mode": "default" }),
+        409,
+    )
+    .await;
+    assert_eq!(err_body["code"], "CONFLICT");
 }

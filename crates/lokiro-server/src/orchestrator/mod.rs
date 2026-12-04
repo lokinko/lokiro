@@ -80,6 +80,7 @@ mod prompts;
 mod recovery;
 mod telemetry;
 mod titles_summary;
+mod turbo_review;
 mod worktree_gc;
 
 pub use context_cache::*;
@@ -87,6 +88,7 @@ pub use decompose::*;
 pub use prompts::build_cacheable_context_prefix;
 pub use recovery::{recover_orchestrator_state, recover_run, recover_run_with_options};
 pub use titles_summary::{ ApprovalAiSummary, GenerateTaskTitleOutcome, SubmitApprovalSummaryInput, compact_readable_title, generate_concise_task_title, is_overly_long_task_title, submit_approval_summary, summarize_approval_with_model };
+pub use turbo_review::{ MAX_TURBO_REVISIONS_PER_TASK, TurboReviewDecision, evaluate_turbo_approval_decision };
 pub use worktree_gc::{ WorkspaceWorktreeInfo, WorkspaceWorktreesInventory, WorktreeProtectionStatus, inspect_workspace_worktrees, prune_workspace_stale_worktrees, reap_stale_worktrees_all_workspaces, shutdown_orchestrator_and_store };
 pub(crate) use live_exec::cleanup_worktree_checkpoints_for_tasks;
 pub(crate) use merge_conflict::cleanup_orphaned_worktree_records;
@@ -100,6 +102,7 @@ use prompts::*;
 use recovery::*;
 use telemetry::*;
 use titles_summary::*;
+use turbo_review::*;
 use worktree_gc::cleanup_terminal_run_worktrees;
 
 #[cfg(test)]
@@ -315,7 +318,10 @@ fn audit_event_requires_orchestrator_action(ev: &AuditEvent) -> bool {
     match ev.event_type.as_str() {
         "task.handoff"
         | "run.step_completed"
+        | "run.started"
+        | "run.mode_changed"
         | "run.resumed"
+        | "approval.requested"
         | "approval.resolved"
         | "context.patch_resolved"
         | "run.completed"
@@ -408,6 +414,21 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                             tokio::spawn(async move {
                                 if let Err(err) = retry_conflict_resolution(&state_c, &conflict_id, human_guidance.as_deref()).await
                                 { tracing::warn!(%conflict_id, error = %err, "retry_conflict_resolution failed"); }
+                            });
+                        }
+                        Some(OrchestratorCommand::SetRunTurboMode { run_id, enabled }) => {
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                state_c.set_run_turbo_mode(&run_id, enabled).await;
+                                if enabled {
+                                    sweep_turbo_pending_approvals_for_run(&state_c, &run_id).await;
+                                }
+                            });
+                        }
+                        Some(OrchestratorCommand::TurboSweepRun { run_id }) => {
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                sweep_turbo_pending_approvals_for_run(&state_c, &run_id).await;
                             });
                         }
                         None => break,
@@ -592,6 +613,20 @@ pub(super) async fn cleanup_run_orchestrator_state(state: &AppState, run_id: &st
     let _ = state.store.set_run_decomposing(run_id, false).await;
     state.deferred_redispatch_steps.lock().await.retain(|(rid, _)| rid != run_id);
     state.throttled_dispatch_runs.lock().await.remove(run_id);
+    let run_approval_ids: Vec<String> = if let Some(ref run) = run_opt {
+        state
+            .store
+            .list_approvals(&run.workspace_id, None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.run_id.as_deref() == Some(run_id))
+            .map(|a| a.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    state.clear_turbo_run_state(run_id, &run_approval_ids).await;
     let _ = state.store.delete_shared_sessions_for_scope(run_id).await;
     let _ = state.lease_mgr.release_for_run(run_id);
     if let Some(ref run) = run_opt {

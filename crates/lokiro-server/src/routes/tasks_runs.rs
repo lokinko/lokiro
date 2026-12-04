@@ -51,7 +51,7 @@ pub(super) async fn create_task_by_path(State(state): State<AppState>, Json(req)
     if req.working_path.trim().is_empty() { return Err(LokiroError::Validation("working_path must not be empty".into()).into()); }
     if req.task.title.trim().is_empty() { return Err(LokiroError::Validation("task title must not be empty".into()).into()); }
     let (workspace, workspace_created, normalized_root_path) =
-        resolve_or_create_workspace_in_store(&state.store, &req.working_path, req.workspace_name.as_deref(), req.workspace_description.as_deref(), req.default_isolation, req.antigravity_project_id.as_deref()).await?;
+        resolve_or_create_workspace_in_store(&state.store, &req.working_path, req.workspace_name.as_deref(), req.workspace_description.as_deref(), req.default_isolation, req.default_run_mode, req.antigravity_project_id.as_deref()).await?;
     let task = create_task_in_workspace(&state, &workspace, req.task).await?;
     Ok((StatusCode::CREATED, Json(CreateTaskByPathResponse { workspace, workspace_created, normalized_root_path, task })))
 }
@@ -273,13 +273,14 @@ pub(super) struct StartRunRequest {
     #[serde(default)] default_provider: Option<AgentProvider>,
     #[serde(default)] default_model: Option<String>,
     #[serde(default)] default_effort: Option<ReasoningEffort>,
+    #[serde(default)] run_mode: Option<RunMode>,
 }
 
 #[derive(Debug, Serialize)]
 pub(super) struct WorkflowRunDetail { run: WorkflowRun, steps: Vec<RunStep> }
 
 pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>, Json(req): Json<StartRunRequest>) -> ApiResult<(StatusCode, Json<WorkflowRunDetail>)> {
-    let _ = state.store.get_workspace(&id).await?;
+    let ws = state.store.get_workspace(&id).await?;
     let mut tasks = state.store.list_tasks(&id, None).await?;
     let edges = state.store.list_edges(&id).await?;
     let docs = if req.include_pinned_context { state.store.list_context_docs(&id).await? } else { state.store.list_context_docs(&id).await?.into_iter().filter(|d| !d.pinned).collect() };
@@ -310,11 +311,12 @@ pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumP
     }
 
     let triggered_by = req.triggered_by.as_deref().unwrap_or("human_director");
+    let run_mode = req.run_mode.unwrap_or(ws.default_run_mode);
     let started = state.store.start_run_with_options(
         &id,
         plan,
         triggered_by,
-        lokiro_store::StartRunOptions { resume_from_checkpoint, supersede_active_runs },
+        lokiro_store::StartRunOptions { resume_from_checkpoint, supersede_active_runs, run_mode },
     ).await?;
     let run = started.run;
     let steps = started.steps;
@@ -348,6 +350,27 @@ pub(super) async fn get_run_detail(State(state): State<AppState>, AxumPath(run_i
     let run = state.store.get_run(&run_id).await?;
     let steps = state.store.list_run_steps(&run_id).await?;
     Ok(Json(WorkflowRunDetail { run, steps }))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct UpdateRunModeRequest {
+    run_mode: RunMode,
+    actor: Option<String>,
+}
+
+pub(super) async fn update_run_mode(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(req): Json<UpdateRunModeRequest>,
+) -> ApiResult<Json<WorkflowRun>> {
+    let actor = req
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("human_director");
+    let run = state.store.update_run_mode(&run_id, req.run_mode, actor).await?;
+    Ok(Json(run))
 }
 
 pub(super) async fn pause_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRun>> {
