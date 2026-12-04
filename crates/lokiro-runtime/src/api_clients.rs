@@ -571,7 +571,7 @@ impl RuntimeAdapter for GeminiApiAdapter {
 
             let started_at = Instant::now();
             let mut attempt = 0u32;
-            let mut resp_json: Value = loop {
+            let resp_json: Value = loop {
                 let resp = self
                     .client
                     .post(&url)

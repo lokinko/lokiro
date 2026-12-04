@@ -1,7 +1,8 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import type { ApprovalKind, ApprovalPolicy, DiscoveryMode, EdgeKind, IsolationMode, RunMode, RunStatus, TaskAuthorType, TaskStatus } from "../types";
+import { detectInitialLocale, getCurrentLocale, setActiveLocale, tFor, type Locale } from "./locale";
 
-export type Locale = "zh" | "en";
+export { getCurrentLocale, tFor, type Locale };
 
 interface I18nContextValue {
   locale: Locale;
@@ -25,19 +26,11 @@ interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
-function detectInitialLocale(): Locale { if (typeof window === "undefined") return "zh"; const saved = window.localStorage.getItem("lokiro-locale"); if (saved === "zh" || saved === "en") return saved; return "zh"; }
-
-let activeLocale: Locale = detectInitialLocale();
-
-export function getCurrentLocale(): Locale { return activeLocale; }
-
-export function tFor(locale: Locale, zh: string, en: string): string { return locale === "zh" ? zh : en; }
-
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(detectInitialLocale);
 
   useEffect(() => {
-    activeLocale = locale;
+    setActiveLocale(locale);
     window.localStorage.setItem("lokiro-locale", locale);
     document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
     document.title = locale === "zh" ? "Lokiro — 多智能体协同工作空间" : "Lokiro — Multi-Agent Collaborative Working Space";

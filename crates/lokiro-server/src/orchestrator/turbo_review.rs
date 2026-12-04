@@ -79,37 +79,37 @@ pub(super) fn is_turbo_reviewable_kind(kind: ApprovalKind) -> bool {
 
 /// Resolves whether `run_id` is currently operating in Turbo mode.
 ///
-/// Checks the in-memory `AppState::turbo_runs` cache first; on a miss (for example after a server
-/// restart or before the audit subscriber processes `run.started` / `run.mode_changed`), replays
-/// the latest `run.mode_changed` / `run.started` audit event for `run_id` and backfills the cache.
+/// Authoritatively checks the persisted [`lokiro_core::WorkflowRun::run_mode`] first and backfills
+/// `AppState::turbo_runs`. Falls back to the latest `run.mode_changed` / `run.started` audit event
+/// and in-memory toggle cache to stay consistent with direct orchestrator command toggles.
 pub(super) async fn is_run_turbo_mode(state: &AppState, workspace_id: &str, run_id: &str) -> bool {
-    // ROLLUP-WIRE: Once sibling 925d5b99 (`lokiro_core::RunMode` on `WorkflowRun`) is merged,
-    // check `run.run_mode == lokiro_core::RunMode::Turbo` directly alongside the in-memory cache.
-    if state.is_run_turbo_enabled(run_id).await {
+    if let Ok(run) = state.store.get_run(run_id).await
+        && run.run_mode == lokiro_core::RunMode::Turbo
+    {
+        state.set_run_turbo_mode(run_id, true).await;
         return true;
     }
 
-    let Ok(events) = state
+    if let Ok(events) = state
         .store
         .list_latest_timeline(workspace_id, Some(run_id), None, None, Some(200))
         .await
-    else {
-        return false;
-    };
-
-    for ev in events.iter().rev() {
-        if matches!(ev.event_type.as_str(), "run.mode_changed" | "run.started")
-            && let Some(mode) = ev.payload.get("run_mode").and_then(Value::as_str)
-        {
-            let enabled = mode.eq_ignore_ascii_case("turbo");
-            if enabled {
-                state.set_run_turbo_mode(run_id, true).await;
+    {
+        for ev in events.iter().rev() {
+            if matches!(ev.event_type.as_str(), "run.mode_changed" | "run.started")
+                && let Some(mode) = ev.payload.get("run_mode").and_then(Value::as_str)
+            {
+                let enabled = mode.eq_ignore_ascii_case("turbo");
+                if !enabled && ev.event_type == "run.started" && state.is_run_turbo_enabled(run_id).await {
+                    return true;
+                }
+                state.set_run_turbo_mode(run_id, enabled).await;
+                return enabled;
             }
-            return enabled;
         }
     }
 
-    false
+    state.is_run_turbo_enabled(run_id).await
 }
 
 fn has_fatal_blocking_risk(summary: &ApprovalAiSummary) -> bool {

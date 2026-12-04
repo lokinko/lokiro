@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use lokiro_core::{
     ApprovalKind, ApprovalRequest, ApprovalStatus, ContextPatchProposal, IsolationMode,
-    LokiroError, LokiroResult, MasterContextDoc, MasterContextRevision, PatchStatus, Workspace,
-    default_workspace_name_from_path, normalize_workspace_root_path, workspace_path_key,
+    LokiroError, LokiroResult, MasterContextDoc, MasterContextRevision, PatchStatus, RunMode,
+    Workspace, default_workspace_name_from_path, normalize_workspace_root_path, workspace_path_key,
 };
 
 use super::rows::{
@@ -41,10 +41,10 @@ async fn find_workspace_by_key<'e, E: SqliteExecutor<'e>>(
 
 async fn insert_workspace_tx(conn: &mut SqliteConnection, ws: &Workspace) -> LokiroResult<()> {
     sqlx::query(
-        "INSERT INTO workspaces (id, name, root_path, description, default_isolation, antigravity_project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO workspaces (id, name, root_path, description, default_isolation, default_run_mode, antigravity_project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&ws.id).bind(&ws.name).bind(&ws.root_path).bind(&ws.description)
-    .bind(ws.default_isolation.as_str()).bind(&ws.antigravity_project_id)
+    .bind(ws.default_isolation.as_str()).bind(ws.default_run_mode.as_str()).bind(&ws.antigravity_project_id)
     .bind(fmt_dt(ws.created_at)).bind(fmt_dt(ws.updated_at))
     .execute(conn).await.map_err(map_sqlx_err)?;
     Ok(())
@@ -102,14 +102,15 @@ impl Store {
             }
             if let Some(desc_opt) = patch.description { ws.description = clean_opt_str(desc_opt.as_deref()); }
             if let Some(iso) = patch.default_isolation { ws.default_isolation = iso; }
+            if let Some(mode) = patch.default_run_mode { ws.default_run_mode = mode; }
             if let Some(pid_opt) = patch.antigravity_project_id { ws.antigravity_project_id = clean_opt_str(pid_opt.as_deref()); }
             ws.updated_at = Utc::now();
 
             sqlx::query(
-                "UPDATE workspaces SET name = ?, root_path = ?, description = ?, default_isolation = ?, antigravity_project_id = ?, updated_at = ? WHERE id = ?",
+                "UPDATE workspaces SET name = ?, root_path = ?, description = ?, default_isolation = ?, default_run_mode = ?, antigravity_project_id = ?, updated_at = ? WHERE id = ?",
             )
             .bind(&ws.name).bind(&ws.root_path).bind(&ws.description).bind(ws.default_isolation.as_str())
-            .bind(&ws.antigravity_project_id).bind(fmt_dt(ws.updated_at)).bind(&ws.id)
+            .bind(ws.default_run_mode.as_str()).bind(&ws.antigravity_project_id).bind(fmt_dt(ws.updated_at)).bind(&ws.id)
             .execute(&mut *conn).await.map_err(map_sqlx_err)?;
             Ok(ws)
         })
@@ -138,6 +139,12 @@ impl Store {
     pub async fn resolve_or_create_workspace_by_path(
         &self, raw_path: &str, name: Option<&str>, description: Option<&str>, default_isolation: Option<IsolationMode>,
     ) -> LokiroResult<(Workspace, bool)> {
+        self.resolve_or_create_workspace_by_path_with_mode(raw_path, name, description, default_isolation, None).await
+    }
+
+    pub async fn resolve_or_create_workspace_by_path_with_mode(
+        &self, raw_path: &str, name: Option<&str>, description: Option<&str>, default_isolation: Option<IsolationMode>, default_run_mode: Option<RunMode>,
+    ) -> LokiroResult<(Workspace, bool)> {
         let (normalized, target_key) = normalize_required_root(raw_path)?;
         in_tx!(self, conn, {
             if let Some(existing) = find_workspace_by_key(&mut *conn, &target_key, None).await? {
@@ -150,6 +157,7 @@ impl Store {
                 root_path: normalized,
                 description: clean_opt_str(description),
                 default_isolation: default_isolation.unwrap_or(IsolationMode::GitWorktree),
+                default_run_mode: default_run_mode.unwrap_or_default(),
                 antigravity_project_id: None,
                 created_at: now,
                 updated_at: now,
