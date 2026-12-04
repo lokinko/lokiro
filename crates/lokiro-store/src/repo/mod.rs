@@ -34,8 +34,8 @@ use tokio::sync::broadcast;
 
 use lokiro_core::{
     AgentProvider, AgentTransport, ApprovalPolicy, AuditEvent, DiscoveryPolicy, EdgeKind, FileLease,
-    IsolationMode, LokiroError, LokiroResult, ReasoningEffort, RunStep, TaskAuthorType, TaskEdge,
-    TaskNode, TaskStatus,
+    IsolationMode, LokiroError, LokiroResult, ReasoningEffort, RunMode, RunStep, TaskAuthorType,
+    TaskEdge, TaskNode, TaskStatus,
 };
 
 pub use rows::collect_cascade_delete_task_ids;
@@ -59,17 +59,16 @@ macro_rules! impl_enum_str {
     };
 }
 
-/// Patch payload for updating an existing [`lokiro_core::Workspace`].
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceUpdatePatch {
     pub name: Option<String>,
     pub root_path: Option<String>,
     pub description: Option<Option<String>>,
     pub default_isolation: Option<IsolationMode>,
+    pub default_run_mode: Option<RunMode>,
     pub antigravity_project_id: Option<Option<String>>,
 }
 
-/// Lightweight SQL-aggregated per-workspace summary counters.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceSummary {
     pub workspace_id: String,
@@ -82,7 +81,6 @@ pub struct WorkspaceSummary {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Patch payload for updating an existing [`lokiro_core::ConnectorProfile`].
 #[derive(Debug, Clone, Default)]
 pub struct ConnectorProfilePatch {
     pub name: Option<String>,
@@ -97,7 +95,6 @@ pub struct ConnectorProfilePatch {
     pub enabled: Option<bool>,
 }
 
-/// Patch payload for updating an existing [`TaskNode`] with optional optimistic locking.
 #[derive(Debug, Clone, Default)]
 pub struct TaskUpdatePatch {
     pub title: Option<String>,
@@ -119,24 +116,12 @@ pub struct TaskUpdatePatch {
     pub expected_version: Option<i64>,
 }
 
-/// Result returned by [`Store::claim_task_atomic`] and [`Store::claim_next_ready_task`].
 #[derive(Debug, Clone)]
-pub struct ClaimedTaskResult {
-    pub task: TaskNode,
-    pub run_step: Option<RunStep>,
-    pub leases: Vec<FileLease>,
-    pub audit_event: AuditEvent,
-}
+pub struct ClaimedTaskResult { pub task: TaskNode, pub run_step: Option<RunStep>, pub leases: Vec<FileLease>, pub audit_event: AuditEvent }
 
-/// Result returned by [`Store::submit_task_handoff`].
 #[derive(Debug, Clone)]
-pub struct HandoffResult {
-    pub task_status: TaskStatus,
-    pub unlocked_downstream_task_ids: Vec<String>,
-    pub approval_id: Option<String>,
-}
+pub struct HandoffResult { pub task_status: TaskStatus, pub unlocked_downstream_task_ids: Vec<String>, pub approval_id: Option<String> }
 
-/// Input payload for creating a bounded child task node under an existing parent task.
 #[derive(Debug, Clone)]
 pub struct CreateSubtaskInput {
     pub workspace_id: String,
@@ -155,42 +140,23 @@ pub struct CreateSubtaskInput {
     pub metadata: Option<Value>,
 }
 
-/// Result returned by [`Store::create_subtask`].
 #[derive(Debug, Clone)]
-pub struct CreateSubtaskResult {
-    pub task: TaskNode,
-    pub edge: TaskEdge,
-    pub remaining_child_slots: usize,
-}
+pub struct CreateSubtaskResult { pub task: TaskNode, pub edge: TaskEdge, pub remaining_child_slots: usize }
 
-/// Options controlling checkpoint preservation and overlapping active-run superseding in [`Store::start_run_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StartRunOptions {
-    pub resume_from_checkpoint: bool,
-    pub supersede_active_runs: bool,
-}
+pub struct StartRunOptions { pub resume_from_checkpoint: bool, pub supersede_active_runs: bool, pub run_mode: RunMode }
 
 impl Default for StartRunOptions {
-    fn default() -> Self {
-        Self { resume_from_checkpoint: true, supersede_active_runs: true }
-    }
+    fn default() -> Self { Self { resume_from_checkpoint: true, supersede_active_runs: true, run_mode: RunMode::Default } }
 }
 
-/// Result returned by [`Store::start_run_with_options`], including any superseded active run IDs.
 #[derive(Debug, Clone)]
-pub struct StartRunResult {
-    pub run: lokiro_core::WorkflowRun,
-    pub steps: Vec<RunStep>,
-    pub channels: Vec<lokiro_core::DiscussionChannel>,
-    pub superseded_run_ids: Vec<String>,
-}
+pub struct StartRunResult { pub run: lokiro_core::WorkflowRun, pub steps: Vec<RunStep>, pub channels: Vec<lokiro_core::DiscussionChannel>, pub superseded_run_ids: Vec<String> }
 
-/// Persisted dispatch mode for an orchestrated [`lokiro_core::WorkflowRun`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunDispatchMode { None, Mock, Live }
 impl_enum_str!(RunDispatchMode, "run dispatch mode", { None => "none", Mock => "mock", Live => "live" });
 
-/// Durable orchestrator execution metadata for a [`lokiro_core::WorkflowRun`].
 #[derive(Debug, Clone)]
 pub struct RunRuntimeState {
     pub run_id: String,
@@ -205,17 +171,14 @@ pub struct RunRuntimeState {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Kind of durable orchestrator job tracked in `runtime_jobs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuntimeJobKind { Decompose, Step, SharedGroup }
 impl_enum_str!(RuntimeJobKind, "runtime job kind", { Decompose => "decompose", Step => "step", SharedGroup => "shared_group" });
 
-/// Lifecycle status of a [`RuntimeJob`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuntimeJobStatus { Pending, Running, Completed, Failed, Cancelled }
 impl_enum_str!(RuntimeJobStatus, "runtime job status", { Pending => "pending", Running => "running", Completed => "completed", Failed => "failed", Cancelled => "cancelled" });
 
-/// Durable record of an in-flight or historical decompose/step/group execution job.
 #[derive(Debug, Clone)]
 pub struct RuntimeJob {
     pub id: String,
@@ -238,7 +201,6 @@ pub struct RuntimeJob {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-/// Persisted worktree awaiting HITL approval before merge or cleanup.
 #[derive(Debug, Clone)]
 pub struct PendingWorktreeMergeRecord {
     pub run_id: String,
@@ -250,16 +212,9 @@ pub struct PendingWorktreeMergeRecord {
     pub created_at: DateTime<Utc>,
 }
 
-/// Summary of cascaded database deletions and runtime resources that callers must clean up after [`Store::delete_task`].
 #[derive(Debug, Clone)]
-pub struct DeleteTaskOutcome {
-    pub workspace_id: String,
-    pub deleted_task_ids: Vec<String>,
-    pub expired_approval_ids: Vec<String>,
-    pub orphaned_worktrees: Vec<PendingWorktreeMergeRecord>,
-}
+pub struct DeleteTaskOutcome { pub workspace_id: String, pub deleted_task_ids: Vec<String>, pub expired_approval_ids: Vec<String>, pub orphaned_worktrees: Vec<PendingWorktreeMergeRecord> }
 
-/// Persisted shared conversation session keyed by `(scope_key, parent_task_id)`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SharedSessionRecord {
     pub scope_key: String,
@@ -272,13 +227,11 @@ pub struct SharedSessionRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Resolution lifecycle status of a [`WorktreeMergeConflictRecord`].
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeConflictStatus { Resolving, Resolved, Escalated, Failed }
 impl_enum_str!(WorktreeConflictStatus, "worktree conflict status", { Resolving => "resolving", Resolved => "resolved", Escalated => "escalated", Failed => "failed" });
 
-/// Durable record of a Git worktree merge conflict and its two-party resolution state.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorktreeMergeConflictRecord {
     pub id: String,
@@ -305,10 +258,7 @@ pub struct WorktreeMergeConflictRecord {
 
 /// SQLite WAL-backed persistence store and real-time audit broadcaster.
 #[derive(Clone)]
-pub struct Store {
-    pub(super) pool: SqlitePool,
-    pub(super) audit_tx: broadcast::Sender<AuditEvent>,
-}
+pub struct Store { pub(super) pool: SqlitePool, pub(super) audit_tx: broadcast::Sender<AuditEvent> }
 
 impl Store {
     fn from_pool(pool: SqlitePool) -> Self {
@@ -317,28 +267,20 @@ impl Store {
     }
 
     /// Connects to a SQLite database URL, configures WAL/FK pragmas, and runs migrations.
-    pub async fn connect(database_url: &str) -> LokiroResult<Self> {
-        Ok(Self::from_pool(crate::db::init_sqlite_pool(database_url).await?))
-    }
+    pub async fn connect(database_url: &str) -> LokiroResult<Self> { Ok(Self::from_pool(crate::db::init_sqlite_pool(database_url).await?)) }
 
     /// Connects to a file-backed SQLite WAL database at `path` and runs migrations.
-    pub async fn connect_path(path: &Path) -> LokiroResult<Self> {
-        Ok(Self::from_pool(crate::db::init_sqlite_path(path).await?))
-    }
+    pub async fn connect_path(path: &Path) -> LokiroResult<Self> { Ok(Self::from_pool(crate::db::init_sqlite_path(path).await?)) }
 
     /// Creates an ephemeral in-memory SQLite database with migrations applied.
-    pub async fn in_memory() -> LokiroResult<Self> {
-        Self::connect("sqlite::memory:").await
-    }
+    pub async fn in_memory() -> LokiroResult<Self> { Self::connect("sqlite::memory:").await }
 
     pub fn pool(&self) -> &SqlitePool { &self.pool }
     pub fn audit_sender(&self) -> broadcast::Sender<AuditEvent> { self.audit_tx.clone() }
     pub fn subscribe_audit(&self) -> broadcast::Receiver<AuditEvent> { self.audit_tx.subscribe() }
 
     /// Runs a passive WAL checkpoint and shrinks SQLite's page-cache memory allocation.
-    pub async fn compact_memory(&self) {
-        crate::db::passive_checkpoint_and_shrink(&self.pool, true).await;
-    }
+    pub async fn compact_memory(&self) { crate::db::passive_checkpoint_and_shrink(&self.pool, true).await; }
 
     /// Flushes and truncates the SQLite WAL journal and shrinks page-cache memory before graceful shutdown.
     pub async fn shutdown_checkpoint(&self) {
@@ -359,8 +301,6 @@ impl Store {
     }
 
     pub(super) fn broadcast_events(&self, events: Vec<AuditEvent>) {
-        for ev in events {
-            let _ = self.audit_tx.send(ev);
-        }
+        for ev in events { let _ = self.audit_tx.send(ev); }
     }
 }

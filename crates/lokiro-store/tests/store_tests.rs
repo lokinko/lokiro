@@ -7,14 +7,14 @@ use uuid::Uuid;
 
 use lokiro_core::{
     AgentInfo, AgentProvider, AgentStatus, AgentTransport, ApprovalPolicy, ApprovalStatus, CompileOptions, ConnectorProfile, DiscoveryPolicy, EdgeKind, IsolationMode, LokiroError,
-    MasterContextDoc, PatchStatus, ReasoningEffort, RunStatus, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, Workspace, compile_workflow,
+    MasterContextDoc, PatchStatus, ReasoningEffort, RunMode, RunStatus, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, Workspace, compile_workflow,
 };
 use lokiro_store::{ ConnectorProfilePatch, CreateSubtaskInput, Store, TaskUpdatePatch, WorkspaceUpdatePatch };
 
 fn make_workspace(id: &str, root: &str) -> Workspace {
     let now = Utc::now();
     Workspace {
-        id: id.to_string(), name: format!("Workspace {id}"), root_path: root.to_string(), description: Some("Test workspace".to_string()), default_isolation: IsolationMode::SharedLock, antigravity_project_id: None, created_at: now, updated_at: now,
+        id: id.to_string(), name: format!("Workspace {id}"), root_path: root.to_string(), description: Some("Test workspace".to_string()), default_isolation: IsolationMode::SharedLock, default_run_mode: RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
     }
 }
 
@@ -2207,7 +2207,7 @@ async fn start_run_with_options_supersedes_overlapping_runs_preserves_in_review_
     }).await.unwrap();
 
     // Start Run #2 with resume_from_checkpoint + supersede_active_runs.
-    let res2 = store.start_run_with_options("ws-supersede", plan, "human_director", StartRunOptions { resume_from_checkpoint: true, supersede_active_runs: true }).await.unwrap();
+    let res2 = store.start_run_with_options("ws-supersede", plan, "human_director", StartRunOptions { resume_from_checkpoint: true, supersede_active_runs: true, ..Default::default() }).await.unwrap();
     assert_eq!(res2.superseded_run_ids, vec![run1.id.clone()]);
     assert_eq!(store.get_run(&run1.id).await.unwrap().status, RunStatus::Cancelled);
     assert_eq!(store.get_run(&run_u.id).await.unwrap().status, RunStatus::Running, "non-overlapping run must stay Running");
@@ -2572,4 +2572,75 @@ async fn report_task_progress_running_fast_path_skips_redundant_transition() {
     let after_second = store.get_task("t-prog").await.unwrap();
     assert_eq!(after_second.status, TaskStatus::Running);
     assert_eq!(after_second.version, after_first.version, "running fast path must skip redundant task UPDATE");
+}
+
+#[tokio::test]
+async fn run_mode_migration_workspace_persistence_and_run_mode_transitions() {
+    use lokiro_store::StartRunOptions;
+
+    let store = Store::in_memory().await.unwrap();
+
+    // 1. Workspace created with explicit Turbo default_run_mode persists and updates cleanly.
+    let mut ws = make_workspace("ws-rm", "/tmp/ws-rm");
+    ws.default_run_mode = RunMode::Turbo;
+    let created = store.create_workspace(ws).await.unwrap();
+    assert_eq!(created.default_run_mode, RunMode::Turbo);
+    assert_eq!(store.get_workspace("ws-rm").await.unwrap().default_run_mode, RunMode::Turbo);
+
+    let patched = store
+        .update_workspace("ws-rm", WorkspaceUpdatePatch { default_run_mode: Some(RunMode::Default), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(patched.default_run_mode, RunMode::Default);
+
+    // 2. resolve_or_create_workspace_by_path_with_mode persists default_run_mode on creation.
+    let (resolved_ws, was_created) = store
+        .resolve_or_create_workspace_by_path_with_mode("/tmp/ws-rm-resolved", Some("RM Resolved"), None, None, Some(RunMode::Turbo))
+        .await
+        .unwrap();
+    assert!(was_created);
+    assert_eq!(resolved_ws.default_run_mode, RunMode::Turbo);
+    assert_eq!(store.get_workspace(&resolved_ws.id).await.unwrap().default_run_mode, RunMode::Turbo);
+
+    // 3. start_run_with_options persists run_mode and writes it into run.started audit event.
+    let t = make_task("t-rm", "ws-rm", TaskStatus::Ready, IsolationMode::SharedLock, &["src/rm.rs"]);
+    store.create_task(t).await.unwrap();
+    let tasks = store.list_tasks("ws-rm", None).await.unwrap();
+    let plan = compile_workflow(&tasks, &[], &["t-rm".to_string()], &compile_opts(&["t-rm"])).unwrap();
+
+    let started = store
+        .start_run_with_options(
+            "ws-rm",
+            plan,
+            "human_director",
+            StartRunOptions { resume_from_checkpoint: false, supersede_active_runs: true, run_mode: RunMode::Turbo },
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.run.run_mode, RunMode::Turbo);
+    assert_eq!(store.get_run(&started.run.id).await.unwrap().run_mode, RunMode::Turbo);
+
+    let events = store.list_timeline("ws-rm", Some(&started.run.id), None, None, Some(50)).await.unwrap();
+    let started_ev = events.iter().find(|e| e.event_type == "run.started").expect("run.started audit event");
+    assert_eq!(started_ev.payload["run_mode"], "turbo");
+
+    // 4. update_run_mode updates workflow_runs.run_mode and emits run.mode_changed.
+    let switched = store.update_run_mode(&started.run.id, RunMode::Default, "reviewer_1").await.unwrap();
+    assert_eq!(switched.run_mode, RunMode::Default);
+    let events2 = store.list_timeline("ws-rm", Some(&started.run.id), None, Some("run.mode_changed"), Some(10)).await.unwrap();
+    assert_eq!(events2.len(), 1);
+    assert_eq!(events2[0].actor, "reviewer_1");
+    assert_eq!(events2[0].payload["run_mode"], "default");
+    assert_eq!(events2[0].payload["previous_run_mode"], "turbo");
+
+    // 5. Terminal runs reject update_run_mode with Conflict.
+    store.update_run_status(&started.run.id, RunStatus::Completed, "human_director").await.unwrap();
+    let err = store.update_run_mode(&started.run.id, RunMode::Turbo, "human_director").await.unwrap_err();
+    assert!(matches!(err, LokiroError::Conflict(_)));
+
+    // 6. SQLite CHECK constraint rejects invalid run_mode strings.
+    let bad_insert = sqlx::query("UPDATE workspaces SET default_run_mode = 'invalid' WHERE id = 'ws-rm'")
+        .execute(store.pool())
+        .await;
+    assert!(bad_insert.is_err(), "CHECK constraint must reject invalid default_run_mode");
 }

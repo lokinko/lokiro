@@ -1,131 +1,64 @@
 import type { TaskNode } from "../types";
 
 export const OVERLY_LONG_TITLE_THRESHOLD_UNITS = 44;
-
 export interface ReadableTaskTitle { displayTitle: string; fullTitle: string; originalTitle: string | null; isCompacted: boolean; }
 
-export function charDisplayWidth(ch: string): number {
-  const cp = ch.codePointAt(0) ?? 0;
-  if (
-    (cp >= 0x1100 && cp <= 0x115f) ||
-    (cp >= 0x2e80 && cp <= 0xa4cf) ||
-    (cp >= 0xac00 && cp <= 0xd7a3) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe10 && cp <= 0xfe6f) ||
-    (cp >= 0xff00 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x20000 && cp <= 0x2fa1f)
-  ) { return 2; }
-  return 1;
-}
+const WIDE_RANGES: ReadonlyArray<[number, number]> = [[0x1100, 0x115f], [0x2e80, 0xa4cf], [0xac00, 0xd7a3], [0xf900, 0xfaff], [0xfe10, 0xfe6f], [0xff00, 0xff60], [0xffe0, 0xffe6], [0x20000, 0x2fa1f]];
+export const charDisplayWidth = (ch: string): number => { const cp = ch.codePointAt(0) ?? 0; return WIDE_RANGES.some(([a, b]) => cp >= a && cp <= b) ? 2 : 1; };
+export const titleDisplayWidth = (text: string): number => Array.from(text).reduce((sum, ch) => sum + charDisplayWidth(ch), 0);
 
-export function titleDisplayWidth(text: string): number { let width = 0; for (const ch of text) { width += charDisplayWidth(ch); } return width; }
+const PLACEHOLDER_TITLES = new Set([
+  "new conversation", "untitled", "untitled conversation", "untitled task", "conversation", "antigravity conversation",
+  "done", "completed", "complete", "decomposed", "finished", "success", "ok", "running", "starting", "idle", "error", "failed",
+]);
+const REJECTED_TITLE_RE = /^(?:lokiro|\[|\{|```|https?:\/\/|error:|failed:|summarize approval:)|lokiro[:：]|lokiro shared/i;
 
 export function stripRedundantTaskTitlePrefixes(raw: string): string {
-  let current = raw.trim();
-  while (current.length > 0) {
-    const lower = current.toLowerCase();
+  let cur = raw.trim();
+  while (cur) {
+    const lower = cur.toLowerCase();
     let next: string | null = null;
-
-    if (current.startsWith("[")) {
-      const closeIdx = current.indexOf("]");
-      if (closeIdx > 0) {
-        const tail = current.slice(closeIdx + 1).trimStart();
-        const tailLower = tail.toLowerCase();
-        if (
-          tailLower.startsWith("lokiro:") ||
-          tailLower.startsWith("lokiro：") ||
-          tailLower.startsWith("lokiro shared") ||
-          tailLower.startsWith("summarize approval:")
-        ) { next = tail; }
+    if (cur.startsWith("[")) {
+      const close = cur.indexOf("]");
+      if (close > 0) {
+        const tail = cur.slice(close + 1).trimStart();
+        if (/^(?:lokiro[:：]|lokiro shared|summarize approval:)/i.test(tail)) next = tail;
       }
     } else if (lower.startsWith("lokiro shared")) {
-      const colonIdx = current.search(/[:：]/);
-      if (colonIdx > 0 && colonIdx <= 48) { next = current.slice(colonIdx + 1).trimStart(); }
-    } else if (lower.startsWith("lokiro:")) { next = current.slice("lokiro:".length).trimStart(); } else if (lower.startsWith("lokiro：")) { next = current.slice("lokiro：".length).trimStart(); } else if (lower.startsWith("summarize approval:")) { next = current.slice("summarize approval:".length).trimStart(); }
-
-    if (next !== null && next !== current) { current = next; } else { break; }
+      const colon = cur.search(/[:：]/);
+      if (colon > 0 && colon <= 48) next = cur.slice(colon + 1).trimStart();
+    } else {
+      const m = cur.match(/^(?:lokiro[:：]|summarize approval:)\s*/i);
+      if (m) next = cur.slice(m[0].length);
+    }
+    if (next !== null && next !== cur) cur = next;
+    else break;
   }
-  return current;
+  return cur;
 }
 
-function stripLeadingListMarker(text: string): string { return text.trimStart().replace(/^(?:[-*•]\s+|\d{1,3}(?:[.)]\s+|、))/, "")
-    .trimStart();
-}
-
-function stripWrappingQuotes(text: string): string { return text.replace(/^["'`“”「」]+|["'`“”「」]+$/g, "").trim(); }
-
-function trimTrailingPunctuation(text: string): string { return text.trim().replace(/[,.;:\-—–，。；：、]+$/g, "").trim(); }
-
-function isAsciiAlphanumeric(ch: string | undefined): boolean { return Boolean(ch && /^[A-Za-z0-9]$/.test(ch)); }
-
-function isWhitespace(ch: string | undefined): boolean { return Boolean(ch && /\s/.test(ch)); }
+const stripQuotes = (s: string) => s.replace(/^["'`“”「」]+|["'`“”「」]+$/g, "").trim();
+const trimEndPunct = (s: string) => s.trim().replace(/[,.;:\-—–，。；：、]+$/g, "").trim();
 
 function isUsableGeneratedTitle(candidate: unknown): candidate is string {
   if (typeof candidate !== "string") return false;
   const trimmed = candidate.trim();
   if (!trimmed || /[\r\n]/.test(trimmed)) return false;
-  const cleaned = stripWrappingQuotes(trimmed);
-  const width = titleDisplayWidth(cleaned);
-  if (width < 4 || width > 56) return false;
-  const lower = cleaned.toLowerCase();
-  if (
-    lower === "new conversation" ||
-    lower === "untitled" ||
-    lower === "untitled conversation" ||
-    lower === "untitled task" ||
-    lower === "conversation" ||
-    lower === "antigravity conversation" ||
-    lower === "done" ||
-    lower === "completed" ||
-    lower === "complete" ||
-    lower === "decomposed" ||
-    lower === "finished" ||
-    lower === "success" ||
-    lower === "ok" ||
-    lower === "running" ||
-    lower === "starting" ||
-    lower === "idle" ||
-    lower === "error" ||
-    lower === "failed"
-  ) { return false; }
-  if (
-    lower.startsWith("lokiro") ||
-    lower.startsWith("[") ||
-    lower.startsWith("{") ||
-    lower.startsWith("```") ||
-    lower.startsWith("http://") ||
-    lower.startsWith("https://") ||
-    lower.startsWith("error:") ||
-    lower.startsWith("failed:") ||
-    lower.startsWith("summarize approval:") ||
-    lower.includes("lokiro:") ||
-    lower.includes("lokiro：") ||
-    lower.includes("lokiro shared")
-  ) { return false; }
-  return true;
+  const cleaned = stripQuotes(trimmed), width = titleDisplayWidth(cleaned), lower = cleaned.toLowerCase();
+  return width >= 4 && width <= 56 && !PLACEHOLDER_TITLES.has(lower) && !REJECTED_TITLE_RE.test(lower);
 }
 
 export function isOverlyLongTaskTitle(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  const nonEmptyLines = trimmed
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (nonEmptyLines.length > 1) return true;
+  if (trimmed.split(/\r?\n/).filter((l) => l.trim()).length > 1) return true;
   const width = titleDisplayWidth(trimmed);
   if (width > OVERLY_LONG_TITLE_THRESHOLD_UNITS) return true;
   if (width > 30) {
     const chars = Array.from(trimmed);
-    for (let i = 0; i < chars.length; i += 1) {
+    for (let i = 0; i < chars.length; i++) {
       const ch = chars[i];
-      const next = chars[i + 1];
-      const isSentenceBreak = ch === "。" ||
-        ch === "！" ||
-        ch === "？" ||
-        ((ch === "." || ch === "!" || ch === "?") && isWhitespace(next));
-      if (isSentenceBreak) { const rest = chars.slice(i + 1).join("").trim(); if (rest.length > 0) return true; }
+      if ((ch === "。" || ch === "！" || ch === "？" || ((ch === "." || ch === "!" || ch === "?") && /\s/.test(chars[i + 1] ?? ""))) && chars.slice(i + 1).join("").trim()) return true;
     }
   }
   return false;
@@ -133,85 +66,47 @@ export function isOverlyLongTaskTitle(raw: string): boolean {
 
 export function compactLocalTaskTitle(raw: string, maxUnits = 40): string {
   const limit = Math.max(8, maxUnits);
-  const firstLine = raw
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find(Boolean) ?? "";
-  const collapsed = firstLine.replace(/\s+/g, " ").trim();
-  const stripped = stripWrappingQuotes(stripLeadingListMarker(stripRedundantTaskTitlePrefixes(collapsed)));
+  const firstLine = (raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "").replace(/\s+/g, " ").trim();
+  const stripped = stripQuotes(stripRedundantTaskTitlePrefixes(firstLine).trimStart().replace(/^(?:[-*•]\s+|\d{1,3}(?:[.)]\s+|、))/, "").trimStart());
   if (!stripped) return "Untitled Task";
-  if (titleDisplayWidth(stripped) <= limit) { return stripped; }
+  if (titleDisplayWidth(stripped) <= limit) return stripped;
 
-  const chars = Array.from(stripped);
-  const minSentenceUnits = Math.floor(limit * 0.38);
-  const minPauseUnits = Math.floor(limit * 0.45);
-  let units = 0;
-  let sentenceCut = -1;
-  let pauseCut = -1;
-  let wordCut = -1;
-  let budgetEnd = 0;
-  let prevChar: string | undefined;
-
-  for (let i = 0; i < chars.length; i += 1) {
-    const ch = chars[i];
-    const w = charDisplayWidth(ch);
+  const chars = Array.from(stripped), minSent = Math.floor(limit * 0.38), minPause = Math.floor(limit * 0.45);
+  let units = 0, sentCut = -1, pauseCut = -1, wordCut = -1, budgetEnd = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i], w = charDisplayWidth(ch);
     if (units + w > limit) break;
     units += w;
-    if (units <= limit - 1) { budgetEnd = i + 1; }
-    const nextCh = chars[i + 1];
-    if (
-      units >= minSentenceUnits &&
-      (ch === "。" || ch === "！" || ch === "？" || ch === "；" || ch === ";" || ((ch === "." || ch === "!" || ch === "?") && isWhitespace(nextCh)))
-    ) {
-      sentenceCut = i;
-    } else if (units >= minPauseUnits && (ch === "，" || ch === "、" || ch === "," || ch === "：" || ch === ":" || ch === "—" || ch === "–")) {
-      pauseCut = i;
-    } else if (units >= minSentenceUnits && isWhitespace(ch) && prevChar && !isWhitespace(prevChar)) { wordCut = i; }
-    prevChar = ch;
+    if (units <= limit - 1) budgetEnd = i + 1;
+    if (units >= minSent && (/[。！？；;]/.test(ch) || (/[.!?]/.test(ch) && /\s/.test(chars[i + 1] ?? "")))) sentCut = i;
+    else if (units >= minPause && /[，、,：:—–]/.test(ch)) pauseCut = i;
+    else if (units >= minSent && /\s/.test(ch) && i > 0 && !/\s/.test(chars[i - 1])) wordCut = i;
   }
-
-  const preferredCut = sentenceCut >= 0 ? sentenceCut : pauseCut;
-  if (preferredCut >= 0) { const candidate = trimTrailingPunctuation(chars.slice(0, preferredCut).join("")); if (candidate) return candidate; }
-
-  let cutEnd = budgetEnd;
-  if (isAsciiAlphanumeric(chars[budgetEnd]) && wordCut >= 0 && wordCut <= budgetEnd) { cutEnd = wordCut; }
-  const trimmed = trimTrailingPunctuation(chars.slice(0, cutEnd).join(""));
-  return trimmed ? `${trimmed}…` : "Untitled Task";
+  const preferred = sentCut >= 0 ? sentCut : pauseCut;
+  if (preferred >= 0) { const c = trimEndPunct(chars.slice(0, preferred).join("")); if (c) return c; }
+  const cutEnd = /[A-Za-z0-9]/.test(chars[budgetEnd] ?? "") && wordCut >= 0 && wordCut <= budgetEnd ? wordCut : budgetEnd;
+  const out = trimEndPunct(chars.slice(0, cutEnd).join(""));
+  return out ? `${out}…` : "Untitled Task";
 }
 
 export function mergePreservedTaskDescription(rawText: string, existingDescription: string, nextTitle: string): string {
-  const trimmedText = rawText.trim();
-  const trimmedDesc = existingDescription.trim();
-  if (nextTitle.trim() === trimmedText) { return trimmedDesc; }
-  if (!trimmedDesc) { return trimmedText; }
-  if (trimmedDesc.includes(trimmedText)) { return trimmedDesc; }
-  return `${trimmedText}\n\n${trimmedDesc}`;
+  const txt = rawText.trim(), desc = existingDescription.trim();
+  if (nextTitle.trim() === txt) return desc;
+  if (!desc) return txt;
+  return desc.includes(txt) ? desc : `${txt}\n\n${desc}`;
 }
 
 export function resolveReadableTaskTitle(task: Pick<TaskNode, "title" | "description" | "metadata">): ReadableTaskTitle {
-  const rawTitle = (task.title ?? "").trim();
+  const raw = (task.title ?? "").trim();
   const meta = (task.metadata ?? {}) as Record<string, unknown>;
-  const metaOriginal = typeof meta.original_title === "string" && meta.original_title.trim()
-      ? meta.original_title.trim()
-      : null;
-  const generatedTitle = isUsableGeneratedTitle(meta.conversation_generated_title)
-    ? stripWrappingQuotes(meta.conversation_generated_title.trim())
-    : null;
-
-  const cleanedRaw = stripRedundantTaskTitlePrefixes(rawTitle);
-  const needsCompactDisplay = !rawTitle || isOverlyLongTaskTitle(rawTitle) || cleanedRaw !== rawTitle;
-
-  if (needsCompactDisplay) {
-    const displayTitle = generatedTitle && !isOverlyLongTaskTitle(generatedTitle)
-        ? generatedTitle
-        : compactLocalTaskTitle(rawTitle || generatedTitle || "", 40);
-    const fullTitle = metaOriginal ?? (rawTitle || displayTitle);
-    const originalTitle = metaOriginal ?? (rawTitle && rawTitle !== displayTitle ? rawTitle : null);
-    return { displayTitle, fullTitle, originalTitle, isCompacted: displayTitle !== fullTitle };
+  const metaOrig = typeof meta.original_title === "string" && meta.original_title.trim() ? meta.original_title.trim() : null;
+  const gen = isUsableGeneratedTitle(meta.conversation_generated_title) ? stripQuotes(meta.conversation_generated_title.trim()) : null;
+  if (!raw || isOverlyLongTaskTitle(raw) || stripRedundantTaskTitlePrefixes(raw) !== raw) {
+    const displayTitle = gen && !isOverlyLongTaskTitle(gen) ? gen : compactLocalTaskTitle(raw || gen || "", 40);
+    const fullTitle = metaOrig ?? (raw || displayTitle);
+    return { displayTitle, fullTitle, originalTitle: metaOrig ?? (raw && raw !== displayTitle ? raw : null), isCompacted: displayTitle !== fullTitle };
   }
-
-  const displayTitle = rawTitle;
-  const fullTitle = metaOriginal ?? rawTitle;
-  const originalTitle = metaOriginal && metaOriginal !== displayTitle ? metaOriginal : null;
-  return { displayTitle, fullTitle, originalTitle, isCompacted: Boolean(originalTitle) };
+  const fullTitle = metaOrig ?? raw;
+  const originalTitle = metaOrig && metaOrig !== raw ? metaOrig : null;
+  return { displayTitle: raw, fullTitle, originalTitle, isCompacted: Boolean(originalTitle) };
 }

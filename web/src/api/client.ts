@@ -1,11 +1,18 @@
 import type {
-  AgentInfo, AntigravityProjectsResponse, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan, ConnectorProfile, ConnectorsStatusResponse, ContextPatchProposal,
-  CreateConnectorProfileRequest, CreateContextDocRequest, CreateEdgeRequest, CreateSubtaskRequest, CreateSubtaskResponse, CreateTaskByPathRequest, CreateTaskByPathResponse,
-  CreateTaskRequest, CreateWorkspaceRequest, DashboardRange, DashboardSnapshot, DecomposeBatchRequest, DecomposeBatchResponse, DecomposeTaskRequest, DecomposeTaskResponse,
-  DiscussionChannel, DiscussionMessage, FileLease, GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest, InitConnectorsResponse, ListDirectoriesResponse, LlmUsageRecord,
-  MasterContextDoc, MasterContextRevision, PickDirectoryRequest, PickDirectoryResponse, PostChannelMessageRequest, PostTaskSessionMessageRequest, PostTaskSessionMessageResponse, ResolveApprovalRequest, ResolvePatchProposalRequest,
-  ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest, ResolveWorkspaceResult, RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse, SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskContextPacketPreview, TaskEdge, TaskNode, TaskSessionDetail, UpdateConnectorProfileRequest,
-  UpdateContextDocRequest, UpdateTaskRequest, UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse, WorkspaceSessionGroup, WorkspaceSessionsResponse, WorktreeMergeConflict,
+  AgentInfo, AntigravityProjectsResponse, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan,
+  ConnectorProfile, ConnectorsStatusResponse, ContextPatchProposal, CreateConnectorProfileRequest, CreateContextDocRequest,
+  CreateEdgeRequest, CreateSubtaskRequest, CreateSubtaskResponse, CreateTaskByPathRequest, CreateTaskByPathResponse,
+  CreateTaskRequest, CreateWorkspaceRequest, DashboardRange, DashboardSnapshot, DecomposeBatchRequest, DecomposeBatchResponse,
+  DecomposeTaskRequest, DecomposeTaskResponse, DiscussionChannel, DiscussionMessage, FileLease, GenerateTaskTitleRequest,
+  GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest, InitConnectorsResponse, ListDirectoriesResponse,
+  LlmUsageRecord, MasterContextDoc, MasterContextRevision, PickDirectoryRequest, PickDirectoryResponse,
+  PostChannelMessageRequest, PostTaskSessionMessageRequest, PostTaskSessionMessageResponse, ResolveApprovalRequest,
+  ResolvePatchProposalRequest, ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest,
+  ResolveWorkspaceResult, RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse,
+  SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskContextPacketPreview, TaskEdge, TaskNode,
+  TaskSessionDetail, UpdateConnectorProfileRequest, UpdateContextDocRequest, UpdateTaskRequest, UpdateWorkspaceRequest,
+  WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse, WorkspaceSessionGroup,
+  WorkspaceSessionsResponse, WorktreeMergeConflict,
 } from "../types";
 import { computeWorkspaceSummary, type WorkspaceSummary } from "../state/workspaceSync";
 
@@ -13,29 +20,28 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly details?: unknown;
-
-  constructor(message: string, status: number, code?: string, details?: unknown) { super(message); this.name = "ApiError"; this.status = status; this.code = code; this.details = details; }
+  constructor(message: string, status: number, code?: string, details?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const enc = encodeURIComponent;
+const wsUrl = (id: string, suffix = "") => `/api/v1/workspaces/${enc(id)}${suffix}`;
 
 export interface WorkspaceSummaryApiItem {
-  workspace_id?: string;
-  workspaceId?: string;
-  total_tasks?: number;
-  totalTasks?: number;
-  running_tasks?: number;
-  runningTasks?: number;
-  in_review_tasks?: number;
-  inReviewTasks?: number;
-  done_tasks?: number;
-  doneTasks?: number;
-  active_runs?: number;
-  activeRuns?: number;
-  pending_approvals?: number;
-  pendingApprovals?: number;
-  updated_at?: string;
-  updatedAt?: string;
+  workspace_id?: string; workspaceId?: string;
+  total_tasks?: number; totalTasks?: number;
+  running_tasks?: number; runningTasks?: number;
+  in_review_tasks?: number; inReviewTasks?: number;
+  done_tasks?: number; doneTasks?: number;
+  active_runs?: number; activeRuns?: number;
+  pending_approvals?: number; pendingApprovals?: number;
+  updated_at?: string; updatedAt?: string;
 }
 
 export function normalizeWorkspaceSummary(
@@ -56,432 +62,225 @@ export function normalizeWorkspaceSummary(
   };
 }
 
+function qsOf(params: Record<string, string | number | boolean | undefined | null>): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+  }
+  const s = qs.toString();
+  return s ? `?${s}` : "";
+}
+
 async function request<T>(path: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
-
   try {
     const res = await fetch(path, {
-      ...init, signal: controller.signal, headers: { "Content-Type": "application/json", Accept: "application/json",...(init.headers ?? {}) },
+      ...init,
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json", Accept: "application/json", ...(init.headers ?? {}) },
     });
-
-    if (res.status === 204) { return undefined as T; }
-
-    const contentType = res.headers.get("content-type") ?? "";
-    const isJson = contentType.includes("application/json");
+    if (res.status === 204) return undefined as T;
+    const isJson = (res.headers.get("content-type") ?? "").includes("application/json");
     const body = isJson ? await res.json().catch(() => null) : await res.text().catch(() => "");
-
     if (!res.ok) {
       const errObj = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : null;
       const msg =
-        (errObj?.error as string | undefined) ?? (errObj?.message as string | undefined) ??
+        (errObj?.error as string | undefined) ??
+        (errObj?.message as string | undefined) ??
         (typeof body === "string" && body.trim() ? body : `HTTP ${res.status} ${res.statusText}`);
       throw new ApiError(msg, res.status, errObj?.code as string | undefined, body);
     }
-
-    if (path.startsWith("/api/") && !isJson) { throw new ApiError("Unexpected non-JSON response from Lokiro API (server may need restart)", res.status, "NON_JSON_RESPONSE", body); }
-
+    if (path.startsWith("/api/") && !isJson) {
+      throw new ApiError("Unexpected non-JSON response from Lokiro API (server may need restart)", res.status, "NON_JSON_RESPONSE", body);
+    }
     return body as T;
   } catch (err) {
-    if (err instanceof ApiError) { throw err; }
-    if (err instanceof DOMException && err.name === "AbortError") { throw new ApiError("Request timed out connecting to Lokiro server", 0, "TIMEOUT"); }
+    if (err instanceof ApiError) throw err;
+    if (err instanceof DOMException && err.name === "AbortError") throw new ApiError("Request timed out connecting to Lokiro server", 0, "TIMEOUT");
     throw new ApiError(err instanceof Error ? err.message : "Network error connecting to Lokiro server", 0, "NETWORK_ERROR");
-  } finally { globalThis.clearTimeout(timer); }
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
 }
 
 function unwrapArray<T>(raw: unknown, key: string): T[] {
   if (Array.isArray(raw)) return raw as T[];
-  if (raw && typeof raw === "object" && key in raw) { const candidate = (raw as Record<string, unknown>)[key]; if (Array.isArray(candidate)) return candidate as T[]; }
+  if (raw && typeof raw === "object" && key in raw) {
+    const candidate = (raw as Record<string, unknown>)[key];
+    if (Array.isArray(candidate)) return candidate as T[];
+  }
   return [];
 }
 
+const get = <T>(path: string, timeoutMs?: number) => request<T>(path, {}, timeoutMs);
+const getList = async <T>(path: string, key: string): Promise<T[]> => unwrapArray<T>(await request<unknown>(path), key);
+const send = <T>(method: "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown, timeoutMs?: number) =>
+  request<T>(path, body !== undefined ? { method, body: JSON.stringify(body) } : { method }, timeoutMs);
+const post = <T>(path: string, body?: unknown, timeoutMs?: number) => send<T>("POST", path, body, timeoutMs);
+const patch = <T>(path: string, body: unknown) => send<T>("PATCH", path, body);
+const put = <T>(path: string, body: unknown) => send<T>("PUT", path, body);
+const del = (path: string) => send<void>("DELETE", path);
+
 export const lokiroApi = {
-  // Health
+  // Health & Workspaces
   health: () => request<HealthResponse>("/health", { method: "GET" }, 3500),
-
-  // Workspaces
-  listWorkspaces: async (): Promise<Workspace[]> => {
-    const res = await request<Workspace[] | { workspaces: Workspace[] }>("/api/v1/workspaces");
-    return unwrapArray<Workspace>(res, "workspaces");
-  },
-
-  createWorkspace: (payload: CreateWorkspaceRequest) =>
-    request<Workspace>("/api/v1/workspaces", { method: "POST", body: JSON.stringify(payload) }),
-
-  getWorkspace: (id: string) =>
-    request<Workspace>(`/api/v1/workspaces/${encodeURIComponent(id)}`),
-
-  updateWorkspace: (id: string, payload: UpdateWorkspaceRequest) =>
-    request<Workspace>(`/api/v1/workspaces/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
-
-  listAntigravityProjects: (params: { refresh?: boolean } = {}) => {
-    const suffix = params.refresh ? "?refresh=true" : "";
-    return request<AntigravityProjectsResponse>(`/api/v1/antigravity/projects${suffix}`);
-  },
-
+  listWorkspaces: () => getList<Workspace>("/api/v1/workspaces", "workspaces"),
+  createWorkspace: (payload: CreateWorkspaceRequest) => post<Workspace>("/api/v1/workspaces", payload),
+  getWorkspace: (id: string) => get<Workspace>(wsUrl(id)),
+  updateWorkspace: (id: string, payload: UpdateWorkspaceRequest) => patch<Workspace>(wsUrl(id), payload),
+  listAntigravityProjects: (params: { refresh?: boolean } = {}) =>
+    get<AntigravityProjectsResponse>(`/api/v1/antigravity/projects${params.refresh ? "?refresh=true" : ""}`),
   resolveWorkspaceAntigravityProject: (id: string, payload: ResolveWorkspaceProjectRequest = {}) =>
-    request<ResolveWorkspaceProjectResponse>(
-      `/api/v1/workspaces/${encodeURIComponent(id)}/antigravity-project/resolve`,
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
+    post<ResolveWorkspaceProjectResponse>(wsUrl(id, "/antigravity-project/resolve"), payload),
+  resolveWorkspaceByPath: (payload: ResolveWorkspaceRequest) => post<ResolveWorkspaceResult>("/api/v1/workspaces/resolve", payload),
+  listDirectories: (params: { path?: string; show_hidden?: boolean } = {}) =>
+    get<ListDirectoriesResponse>(`/api/v1/fs/directories${qsOf({ path: params.path?.trim() || undefined, show_hidden: params.show_hidden })}`),
+  pickDirectory: (payload: PickDirectoryRequest = {}) => post<PickDirectoryResponse>("/api/v1/fs/pick-directory", payload, 120_000),
+  createTaskByPath: (payload: CreateTaskByPathRequest) => post<CreateTaskByPathResponse>("/api/v1/tasks/by-path", payload),
 
-  resolveWorkspaceByPath: (payload: ResolveWorkspaceRequest) =>
-    request<ResolveWorkspaceResult>("/api/v1/workspaces/resolve", { method: "POST", body: JSON.stringify(payload) }),
+  listWorkspaceSessions: (params: { include_done?: boolean; limit_per_workspace?: number; refresh?: boolean } = {}) =>
+    getList<WorkspaceSessionGroup>(
+      `/api/v1/workspaces/sessions${qsOf({ include_done: params.include_done, limit_per_workspace: params.limit_per_workspace, refresh: params.refresh ? true : undefined })}`,
+      "workspaces"
+    ) as Promise<WorkspaceSessionGroup[]> & Promise<WorkspaceSessionsResponse | WorkspaceSessionGroup[] extends never ? never : WorkspaceSessionGroup[]>,
 
-  listDirectories: (params: { path?: string; show_hidden?: boolean } = {}) => {
-    const qs = new URLSearchParams();
-    if (params.path !== undefined && params.path.trim()) {
-      qs.set("path", params.path.trim());
-    }
-    if (params.show_hidden !== undefined) {
-      qs.set("show_hidden", String(params.show_hidden));
-    }
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return request<ListDirectoriesResponse>(`/api/v1/fs/directories${suffix}`);
-  },
-
-  pickDirectory: (payload: PickDirectoryRequest = {}) =>
-    request<PickDirectoryResponse>(
-      "/api/v1/fs/pick-directory",
-      { method: "POST", body: JSON.stringify(payload) },
-      120_000
-    ),
-
-  createTaskByPath: (payload: CreateTaskByPathRequest) =>
-    request<CreateTaskByPathResponse>("/api/v1/tasks/by-path", { method: "POST", body: JSON.stringify(payload) }),
-
-  listWorkspaceSessions: async (
-    params: { include_done?: boolean; limit_per_workspace?: number; refresh?: boolean } = {}
-  ): Promise<WorkspaceSessionGroup[]> => {
-    const qs = new URLSearchParams();
-    if (params.include_done !== undefined) { qs.set("include_done", String(params.include_done)); }
-    if (params.limit_per_workspace !== undefined) { qs.set("limit_per_workspace", String(params.limit_per_workspace)); }
-    if (params.refresh) { qs.set("refresh", "true"); }
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    const res = await request<WorkspaceSessionsResponse | WorkspaceSessionGroup[]>(`/api/v1/workspaces/sessions${suffix}`);
-    return unwrapArray<WorkspaceSessionGroup>(res, "workspaces");
-  },
-
-  getTaskSession: (taskId: string) =>
-    request<TaskSessionDetail>(`/api/v1/tasks/${encodeURIComponent(taskId)}/session`),
-
+  getTaskSession: (taskId: string) => get<TaskSessionDetail>(`/api/v1/tasks/${enc(taskId)}/session`),
   postTaskSessionMessage: (taskId: string, payload: PostTaskSessionMessageRequest) =>
-    request<PostTaskSessionMessageResponse>(`/api/v1/tasks/${encodeURIComponent(taskId)}/session/message`, { method: "POST", body: JSON.stringify(payload) }),
+    post<PostTaskSessionMessageResponse>(`/api/v1/tasks/${enc(taskId)}/session/message`, payload),
 
   listWorkspaceSummaries: async (
     options: { workspaceIds?: ReadonlyArray<string>; skipWorkspaceId?: string } = {}
   ): Promise<WorkspaceSummary[]> => {
     const nowIso = new Date().toISOString();
     try {
-      const res = await request<WorkspaceSummaryApiItem[] | { summaries: WorkspaceSummaryApiItem[] }>(
-        "/api/v1/workspaces/summaries"
-      );
+      const res = await get<WorkspaceSummaryApiItem[] | { summaries: WorkspaceSummaryApiItem[] }>("/api/v1/workspaces/summaries");
       if (!Array.isArray(res) && !(res && typeof res === "object" && "summaries" in res)) {
         throw new ApiError("Unsupported workspace summaries payload", 404, "UNSUPPORTED_ENDPOINT", res);
       }
-      const rawItems = unwrapArray<WorkspaceSummaryApiItem>(res, "summaries");
-      const normalized = rawItems
+      const normalized = unwrapArray<WorkspaceSummaryApiItem>(res, "summaries")
         .map((item) => normalizeWorkspaceSummary(item, nowIso))
         .filter((item): item is WorkspaceSummary => item !== null);
-      return options.skipWorkspaceId
-        ? normalized.filter((s) => s.workspaceId !== options.skipWorkspaceId)
-        : normalized;
+      return options.skipWorkspaceId ? normalized.filter((s) => s.workspaceId !== options.skipWorkspaceId) : normalized;
     } catch (err) {
-      if (
-        !(err instanceof ApiError) ||
-        (err.status !== 404 && err.status !== 405 && err.status !== 501)
-      ) {
-        throw err;
-      }
-      // Graceful fallback for older servers predating GET /api/v1/workspaces/summaries
-      const targetIds = options.workspaceIds
-        ? Array.from(options.workspaceIds)
-        : (await lokiroApi.listWorkspaces()).map((w) => w.id);
-      const filteredIds = options.skipWorkspaceId
-        ? targetIds.filter((id) => id !== options.skipWorkspaceId)
-        : targetIds;
+      if (!(err instanceof ApiError) || (err.status !== 404 && err.status !== 405 && err.status !== 501)) throw err;
+      const targetIds = options.workspaceIds ? Array.from(options.workspaceIds) : (await lokiroApi.listWorkspaces()).map((w) => w.id);
+      const filteredIds = options.skipWorkspaceId ? targetIds.filter((id) => id !== options.skipWorkspaceId) : targetIds;
       const results: WorkspaceSummary[] = [];
-      const concurrency = 4;
-      for (let i = 0; i < filteredIds.length; i += concurrency) {
-        const batch = filteredIds.slice(i, i + concurrency);
-        const settled = await Promise.all(
-          batch.map(async (wsId) => {
-            try {
-              return await lokiroApi.getWorkspaceSummary(wsId);
-            } catch {
-              return null;
-            }
-          })
-        );
-        for (const summary of settled) {
-          if (summary) results.push(summary);
-        }
+      for (let i = 0; i < filteredIds.length; i += 4) {
+        const settled = await Promise.all(filteredIds.slice(i, i + 4).map((wsId) => lokiroApi.getWorkspaceSummary(wsId).catch(() => null)));
+        for (const s of settled) if (s) results.push(s);
       }
       return results;
     }
   },
 
   getWorkspaceSummary: async (workspaceId: string): Promise<WorkspaceSummary> => {
-    const [tasks, runs, pendingApprovals] = await Promise.all([lokiroApi.listTasks(workspaceId), lokiroApi.listRuns(workspaceId), lokiroApi.listApprovals(workspaceId, { status: "pending" })]);
+    const [tasks, runs, pendingApprovals] = await Promise.all([
+      lokiroApi.listTasks(workspaceId),
+      lokiroApi.listRuns(workspaceId),
+      lokiroApi.listApprovals(workspaceId, { status: "pending" }),
+    ]);
     return computeWorkspaceSummary(workspaceId, tasks, runs, pendingApprovals, new Date().toISOString());
   },
+
   // Master Context
   getContext: async (workspaceId: string): Promise<WorkspaceContextResponse> => {
-    const res = await request<WorkspaceContextResponse | MasterContextDoc[]>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/context`);
-    if (Array.isArray(res)) { return { docs: res, proposals: [] }; }
-    return { docs: res.docs ?? [], proposals: res.proposals ?? [] };
+    const res = await get<WorkspaceContextResponse | MasterContextDoc[]>(wsUrl(workspaceId, "/context"));
+    return Array.isArray(res) ? { docs: res, proposals: [] } : { docs: res.docs ?? [], proposals: res.proposals ?? [] };
   },
-
-  getWorkspaceArchMap: (workspaceId: string) =>
-    request<WorkspaceArchMapPreview>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/context/arch-map`),
-
-  getTaskContextPacket: (taskId: string, opts?: { run_id?: string; token_budget?: number }) => {
-    const qs = new URLSearchParams();
-    if (opts?.run_id) qs.set("run_id", opts.run_id);
-    if (typeof opts?.token_budget === "number" && Number.isFinite(opts.token_budget)) {
-      qs.set("token_budget", String(Math.max(1, Math.floor(opts.token_budget))));
-    }
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return request<TaskContextPacketPreview>(`/api/v1/tasks/${encodeURIComponent(taskId)}/context-packet${suffix}`);
-  },
-
-  createContextDoc: (workspaceId: string, payload: CreateContextDocRequest) =>
-    request<MasterContextDoc>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/context/docs`, { method: "POST", body: JSON.stringify(payload) }),
-
-  getContextDoc: (docId: string) =>
-    request<MasterContextDoc>(`/api/v1/context/docs/${encodeURIComponent(docId)}`),
-
+  getWorkspaceArchMap: (workspaceId: string) => get<WorkspaceArchMapPreview>(wsUrl(workspaceId, "/context/arch-map")),
+  getTaskContextPacket: (taskId: string, opts?: { run_id?: string; token_budget?: number }) =>
+    get<TaskContextPacketPreview>(
+      `/api/v1/tasks/${enc(taskId)}/context-packet${qsOf({
+        run_id: opts?.run_id,
+        token_budget: typeof opts?.token_budget === "number" && Number.isFinite(opts.token_budget) ? Math.max(1, Math.floor(opts.token_budget)) : undefined,
+      })}`
+    ),
+  createContextDoc: (workspaceId: string, payload: CreateContextDocRequest) => post<MasterContextDoc>(wsUrl(workspaceId, "/context/docs"), payload),
+  getContextDoc: (docId: string) => get<MasterContextDoc>(`/api/v1/context/docs/${enc(docId)}`),
   updateContextDoc: (docId: string, payload: UpdateContextDocRequest) =>
-    request<MasterContextDoc>(`/api/v1/context/docs/${encodeURIComponent(docId)}`, {
-      method: "PUT", body: JSON.stringify({ ...payload, base_version: payload.base_version ?? payload.expected_version }),
-    }),
-
-  getContextRevisions: async (docId: string): Promise<MasterContextRevision[]> => {
-    const res = await request<MasterContextRevision[] | { revisions: MasterContextRevision[] }>(`/api/v1/context/docs/${encodeURIComponent(docId)}/revisions`);
-    return unwrapArray<MasterContextRevision>(res, "revisions");
-  },
-
-  listContextProposals: async (workspaceId: string): Promise<ContextPatchProposal[]> => {
-    const res = await request<ContextPatchProposal[] | { proposals: ContextPatchProposal[] }>(
-      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/context/proposals`
-    );
-    return unwrapArray<ContextPatchProposal>(res, "proposals");
-  },
-
+    put<MasterContextDoc>(`/api/v1/context/docs/${enc(docId)}`, { ...payload, base_version: payload.base_version ?? payload.expected_version }),
+  getContextRevisions: (docId: string) => getList<MasterContextRevision>(`/api/v1/context/docs/${enc(docId)}/revisions`, "revisions"),
+  listContextProposals: (workspaceId: string) => getList<ContextPatchProposal>(wsUrl(workspaceId, "/context/proposals"), "proposals"),
   resolveContextProposal: (proposalId: string, payload: ResolvePatchProposalRequest) =>
-    request<ContextPatchProposal>(`/api/v1/context/proposals/${encodeURIComponent(proposalId)}/resolve`, { method: "POST", body: JSON.stringify(payload) }),
+    post<ContextPatchProposal>(`/api/v1/context/proposals/${enc(proposalId)}/resolve`, payload),
 
   // Tasks & DAG Edges
-  listTasks: async (workspaceId: string): Promise<TaskNode[]> => {
-    const res = await request<TaskNode[] | { tasks: TaskNode[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tasks`);
-    return unwrapArray<TaskNode>(res, "tasks");
-  },
-
-  createTask: (workspaceId: string, payload: CreateTaskRequest) =>
-    request<TaskNode>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tasks`, { method: "POST", body: JSON.stringify(payload) }),
-
+  listTasks: (workspaceId: string) => getList<TaskNode>(wsUrl(workspaceId, "/tasks"), "tasks"),
+  createTask: (workspaceId: string, payload: CreateTaskRequest) => post<TaskNode>(wsUrl(workspaceId, "/tasks"), payload),
   generateTaskTitle: (workspaceId: string, payload: GenerateTaskTitleRequest) =>
-    request<GenerateTaskTitleResponse>(
-      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tasks/generate-title`,
-      { method: "POST", body: JSON.stringify(payload) }, 45_000
-    ),
-
-  createSubtask: (parentTaskId: string, payload: CreateSubtaskRequest) =>
-    request<CreateSubtaskResponse>(`/api/v1/tasks/${encodeURIComponent(parentTaskId)}/subtasks`, { method: "POST", body: JSON.stringify(payload) }),
-
-  decomposeTask: (taskId: string, payload: DecomposeTaskRequest) =>
-    request<DecomposeTaskResponse>(`/api/v1/tasks/${encodeURIComponent(taskId)}/decompose`, { method: "POST", body: JSON.stringify(payload) }, 120_000),
-
+    post<GenerateTaskTitleResponse>(wsUrl(workspaceId, "/tasks/generate-title"), payload, 45_000),
+  createSubtask: (parentTaskId: string, payload: CreateSubtaskRequest) => post<CreateSubtaskResponse>(`/api/v1/tasks/${enc(parentTaskId)}/subtasks`, payload),
+  decomposeTask: (taskId: string, payload: DecomposeTaskRequest) => post<DecomposeTaskResponse>(`/api/v1/tasks/${enc(taskId)}/decompose`, payload, 120_000),
   decomposeTasksBatch: (workspaceId: string, payload: DecomposeBatchRequest) =>
-    request<DecomposeBatchResponse>(
-      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tasks/decompose-batch`,
-      { method: "POST", body: JSON.stringify(payload) }, 180_000
-    ),
-
-  updateTask: (taskId: string, payload: UpdateTaskRequest) =>
-    request<TaskNode>(`/api/v1/tasks/${encodeURIComponent(taskId)}`, { method: "PATCH", body: JSON.stringify(payload) }),
-
-  deleteTask: (taskId: string) =>
-    request<void>(`/api/v1/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" }),
-
-  listEdges: async (workspaceId: string): Promise<TaskEdge[]> => {
-    const res = await request<TaskEdge[] | { edges: TaskEdge[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/edges`);
-    return unwrapArray<TaskEdge>(res, "edges");
-  },
-
-  createEdge: (workspaceId: string, payload: CreateEdgeRequest) =>
-    request<TaskEdge>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/edges`, { method: "POST", body: JSON.stringify(payload) }),
-
-  deleteEdge: (edgeId: string) =>
-    request<void>(`/api/v1/edges/${encodeURIComponent(edgeId)}`, { method: "DELETE" }),
+    post<DecomposeBatchResponse>(wsUrl(workspaceId, "/tasks/decompose-batch"), payload, 180_000),
+  updateTask: (taskId: string, payload: UpdateTaskRequest) => patch<TaskNode>(`/api/v1/tasks/${enc(taskId)}`, payload),
+  deleteTask: (taskId: string) => del(`/api/v1/tasks/${enc(taskId)}`),
+  listEdges: (workspaceId: string) => getList<TaskEdge>(wsUrl(workspaceId, "/edges"), "edges"),
+  createEdge: (workspaceId: string, payload: CreateEdgeRequest) => post<TaskEdge>(wsUrl(workspaceId, "/edges"), payload),
+  deleteEdge: (edgeId: string) => del(`/api/v1/edges/${enc(edgeId)}`),
 
   // Compiler & Workflow Runs
-  compilePlan: (workspaceId: string, options: CompileOptions) =>
-    request<CompiledPlan>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/compile`, { method: "POST", body: JSON.stringify(options) }),
-
-  startRun: (workspaceId: string, payload: StartRunRequest) =>
-    request<WorkflowRunDetail | WorkflowRun>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/runs`, { method: "POST", body: JSON.stringify(payload) }),
-
-  listRuns: async (workspaceId: string): Promise<WorkflowRun[]> => {
-    const res = await request<WorkflowRun[] | { runs: WorkflowRun[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/runs`);
-    return unwrapArray<WorkflowRun>(res, "runs");
-  },
-
+  compilePlan: (workspaceId: string, options: CompileOptions) => post<CompiledPlan>(wsUrl(workspaceId, "/compile"), options),
+  startRun: (workspaceId: string, payload: StartRunRequest) => post<WorkflowRunDetail | WorkflowRun>(wsUrl(workspaceId, "/runs"), payload),
+  listRuns: (workspaceId: string) => getList<WorkflowRun>(wsUrl(workspaceId, "/runs"), "runs"),
   getRunDetail: async (runId: string): Promise<WorkflowRunDetail> => {
-    const res = await request<WorkflowRunDetail | (WorkflowRun & { steps?: RunStep[] })>(`/api/v1/runs/${encodeURIComponent(runId)}`);
-    if ("run" in res && res.run) { return { run: res.run, steps: res.steps ?? [] }; }
+    const res = await get<WorkflowRunDetail | (WorkflowRun & { steps?: RunStep[] })>(`/api/v1/runs/${enc(runId)}`);
+    if ("run" in res && res.run) return { run: res.run, steps: res.steps ?? [] };
     const flat = res as WorkflowRun & { steps?: RunStep[] };
     return { run: flat, steps: flat.steps ?? [] };
   },
-
-  pauseRun: (runId: string) =>
-    request<WorkflowRun>(`/api/v1/runs/${encodeURIComponent(runId)}/pause`, { method: "POST" }),
-
-  resumeRun: (runId: string) =>
-    request<WorkflowRun>(`/api/v1/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" }),
-
-  cancelRun: (runId: string) =>
-    request<WorkflowRun>(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
-
+  pauseRun: (runId: string) => post<WorkflowRun>(`/api/v1/runs/${enc(runId)}/pause`),
+  resumeRun: (runId: string) => post<WorkflowRun>(`/api/v1/runs/${enc(runId)}/resume`),
+  cancelRun: (runId: string) => post<WorkflowRun>(`/api/v1/runs/${enc(runId)}/cancel`),
   recoverRun: (runId: string, options?: { force?: boolean }) =>
-    request<Record<string, number>>(
-      `/api/v1/runs/${encodeURIComponent(runId)}/recover`,
-      options !== undefined ? { method: "POST", body: JSON.stringify({ force: Boolean(options.force) }) } : { method: "POST" }
-    ),
+    post<Record<string, number>>(`/api/v1/runs/${enc(runId)}/recover`, options !== undefined ? { force: Boolean(options.force) } : undefined),
 
-  // Agents & Leases
-  listAgents: async (workspaceId: string): Promise<AgentInfo[]> => {
-    const res = await request<AgentInfo[] | { agents: AgentInfo[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/agents`);
-    return unwrapArray<AgentInfo>(res, "agents");
-  },
-
-  listLeases: async (workspaceId: string): Promise<FileLease[]> => {
-    const res = await request<FileLease[] | { leases: FileLease[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/leases`);
-    return unwrapArray<FileLease>(res, "leases");
-  },
-
-  releaseLease: (leaseId: string) =>
-    request<void>(`/api/v1/leases/${encodeURIComponent(leaseId)}`, { method: "DELETE" }),
-
-  // Bounded Discussions
-  listChannels: async (workspaceId: string): Promise<DiscussionChannel[]> => {
-    const res = await request<DiscussionChannel[] | { channels: DiscussionChannel[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/channels`);
-    return unwrapArray<DiscussionChannel>(res, "channels");
-  },
-
-  listChannelMessages: async (channelId: string): Promise<DiscussionMessage[]> => {
-    const res = await request<DiscussionMessage[] | { messages: DiscussionMessage[] }>(`/api/v1/channels/${encodeURIComponent(channelId)}/messages`);
-    return unwrapArray<DiscussionMessage>(res, "messages");
-  },
-
+  // Agents, Leases & Discussions
+  listAgents: (workspaceId: string) => getList<AgentInfo>(wsUrl(workspaceId, "/agents"), "agents"),
+  listLeases: (workspaceId: string) => getList<FileLease>(wsUrl(workspaceId, "/leases"), "leases"),
+  releaseLease: (leaseId: string) => del(`/api/v1/leases/${enc(leaseId)}`),
+  listChannels: (workspaceId: string) => getList<DiscussionChannel>(wsUrl(workspaceId, "/channels"), "channels"),
+  listChannelMessages: (channelId: string) => getList<DiscussionMessage>(`/api/v1/channels/${enc(channelId)}/messages`, "messages"),
   postChannelMessage: (channelId: string, payload: PostChannelMessageRequest) =>
-    request<DiscussionMessage>(
-      `/api/v1/channels/${encodeURIComponent(channelId)}/messages`,
-      { method: "POST", body: JSON.stringify({ sender_type: "human_director", sender_name: "Human Director", ...payload }) }
-    ),
+    post<DiscussionMessage>(`/api/v1/channels/${enc(channelId)}/messages`, { sender_type: "human_director", sender_name: "Human Director", ...payload }),
 
   // Approvals
-  listApprovals: async (workspaceId: string, params: { status?: ApprovalStatus } = {}): Promise<ApprovalRequest[]> => {
-    const qs = params.status ? `?status=${encodeURIComponent(params.status)}` : "";
-    const res = await request<ApprovalRequest[] | { approvals: ApprovalRequest[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/approvals${qs}`);
-    return unwrapArray<ApprovalRequest>(res, "approvals");
-  },
-
+  listApprovals: (workspaceId: string, params: { status?: ApprovalStatus } = {}) =>
+    getList<ApprovalRequest>(wsUrl(workspaceId, `/approvals${qsOf({ status: params.status })}`), "approvals"),
   resolveApproval: (approvalId: string, payload: ResolveApprovalRequest) =>
-    request<ApprovalRequest>(
-      `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`,
-      {
-        method: "POST", body: JSON.stringify({...payload, decision_note: payload.decision_note ?? payload.human_note, human_note: payload.human_note ?? payload.decision_note }),
-      }
-    ),
-
+    post<ApprovalRequest>(`/api/v1/approvals/${enc(approvalId)}/resolve`, {
+      ...payload, decision_note: payload.decision_note ?? payload.human_note, human_note: payload.human_note ?? payload.decision_note,
+    }),
   summarizeApproval: (approvalId: string, payload: SummarizeApprovalRequest = {}) =>
-    request<SummarizeApprovalResponse>(`/api/v1/approvals/${encodeURIComponent(approvalId)}/summarize`, { method: "POST", body: JSON.stringify(payload) }),
-
+    post<SummarizeApprovalResponse>(`/api/v1/approvals/${enc(approvalId)}/summarize`, payload),
   summarizePendingApprovals: (workspaceId: string, payload: SummarizePendingApprovalsRequest = {}) =>
-    request<SummarizePendingApprovalsResponse>(
-      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/approvals/summarize-pending`,
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
+    post<SummarizePendingApprovalsResponse>(wsUrl(workspaceId, "/approvals/summarize-pending"), payload),
 
   // Connectors
-  getConnectorsStatus: (workspaceId: string, params: { refresh?: boolean } = {}) => {
-    const suffix = params.refresh ? "?refresh=true" : "";
-    return request<ConnectorsStatusResponse>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connectors/status${suffix}`);
-  },
-
+  getConnectorsStatus: (workspaceId: string, params: { refresh?: boolean } = {}) =>
+    get<ConnectorsStatusResponse>(wsUrl(workspaceId, `/connectors/status${params.refresh ? "?refresh=true" : ""}`)),
   initConnectors: (workspaceId: string, payload: InitConnectorsRequest = {}) =>
-    request<InitConnectorsResponse>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connectors/init`, { method: "POST", body: JSON.stringify(payload) }),
-
-  listConnectorProfiles: async (workspaceId: string): Promise<ConnectorProfile[]> => {
-    const res = await request<ConnectorProfile[] | { profiles: ConnectorProfile[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connectors/profiles`);
-    return unwrapArray<ConnectorProfile>(res, "profiles");
-  },
-
+    post<InitConnectorsResponse>(wsUrl(workspaceId, "/connectors/init"), payload),
+  listConnectorProfiles: (workspaceId: string) => getList<ConnectorProfile>(wsUrl(workspaceId, "/connectors/profiles"), "profiles"),
   createConnectorProfile: (workspaceId: string, payload: CreateConnectorProfileRequest) =>
-    request<ConnectorProfile>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connectors/profiles`, { method: "POST", body: JSON.stringify(payload) }),
-
+    post<ConnectorProfile>(wsUrl(workspaceId, "/connectors/profiles"), payload),
   updateConnectorProfile: (profileId: string, payload: UpdateConnectorProfileRequest) =>
-    request<ConnectorProfile>(`/api/v1/connectors/profiles/${encodeURIComponent(profileId)}`, { method: "PATCH", body: JSON.stringify(payload) }),
+    patch<ConnectorProfile>(`/api/v1/connectors/profiles/${enc(profileId)}`, payload),
+  deleteConnectorProfile: (profileId: string) => del(`/api/v1/connectors/profiles/${enc(profileId)}`),
 
-  deleteConnectorProfile: (profileId: string) =>
-    request<void>(`/api/v1/connectors/profiles/${encodeURIComponent(profileId)}`, { method: "DELETE" }),
-
-  // Audit Replay
-  listAuditEvents: async (
-    workspaceId: string, params: { run_id?: string; after_seq?: number; limit?: number; event_type?: string; latest?: boolean; } = {}
-  ): Promise<AuditEvent[]> => {
-    const qs = new URLSearchParams();
-    if (params.run_id) qs.set("run_id", params.run_id);
-    if (params.after_seq !== undefined) qs.set("after_seq", String(params.after_seq));
-    if (params.limit !== undefined) qs.set("limit", String(params.limit));
-    if (params.event_type) qs.set("event_type", params.event_type);
-    if (params.latest) qs.set("latest", "true");
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    const res = await request<AuditEvent[] | { events: AuditEvent[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/audit${suffix}`);
-    return unwrapArray<AuditEvent>(res, "events");
-  },
-
-  // Telemetry & Dashboard
-  getDashboard: (
-    workspaceId: string, params: { range?: DashboardRange; date?: string; provider?: string; run_id?: string } = {}
-  ) => {
-    const qs = new URLSearchParams();
-    if (params.range) qs.set("range", params.range);
-    if (params.date) qs.set("date", params.date);
-    if (params.provider) qs.set("provider", params.provider);
-    if (params.run_id) qs.set("run_id", params.run_id);
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return request<DashboardSnapshot>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/dashboard${suffix}`);
-  },
-
-  listTelemetryUsage: async (
-    workspaceId: string, params: { run_id?: string; task_id?: string; limit?: number } = {}
-  ): Promise<LlmUsageRecord[]> => {
-    const qs = new URLSearchParams();
-    if (params.run_id) qs.set("run_id", params.run_id);
-    if (params.task_id) qs.set("task_id", params.task_id);
-    if (params.limit !== undefined) qs.set("limit", String(params.limit));
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    const res = await request<LlmUsageRecord[] | { records: LlmUsageRecord[] }>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/telemetry/usage${suffix}`);
-    return unwrapArray<LlmUsageRecord>(res, "records");
-  },
-
+  // Audit, Telemetry & Worktree Conflicts
+  listAuditEvents: (workspaceId: string, params: { run_id?: string; after_seq?: number; limit?: number; event_type?: string; latest?: boolean } = {}) =>
+    getList<AuditEvent>(wsUrl(workspaceId, `/audit${qsOf({ ...params, latest: params.latest ? true : undefined })}`), "events"),
+  getDashboard: (workspaceId: string, params: { range?: DashboardRange; date?: string; provider?: string; run_id?: string } = {}) =>
+    get<DashboardSnapshot>(wsUrl(workspaceId, `/dashboard${qsOf(params)}`)),
+  listTelemetryUsage: (workspaceId: string, params: { run_id?: string; task_id?: string; limit?: number } = {}) =>
+    getList<LlmUsageRecord>(wsUrl(workspaceId, `/telemetry/usage${qsOf(params)}`), "records"),
   recordTelemetryUsage: (workspaceId: string, payload: Partial<LlmUsageRecord> & { model: string }) =>
-    request<LlmUsageRecord>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/telemetry/usage`, { method: "POST", body: JSON.stringify(payload) }),
-
-  // Worktree Merge Conflicts
-  listWorktreeConflicts: async (workspaceId: string, runId?: string): Promise<WorktreeMergeConflict[]> => {
-    const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
-    const res = await request<WorktreeMergeConflict[] | { conflicts: WorktreeMergeConflict[] }>(
-      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/worktree-conflicts${qs}`
-    );
-    return unwrapArray<WorktreeMergeConflict>(res, "conflicts");
-  },
-
+    post<LlmUsageRecord>(wsUrl(workspaceId, "/telemetry/usage"), payload),
+  listWorktreeConflicts: (workspaceId: string, runId?: string) =>
+    getList<WorktreeMergeConflict>(wsUrl(workspaceId, `/worktree-conflicts${qsOf({ run_id: runId })}`), "conflicts"),
   retryWorktreeConflict: (conflictId: string, guidance?: string) =>
-    request<WorktreeMergeConflict>(
-      `/api/v1/worktree-conflicts/${encodeURIComponent(conflictId)}/retry`,
-      { method: "POST", body: JSON.stringify(guidance ? { guidance } : {}) }
-    ),
+    post<WorktreeMergeConflict>(`/api/v1/worktree-conflicts/${enc(conflictId)}/retry`, guidance ? { guidance } : {}),
 };

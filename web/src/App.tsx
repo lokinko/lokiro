@@ -1,19 +1,22 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { CheckCircle2, Info, X, XCircle } from "lucide-react";
 import { BoardAndDagWorkbench } from "./components/BoardAndDag/BoardAndDagWorkbench";
-import { RunConfirmModal } from "./components/BoardAndDag/RunConfirmModal";
-import { WorkspaceSessionsView } from "./components/Sessions/WorkspaceSessionsView";
-import { DashboardView } from "./components/Dashboard/DashboardView";
 import { Header } from "./components/Layout/Header";
-import { MasterContextView } from "./components/Context/MasterContextView";
-import { DiscussionView } from "./components/Discussion/DiscussionView";
-import { ApprovalsView } from "./components/Approvals/ApprovalsView";
-import { ConnectorsView } from "./components/Connectors/ConnectorsView";
-import { TimelineReplayView } from "./components/Replay/TimelineReplayView";
-import { CommandPalette, type CommandPaletteMode } from "./components/shared/CommandPalette";
+import { LazyFallback } from "./components/shared/ui";
+import type { CommandPaletteMode } from "./components/shared/CommandPalette";
 import { useI18n } from "./i18n";
 import { useLokiroStore } from "./state/useLokiroStore";
 import { isEditableElement, resolveTabForDigitShortcut } from "./utils/keyboardNav";
+
+const RunConfirmModal = lazy(() => import("./components/BoardAndDag/RunConfirmModal").then((m) => ({ default: m.RunConfirmModal })));
+const WorkspaceSessionsView = lazy(() => import("./components/Sessions/WorkspaceSessionsView").then((m) => ({ default: m.WorkspaceSessionsView })));
+const DashboardView = lazy(() => import("./components/Dashboard/DashboardView").then((m) => ({ default: m.DashboardView })));
+const MasterContextView = lazy(() => import("./components/Context/MasterContextView").then((m) => ({ default: m.MasterContextView })));
+const DiscussionView = lazy(() => import("./components/Discussion/DiscussionView").then((m) => ({ default: m.DiscussionView })));
+const ApprovalsView = lazy(() => import("./components/Approvals/ApprovalsView").then((m) => ({ default: m.ApprovalsView })));
+const ConnectorsView = lazy(() => import("./components/Connectors/ConnectorsView").then((m) => ({ default: m.ConnectorsView })));
+const TimelineReplayView = lazy(() => import("./components/Replay/TimelineReplayView").then((m) => ({ default: m.TimelineReplayView })));
+const CommandPalette = lazy(() => import("./components/shared/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 
 export default function App() {
   const store = useLokiroStore();
@@ -25,7 +28,6 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
 
-      // Cmd/Ctrl+K toggles global Command Palette from anywhere
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => {
@@ -36,19 +38,11 @@ export default function App() {
         return;
       }
 
-      // Skip navigation shortcuts while focused inside editable controls
       if (isEditableElement(e.target)) return;
 
-      // Alt+1 ~ Alt+8 switches main console tabs (disabled when a modal dialog is open)
       if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        let digit: number | null = null;
-        if (/^[1-8]$/.test(e.key)) {
-          digit = Number(e.key);
-        } else if (/^Digit[1-8]$/.test(e.code)) {
-          digit = Number(e.code.slice(5));
-        }
-        if (digit !== null) {
-          if (document.querySelector('[role="dialog"]')) return;
+        const digit = /^[1-8]$/.test(e.key) ? Number(e.key) : /^Digit[1-8]$/.test(e.code) ? Number(e.code.slice(5)) : null;
+        if (digit !== null && !document.querySelector('[role="dialog"]')) {
           const targetTab = resolveTabForDigitShortcut(digit);
           if (targetTab) {
             e.preventDefault();
@@ -58,7 +52,6 @@ export default function App() {
         return;
       }
 
-      // "?" opens Keyboard Shortcuts Cheatsheet when no other modal is open
       if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (!paletteOpen && document.querySelector('[role="dialog"]')) return;
         e.preventDefault();
@@ -74,33 +67,38 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [paletteMode, paletteOpen, store]);
 
+  const toastTone =
+    store.toast?.kind === "error"
+      ? "border-rose-200 text-rose-700 dark:border-rose-500/30 dark:text-rose-300"
+      : store.toast?.kind === "success"
+        ? "border-emerald-200 text-emerald-700 dark:border-emerald-500/30 dark:text-emerald-300"
+        : "border-zinc-200 text-zinc-700 dark:border-zinc-800 dark:text-zinc-200";
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
       <Header store={store} />
 
       <main className="relative flex-1 overflow-hidden">
-        {store.activeTab === "board" && <BoardAndDagWorkbench store={store} />}
-        {store.activeTab === "sessions" && <WorkspaceSessionsView store={store} />}
-        {store.activeTab === "dashboard" && <DashboardView store={store} />}
-        {store.activeTab === "context" && <MasterContextView store={store} />}
-        {store.activeTab === "discussions" && <DiscussionView store={store} />}
-        {store.activeTab === "approvals" && <ApprovalsView store={store} />}
-        {store.activeTab === "connectors" && <ConnectorsView store={store} />}
-        {store.activeTab === "replay" && <TimelineReplayView store={store} />}
+        {store.activeTab === "board" ? (
+          <BoardAndDagWorkbench store={store} />
+        ) : (
+          <Suspense fallback={<LazyFallback label={t("加载视图中...", "Loading view...")} />}>
+            {store.activeTab === "sessions" && <WorkspaceSessionsView store={store} />}
+            {store.activeTab === "dashboard" && <DashboardView store={store} />}
+            {store.activeTab === "context" && <MasterContextView store={store} />}
+            {store.activeTab === "discussions" && <DiscussionView store={store} />}
+            {store.activeTab === "approvals" && <ApprovalsView store={store} />}
+            {store.activeTab === "connectors" && <ConnectorsView store={store} />}
+            {store.activeTab === "replay" && <TimelineReplayView store={store} />}
+          </Suspense>
+        )}
 
-        {/* Interactive Toast Notification — hover pauses auto-dismiss, supports CTA & manual close */}
         {store.toast && (
           <div
             role="status"
             onMouseEnter={() => store.setToastPaused(true)}
             onMouseLeave={() => store.setToastPaused(false)}
-            className={`fixed left-1/2 top-15 z-50 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium shadow-lg backdrop-blur-md transition sm:max-w-lg ${
-              store.toast.kind === "error"
-                ? "border-rose-200 bg-white/95 text-rose-700 dark:border-rose-500/30 dark:bg-zinc-900/95 dark:text-rose-300"
-                : store.toast.kind === "success"
-                ? "border-emerald-200 bg-white/95 text-emerald-700 dark:border-emerald-500/30 dark:bg-zinc-900/95 dark:text-emerald-300"
-                : "border-zinc-200 bg-white/95 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-200"
-            }`}
+            className={`fixed left-1/2 top-15 z-50 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2 rounded-xl border bg-white/95 px-3.5 py-2 text-xs font-medium shadow-lg backdrop-blur-md transition dark:bg-zinc-900/95 sm:max-w-lg ${toastTone}`}
           >
             {store.toast.kind === "error" ? (
               <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
@@ -136,22 +134,16 @@ export default function App() {
         )}
       </main>
 
-      {/* Global Command Palette (Cmd/Ctrl+K) & Keyboard Shortcuts Cheatsheet (?) */}
-      <CommandPalette
-        open={paletteOpen}
-        mode={paletteMode}
-        onModeChange={setPaletteMode}
-        onClose={() => setPaletteOpen(false)}
-        store={store}
-      />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette open={paletteOpen} mode={paletteMode} onModeChange={setPaletteMode} onClose={() => setPaletteOpen(false)} store={store} />
+        </Suspense>
+      )}
 
-      {/* Compile & Run from Here Modal */}
       {store.compileModalEntryIds && (
-        <RunConfirmModal
-          store={store}
-          entryTaskIds={store.compileModalEntryIds}
-          onClose={() => store.setCompileModalEntryIds(null)}
-        />
+        <Suspense fallback={null}>
+          <RunConfirmModal store={store} entryTaskIds={store.compileModalEntryIds} onClose={() => store.setCompileModalEntryIds(null)} />
+        </Suspense>
       )}
     </div>
   );

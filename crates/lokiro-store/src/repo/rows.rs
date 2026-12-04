@@ -30,6 +30,7 @@ pub(super) trait RowExt {
     fn json<T: DeserializeOwned>(&self, col: &str) -> LokiroResult<T>;
     fn parsed<T: FromStr<Err = LokiroError>>(&self, col: &str) -> LokiroResult<T>;
     fn oparsed<T: FromStr<Err = LokiroError>>(&self, col: &str) -> LokiroResult<Option<T>>;
+    fn parsed_or_default<T: FromStr<Err = LokiroError> + Default>(&self, col: &str) -> LokiroResult<T>;
     fn b(&self, col: &str) -> bool;
     fn u32(&self, col: &str) -> u32;
     fn u64(&self, col: &str) -> u64;
@@ -52,6 +53,9 @@ impl RowExt for SqliteRow {
     }
     fn oparsed<T: FromStr<Err = LokiroError>>(&self, col: &str) -> LokiroResult<Option<T>> {
         self.get::<Option<String>, _>(col).as_deref().map(T::from_str).transpose()
+    }
+    fn parsed_or_default<T: FromStr<Err = LokiroError> + Default>(&self, col: &str) -> LokiroResult<T> {
+        Ok(self.try_get::<Option<String>, _>(col).ok().flatten().as_deref().map(T::from_str).transpose()?.unwrap_or_default())
     }
     fn b(&self, col: &str) -> bool { self.get::<i64, _>(col) != 0 }
     fn u32(&self, col: &str) -> u32 { self.get::<i64, _>(col).max(0) as u32 }
@@ -409,6 +413,7 @@ macro_rules! row_field {
     ($row:ident, odt $f:ident) => { $row.odt(stringify!($f))? };
     ($row:ident, parsed $f:ident) => { $row.parsed(stringify!($f))? };
     ($row:ident, oparsed $f:ident) => { $row.oparsed(stringify!($f))? };
+    ($row:ident, parsed_or_default $f:ident) => { $row.parsed_or_default(stringify!($f))? };
     ($row:ident, json $f:ident) => { $row.json(stringify!($f))? };
     ($row:ident, jsuf $f:ident) => { $row.json(concat!(stringify!($f), "_json"))? };
 }
@@ -427,7 +432,8 @@ macro_rules! row_mapper {
 }
 
 row_mapper!(row_to_workspace(row) -> Workspace {
-    s: [id, name, root_path], os: [description], parsed: [default_isolation], dt: [created_at, updated_at];
+    s: [id, name, root_path], os: [description], parsed: [default_isolation],
+    parsed_or_default: [default_run_mode], dt: [created_at, updated_at];
     antigravity_project_id: clean_opt_str(row.try_get::<Option<String>, _>("antigravity_project_id").ok().flatten().as_deref()),
 });
 row_mapper!(row_to_doc -> MasterContextDoc {
@@ -451,7 +457,8 @@ row_mapper!(row_to_edge -> TaskEdge {
     s: [id, workspace_id, from_task_id, to_task_id], os: [condition], parsed: [kind], dt: [created_at]
 });
 row_mapper!(row_to_run -> WorkflowRun {
-    s: [id, workspace_id, plan_hash, triggered_by], jsuf: [compiled_plan], parsed: [status], dt: [created_at], odt: [started_at, finished_at]
+    s: [id, workspace_id, plan_hash, triggered_by], jsuf: [compiled_plan],
+    parsed: [status], parsed_or_default: [run_mode], dt: [created_at], odt: [started_at, finished_at]
 });
 row_mapper!(row_to_run_step -> RunStep {
     s: [id, run_id, task_id], os: [agent_id, worktree_path, diff_summary, handoff_summary, error_message], parsed: [status], odt: [started_at, finished_at]

@@ -6,7 +6,9 @@ use super::*;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateWorkspaceRequest {
-    name: String, root_path: String, description: Option<String>, default_isolation: Option<IsolationMode>, antigravity_project_id: Option<String>,
+    name: String, root_path: String, description: Option<String>, default_isolation: Option<IsolationMode>,
+    #[serde(default)] default_run_mode: Option<RunMode>,
+    antigravity_project_id: Option<String>,
     #[serde(default)] resolve_existing: bool,
 }
 
@@ -15,12 +17,15 @@ pub(super) struct UpdateWorkspaceRequest {
     name: Option<String>, root_path: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")] description: Option<Option<String>>,
     default_isolation: Option<IsolationMode>,
+    #[serde(default)] default_run_mode: Option<RunMode>,
     #[serde(default, deserialize_with = "deserialize_double_option")] antigravity_project_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ResolveWorkspaceRequest {
-    root_path: String, name: Option<String>, description: Option<String>, default_isolation: Option<IsolationMode>, antigravity_project_id: Option<String>,
+    root_path: String, name: Option<String>, description: Option<String>, default_isolation: Option<IsolationMode>,
+    #[serde(default)] default_run_mode: Option<RunMode>,
+    antigravity_project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +123,7 @@ pub(super) struct CreateTaskByPathRequest {
     pub(super) workspace_name: Option<String>,
     pub(super) workspace_description: Option<String>,
     pub(super) default_isolation: Option<IsolationMode>,
+    #[serde(default)] pub(super) default_run_mode: Option<RunMode>,
     pub(super) antigravity_project_id: Option<String>,
     #[serde(flatten)] pub(super) task: CreateTaskRequest,
 }
@@ -449,7 +455,8 @@ pub(super) async fn create_workspace(State(state): State<AppState>, Json(req): J
     let now = Utc::now();
     let ws = Workspace {
         id: Uuid::new_v4().to_string(), name: req.name.trim().to_string(), root_path: normalized, description: req.description,
-        default_isolation: req.default_isolation.unwrap_or(IsolationMode::GitWorktree), antigravity_project_id: clean_pid, created_at: now, updated_at: now,
+        default_isolation: req.default_isolation.unwrap_or(IsolationMode::GitWorktree), default_run_mode: req.default_run_mode.unwrap_or_default(),
+        antigravity_project_id: clean_pid, created_at: now, updated_at: now,
     };
     let created = state.store.create_workspace(ws).await?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -457,7 +464,7 @@ pub(super) async fn create_workspace(State(state): State<AppState>, Json(req): J
 
 pub(super) async fn resolve_workspace(State(state): State<AppState>, Json(req): Json<ResolveWorkspaceRequest>) -> ApiResult<(StatusCode, Json<ResolveWorkspaceResponse>)> {
     if req.root_path.trim().is_empty() { return Err(LokiroError::Validation("workspace root_path must not be empty".into()).into()); }
-    let (workspace, created, normalized_root_path) = resolve_or_create_workspace_in_store(&state.store, &req.root_path, req.name.as_deref(), req.description.as_deref(), req.default_isolation, req.antigravity_project_id.as_deref()).await?;
+    let (workspace, created, normalized_root_path) = resolve_or_create_workspace_in_store(&state.store, &req.root_path, req.name.as_deref(), req.description.as_deref(), req.default_isolation, req.default_run_mode, req.antigravity_project_id.as_deref()).await?;
     let status = if created { StatusCode::CREATED } else { StatusCode::OK };
     Ok((status, Json(ResolveWorkspaceResponse { workspace, created, normalized_root_path })))
 }
@@ -487,7 +494,7 @@ pub(super) async fn update_workspace(State(state): State<AppState>, AxumPath(id)
         },
         None => None,
     };
-    let updated = state.store.update_workspace(&id, WorkspaceUpdatePatch { name: req.name, root_path: resolved_root, description: req.description, default_isolation: req.default_isolation, antigravity_project_id: next_antigravity_project_id.clone() }).await?;
+    let updated = state.store.update_workspace(&id, WorkspaceUpdatePatch { name: req.name, root_path: resolved_root, description: req.description, default_isolation: req.default_isolation, default_run_mode: req.default_run_mode, antigravity_project_id: next_antigravity_project_id.clone() }).await?;
     if next_antigravity_project_id.is_some() {
         let session = resolve_antigravity_session_info(&state).await;
         invalidate_antigravity_projects_cache(Some(&session)).await;
