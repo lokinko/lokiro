@@ -18,7 +18,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use lokiro_core::{
-    AgentProvider, AgentTransport, LokiroError, LokiroResult, ReasoningEffort, TaskNode, default_workspace_name_from_path, estimate_tokens, extract_usage_from_json,
+    AgentProvider, AgentTransport, LokiroError, LokiroResult, ReasoningEffort, SubagentAssistPolicy, TaskNode, default_workspace_name_from_path, estimate_tokens, extract_usage_from_json,
     normalize_workspace_root_path, read_first_nonempty_json_str, read_nonempty_json_str, truncate_utf8_bytes as core_truncate_utf8_bytes, workspace_path_key,
 };
 
@@ -118,16 +118,31 @@ impl AntigravityConnector {
              1. Call `agent_register` with:\n\
                 workspace_id=\"{workspace_id}\", name=\"{agent_name}\", provider=\"{}\", transport=\"{}\", capabilities={roles_json}, metadata={metadata_json}\n\
              2. Call `task_list_ready` / `task_claim_next` and `context_get_packet` to pick up ready nodes.\n\
-             3. Coordinate via `peer_discover` & `discussion_post`, then finish with `task_submit_handoff`.",
+             3. In-task Subagent Parallel Assistance is enabled by default (up to 4 parallel subagents unless overridden in task metadata): delegate parallel exploration, disjoint-file edits, or tests inside your assigned working directory & write scope, while keeping final verification and `task_submit_handoff` on the primary task agent.\n\
+             4. Coordinate via `peer_discover` & `discussion_post`, then finish with `task_submit_handoff`.",
             provider.as_str(), transport.as_str(),
         )
     }
 
     pub fn render_worker_instructions(workspace_id: &str, task: &TaskNode, port: u16) -> String {
         let write_scope = if task.write_scope.is_empty() { "(none declared)".to_string() } else { task.write_scope.join(", ") };
+        let subagent_policy = SubagentAssistPolicy::from_task_metadata(&task.metadata);
+        let subagent_line = if subagent_policy.enabled {
+            let write_note = if subagent_policy.allow_write_delegation {
+                "read-only research, disjoint-file edits, parallel tests, and review"
+            } else {
+                "read-only research, tests, and review (no write delegation)"
+            };
+            format!(
+                "- Subagent Parallel Assist: enabled (max {} parallel subagents; {}; subagents must stay inside your working directory & declared write scope, and ONLY the primary agent calls `context_propose_patch` / `task_submit_handoff`)\n",
+                subagent_policy.max_parallel_subagents, write_note,
+            )
+        } else {
+            "- Subagent Parallel Assist: disabled for this task\n".to_string()
+        };
         format!(
             "You are collaborating inside Lokiro Workspace `{workspace_id}` via the `lokiro` MCP server ({mcp_url}).\n\
-             \nAssigned Task:\n- Task ID: `{task_id}`\n- Title: {title}\n- Isolation Mode: {isolation:?}\n- Declared Write Scope: {write_scope}\n\
+             \nAssigned Task:\n- Task ID: `{task_id}`\n- Title: {title}\n- Isolation Mode: {isolation:?}\n- Declared Write Scope: {write_scope}\n{subagent_line}\
              \nRequired MCP Protocol Workflow:\n\
              1. Call `agent_register` (provider: `antigravity`, transport: `mcp_streamable_http`) if not yet registered.\n\
              2. Call `context_get_packet` for `task_id = \"{task_id}\"` to load pinned Master Context docs and upstream handoffs.\n\
@@ -1117,6 +1132,7 @@ impl AntigravityConversationAdapter {
             configured_model: fallback_hint, requested_model, effective_model, resolved_model, fallback_tier: None, fallback_used: false, prompt_for_estimate: "",
             project_id: returned_project_id.clone(), project_resolution_source: None, returned_project_id, project_mismatch: false, workspace_root: None,
             host_workspace_root: self.host_workspace_root.as_deref().map(|p| normalize_antigravity_project_path(&p.to_string_lossy())),
+            subagent_policy: None,
         };
         Ok(self.finalize_conversation_outcome(step_id, &task_id, conversation_id, final_conv, meta, started_at, &events).await)
     }
@@ -1322,6 +1338,10 @@ impl AntigravityConversationAdapter {
         if let Some(obj) = telemetry_output.as_object_mut() {
             if let Some(ref title) = generated_title { obj.insert("generated_title".to_string(), json!(title)); }
             if let Some(ref text) = assistant_text { obj.insert("assistant_text".to_string(), json!(text)); }
+            if let Some(ref policy) = meta.subagent_policy {
+                obj.insert("subagent_assist".to_string(), json!(policy.enabled));
+                obj.insert("subagent_max_parallel".to_string(), json!(policy.max_parallel_subagents));
+            }
         }
 
         let usage = finalize_usage_stats(
@@ -1360,6 +1380,7 @@ impl AntigravityConversationAdapter {
 struct ConversationOutcomeMeta<'a> {
     configured_model: Option<String>, requested_model: String, effective_model: String, resolved_model: Option<String>, fallback_tier: Option<String>, fallback_used: bool,
     prompt_for_estimate: &'a str, project_id: Option<String>, project_resolution_source: Option<String>, returned_project_id: Option<String>, project_mismatch: bool, workspace_root: Option<String>, host_workspace_root: Option<String>,
+    subagent_policy: Option<SubagentAssistPolicy>,
 }
 
 impl RuntimeAdapter for AntigravityConversationAdapter {
@@ -1386,7 +1407,9 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
             let requested_model = resolution.request_model.clone();
             let fallback_tier = resolution.fallback_tier.as_str().to_string();
 
-            let mut tags = vec!["lokiro".into(), "automated".into(), format!("workspace:{ws_short}")];
+            let subagent_policy = ctx.subagent_policy();
+            let subagent_tag = if subagent_policy.enabled { "subagents-enabled" } else { "subagents-disabled" };
+            let mut tags = vec!["lokiro".into(), "automated".into(), format!("workspace:{ws_short}"), subagent_tag.into()];
             if let Some(extra_tags) = ctx.metadata.get("conversation_tags").and_then(Value::as_array) {
                 for t in extra_tags.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                     if !tags.iter().any(|existing| existing == t) { tags.push(t.to_string()); }
@@ -1466,6 +1489,7 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                                     project_mismatch: false,
                                     workspace_root: (!project_resolution.workspace_root.is_empty()).then_some(project_resolution.workspace_root),
                                     host_workspace_root: project_resolution.host_workspace_root,
+                                    subagent_policy: Some(subagent_policy.clone()),
                                 };
                                 return Ok(adapter.finalize_conversation_outcome(step_id, &ctx.task.id, prior_conv_id.to_string(), final_conv, meta, resume_started_at, &events).await);
                             } else {
@@ -1607,6 +1631,7 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 configured_model: resolution.configured_model, requested_model, effective_model, resolved_model, fallback_tier: Some(fallback_tier), fallback_used, prompt_for_estimate: &effective_prompt,
                 project_id: project_resolution.project_id, project_resolution_source: Some(project_resolution.source), returned_project_id, project_mismatch,
                 workspace_root: (!project_resolution.workspace_root.is_empty()).then_some(project_resolution.workspace_root), host_workspace_root: project_resolution.host_workspace_root,
+                subagent_policy: Some(subagent_policy),
             };
             Ok(adapter.finalize_conversation_outcome(step_id, &ctx.task.id, conv_id, final_conv, meta, started_at, &events).await)
         })

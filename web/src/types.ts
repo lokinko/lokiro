@@ -80,7 +80,10 @@ export interface DiscoveryPolicy { mode: DiscoveryMode; allowed_peer_ids: string
 
 export interface TaskMetadata { acceptance_criteria?: string; role_tag?: string; runtime_hint?: string; model?: string; effort?: ReasoningEffort;
   connector_profile_id?: string; group_id?: string; allowed_roles?: string[]; original_title?: string; conversation_generated_title?: string;
-  conversation_generated_title_source?: string; title_manually_edited?: boolean; title_auto_compacted?: boolean; [key: string]: unknown; }
+  conversation_generated_title_source?: string; title_manually_edited?: boolean; title_auto_compacted?: boolean;
+  subagent_assist?: boolean; subagent_max_parallel?: number; subagent_allow_write?: boolean; subagent_model?: string;
+  subagent_policy?: { enabled?: boolean; max_parallel_subagents?: number; allow_write_delegation?: boolean; preferred_model?: string | null };
+  [key: string]: unknown; }
 
 export interface TaskNode { id: string; workspace_id: string; title: string; description: string; status: TaskStatus; priority: number; isolation_mode: IsolationMode;
   approval_policy: ApprovalPolicy; discovery_policy: DiscoveryPolicy; write_scope: string[]; read_scope: string[]; context_doc_ids: string[];

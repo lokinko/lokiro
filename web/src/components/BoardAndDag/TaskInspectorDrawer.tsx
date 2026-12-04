@@ -7,7 +7,10 @@ import {
 } from "../../types";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
 import { countCascadeDescendants } from "../../utils/taskHierarchy";
-import { isTaskFormDirty, taskNodeToFormDraft, type TaskFormDraft } from "../../utils/taskInteraction";
+import {
+  MAX_SUBAGENT_MAX_PARALLEL, MIN_SUBAGENT_MAX_PARALLEL, clampSubagentMaxParallel, isTaskFormDirty,
+  normalizeSubagentAssist, normalizeSubagentMaxParallel, taskNodeToFormDraft, type TaskFormDraft,
+} from "../../utils/taskInteraction";
 import { isOverlyLongTaskTitle, resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
 import { AuthorBadge, TaskPhasePill, TaskStatusPill, type TaskPhasePillKind } from "../shared/StatusBadges";
@@ -55,6 +58,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   );
   const [newAllowedRole, setNewAllowedRole] = useState("");
   const [allowDirectPeer, setAllowDirectPeer] = useState(task.discovery_policy.allow_direct_peer_messaging);
+  const [subagentAssist, setSubagentAssist] = useState<boolean>(() => normalizeSubagentAssist(task.metadata));
+  const [subagentMaxParallel, setSubagentMaxParallel] = useState<number>(() => normalizeSubagentMaxParallel(task.metadata));
 
   const [showAcceptanceCriteria, setShowAcceptanceCriteria] = useState(
     () => Boolean(String(task.metadata?.acceptance_criteria ?? "").trim())
@@ -109,6 +114,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     setMaxMessages(base.maxMessages);
     setAllowedRoles(base.allowedRoles);
     setAllowDirectPeer(base.allowDirectPeer);
+    setSubagentAssist(base.subagentAssist);
+    setSubagentMaxParallel(base.subagentMaxParallel);
     setNewWriteGlob("");
     setNewReadGlob("");
     setNewAllowedRole("");
@@ -182,6 +189,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
       maxMessages,
       allowedRoles,
       allowDirectPeer,
+      subagentAssist,
+      subagentMaxParallel,
     }),
     [
       title,
@@ -205,6 +214,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
       maxMessages,
       allowedRoles,
       allowDirectPeer,
+      subagentAssist,
+      subagentMaxParallel,
     ]
   );
 
@@ -294,7 +305,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
         discovery_policy: { ...task.discovery_policy, mode: discMode, allowed_channels: allowedChannels, max_messages_per_run: Number(maxMessages) || 20, allow_direct_peer_messaging: allowDirectPeer },
         metadata: {
           ...task.metadata, acceptance_criteria: acceptanceCriteria, role_tag: roleTag.trim() || undefined, runtime_hint: runtimeHint.trim() || undefined, connector_profile_id: connectorProfileId || undefined, model: modelOverride.trim() || undefined, effort: effortOverride || undefined, group_id: groupId.trim() || undefined,
-          allowed_roles: allowedRoles, ...(titleWasEdited ? { title_manually_edited: true } : {}),
+          allowed_roles: allowedRoles, subagent_assist: subagentAssist, subagent_max_parallel: clampSubagentMaxParallel(subagentMaxParallel), ...(titleWasEdited ? { title_manually_edited: true } : {}),
         },
         expected_version: task.version,
       });
@@ -894,6 +905,38 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                     dropdownClassName="w-full"
                   />
                   <ModelTierCorrespondenceHint provider={preferredProvider} selectedModel={modelOverride} onSelectModel={setModelOverride} compact />
+                </div>
+
+                {/* In-Task Subagent Parallel Assistance (Default On) */}
+                <div className="rounded-lg border border-zinc-200/80 bg-white/80 p-2.5 dark:border-zinc-800 dark:bg-zinc-900/60">
+                  <div className="flex items-start justify-between gap-2.5">
+                    <label className="flex cursor-pointer items-start gap-2 text-[11px] font-medium text-zinc-700 dark:text-zinc-200">
+                      <input
+                        type="checkbox"
+                        checked={subagentAssist}
+                        onChange={(e) => setSubagentAssist(e.target.checked)}
+                        className="mt-0.5 h-3.5 w-3.5 rounded border-zinc-300 text-indigo-600 focus:ring-indigo-500 dark:border-zinc-700 dark:bg-zinc-950"
+                      />
+                      <span>
+                        <span className="block">{t("Subagent 并行协助", "Subagent Parallel Assist")}</span>
+                        <span className="mt-0.5 block text-[10px] font-normal text-zinc-500 dark:text-zinc-400">
+                          {t("默认允许任务内拉起 subagents 并行检索、编辑与验证", "Default on: allow in-task subagents to parallelize research, edits, and tests")}
+                        </span>
+                      </span>
+                    </label>
+                    <div className="shrink-0 text-right">
+                      <label className="mb-0.5 block text-[10px] text-zinc-500">{t("并发上限", "Max Parallel")}</label>
+                      <input
+                        type="number"
+                        min={MIN_SUBAGENT_MAX_PARALLEL}
+                        max={MAX_SUBAGENT_MAX_PARALLEL}
+                        disabled={!subagentAssist}
+                        value={subagentMaxParallel}
+                        onChange={(e) => setSubagentMaxParallel(clampSubagentMaxParallel(e.target.value))}
+                        className={`${fieldCls} w-16 py-1 text-center font-mono text-[11px] disabled:opacity-40`}
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
 

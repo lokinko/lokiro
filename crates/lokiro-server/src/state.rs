@@ -12,11 +12,11 @@ use tokio::task::{AbortHandle, JoinHandle};
 use lokiro_runtime::{ AntigravityConversationAdapter, ApprovalDecision, ConversationTurn, LeaseManager, WorktreeInfo, WorktreeManager };
 use lokiro_store::Store;
 
-/// Maximum number of concurrent two-party merge conflict resolutions to bound subprocess/memory spikes.
-pub const MAX_CONCURRENT_CONFLICT_RESOLUTIONS: usize = 2;
+/// Default maximum number of concurrent two-party merge conflict resolutions (`LOKIRO_MAX_CONCURRENT_CONFLICT_RESOLUTIONS`).
+pub const MAX_CONCURRENT_CONFLICT_RESOLUTIONS: usize = 4;
 
-/// Default maximum number of concurrent live step executions (`LOKIRO_MAX_PARALLEL_STEPS`).
-pub const DEFAULT_MAX_PARALLEL_STEPS: usize = 8;
+/// Default maximum number of concurrent live step executions (`LOKIRO_MAX_PARALLEL_STEPS`, strictly `< 16`).
+pub const DEFAULT_MAX_PARALLEL_STEPS: usize = 12;
 
 /// Maximum number of resolved approval IDs retained in memory for idempotency deduplication.
 pub const MAX_HANDLED_APPROVALS: usize = 2048;
@@ -165,6 +165,9 @@ pub struct AppState {
     pub antigravity_session_override: Arc<RwLock<Option<AntigravitySessionOverride>>>,
     pub parent_session_locks: ParentSessionLocks,
     pub in_flight_steps: Arc<Mutex<HashSet<(String, String)>>>,
+    /// Secondary sibling task keys bundled inside an explicit `shared_batch` / `serial_resume`
+    /// worker that share a single active concurrency slot with their lead sibling.
+    pub shared_batch_extra_steps: Arc<Mutex<HashSet<(String, String)>>>,
     pub in_flight_step_handles: Arc<Mutex<HashMap<(String, String), InFlightStepEntry>>>,
     pub deferred_redispatch_steps: Arc<Mutex<HashSet<(String, String)>>>,
     pub throttled_dispatch_runs: Arc<Mutex<HashSet<String>>>,
@@ -187,13 +190,41 @@ impl AppState {
     /// Canonical key used in `in_flight_conflicts` across merge orchestration and crash recovery.
     pub fn conflict_guard_key(run_id: &str, task_id: &str) -> String { format!("{run_id}:{task_id}") }
 
-    /// Reads the configured live step concurrency limit from `LOKIRO_MAX_PARALLEL_STEPS` (default 8).
+    /// Reads the configured live step concurrency limit from `LOKIRO_MAX_PARALLEL_STEPS` (default 12).
     pub fn max_parallel_steps_from_env() -> usize {
         std::env::var("LOKIRO_MAX_PARALLEL_STEPS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n >= 1)
             .unwrap_or(DEFAULT_MAX_PARALLEL_STEPS)
+    }
+
+    /// Reads the configured concurrent conflict resolution limit from
+    /// `LOKIRO_MAX_CONCURRENT_CONFLICT_RESOLUTIONS` (default 4, clamped to `1..=15`).
+    pub fn max_concurrent_conflict_resolutions_from_env() -> usize {
+        std::env::var("LOKIRO_MAX_CONCURRENT_CONFLICT_RESOLUTIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 15))
+            .unwrap_or(MAX_CONCURRENT_CONFLICT_RESOLUTIONS)
+    }
+
+    /// Computes effective occupied concurrency slots (excluding secondary sibling keys bundled
+    /// inside an active single-worker `shared_batch` or `serial_resume` group).
+    pub(crate) fn effective_in_flight_slot_count_locked(
+        in_flight: &HashSet<(String, String)>,
+        batch_extra: &HashSet<(String, String)>,
+    ) -> usize {
+        in_flight.iter().filter(|k| !batch_extra.contains(*k)).count()
+    }
+
+    /// Promotes a queued `serial_resume` sibling key out of `shared_batch_extra_steps` so it owns
+    /// the group's single active concurrency slot while executing.
+    pub async fn promote_batch_slot(&self, run_id: &str, task_id: &str) {
+        self.shared_batch_extra_steps
+            .lock()
+            .await
+            .remove(&(run_id.to_string(), task_id.to_string()));
     }
 
     /// Creates a new `AppState` and returns the `(AppState, mpsc::Receiver<OrchestratorCommand>)` pair.
@@ -204,13 +235,13 @@ impl AppState {
         let (orchestrator_tx, orchestrator_rx) = mpsc::channel(256);
         let state = Self {
             store, worktree_mgr: Arc::new(WorktreeManager::new()), lease_mgr: Arc::new(LeaseManager::new()), http_port, orchestrator_tx, active_runs: Arc::new(RwLock::new(HashMap::new())), antigravity_conversation_override: Arc::new(RwLock::new(None)),
-            antigravity_session_override: Arc::new(RwLock::new(None)), parent_session_locks: Arc::new(Mutex::new(HashMap::new())), in_flight_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_step_handles: Arc::new(Mutex::new(HashMap::new())), deferred_redispatch_steps: Arc::new(Mutex::new(HashSet::new())),
+            antigravity_session_override: Arc::new(RwLock::new(None)), parent_session_locks: Arc::new(Mutex::new(HashMap::new())), in_flight_steps: Arc::new(Mutex::new(HashSet::new())), shared_batch_extra_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_step_handles: Arc::new(Mutex::new(HashMap::new())), deferred_redispatch_steps: Arc::new(Mutex::new(HashSet::new())),
             throttled_dispatch_runs: Arc::new(Mutex::new(HashSet::new())),
             run_dispatch_coalesce: Arc::new(StdMutex::new(HashMap::new())),
             max_parallel_steps: Self::max_parallel_steps_from_env(),
             watchdog_running: Arc::new(AtomicBool::new(false)),
             in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),
-            conflict_resolution_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONFLICT_RESOLUTIONS)), handled_approvals: Arc::new(Mutex::new(HashSet::new())),
+            conflict_resolution_semaphore: Arc::new(Semaphore::new(Self::max_concurrent_conflict_resolutions_from_env())), handled_approvals: Arc::new(Mutex::new(HashSet::new())),
             handled_approval_order: Arc::new(Mutex::new(VecDeque::new())),
             turbo_runs: Arc::new(Mutex::new(HashSet::new())),
             in_flight_turbo_reviews: Arc::new(Mutex::new(HashSet::new())),
@@ -297,8 +328,9 @@ impl AppState {
     /// `in_flight_step_handles`, and `deferred_redispatch_steps`. Returns the aborted `task_id`s.
     pub async fn abort_in_flight_run_steps(&self, run_id: &str) -> Vec<String> {
         let mut aborted_tasks: Vec<String> = Vec::new();
-        {
+        let runs_to_wake: Vec<String> = {
             let mut in_flight = self.in_flight_steps.lock().await;
+            let mut batch_extra = self.shared_batch_extra_steps.lock().await;
             let mut handles = self.in_flight_step_handles.lock().await;
             let mut deferred = self.deferred_redispatch_steps.lock().await;
 
@@ -308,6 +340,7 @@ impl AppState {
                     entry.handle.abort();
                 }
                 in_flight.remove(&key);
+                batch_extra.remove(&key);
                 deferred.remove(&key);
                 if !aborted_tasks.contains(&key.1) { aborted_tasks.push(key.1); }
             }
@@ -315,9 +348,20 @@ impl AppState {
             let remaining_in_flight: Vec<(String, String)> = in_flight.iter().filter(|(rid, _)| rid == run_id).cloned().collect();
             for key in remaining_in_flight {
                 in_flight.remove(&key);
+                batch_extra.remove(&key);
                 deferred.remove(&key);
                 if !aborted_tasks.contains(&key.1) { aborted_tasks.push(key.1); }
             }
+            if !aborted_tasks.is_empty()
+                && Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps
+            {
+                self.throttled_dispatch_runs.lock().await.drain().filter(|r| r != run_id).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for wake_run_id in runs_to_wake {
+            let _ = self.orchestrator_tx.send(OrchestratorCommand::RunResumed { run_id: wake_run_id }).await;
         }
         aborted_tasks
     }
@@ -325,17 +369,33 @@ impl AppState {
     /// Aborts a specific tracked in-flight step `(run_id, task_id)` and cleans up its in-memory tracking.
     pub async fn abort_in_flight_step(&self, run_id: &str, task_id: &str) -> bool {
         let key = (run_id.to_string(), task_id.to_string());
-        let mut in_flight = self.in_flight_steps.lock().await;
-        let mut handles = self.in_flight_step_handles.lock().await;
-        let mut deferred = self.deferred_redispatch_steps.lock().await;
+        let (removed, runs_to_wake) = {
+            let mut in_flight = self.in_flight_steps.lock().await;
+            let mut batch_extra = self.shared_batch_extra_steps.lock().await;
+            let mut handles = self.in_flight_step_handles.lock().await;
+            let mut deferred = self.deferred_redispatch_steps.lock().await;
 
-        let removed_handle = handles.remove(&key);
-        if let Some(entry) = removed_handle.as_ref() {
-            entry.handle.abort();
+            let removed_handle = handles.remove(&key);
+            if let Some(entry) = removed_handle.as_ref() {
+                entry.handle.abort();
+            }
+            let removed_in_flight = in_flight.remove(&key);
+            batch_extra.remove(&key);
+            deferred.remove(&key);
+            let removed = removed_handle.is_some() || removed_in_flight;
+            let wake: Vec<String> = if removed
+                && Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps
+            {
+                self.throttled_dispatch_runs.lock().await.drain().collect()
+            } else {
+                Vec::new()
+            };
+            (removed, wake)
+        };
+        for wake_run_id in runs_to_wake {
+            let _ = self.orchestrator_tx.send(OrchestratorCommand::RunResumed { run_id: wake_run_id }).await;
         }
-        let removed_in_flight = in_flight.remove(&key);
-        deferred.remove(&key);
-        removed_handle.is_some() || removed_in_flight
+        removed
     }
 
     /// Returns `(run_id, task_id, idle_duration)` for tracked in-flight steps that have shown zero
@@ -361,8 +421,10 @@ impl AppState {
         }
         if !finished_keys.is_empty() {
             let mut in_flight = self.in_flight_steps.lock().await;
+            let mut batch_extra = self.shared_batch_extra_steps.lock().await;
             for key in &finished_keys {
                 in_flight.remove(key);
+                batch_extra.remove(key);
             }
         }
         stalled
@@ -383,15 +445,17 @@ impl AppState {
     pub async fn finish_in_flight_steps(&self, keys: &[(String, String)]) {
         let runs_to_wake: Vec<String> = {
             let mut in_flight = self.in_flight_steps.lock().await;
+            let mut batch_extra = self.shared_batch_extra_steps.lock().await;
             let mut handles = self.in_flight_step_handles.lock().await;
             let mut deferred = self.deferred_redispatch_steps.lock().await;
             let mut runs = Vec::new();
             for key in keys {
                 in_flight.remove(key);
+                batch_extra.remove(key);
                 handles.remove(key);
                 if deferred.remove(key) && !runs.contains(&key.0) { runs.push(key.0.clone()); }
             }
-            if in_flight.len() < self.max_parallel_steps {
+            if Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps {
                 let mut throttled = self.throttled_dispatch_runs.lock().await;
                 for run_id in throttled.drain() {
                     if !runs.contains(&run_id) {

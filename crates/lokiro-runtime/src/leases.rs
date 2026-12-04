@@ -255,7 +255,8 @@ impl LeaseManager {
         let ids: Vec<String> = guard
             .leases
             .iter()
-            .filter_map(|(id, e)| pred(&e.lease).then(|| id.clone()))
+            .filter(|(_, e)| pred(&e.lease))
+            .map(|(id, _)| id.clone())
             .collect();
         let seq = if always_bump_seq || !ids.is_empty() { self.next_seq() } else { 0 };
         let mut removed = Vec::with_capacity(ids.len());
@@ -279,11 +280,11 @@ impl LeaseManager {
         let stale_ids: Vec<String> = guard
             .leases
             .iter()
-            .filter_map(|(id, e)| {
-                (id != &lease.id
-                    && same_logical_key(&e.lease, &lease.workspace_id, &lease.task_id, &lease.agent_id, &lease.glob_pattern, lease.exclusive))
-                .then(|| id.clone())
+            .filter(|&(id, e)| {
+                id != &lease.id
+                    && same_logical_key(&e.lease, &lease.workspace_id, &lease.task_id, &lease.agent_id, &lease.glob_pattern, lease.exclusive)
             })
+            .map(|(id, _)| id.clone())
             .collect();
         for stale_id in stale_ids {
             guard.leases.remove(&stale_id);

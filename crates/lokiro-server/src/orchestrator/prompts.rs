@@ -228,6 +228,44 @@ pub(super) struct LiveTaskPromptBundle {
     pub(super) total_supplement_count: usize,
 }
 
+/// Renders the per-task Subagent Parallel Assistance protocol section when enabled.
+///
+/// Always injected into dynamic Layer 3 prompt bodies (never into the byte-stable static prefix).
+pub(super) fn render_subagent_parallel_guidance(
+    policy: &SubagentAssistPolicy,
+    task: &TaskNode,
+    working_dir: &Path,
+) -> String {
+    if !policy.enabled {
+        return String::new();
+    }
+    let write_scope = if task.write_scope.is_empty() {
+        "unrestricted (within working directory)".to_string()
+    } else {
+        task.write_scope.join(", ")
+    };
+    let delegation_activities = if policy.allow_write_delegation {
+        "read-only exploration, disjoint-file implementation edits, parallel tests, and code review"
+    } else {
+        "read-only exploration, analysis, parallel tests, and code review only (do NOT delegate file writes to subagents)"
+    };
+    let preferred_model_line = policy
+        .preferred_model
+        .as_deref()
+        .map(|m| format!("\n- Preferred Subagent Model: `{m}`"))
+        .unwrap_or_default();
+    format!(
+        "\n\n## In-Task Subagent Parallel Assistance (Enabled by Default)\n\
+         - Max Parallel Subagents: up to `{max}` concurrent subagents (`allow_write_delegation = {allow_write}`){preferred_model_line}\n\
+         - Actively use your runtime's native subagent capabilities (e.g., `invoke_subagent` in Antigravity or multi-agent threads in Codex) to parallelize {delegation_activities}.\n\
+         - Every subagent MUST operate strictly inside `{workdir}` (your isolated Git worktree) and stay within Write Scope (`{write_scope}`). When delegating write edits to multiple subagents, assign strictly disjoint file ownership per subagent so no two subagents edit the same file concurrently.\n\
+         - Only this primary task agent may perform final integration verification, call `context_propose_patch`, and submit `task_submit_handoff` — subagents must NEVER submit task handoffs or directly mutate Master Context.",
+        max = policy.max_parallel_subagents,
+        allow_write = policy.allow_write_delegation,
+        workdir = working_dir.display(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_live_task_prompt_parts(
     state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, agent_id: &str, task: &TaskNode, compiled_plan: &CompiledPlan, working_dir: &Path, prior_session: Option<&SharedConversationSession>,
@@ -502,6 +540,8 @@ pub(super) async fn build_live_task_prompt_parts(
     let hints_root = if working_dir.is_dir() { working_dir } else { workspace_root };
     let scoped_hints_raw = build_scoped_file_hints(hints_root, &task.write_scope, &task.read_scope, SCOPED_FILE_HINTS_MAX_TOKENS);
     let scoped_file_hints_section = if scoped_hints_raw.is_empty() { String::new() } else { format!("\n\n{scoped_hints_raw}") };
+    let subagent_policy = SubagentAssistPolicy::from_task_metadata(&task.metadata);
+    let subagent_guidance_section = render_subagent_parallel_guidance(&subagent_policy, task, working_dir);
 
     let full_delta_prompt = format!(
         "You are executing Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
@@ -512,12 +552,12 @@ pub(super) async fn build_live_task_prompt_parts(
          Write Scope: {write_scope}\n\
          Visible Peers: {peers}\n\
          Visible Channels: {chans}{scoped_file_hints_section}{scoped_docs_section}\n\
-         {upstream_section}{parent_rollup_section}{recent_messages_section}{resume_checkpoint_section}{revision_section}\n\n\
+         {upstream_section}{parent_rollup_section}{recent_messages_section}{resume_checkpoint_section}{revision_section}{subagent_guidance_section}\n\n\
          {instructions_section}",
         task_id = task.id, workdir = working_dir.display(), title = task.title, desc = task.description,
         write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") }, peers = if visible_peers.is_empty() { "none".to_string() } else { visible_peers.join(", ") },
         chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") }, scoped_file_hints_section = scoped_file_hints_section, scoped_docs_section = scoped_docs_full_section,
-        upstream_section = handoff_full_section, parent_rollup_section = parent_rollup_section, recent_messages_section = recent_messages_full_section, resume_checkpoint_section = resume_checkpoint_section, revision_section = full_revision_section, instructions_section = instructions_section,
+        upstream_section = handoff_full_section, parent_rollup_section = parent_rollup_section, recent_messages_section = recent_messages_full_section, resume_checkpoint_section = resume_checkpoint_section, revision_section = full_revision_section, subagent_guidance_section = subagent_guidance_section, instructions_section = instructions_section,
     );
 
     let delta_prompt = if is_compact_revision {
@@ -543,7 +583,7 @@ pub(super) async fn build_live_task_prompt_parts(
              Write Scope: {write_scope}\n\
              Visible Peers: {peers}\n\
              Visible Channels: {chans}{scoped_file_hints_section}{updated_pinned_section}{scoped_docs_delta_section}\n\
-             {handoff_delta_section}{parent_rollup_section}{recent_messages_delta_section}{resume_checkpoint_section}{full_revision_section}\n\n\
+             {handoff_delta_section}{parent_rollup_section}{recent_messages_delta_section}{resume_checkpoint_section}{full_revision_section}{subagent_guidance_section}\n\n\
              {instructions_section}",
             task_id = task.id, workdir = working_dir.display(), title = task.title, desc = task.description, write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") },
             peers = if visible_peers.is_empty() { "none".to_string() } else { visible_peers.join(", ") }, chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") },
@@ -795,11 +835,30 @@ pub(super) async fn build_shared_group_prompt(
         ));
     }
 
+    let batch_subagent_policies: Vec<SubagentAssistPolicy> = entries
+        .iter()
+        .map(|(task, _, _)| SubagentAssistPolicy::from_task_metadata(&task.metadata))
+        .filter(|p| p.enabled)
+        .collect();
+    let batch_subagent_section = if batch_subagent_policies.is_empty() {
+        String::new()
+    } else {
+        let max_p = batch_subagent_policies.iter().map(|p| p.max_parallel_subagents).max().unwrap_or(lokiro_core::DEFAULT_SUBAGENT_MAX_PARALLEL);
+        let allow_write = batch_subagent_policies.iter().any(|p| p.allow_write_delegation);
+        let synthetic_policy = SubagentAssistPolicy {
+            enabled: true,
+            max_parallel_subagents: max_p,
+            allow_write_delegation: allow_write,
+            preferred_model: batch_subagent_policies.iter().find_map(|p| p.preferred_model.clone()),
+        };
+        render_subagent_parallel_guidance(&synthetic_policy, anchor, workspace_root)
+    };
+
     let dynamic_body = format!(
         "{scoped_docs_section}{shared_upstream_section}{recent_messages_section}\
          ## Shared Sibling Execution Batch (Parent `{parent_task_id}`: {parent_title})\n\
          You are executing {count} sibling subtasks of parent `{parent_task_id}` inside ONE shared conversation context to maximize cache sharing and cross-subtask consistency.\n\n\
-         {subtasks}\n\n\
+         {subtasks}{batch_subagent_section}\n\n\
          ## Shared Batch Instructions\n\
          1. Execute EACH sibling subtask above within its own `Working directory` and declared `Write Scope`.\n\
          2. Call `task_submit_handoff` separately for EACH `task_id` using its matching `agent_id` once its changes are verified.\n\
@@ -814,5 +873,103 @@ pub(super) async fn build_shared_group_prompt(
         delivered_doc_versions,
         delivered_message_ids,
         delivered_handoff_fingerprints,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lokiro_core::{Workspace, compile_workflow};
+
+    fn make_prompt_task(id: &str, metadata: Value) -> TaskNode {
+        let now = Utc::now();
+        TaskNode {
+            id: id.to_string(),
+            workspace_id: "ws-prompt".to_string(),
+            title: format!("Task {id}"),
+            description: "Implement subagent guidance".to_string(),
+            status: TaskStatus::Ready,
+            priority: 10,
+            isolation_mode: IsolationMode::GitWorktree,
+            approval_policy: ApprovalPolicy::OnComplete,
+            discovery_policy: Default::default(),
+            write_scope: vec!["crates/lokiro-server/**".to_string()],
+            read_scope: vec![],
+            context_doc_ids: vec![],
+            assigned_agent_id: None,
+            preferred_provider: None,
+            created_by_type: TaskAuthorType::Agent,
+            created_by_id: "planner".to_string(),
+            parent_task_id: None,
+            kanban_column: "ready".to_string(),
+            position_x: 0.0,
+            position_y: 0.0,
+            version: 1,
+            metadata,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_guidance_defaults_enabled_respects_disable_and_keeps_static_prefix_byte_stable() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, _rx) = AppState::new(store);
+        let now = Utc::now();
+        state.store.create_workspace(Workspace {
+            id: "ws-prompt".into(),
+            name: "Prompt WS".into(),
+            root_path: "/tmp/ws-prompt".into(),
+            description: None,
+            default_isolation: IsolationMode::GitWorktree,
+            default_run_mode: lokiro_core::RunMode::Default,
+            antigravity_project_id: None,
+            created_at: now,
+            updated_at: now,
+        }).await.unwrap();
+
+        let t_default = state.store.create_task(make_prompt_task("t-default", json!({}))).await.unwrap();
+        let t_disabled = state.store.create_task(make_prompt_task("t-disabled", json!({ "subagent_assist": false }))).await.unwrap();
+        let t_custom = state.store.create_task(make_prompt_task("t-custom", json!({
+            "subagent_assist": true,
+            "subagent_max_parallel": 6,
+            "subagent_allow_write": false,
+            "subagent_model": "flash"
+        }))).await.unwrap();
+
+        let all = vec![t_default.clone(), t_disabled.clone(), t_custom.clone()];
+        let ids: Vec<String> = all.iter().map(|t| t.id.clone()).collect();
+        let plan = compile_workflow(&all, &[], &ids, &CompileOptions {
+            entry_task_ids: ids.clone(),
+            include_pinned_context: true,
+        }).unwrap();
+        let (run, _, _) = state.store.start_run("ws-prompt", plan.clone(), "human_director").await.unwrap();
+
+        let b_default = build_live_task_prompt_parts(
+            &state, "ws-prompt", Path::new("/tmp/ws-prompt"), &run.id, "ag-1", &t_default, &plan, Path::new("/tmp/wt-default"), None,
+        ).await;
+        let b_disabled = build_live_task_prompt_parts(
+            &state, "ws-prompt", Path::new("/tmp/ws-prompt"), &run.id, "ag-2", &t_disabled, &plan, Path::new("/tmp/wt-disabled"), None,
+        ).await;
+        let b_custom = build_live_task_prompt_parts(
+            &state, "ws-prompt", Path::new("/tmp/ws-prompt"), &run.id, "ag-3", &t_custom, &plan, Path::new("/tmp/wt-custom"), None,
+        ).await;
+
+        assert!(b_default.delta_prompt.contains("## In-Task Subagent Parallel Assistance (Enabled by Default)"));
+        assert!(b_default.delta_prompt.contains("up to `4` concurrent subagents"));
+        assert!(b_default.delta_prompt.contains("/tmp/wt-default"));
+        assert!(b_default.delta_prompt.contains("NEVER submit task handoffs"));
+
+        assert!(!b_disabled.delta_prompt.contains("In-Task Subagent Parallel Assistance"));
+
+        assert!(b_custom.delta_prompt.contains("up to `6` concurrent subagents"));
+        assert!(b_custom.delta_prompt.contains("do NOT delegate file writes to subagents"));
+        assert!(b_custom.delta_prompt.contains("Preferred Subagent Model: `flash`"));
+
+        // Static prefix must stay 100% byte-identical regardless of subagent policy toggles!
+        assert_eq!(b_default.effective_system_prefix, b_disabled.effective_system_prefix);
+        assert_eq!(b_default.effective_system_prefix, b_custom.effective_system_prefix);
+        assert_eq!(b_default.prefix_sha256, b_disabled.prefix_sha256);
+        assert_eq!(b_default.prefix_sha256, b_custom.prefix_sha256);
     }
 }

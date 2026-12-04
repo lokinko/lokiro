@@ -358,7 +358,7 @@ pub(super) async fn review_and_settle_approval_turbo(state: &AppState, approval_
             Err(err) => {
                 let reason = format!("Turbo AI summary generation failed: {err}");
                 tracing::warn!(%approval_id, run_id = %rid, error = %err, "turbo review summarization failed; escalating");
-                emit_turbo_escalated(state, &approval, &reason, &[reason.clone()]).await;
+                emit_turbo_escalated(state, &approval, &reason, std::slice::from_ref(&reason)).await;
                 guard.release().await;
                 return;
             }

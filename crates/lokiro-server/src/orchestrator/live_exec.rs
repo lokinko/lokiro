@@ -72,6 +72,13 @@ pub(super) fn shared_conversation_enabled(task: &TaskNode) -> bool {
     task.metadata.get("shared_conversation").and_then(Value::as_bool).unwrap_or(true)
 }
 
+pub(super) fn explicit_shared_batch_enabled(task: &TaskNode) -> bool {
+    task.metadata
+        .get("shared_conversation_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("shared_batch"))
+}
+
 pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroResult<()> {
     let run = state.store.get_run(run_id).await?;
     if run.status != lokiro_core::RunStatus::Running { return Ok(()); }
@@ -113,14 +120,19 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
             && let Some(ref pid) = c.task.parent_task_id
         {
             let gkey = SiblingGroupKey { parent_id: pid.clone(), provider: c.binding.provider, transport: c.binding.transport, model: c.binding.model.clone(), effort: c.binding.effort };
-            if is_single_prompt_batch_transport(c.binding.transport) { batch_groups.entry(gkey).or_default().push(c); continue; }
+            if is_single_prompt_batch_transport(c.binding.transport)
+                && explicit_shared_batch_enabled(&c.task)
+            {
+                batch_groups.entry(gkey).or_default().push(c);
+                continue;
+            }
             let serial_resume = c.task.metadata.get("shared_conversation_mode").and_then(Value::as_str).is_some_and(|m| m == "serial_resume");
             if is_resumable_transport(c.binding.transport) && serial_resume { resumable_groups.entry(gkey).or_default().push(c); continue; }
         }
         individuals.push(c);
     }
 
-    // Move singleton single-prompt groups to individuals; keep >=2 sibling batches together.
+    // Move singleton single-prompt groups to individuals; keep >=2 explicit `shared_batch` siblings together.
     let mut active_batch_groups = Vec::new();
     for (gkey, mut items) in batch_groups {
         if items.len() >= 2 {
@@ -128,25 +140,46 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
             active_batch_groups.push((gkey, items));
         } else if let Some(single) = items.pop() { individuals.push(single); }
     }
+    active_batch_groups.sort_by(|(ka, ia), (kb, ib)| {
+        ib[0].task.priority.cmp(&ia[0].task.priority)
+            .then_with(|| ia[0].task.created_at.cmp(&ib[0].task.created_at))
+            .then_with(|| ka.parent_id.cmp(&kb.parent_id))
+    });
 
     let max_parallel = state.max_parallel_steps.max(1);
     let mut capacity_throttled = false;
 
-    // 1. Dispatch single-prompt shared sibling batches (AntigravityConversation / AntigravityCli)
+    // 1. Dispatch explicit single-prompt shared sibling batches (consumes 1 concurrency slot per batch)
     for (gkey, items) in active_batch_groups {
         let mut claimed_items = Vec::new();
         {
             let mut in_flight = state.in_flight_steps.lock().await;
-            if !in_flight.is_empty() && in_flight.len() >= max_parallel {
+            let mut batch_extra = state.shared_batch_extra_steps.lock().await;
+            let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
+            if occupied >= max_parallel {
                 capacity_throttled = true;
                 break;
             }
-            for item in items { let key = (run_id.to_string(), item.step.task_id.clone()); if in_flight.insert(key) { claimed_items.push(item); } }
+            for item in items {
+                let key = (run_id.to_string(), item.step.task_id.clone());
+                if in_flight.insert(key.clone()) {
+                    if !claimed_items.is_empty() {
+                        batch_extra.insert(key);
+                    }
+                    claimed_items.push(item);
+                }
+            }
         }
         if claimed_items.is_empty() { continue; }
         if claimed_items.len() == 1 {
             let single = claimed_items.pop().unwrap();
-            state.in_flight_steps.lock().await.remove(&(run_id.to_string(), single.step.task_id.clone()));
+            let single_key = (run_id.to_string(), single.step.task_id.clone());
+            let mut in_flight = state.in_flight_steps.lock().await;
+            let mut batch_extra = state.shared_batch_extra_steps.lock().await;
+            in_flight.remove(&single_key);
+            batch_extra.remove(&single_key);
+            drop(batch_extra);
+            drop(in_flight);
             individuals.push(single);
             continue;
         }
@@ -186,18 +219,40 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         }
     }
 
-    // 2. Dispatch multi-turn resumable sibling groups sequentially per parent (parallel across parents)
+    // 2. Dispatch multi-turn resumable sibling groups sequentially per parent (parallel across parents; 1 slot per active chain)
     if !capacity_throttled {
-        for (gkey, mut items) in resumable_groups {
-            items.sort_by(|a, b| { b.task.priority.cmp(&a.task.priority).then_with(|| a.task.created_at.cmp(&b.task.created_at)).then_with(|| a.task.id.cmp(&b.task.id)) });
+        let mut ordered_resumable: Vec<(SiblingGroupKey, Vec<Candidate>)> = resumable_groups
+            .into_iter()
+            .map(|(gkey, mut items)| {
+                items.sort_by(|a, b| { b.task.priority.cmp(&a.task.priority).then_with(|| a.task.created_at.cmp(&b.task.created_at)).then_with(|| a.task.id.cmp(&b.task.id)) });
+                (gkey, items)
+            })
+            .collect();
+        ordered_resumable.sort_by(|(ka, ia), (kb, ib)| {
+            ib[0].task.priority.cmp(&ia[0].task.priority)
+                .then_with(|| ia[0].task.created_at.cmp(&ib[0].task.created_at))
+                .then_with(|| ka.parent_id.cmp(&kb.parent_id))
+        });
+
+        for (gkey, items) in ordered_resumable {
             let mut claimed_items = Vec::new();
             {
                 let mut in_flight = state.in_flight_steps.lock().await;
-                if !in_flight.is_empty() && in_flight.len() >= max_parallel {
+                let mut batch_extra = state.shared_batch_extra_steps.lock().await;
+                let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
+                if occupied >= max_parallel {
                     capacity_throttled = true;
                     break;
                 }
-                for item in items { let key = (run_id.to_string(), item.step.task_id.clone()); if in_flight.insert(key) { claimed_items.push(item); } }
+                for item in items {
+                    let key = (run_id.to_string(), item.step.task_id.clone());
+                    if in_flight.insert(key.clone()) {
+                        if !claimed_items.is_empty() {
+                            batch_extra.insert(key);
+                        }
+                        claimed_items.push(item);
+                    }
+                }
             }
             if claimed_items.is_empty() { continue; }
 
@@ -214,6 +269,7 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                 let _guard = lock.lock().await;
 
                 for (step, _) in &step_items {
+                    state_c.promote_batch_slot(&run_id_c, &step.task_id).await;
                     let res = execute_live_step_with_session(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &step.id, &step.task_id, Some(&parent_id_c)).await;
 
                     let key = (run_id_c.clone(), step.task_id.clone());
@@ -236,13 +292,20 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         }
     }
 
-    // 3. Dispatch remaining individual steps (singletons, parent roll-ups, MCP pull tasks)
+    // 3. Dispatch remaining individual steps (default parallel siblings, singletons, parent roll-ups, MCP pull tasks)
+    individuals.sort_by(|a, b| {
+        b.task.priority.cmp(&a.task.priority)
+            .then_with(|| a.task.created_at.cmp(&b.task.created_at))
+            .then_with(|| a.task.id.cmp(&b.task.id))
+    });
     if !capacity_throttled {
         for item in individuals {
             let key = (run_id.to_string(), item.step.task_id.clone());
             {
                 let mut in_flight = state.in_flight_steps.lock().await;
-                if in_flight.len() >= max_parallel {
+                let batch_extra = state.shared_batch_extra_steps.lock().await;
+                let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
+                if occupied >= max_parallel {
                     capacity_throttled = true;
                     break;
                 }
@@ -726,14 +789,11 @@ pub(super) async fn provision_step_worktree(
             return Ok((dir, Some((pending.worktree, pending.target_branch))));
         }
 
-        let lock = state.repo_lock(workspace_root.to_path_buf()).await;
-        let _guard = lock.lock().await;
-        let target_branch = current_git_branch(workspace_root).await.unwrap_or_else(|| "main".to_string());
-
         let run_short = short_id(run_id);
         let task_short = short_id(&task.id);
         let existing_wt_path = workspace_root.join(".lokiro").join("worktrees").join(&run_short).join(&task_short);
         if existing_wt_path.join(".git").exists() {
+            let target_branch = current_git_branch(workspace_root).await.unwrap_or_else(|| "main".to_string());
             let wt_info = WorktreeInfo { repo_root: workspace_root.to_path_buf(), worktree_path: existing_wt_path.clone(), branch: format!("lokiro/{run_short}/{task_short}"), base_ref: target_branch.clone() };
             let _ = state.store.update_run_step_worktree(run_id, &task.id, &existing_wt_path.to_string_lossy()).await;
             let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
@@ -741,65 +801,106 @@ pub(super) async fn provision_step_worktree(
             return Ok((existing_wt_path, Some((wt_info, target_branch))));
         }
 
-        // Cross-run checkpoint adoption: if a prior stalled/interrupted run left a worktree or branch
-        // with commits or edits for this task, checkpoint its uncommitted edits and branch Run #2 from it.
-        if let Ok(Some(prior)) = state.store.find_latest_pending_worktree_for_task(&task.id).await {
-            let prior_wt_path = PathBuf::from(&prior.worktree_path);
-            if prior.run_id == run_id {
-                if prior_wt_path.exists() && prior_wt_path.join(".git").exists() {
-                    let _ = state.worktree_mgr.checkpoint_worktree_changes(
-                        &prior_wt_path,
-                        &format!("lokiro(checkpoint): preserve prior edits for {}", short_id(&task.id)),
-                    ).await;
-                }
-                if resolve_git_branch_head_sha(workspace_root, &prior.branch).await.is_some() {
-                    // Same run resumed after directory was removed while its branch still exists.
-                    let _ = Command::new(resolve_git_binary()).args(["worktree", "prune"]).current_dir(workspace_root).output().await;
-                    if let Some(parent) = existing_wt_path.parent() {
-                        let _ = tokio::fs::create_dir_all(parent).await;
+        // Query prior checkpoint record outside `repo_lock` so SQLite I/O never stalls other
+        // concurrent tasks provisioning their own Git worktrees.
+        let prior_opt = state.store.find_latest_pending_worktree_for_task(&task.id).await.ok().flatten();
+
+        enum ProvisionAction {
+            ReuseExisting,
+            CreatedFresh,
+            ResumedSameRun { prior_run_id: String, prior_branch: String },
+            AdoptedPriorRun { prior_run_id: String, prior_branch: String, resumed_from_prior: bool },
+        }
+
+        // Narrow `repo_lock` strictly to shared `.git` worktree metadata mutations.
+        let (wt_info, target_branch, action) = {
+            let lock = state.repo_lock(workspace_root.to_path_buf()).await;
+            let _guard = lock.lock().await;
+            let target_branch = current_git_branch(workspace_root).await.unwrap_or_else(|| "main".to_string());
+
+            if existing_wt_path.join(".git").exists() {
+                let wt_info = WorktreeInfo { repo_root: workspace_root.to_path_buf(), worktree_path: existing_wt_path.clone(), branch: format!("lokiro/{run_short}/{task_short}"), base_ref: target_branch.clone() };
+                (wt_info, target_branch, ProvisionAction::ReuseExisting)
+            } else {
+                let mut resolved: Option<(WorktreeInfo, ProvisionAction)> = None;
+                if let Some(prior) = prior_opt {
+                    let prior_wt_path = PathBuf::from(&prior.worktree_path);
+                    if prior.run_id == run_id {
+                        if prior_wt_path.exists() && prior_wt_path.join(".git").exists() {
+                            let _ = state.worktree_mgr.checkpoint_worktree_changes(
+                                &prior_wt_path,
+                                &format!("lokiro(checkpoint): preserve prior edits for {}", short_id(&task.id)),
+                            ).await;
+                        }
+                        if resolve_git_branch_head_sha(workspace_root, &prior.branch).await.is_some() {
+                            let _ = Command::new(resolve_git_binary()).args(["worktree", "prune"]).current_dir(workspace_root).output().await;
+                            if let Some(parent) = existing_wt_path.parent() {
+                                let _ = tokio::fs::create_dir_all(parent).await;
+                            }
+                            let wt_str = existing_wt_path.to_string_lossy().replace('\\', "/");
+                            let out = Command::new(resolve_git_binary()).args(["worktree", "add", &wt_str, &prior.branch]).current_dir(workspace_root).output().await;
+                            let created_res = match out {
+                                Ok(o) if o.status.success() => Ok(WorktreeInfo {
+                                    repo_root: workspace_root.to_path_buf(),
+                                    worktree_path: existing_wt_path.clone(),
+                                    branch: prior.branch.clone(),
+                                    base_ref: target_branch.clone(),
+                                }),
+                                _ => state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, Some(&prior.branch)).await,
+                            };
+                            if let Ok(wt_info) = created_res {
+                                resolved = Some((wt_info, ProvisionAction::ResumedSameRun { prior_run_id: prior.run_id, prior_branch: prior.branch }));
+                            }
+                        }
+                    } else if let Ok((wt_info, resumed_from_prior)) = state.worktree_mgr.adopt_or_create_worktree(
+                        workspace_root,
+                        run_id,
+                        &task.id,
+                        Some(&prior_wt_path),
+                        Some(&prior.branch),
+                        Some(&target_branch),
+                    ).await {
+                        if resumed_from_prior && prior_wt_path != wt_info.worktree_path {
+                            let _ = state.worktree_mgr.cleanup_worktree(workspace_root, &prior_wt_path, Some(&prior.branch)).await;
+                        }
+                        resolved = Some((wt_info, ProvisionAction::AdoptedPriorRun { prior_run_id: prior.run_id, prior_branch: prior.branch, resumed_from_prior }));
                     }
-                    let wt_str = existing_wt_path.to_string_lossy().replace('\\', "/");
-                    let out = Command::new(resolve_git_binary()).args(["worktree", "add", &wt_str, &prior.branch]).current_dir(workspace_root).output().await;
-                    let created_res = match out {
-                        Ok(o) if o.status.success() => Ok(WorktreeInfo {
-                            repo_root: workspace_root.to_path_buf(),
-                            worktree_path: existing_wt_path.clone(),
-                            branch: prior.branch.clone(),
-                            base_ref: target_branch.clone(),
-                        }),
-                        _ => state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, Some(&prior.branch)).await,
-                    };
-                    if let Ok(wt_info) = created_res {
-                        let _ = state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await;
-                        let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
-                        let _ = persist_pending_worktree_merge(&state.store, &pending).await;
-                        let _ = state.store.append_audit_event(
-                            workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"),
-                            json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy(), "resumed_from_prior": true, "prior_run_id": prior.run_id, "prior_branch": prior.branch }),
-                        ).await;
-                        let dir = wt_info.worktree_path.clone();
-                        return Ok((dir, Some((wt_info, target_branch))));
+                }
+                match resolved {
+                    Some((wt_info, action)) => (wt_info, target_branch, action),
+                    None => {
+                        let wt_info = state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, None).await?;
+                        (wt_info, target_branch, ProvisionAction::CreatedFresh)
                     }
                 }
-            } else if let Ok((wt_info, resumed_from_prior)) = state.worktree_mgr.adopt_or_create_worktree(
-                workspace_root,
-                run_id,
-                &task.id,
-                Some(&prior_wt_path),
-                Some(&prior.branch),
-                Some(&target_branch),
-            ).await {
+            }
+        };
+
+        // Persist run step worktree metadata and emit audit events after releasing `repo_lock`.
+        match action {
+            ProvisionAction::ReuseExisting => {
+                let _ = state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await;
+                let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
+                let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+            }
+            ProvisionAction::ResumedSameRun { prior_run_id, prior_branch } => {
+                let _ = state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await;
+                let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
+                let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+                let _ = state.store.append_audit_event(
+                    workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"),
+                    json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy(), "resumed_from_prior": true, "prior_run_id": prior_run_id, "prior_branch": prior_branch }),
+                ).await;
+            }
+            ProvisionAction::AdoptedPriorRun { prior_run_id, prior_branch, resumed_from_prior } => {
                 state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await?;
                 let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
                 let _ = persist_pending_worktree_merge(&state.store, &pending).await;
                 if resumed_from_prior {
-                    let _ = state.store.take_pending_worktree_merge(&prior.run_id, &task.id).await;
-                    if prior_wt_path != wt_info.worktree_path {
-                        let _ = state.worktree_mgr.cleanup_worktree(workspace_root, &prior_wt_path, Some(&prior.branch)).await;
-                    }
+                    let _ = state.store.take_pending_worktree_merge(&prior_run_id, &task.id).await;
                     let _ = state.store.append_audit_event(
                         workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"),
-                        json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy(), "resumed_from_prior": true, "prior_run_id": prior.run_id, "prior_branch": prior.branch }),
+                        json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy(), "resumed_from_prior": true, "prior_run_id": prior_run_id, "prior_branch": prior_branch }),
                     ).await;
                 } else {
                     let _ = state.store.append_audit_event(
@@ -807,18 +908,17 @@ pub(super) async fn provision_step_worktree(
                         json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy() }),
                     ).await;
                 }
-                let dir = wt_info.worktree_path.clone();
-                return Ok((dir, Some((wt_info, target_branch))));
+            }
+            ProvisionAction::CreatedFresh => {
+                state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await?;
+                let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
+                let _ = persist_pending_worktree_merge(&state.store, &pending).await;
+                let _ = state.store.append_audit_event(
+                    workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"),
+                    json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy() }),
+                ).await;
             }
         }
-
-        let wt_info = state.worktree_mgr.create_worktree(workspace_root, run_id, &task.id, None).await?;
-        state.store.update_run_step_worktree(run_id, &task.id, &wt_info.worktree_path.to_string_lossy()).await?;
-        let pending = PendingWorktreeMerge { worktree: wt_info.clone(), target_branch: target_branch.clone(), run_id: run_id.to_string(), task_id: task.id.clone() };
-        let _ = persist_pending_worktree_merge(&state.store, &pending).await;
-        let _ = state.store.append_audit_event(
-                workspace_id, Some(run_id), Some(&task.id), Some(agent_id), "worktree.created", &format!("agent:{agent_id}"), json!({ "branch": wt_info.branch, "worktree_path": wt_info.worktree_path.to_string_lossy() }),
-            ).await;
         let dir = wt_info.worktree_path.clone();
         Ok((dir, Some((wt_info, target_branch))))
     } else { Ok((workspace_root.to_path_buf(), None)) }

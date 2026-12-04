@@ -191,6 +191,152 @@ impl Default for DiscoveryPolicy {
     }
 }
 
+/// Default maximum number of concurrent subagents allowed inside a single task.
+pub const DEFAULT_SUBAGENT_MAX_PARALLEL: u8 = 4;
+
+/// Minimum configurable per-task parallel subagent count.
+pub const MIN_SUBAGENT_MAX_PARALLEL: u8 = 1;
+
+/// Maximum configurable per-task parallel subagent count.
+pub const MAX_SUBAGENT_MAX_PARALLEL: u8 = 8;
+
+const fn default_subagent_max_parallel() -> u8 { DEFAULT_SUBAGENT_MAX_PARALLEL }
+
+/// Per-task policy governing in-task subagent parallel assistance.
+///
+/// Enabled by default for all existing and newly created tasks (`enabled = true`,
+/// `max_parallel_subagents = 4`, `allow_write_delegation = true`), and configurable via
+/// task metadata (`subagent_assist`, `subagent_max_parallel`, `subagent_allow_write`,
+/// `subagent_model`, or nested `subagent_policy`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SubagentAssistPolicy {
+    #[serde(default = "default_true")] pub enabled: bool,
+    #[serde(default = "default_subagent_max_parallel")] pub max_parallel_subagents: u8,
+    #[serde(default = "default_true")] pub allow_write_delegation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub preferred_model: Option<String>,
+}
+
+impl Default for SubagentAssistPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_parallel_subagents: DEFAULT_SUBAGENT_MAX_PARALLEL,
+            allow_write_delegation: true,
+            preferred_model: None,
+        }
+    }
+}
+
+impl SubagentAssistPolicy {
+    /// Clamps `max_parallel_subagents` into `1..=8` and normalizes `preferred_model`.
+    pub fn normalized(mut self) -> Self {
+        self.max_parallel_subagents = self
+            .max_parallel_subagents
+            .clamp(MIN_SUBAGENT_MAX_PARALLEL, MAX_SUBAGENT_MAX_PARALLEL);
+        self.preferred_model = self
+            .preferred_model
+            .and_then(|m| {
+                let trimmed = m.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            });
+        self
+    }
+
+    /// Parses a [`SubagentAssistPolicy`] from arbitrary task `metadata` JSON.
+    ///
+    /// Supports both flat keys (`subagent_assist`, `subagent_max_parallel`, `subagent_allow_write`,
+    /// `subagent_model`) and nested `subagent_policy` objects. Flat top-level keys override nested
+    /// values when both are present. Missing keys fall back to enabled defaults.
+    pub fn from_task_metadata(metadata: &Value) -> Self {
+        fn parse_boolish(val: &Value) -> Option<bool> {
+            match val {
+                Value::Bool(b) => Some(*b),
+                Value::Number(n) => n.as_i64().map(|v| v != 0),
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" | "enabled" => Some(true),
+                    "false" | "0" | "no" | "off" | "disabled" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+
+        fn parse_u8_clamped(val: &Value) -> Option<u8> {
+            let raw: i64 = match val {
+                Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|u| u.min(i64::MAX as u64) as i64))?,
+                Value::String(s) => s.trim().parse::<i64>().ok()?,
+                _ => return None,
+            };
+            Some(raw.clamp(MIN_SUBAGENT_MAX_PARALLEL as i64, MAX_SUBAGENT_MAX_PARALLEL as i64) as u8)
+        }
+
+        fn apply_object(policy: &mut SubagentAssistPolicy, map: &serde_json::Map<String, Value>) {
+            if let Some(enabled) = map.get("enabled").and_then(parse_boolish) {
+                policy.enabled = enabled;
+            }
+            if let Some(max_p) = map
+                .get("max_parallel_subagents")
+                .or_else(|| map.get("max_parallel"))
+                .and_then(parse_u8_clamped)
+            {
+                policy.max_parallel_subagents = max_p;
+            }
+            if let Some(allow_w) = map
+                .get("allow_write_delegation")
+                .or_else(|| map.get("allow_write"))
+                .and_then(parse_boolish)
+            {
+                policy.allow_write_delegation = allow_w;
+            }
+            if let Some(model_val) = map.get("preferred_model").or_else(|| map.get("model")) {
+                match model_val {
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        policy.preferred_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                    }
+                    Value::Null => policy.preferred_model = None,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut policy = Self::default();
+        let Some(map) = metadata.as_object() else {
+            return policy;
+        };
+
+        if let Some(nested) = map.get("subagent_policy").and_then(Value::as_object) {
+            apply_object(&mut policy, nested);
+        }
+
+        if let Some(assist_val) = map.get("subagent_assist") {
+            if let Some(nested) = assist_val.as_object() {
+                apply_object(&mut policy, nested);
+            } else if let Some(enabled) = parse_boolish(assist_val) {
+                policy.enabled = enabled;
+            }
+        }
+        if let Some(max_p) = map.get("subagent_max_parallel").and_then(parse_u8_clamped) {
+            policy.max_parallel_subagents = max_p;
+        }
+        if let Some(allow_w) = map.get("subagent_allow_write").and_then(parse_boolish) {
+            policy.allow_write_delegation = allow_w;
+        }
+        if let Some(model_val) = map.get("subagent_model") {
+            match model_val {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    policy.preferred_model = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+                Value::Null => policy.preferred_model = None,
+                _ => {}
+            }
+        }
+
+        policy.normalized()
+    }
+}
+
 /// Maximum number of direct child nodes permitted under a single parent task per layer.
 pub const MAX_CHILDREN_PER_PARENT: usize = 3;
 
