@@ -38,6 +38,10 @@ pub enum OrchestratorCommand {
     ApprovalResolved { approval_id: String, approved: bool, continue_with_supplement: bool, auto_redispatch: bool },
     /// Retry two-party joint merge conflict resolution for a persisted `worktree_merge_conflicts` record.
     RetryConflictResolution { conflict_id: String, human_guidance: Option<String> },
+    /// Synchronize in-memory Turbo mode state for `run_id` and sweep pending approvals when enabled.
+    SetRunTurboMode { run_id: String, enabled: bool },
+    /// Sweep and auto-review all pending approvals for a Turbo-enabled `run_id`.
+    TurboSweepRun { run_id: String },
 }
 
 /// Bookkeeping for a task worktree awaiting approval before merge/cleanup.
@@ -171,6 +175,9 @@ pub struct AppState {
     pub conflict_resolution_semaphore: Arc<Semaphore>,
     pub handled_approvals: Arc<Mutex<HashSet<String>>>,
     handled_approval_order: Arc<Mutex<VecDeque<String>>>,
+    pub turbo_runs: Arc<Mutex<HashSet<String>>>,
+    pub in_flight_turbo_reviews: Arc<Mutex<HashSet<String>>>,
+    pub escalated_turbo_approvals: Arc<Mutex<HashSet<String>>>,
     pub pending_runtime_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     pub git_repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     pub run_lifecycle_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -204,7 +211,11 @@ impl AppState {
             watchdog_running: Arc::new(AtomicBool::new(false)),
             in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),
             conflict_resolution_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONFLICT_RESOLUTIONS)), handled_approvals: Arc::new(Mutex::new(HashSet::new())),
-            handled_approval_order: Arc::new(Mutex::new(VecDeque::new())), pending_runtime_approvals: Arc::new(Mutex::new(HashMap::new())), git_repo_locks: Arc::new(Mutex::new(HashMap::new())),
+            handled_approval_order: Arc::new(Mutex::new(VecDeque::new())),
+            turbo_runs: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_turbo_reviews: Arc::new(Mutex::new(HashSet::new())),
+            escalated_turbo_approvals: Arc::new(Mutex::new(HashSet::new())),
+            pending_runtime_approvals: Arc::new(Mutex::new(HashMap::new())), git_repo_locks: Arc::new(Mutex::new(HashMap::new())),
             run_lifecycle_locks: Arc::new(Mutex::new(HashMap::new())),
         };
         (state, orchestrator_rx)
@@ -404,6 +415,61 @@ impl AppState {
         true
     }
 
+    /// Updates the in-memory Turbo mode toggle cache for `run_id`.
+    pub async fn set_run_turbo_mode(&self, run_id: &str, enabled: bool) {
+        let mut turbo = self.turbo_runs.lock().await;
+        if enabled {
+            turbo.insert(run_id.to_string());
+        } else {
+            turbo.remove(run_id);
+        }
+    }
+
+    /// Returns `true` if `run_id` is currently cached as Turbo-enabled in memory.
+    pub async fn is_run_turbo_enabled(&self, run_id: &str) -> bool {
+        self.turbo_runs.lock().await.contains(run_id)
+    }
+
+    /// Acquires single-flight ownership for auto-reviewing `approval_id` in Turbo mode.
+    /// Returns `true` if newly acquired, or `false` if a Turbo review is already in flight.
+    pub async fn try_begin_turbo_review(&self, approval_id: &str) -> bool {
+        self.in_flight_turbo_reviews.lock().await.insert(approval_id.to_string())
+    }
+
+    /// Releases single-flight Turbo auto-review ownership for `approval_id`.
+    pub async fn finish_turbo_review(&self, approval_id: &str) {
+        self.in_flight_turbo_reviews.lock().await.remove(approval_id);
+    }
+
+    /// Marks `approval_id` as escalated to human review so Turbo sweeps and watchdogs will not re-review it.
+    pub async fn mark_turbo_approval_escalated(&self, approval_id: &str) {
+        self.escalated_turbo_approvals.lock().await.insert(approval_id.to_string());
+    }
+
+    /// Returns `true` if `approval_id` has already been escalated to human review by Turbo mode.
+    pub async fn is_turbo_approval_escalated(&self, approval_id: &str) -> bool {
+        self.escalated_turbo_approvals.lock().await.contains(approval_id)
+    }
+
+    /// Clears Turbo in-memory tracking state for a terminated `run_id` and its associated `approval_ids`.
+    pub async fn clear_turbo_run_state(&self, run_id: &str, approval_ids: &[String]) {
+        self.turbo_runs.lock().await.remove(run_id);
+        if !approval_ids.is_empty() {
+            {
+                let mut in_flight = self.in_flight_turbo_reviews.lock().await;
+                for aid in approval_ids {
+                    in_flight.remove(aid);
+                }
+            }
+            {
+                let mut escalated = self.escalated_turbo_approvals.lock().await;
+                for aid in approval_ids {
+                    escalated.remove(aid);
+                }
+            }
+        }
+    }
+
     /// Prunes idle `git_repo_locks`, `parent_session_locks`, `run_dispatch_coalesce`,
     /// `throttled_dispatch_runs`, and caps `handled_approvals` to prevent unbounded resident memory
     /// growth across long-lived server runs.
@@ -436,6 +502,14 @@ impl AppState {
             let mut handled = self.handled_approvals.lock().await;
             let mut order = self.handled_approval_order.lock().await;
             Self::trim_handled_approvals_locked(&mut handled, &mut order, MAX_HANDLED_APPROVALS);
+        }
+        {
+            let mut turbo = self.turbo_runs.lock().await;
+            if turbo.capacity() > 64 && turbo.capacity() > turbo.len().saturating_mul(4) { turbo.shrink_to_fit(); }
+        }
+        {
+            let mut escalated = self.escalated_turbo_approvals.lock().await;
+            if escalated.capacity() > 64 && escalated.capacity() > escalated.len().saturating_mul(4) { escalated.shrink_to_fit(); }
         }
     }
 
