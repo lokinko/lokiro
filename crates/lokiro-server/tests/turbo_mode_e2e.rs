@@ -23,8 +23,8 @@ use lokiro_server::state::OrchestratorCommand;
 
 mod common;
 use common::{
-    TestEnv, api_get, api_post, create_task_id, create_ws, jid, wait_approvals, wait_run_status,
-    wait_until,
+    TestEnv, api_get, api_patch, api_post, create_task_id, create_ws, create_ws_body, jid,
+    wait_approvals, wait_run_status, wait_until,
 };
 
 const TURBO_TEST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -254,43 +254,22 @@ async fn turbo_mode_auto_reviews_merges_all_leaf_worktrees_and_completes_parent_
     )
     .await;
 
-    // Start run without immediate dispatch so Turbo mode is enabled before leaf handoffs arrive.
+    // Start run directly in Turbo mode via REST API (`run_mode: "turbo"`) with immediate mock dispatch.
     let run_res = api_post(
         env.addr,
         &format!("/api/v1/workspaces/{ws_id}/runs"),
         json!({
             "entry_task_ids": [parent_id],
-            "dispatch_mock_agents": false
+            "dispatch_mock_agents": true,
+            "run_mode": "turbo"
         }),
         201,
     )
     .await;
+    assert_eq!(run_res["run"]["run_mode"], "turbo");
     let run_id = jid(&run_res["run"]);
 
-    // Enable Turbo mode via SetRunTurboMode + audit event contract (`run.mode_changed`).
-    env.srv
-        .state
-        .orchestrator_tx
-        .send(OrchestratorCommand::SetRunTurboMode { run_id: run_id.clone(), enabled: true })
-        .await
-        .unwrap();
-    env.srv
-        .state
-        .store
-        .append_audit_event(
-            &ws_id,
-            Some(&run_id),
-            None,
-            None,
-            "run.mode_changed",
-            "human_director",
-            json!({ "run_mode": "turbo", "previous_run_mode": "default" }),
-        )
-        .await
-        .unwrap();
-
-    // Dispatch mock workers and wait for full autonomous completion (leaves + merges + parent roll-up).
-    let _ = api_post(env.addr, &format!("/api/v1/runs/{run_id}/dispatch-mock"), json!({}), 200).await;
+    // Wait for full autonomous completion (leaves + auto-review + merges + parent roll-up).
     wait_run_status(env.addr, &run_id, TURBO_TEST_TIMEOUT, "completed").await;
 
     assert_eq!(env.srv.state.store.get_task(&leaf_a_id).await.unwrap().status, TaskStatus::Done);
@@ -382,21 +361,15 @@ async fn mid_run_switch_from_default_to_turbo_sweeps_pending_approvals_and_compl
     assert!(!env.repo_dir.join("src/leaf_a/mod.txt").exists());
     assert!(!env.repo_dir.join("src/leaf_b/mod.txt").exists());
 
-    // 2. Switch mid-run from `default` to `turbo` via `run.mode_changed` audit event.
-    env.srv
-        .state
-        .store
-        .append_audit_event(
-            &ws_id,
-            Some(&run_id),
-            None,
-            None,
-            "run.mode_changed",
-            "human_director",
-            json!({ "run_mode": "turbo", "previous_run_mode": "default" }),
-        )
-        .await
-        .unwrap();
+    // 2. Switch mid-run from `default` to `turbo` via the real REST endpoint `PATCH /api/v1/runs/{id}/mode`.
+    let patched = api_patch(
+        env.addr,
+        &format!("/api/v1/runs/{run_id}/mode"),
+        json!({ "run_mode": "turbo", "actor": "human_director" }),
+        200,
+    )
+    .await;
+    assert_eq!(patched["run_mode"], "turbo");
 
     // 3. Orchestrator automatically sweeps all pending approvals, merges both branches, and completes roll-up.
     wait_run_status(env.addr, &run_id, TURBO_TEST_TIMEOUT, "completed").await;
@@ -449,28 +422,14 @@ async fn turbo_continue_respects_revision_cap_and_reject_escalates_without_loopi
             &format!("/api/v1/workspaces/{ws_id}/runs"),
             json!({
                 "entry_task_ids": [leaf_id],
-                "dispatch_mock_agents": false
+                "dispatch_mock_agents": true,
+                "run_mode": "turbo"
             }),
             201,
         )
         .await;
+        assert_eq!(run_res["run"]["run_mode"], "turbo");
         let run_id = jid(&run_res["run"]);
-
-        env.srv
-            .state
-            .store
-            .append_audit_event(
-                &ws_id,
-                Some(&run_id),
-                None,
-                None,
-                "run.mode_changed",
-                "human_director",
-                json!({ "run_mode": "turbo", "previous_run_mode": "default" }),
-            )
-            .await
-            .unwrap();
-        let _ = api_post(env.addr, &format!("/api/v1/runs/{run_id}/dispatch-mock"), json!({}), 200).await;
 
         // Wait until escalation occurs after 1 automated supplement revision pass.
         wait_until(TURBO_TEST_TIMEOUT, "turbo continue cap escalation", || {
@@ -598,12 +557,14 @@ async fn turbo_continue_respects_revision_cap_and_reject_escalates_without_loopi
         .await
         .unwrap();
 
-        env.srv
-            .state
-            .orchestrator_tx
-            .send(OrchestratorCommand::SetRunTurboMode { run_id: run_id.clone(), enabled: true })
-            .await
-            .unwrap();
+        let patched = api_patch(
+            env.addr,
+            &format!("/api/v1/runs/{run_id}/mode"),
+            json!({ "run_mode": "turbo", "actor": "human_director" }),
+            200,
+        )
+        .await;
+        assert_eq!(patched["run_mode"], "turbo");
 
         let deadline = Instant::now() + TURBO_TEST_TIMEOUT;
         loop {
@@ -627,5 +588,112 @@ async fn turbo_continue_respects_revision_cap_and_reject_escalates_without_loopi
             .unwrap();
         assert_eq!(escalated_events.len(), 1);
         assert_eq!(escalated_events[0].payload["approval_id"], app_id);
+    }
+}
+
+#[tokio::test]
+async fn workspace_default_turbo_inheritance_and_switch_back_to_default_holds_approvals() {
+    // Part A: Workspace `default_run_mode: "turbo"` is inherited by `POST /runs` when `run_mode` is omitted.
+    {
+        let env = TestEnv::git("lokiro-ws-turbo-inherit").await;
+        let ws_id = create_ws_body(
+            env.addr,
+            json!({
+                "name": "ws-turbo-inherit",
+                "root_path": env.repo_dir.to_string_lossy(),
+                "default_isolation": "git_worktree",
+                "default_run_mode": "turbo"
+            }),
+        )
+        .await;
+        let (parent_id, leaf_a_id, leaf_b_id) = create_parent_with_two_worktree_leaves(
+            &env,
+            &ws_id,
+            "Inherited Turbo Leaf A",
+            "Inherited Turbo Leaf B",
+        )
+        .await;
+
+        let run_res = api_post(
+            env.addr,
+            &format!("/api/v1/workspaces/{ws_id}/runs"),
+            json!({
+                "entry_task_ids": [parent_id],
+                "dispatch_mock_agents": true
+            }),
+            201,
+        )
+        .await;
+        assert_eq!(run_res["run"]["run_mode"], "turbo");
+        let run_id = jid(&run_res["run"]);
+
+        wait_run_status(env.addr, &run_id, TURBO_TEST_TIMEOUT, "completed").await;
+        assert_eq!(env.srv.state.store.get_task(&leaf_a_id).await.unwrap().status, TaskStatus::Done);
+        assert_eq!(env.srv.state.store.get_task(&leaf_b_id).await.unwrap().status, TaskStatus::Done);
+        assert_eq!(env.srv.state.store.get_task(&parent_id).await.unwrap().status, TaskStatus::Done);
+        assert_eq!(
+            std::fs::read_to_string(env.repo_dir.join("src/leaf_a/mod.txt")).unwrap(),
+            "leaf A deliverable\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.repo_dir.join("src/leaf_b/mod.txt")).unwrap(),
+            "leaf B deliverable\n"
+        );
+    }
+
+    // Part B: Switching an active Turbo run back to `default` via `PATCH /runs/{id}/mode`
+    // immediately disables automated approval and holds leaves in `InReview`.
+    {
+        let env = TestEnv::git("lokiro-turbo-to-default").await;
+        let ws_id = create_ws(env.addr, "turbo-to-default-ws", &env.repo_dir, "git_worktree").await;
+        let (parent_id, leaf_a_id, leaf_b_id) = create_parent_with_two_worktree_leaves(
+            &env,
+            &ws_id,
+            "Reverted Leaf A",
+            "Reverted Leaf B",
+        )
+        .await;
+
+        let run_res = api_post(
+            env.addr,
+            &format!("/api/v1/workspaces/{ws_id}/runs"),
+            json!({
+                "entry_task_ids": [parent_id],
+                "dispatch_mock_agents": false,
+                "run_mode": "turbo"
+            }),
+            201,
+        )
+        .await;
+        assert_eq!(run_res["run"]["run_mode"], "turbo");
+        let run_id = jid(&run_res["run"]);
+
+        let patched = api_patch(
+            env.addr,
+            &format!("/api/v1/runs/{run_id}/mode"),
+            json!({ "run_mode": "default", "actor": "human_director" }),
+            200,
+        )
+        .await;
+        assert_eq!(patched["run_mode"], "default");
+        assert!(!env.srv.state.is_run_turbo_enabled(&run_id).await);
+
+        let _ = api_post(env.addr, &format!("/api/v1/runs/{run_id}/dispatch-mock"), json!({}), 200).await;
+        wait_run_status(env.addr, &run_id, TURBO_TEST_TIMEOUT, "waiting_approval").await;
+        let pending = wait_approvals(
+            env.addr,
+            &ws_id,
+            TURBO_TEST_TIMEOUT,
+            "two pending leaf approvals after switching turbo -> default",
+            |arr| (arr.len() == 2).then(|| arr.to_vec()),
+        )
+        .await;
+        assert_eq!(pending.len(), 2);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert_eq!(env.srv.state.store.get_task(&leaf_a_id).await.unwrap().status, TaskStatus::InReview);
+        assert_eq!(env.srv.state.store.get_task(&leaf_b_id).await.unwrap().status, TaskStatus::InReview);
+        assert!(!env.repo_dir.join("src/leaf_a/mod.txt").exists());
+        assert!(!env.repo_dir.join("src/leaf_b/mod.txt").exists());
     }
 }

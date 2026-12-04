@@ -1,4 +1,4 @@
-import { getCurrentLocale } from "../i18n";
+import { getCurrentLocale } from "../i18n/locale";
 import type { TaskNode } from "../types";
 
 export function formatRelativeTime(iso?: string | null, locale?: "zh" | "en"): string {

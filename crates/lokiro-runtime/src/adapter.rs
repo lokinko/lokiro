@@ -443,11 +443,11 @@ pub(crate) fn strip_system_prefix<'a>(system_prompt: Option<&str>, prompt: &'a s
 }
 
 pub(crate) fn extract_json_error_message(val: &Value) -> Option<String> {
-    let from_err = |v: &Value| {
+    fn from_err(v: &Value) -> Option<&str> {
         v.get("error").and_then(|e| {
             e.get("message").and_then(Value::as_str).or_else(|| e.as_str())
         })
-    };
+    }
     from_err(val)
         .or_else(|| val.get("response").and_then(from_err))
         .or_else(|| {

@@ -321,6 +321,9 @@ pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumP
     let run = started.run;
     let steps = started.steps;
 
+    let is_turbo = run.run_mode == RunMode::Turbo;
+    state.set_run_turbo_mode(&run.id, is_turbo).await;
+
     for old_run_id in &started.superseded_run_ids {
         orchestrator::abort_and_checkpoint_superseded_run(&state, old_run_id, resume_from_checkpoint).await;
     }
@@ -333,6 +336,13 @@ pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumP
             run_id: run.id.clone(), workspace_id: id.clone(), dispatch_mode, decomposing: false, override_provider: req.default_provider, override_model: clean_model,
             override_effort: req.default_effort, recovery_attempts: 0, last_error: None, updated_at: Utc::now(),
         }).await?;
+
+    if is_turbo {
+        let _ = state
+            .orchestrator_tx
+            .send(OrchestratorCommand::SetRunTurboMode { run_id: run.id.clone(), enabled: true })
+            .await;
+    }
 
     if req.dispatch_mock_agents {
         let _ = state.orchestrator_tx.send(OrchestratorCommand::DispatchMock { run_id: run.id.clone(), }).await;
@@ -370,6 +380,12 @@ pub(super) async fn update_run_mode(
         .filter(|s| !s.is_empty())
         .unwrap_or("human_director");
     let run = state.store.update_run_mode(&run_id, req.run_mode, actor).await?;
+    let is_turbo = run.run_mode == RunMode::Turbo;
+    state.set_run_turbo_mode(&run.id, is_turbo).await;
+    let _ = state
+        .orchestrator_tx
+        .send(OrchestratorCommand::SetRunTurboMode { run_id: run.id.clone(), enabled: is_turbo })
+        .await;
     Ok(Json(run))
 }
 

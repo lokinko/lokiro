@@ -385,6 +385,12 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                                     mark_ready_steps_deferred_if_in_flight(&state_c, &run_id).await;
                                 }
                                 coalesced_advance_and_dispatch(&state_c, &run_id, false, None, "command.run_resumed").await;
+                                if let Ok(run) = state_c.store.get_run(&run_id).await
+                                    && run.run_mode == lokiro_core::RunMode::Turbo
+                                {
+                                    state_c.set_run_turbo_mode(&run_id, true).await;
+                                    sweep_turbo_pending_approvals_for_run(&state_c, &run_id).await;
+                                }
                             });
                         }
                         Some(OrchestratorCommand::RunCancelled { run_id }) => {
