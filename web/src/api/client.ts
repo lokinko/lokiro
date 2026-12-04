@@ -5,7 +5,7 @@ import type {
   DiscussionChannel, DiscussionMessage, FileLease, GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest, InitConnectorsResponse, ListDirectoriesResponse, LlmUsageRecord,
   MasterContextDoc, MasterContextRevision, PickDirectoryRequest, PickDirectoryResponse, PostChannelMessageRequest, PostTaskSessionMessageRequest, PostTaskSessionMessageResponse, ResolveApprovalRequest, ResolvePatchProposalRequest,
   ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest, ResolveWorkspaceResult, RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse, SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskContextPacketPreview, TaskEdge, TaskNode, TaskSessionDetail, UpdateConnectorProfileRequest,
-  UpdateContextDocRequest, UpdateTaskRequest, UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse, WorkspaceSessionGroup, WorkspaceSessionsResponse, WorktreeMergeConflict,
+  UpdateContextDocRequest, UpdateRunModeRequest, UpdateTaskRequest, UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse, WorkspaceSessionGroup, WorkspaceSessionsResponse, WorktreeMergeConflict,
 } from "../types";
 import { computeWorkspaceSummary, type WorkspaceSummary } from "../state/workspaceSync";
 
@@ -336,6 +336,12 @@ export const lokiroApi = {
 
   pauseRun: (runId: string) =>
     request<WorkflowRun>(`/api/v1/runs/${encodeURIComponent(runId)}/pause`, { method: "POST" }),
+
+  updateRunMode: (runId: string, payload: UpdateRunModeRequest) =>
+    request<WorkflowRun>(`/api/v1/runs/${encodeURIComponent(runId)}/mode`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
 
   resumeRun: (runId: string) =>
     request<WorkflowRun>(`/api/v1/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" }),

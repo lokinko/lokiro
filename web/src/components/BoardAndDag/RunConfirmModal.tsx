@@ -16,15 +16,18 @@ import {
   MessageSquare,
   Play,
   RotateCcw,
+  ShieldCheck,
   SkipForward,
   SlidersHorizontal,
   Sparkles,
   Workflow,
   X,
+  Zap,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import type { AgentProvider, CompiledPlan, ReasoningEffort } from "../../types";
+import type { AgentProvider, CompiledPlan, ReasoningEffort, RunMode } from "../../types";
+import { normalizeRunMode } from "../../utils/runMode";
 import {
   buildCompiledPlanPreview,
   formatTaskRefPreview,
@@ -66,6 +69,9 @@ export function RunConfirmModal({
   const [defaultProvider, setDefaultProvider] = useState<AgentProvider | "">("");
   const [defaultModel, setDefaultModel] = useState<string>("");
   const [defaultEffort, setDefaultEffort] = useState<ReasoningEffort | "">("");
+  const [runMode, setRunMode] = useState<RunMode>(() =>
+    normalizeRunMode(store.activeWorkspace?.default_run_mode)
+  );
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -168,6 +174,7 @@ export function RunConfirmModal({
         model: defaultModel,
         effort: defaultEffort,
       },
+      runMode,
       locale,
     });
   }, [
@@ -183,6 +190,7 @@ export function RunConfirmModal({
     defaultProvider,
     defaultModel,
     defaultEffort,
+    runMode,
     locale,
   ]);
 
@@ -259,6 +267,7 @@ export function RunConfirmModal({
         reset_done_tasks: resetDoneTasks,
         resume_from_checkpoint: !resetDoneTasks,
         supersede_active_runs: true,
+        run_mode: runMode,
         ...(mode === "live"
           ? {
               default_provider: defaultProvider || null,
@@ -823,6 +832,60 @@ export function RunConfirmModal({
                   )}
                 </div>
               )}
+
+              {/* Run Mode Selector (Default Human Review vs Turbo Auto Review & Merge) */}
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 text-xs ${
+                  runMode === "turbo"
+                    ? "border-amber-400/50 bg-amber-500/8 text-amber-950 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-100"
+                    : "border-zinc-200/80 bg-zinc-50/80 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-300"
+                }`}
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    {runMode === "turbo" ? (
+                      <Zap className="h-3.5 w-3.5 shrink-0 fill-current text-amber-500" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                    )}
+                    <span>{preview.runMode.badgeLabel}</span>
+                  </div>
+                  <p className="text-[11px] leading-snug opacity-85">{preview.runMode.summaryHint}</p>
+                </div>
+
+                <div
+                  role="group"
+                  aria-label={t("本次运行模式", "Run mode for this run")}
+                  className="inline-flex shrink-0 rounded-lg border border-zinc-200/80 bg-white/80 p-0.5 text-[11px] dark:border-zinc-800 dark:bg-zinc-900/90"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={runMode === "default"}
+                    onClick={() => setRunMode("default")}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                      runMode === "default"
+                        ? "bg-zinc-900 text-white shadow-2xs dark:bg-zinc-100 dark:text-zinc-950"
+                        : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                    }`}
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    {t("默认 (人工评审)", "Default")}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={runMode === "turbo"}
+                    onClick={() => setRunMode("turbo")}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                      runMode === "turbo"
+                        ? "bg-amber-500 text-white shadow-2xs dark:bg-amber-500 dark:text-zinc-950"
+                        : "text-zinc-500 hover:text-amber-600 dark:text-zinc-400 dark:hover:text-amber-300"
+                    }`}
+                  >
+                    <Zap className={`h-3 w-3 ${runMode === "turbo" ? "fill-current" : ""}`} />
+                    {t("Turbo (自动评审合并)", "Turbo")}
+                  </button>
+                </div>
+              </div>
 
               {/* Compact 1-Line Execution Mode Switcher (Resume Checkpoint / Reset & Rerun + Overlapping Run Notice) */}
               {(resettableTasksCount > 0 || resumeCheckpointCount > 0 || overlappingActiveRuns.length > 0) && (() => {

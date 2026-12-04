@@ -9,6 +9,7 @@ import type {
   MasterContextDoc,
   ProviderModelPreset,
   ReasoningEffort,
+  RunMode,
   TaskAuthorType,
   TaskEdge,
   TaskNode,
@@ -16,6 +17,7 @@ import type {
   Workspace,
 } from "../types";
 import { DEFAULT_PROVIDER_PRESETS, findProviderPreset, readStr } from "./modelPresets";
+import { normalizeRunMode } from "./runMode";
 import { resolveReadableTaskTitle } from "./taskTitle";
 
 export type PreviewLocale = "zh" | "en";
@@ -33,6 +35,14 @@ export interface WorkspacePreviewMeta {
   name: string;
   rootPath: string;
   defaultIsolation: IsolationMode;
+  defaultRunMode: RunMode;
+}
+
+export interface RunModePreviewMeta {
+  mode: RunMode;
+  badgeLabel: string;
+  summaryHint: string;
+  autoApproveAndMerge: boolean;
 }
 
 export interface OrchestratorOverrideInput {
@@ -196,11 +206,13 @@ export interface CompiledPlanPreviewInput {
   presets?: ProviderModelPreset[];
   resetDoneTasks: boolean;
   orchestratorOverride?: OrchestratorOverrideInput;
+  runMode?: RunMode;
   locale?: PreviewLocale;
 }
 
 export interface CompiledPlanPreviewModel {
   workspace: WorkspacePreviewMeta;
+  runMode: RunModePreviewMeta;
   entryTasks: TaskRefSummary[];
   kpis: PlanKpiSummary;
   resettableTasksCount: number;
@@ -776,6 +788,7 @@ export function buildCompiledPlanPreview(
     presets = DEFAULT_PROVIDER_PRESETS,
     resetDoneTasks,
     orchestratorOverride,
+    runMode: explicitRunMode,
     locale = "zh",
   } = input;
 
@@ -788,12 +801,37 @@ export function buildCompiledPlanPreview(
       ? activeWorkspace
       : activeWorkspace);
 
+  const workspaceDefaultRunMode = normalizeRunMode(matchedWorkspace?.default_run_mode);
+  const effectiveRunMode = normalizeRunMode(explicitRunMode ?? workspaceDefaultRunMode);
+
   const workspace: WorkspacePreviewMeta = {
     id: matchedWorkspace?.id ?? plan.workspace_id,
     name: matchedWorkspace?.name ?? plan.workspace_id,
     rootPath: matchedWorkspace?.root_path ?? "",
     defaultIsolation: matchedWorkspace?.default_isolation ?? "git_worktree",
+    defaultRunMode: workspaceDefaultRunMode,
   };
+
+  const runModeMeta: RunModePreviewMeta =
+    effectiveRunMode === "turbo"
+      ? {
+          mode: "turbo",
+          badgeLabel: locale === "zh" ? "Turbo 自动评审合并" : "Turbo Auto Review & Merge",
+          summaryHint:
+            locale === "zh"
+              ? "Turbo 模式：模型将自动评审待确认项、同意通过并整体合并子分支，解锁父任务自动汇总（遇到拒绝或致命风险时升级人工介入）。"
+              : "Turbo mode: AI reviewer automatically summarizes, approves, and merges leaf worktree branches to unlock parent roll-ups (escalates to human on reject or blocking risk).",
+          autoApproveAndMerge: true,
+        }
+      : {
+          mode: "default",
+          badgeLabel: locale === "zh" ? "默认模式（人工评审）" : "Default Mode (Human Review)",
+          summaryHint:
+            locale === "zh"
+              ? "默认模式：叶子任务完成后将暂停待审批，由您自行评审确认后再合并分支并推进父任务。"
+              : "Default mode: leaf tasks pause in review for your manual confirmation before merging branches and advancing parent roll-ups.",
+          autoApproveAndMerge: false,
+        };
 
   const plannedTasks = Array.isArray(plan.tasks) ? plan.tasks : [];
   const plannedTaskSet = new Set(plannedTasks.map((pt) => pt.task_id));
@@ -1058,6 +1096,7 @@ export function buildCompiledPlanPreview(
 
   return {
     workspace,
+    runMode: runModeMeta,
     entryTasks: (plan.entry_task_ids ?? []).map(toTaskRef),
     kpis: {
       totalTasks: includedIds.length,
