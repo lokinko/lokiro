@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use futures::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
@@ -215,7 +214,6 @@ impl RuntimeAdapter for CodexApiAdapter {
                 return Err(LokiroError::Runtime(format!("OpenAI Responses API HTTP {status}: {err_body}")));
             }
 
-            let mut stream = resp.bytes_stream();
             let mut buffer = String::new();
             let mut current_event: Option<String> = None;
             let mut data_lines: Vec<String> = Vec::new();
@@ -255,8 +253,7 @@ impl RuntimeAdapter for CodexApiAdapter {
                 };
             }
 
-            while let Some(chunk_res) = stream.next().await {
-                let chunk = chunk_res.map_err(|err| { LokiroError::Runtime(format!("error reading OpenAI SSE stream: {err}")) })?;
+            while let Some(chunk) = resp.chunk().await.map_err(|err| { LokiroError::Runtime(format!("error reading OpenAI SSE stream: {err}")) })? {
                 buffer.push_str(&String::from_utf8_lossy(&chunk));
                 while let Some(pos) = buffer.find('\n') {
                     let line = buffer[..pos].trim_end_matches('\r').to_string();

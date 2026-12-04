@@ -1,10 +1,13 @@
 //! SQLite WAL connection pool, pragma setup, and migration runner for Lokiro.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Sqlite, SqlitePool};
@@ -35,6 +38,27 @@ pub fn parse_dt(raw: &str) -> LokiroResult<DateTime<Utc>> {
 /// Formats a [`DateTime<Utc>`] into canonical RFC3339 UTC string for SQLite storage.
 pub fn fmt_dt(dt: DateTime<Utc>) -> String { dt.to_rfc3339() }
 
+fn embedded_migrator() -> Migrator {
+    static MIGRATIONS: OnceLock<Vec<Migration>> = OnceLock::new();
+    let list = MIGRATIONS.get_or_init(|| {
+        const RAW: &[(i64, &str, &str)] = &[
+            (1, "init", include_str!("../migrations/0001_init.sql")),
+            (2, "connector profiles", include_str!("../migrations/0002_connector_profiles.sql")),
+            (3, "agent transport check", include_str!("../migrations/0003_agent_transport_check.sql")),
+            (4, "task authorship and hierarchy", include_str!("../migrations/0004_task_authorship_and_hierarchy.sql")),
+            (5, "telemetry records", include_str!("../migrations/0005_telemetry_records.sql")),
+            (6, "orchestrator durability", include_str!("../migrations/0006_orchestrator_durability.sql")),
+            (7, "worktree merge conflicts", include_str!("../migrations/0007_worktree_merge_conflicts.sql")),
+            (8, "conflict query indexes", include_str!("../migrations/0008_conflict_query_indexes.sql")),
+            (9, "workspace antigravity project", include_str!("../migrations/0009_workspace_antigravity_project.sql")),
+            (10, "remove waves", include_str!("../migrations/0010_remove_waves.sql")),
+            (11, "exec efficiency indexes", include_str!("../migrations/0011_exec_efficiency_indexes.sql")),
+        ];
+        RAW.iter().map(|&(v, desc, sql)| Migration::new(v, Cow::Borrowed(desc), MigrationType::Simple, Cow::Borrowed(sql), false)).collect()
+    });
+    Migrator { migrations: Cow::Borrowed(list.as_slice()), ..Migrator::DEFAULT }
+}
+
 /// Opens a SQLite WAL connection pool and executes embedded migrations.
 pub async fn init_sqlite_pool(database_url: &str) -> LokiroResult<SqlitePool> {
     let is_memory = database_url == ":memory:"
@@ -59,7 +83,7 @@ pub async fn init_sqlite_pool(database_url: &str) -> LokiroResult<SqlitePool> {
 
     let pool = SqlitePoolOptions::new().max_connections(max_conns).min_connections(1).idle_timeout(Duration::from_secs(60)).connect_with(opts).await.map_err(map_sqlx_err)?;
 
-    sqlx::migrate!("./migrations").run(&pool).await.map_err(|e| LokiroError::Storage(format!("migration failed: {e}")))?;
+    embedded_migrator().run(&pool).await.map_err(|e| LokiroError::Storage(format!("migration failed: {e}")))?;
 
     if !is_memory { let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(&pool).await; }
     let _ = sqlx::query("PRAGMA shrink_memory").execute(&pool).await;
