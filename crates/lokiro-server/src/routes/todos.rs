@@ -9,6 +9,8 @@ pub(super) struct ListTodosQuery {
     workspace_id: Option<String>,
     unbound_only: Option<bool>,
     status: Option<TodoStatus>,
+    priority: Option<TodoPriority>,
+    q: Option<String>,
     limit: Option<usize>,
     refresh: Option<bool>,
 }
@@ -16,6 +18,8 @@ pub(super) struct ListTodosQuery {
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct ListWorkspaceTodosQuery {
     status: Option<TodoStatus>,
+    priority: Option<TodoPriority>,
+    q: Option<String>,
     limit: Option<usize>,
     refresh: Option<bool>,
 }
@@ -38,6 +42,7 @@ pub(super) struct CreateTodoRequest {
     preferred_provider: Option<AgentProvider>,
     result_summary: Option<String>,
     result_payload: Option<Value>,
+    #[serde(alias = "error_message")]
     last_error: Option<String>,
     linked_task_id: Option<String>,
     linked_run_id: Option<String>,
@@ -78,14 +83,14 @@ pub(super) struct UpdateTodoRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     result_summary: Option<Option<String>>,
     result_payload: Option<Value>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, alias = "error_message", deserialize_with = "deserialize_double_option")]
     last_error: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     linked_task_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     linked_run_id: Option<Option<String>>,
     metadata: Option<Value>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, alias = "started_at", deserialize_with = "deserialize_double_option")]
     executed_at: Option<Option<DateTime<Utc>>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     completed_at: Option<Option<DateTime<Utc>>>,
@@ -110,7 +115,41 @@ pub(super) struct BindTodoWorkspaceRequest {
 pub(super) struct TodoWorkspaceMutationResponse {
     #[serde(flatten)]
     pub(super) todo: TodoItemWithWorkspace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) workspace: Option<Workspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) normalized_root_path: Option<String>,
     pub(super) workspace_created: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ExecuteTodoRequest {
+    #[serde(default)]
+    use_mock: bool,
+    provider: Option<AgentProvider>,
+    model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    workspace_id: Option<Option<String>>,
+    working_path: Option<String>,
+    workspace_name: Option<String>,
+    default_isolation: Option<IsolationMode>,
+    #[serde(default)]
+    default_run_mode: Option<RunMode>,
+    antigravity_project_id: Option<String>,
+    refresh: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ExecuteTodoResponse {
+    #[serde(flatten)]
+    pub(super) todo: TodoItemWithWorkspace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) workspace: Option<Workspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) normalized_root_path: Option<String>,
+    pub(super) workspace_created: bool,
+    pub(super) execution: orchestrator::TodoExecResult,
 }
 
 fn clean_opt_text(val: Option<&str>) -> Option<String> {
@@ -241,6 +280,8 @@ pub(super) async fn list_todos(
             workspace_id: q.workspace_id,
             unbound_only: q.unbound_only.unwrap_or(false),
             status: q.status,
+            priority: q.priority,
+            q: q.q,
             limit: q.limit,
         })
         .await?;
@@ -297,10 +338,16 @@ pub(super) async fn create_todo(
         req.refresh.unwrap_or(false),
     )
     .await?;
+    let normalized_root_path = enriched
+        .workspace_binding
+        .as_ref()
+        .and_then(|b| b.normalized_root_path.clone());
     Ok((
         StatusCode::CREATED,
         Json(TodoWorkspaceMutationResponse {
             todo: enriched,
+            workspace: resolved_ws,
+            normalized_root_path,
             workspace_created,
         }),
     ))
@@ -314,7 +361,14 @@ pub(super) async fn list_workspace_todos(
     let ws = state.store.get_workspace(&id).await?;
     let items = state
         .store
-        .list_workspace_todos(&ws.id, q.status, q.limit)
+        .list_todos(TodoListFilter {
+            workspace_id: Some(ws.id.clone()),
+            unbound_only: false,
+            status: q.status,
+            priority: q.priority,
+            q: q.q,
+            limit: q.limit,
+        })
         .await?;
     if items.is_empty() {
         return Ok(Json(Vec::new()));
@@ -486,8 +540,99 @@ pub(super) async fn bind_todo_workspace(
         req.refresh.unwrap_or(false),
     )
     .await?;
+    let normalized_root_path = enriched
+        .workspace_binding
+        .as_ref()
+        .and_then(|b| b.normalized_root_path.clone());
     Ok(Json(TodoWorkspaceMutationResponse {
         todo: enriched,
+        workspace: target_workspace,
+        normalized_root_path,
         workspace_created,
+    }))
+}
+
+pub(super) async fn execute_todo(
+    State(state): State<AppState>,
+    AxumPath(todo_id): AxumPath<String>,
+    body: Option<Json<ExecuteTodoRequest>>,
+) -> ApiResult<Json<ExecuteTodoResponse>> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+
+    let workspace_target_override = if let Some(raw_path) = req.working_path {
+        if raw_path.trim().is_empty() {
+            return Err(LokiroError::Validation("working_path must not be empty".into()).into());
+        }
+        if matches!(req.workspace_id, Some(Some(ref ws_id)) if !ws_id.trim().is_empty()) {
+            return Err(LokiroError::Validation(
+                "specify either workspace_id or working_path, not both".into(),
+            )
+            .into());
+        }
+        Some(orchestrator::TodoWorkspaceTarget::WorkingPath {
+            path: raw_path,
+            name: req.workspace_name,
+            default_isolation: req.default_isolation,
+            default_run_mode: req.default_run_mode,
+            antigravity_project_id: req.antigravity_project_id,
+        })
+    } else if let Some(ws_opt) = req.workspace_id {
+        Some(match clean_opt_text(ws_opt.as_deref()) {
+            Some(ws_id) => orchestrator::TodoWorkspaceTarget::WorkspaceId(ws_id),
+            None => orchestrator::TodoWorkspaceTarget::Unbound,
+        })
+    } else {
+        None
+    };
+
+    let model_override = if req.provider.is_some() || req.model.is_some() || req.effort.is_some() {
+        Some(OrchestratorModelOverride {
+            provider: req.provider,
+            model: clean_opt_text(req.model.as_deref()),
+            effort: req.effort,
+        })
+    } else {
+        None
+    };
+
+    let (updated_item, execution) = orchestrator::execute_persisted_todo(
+        &state,
+        &todo_id,
+        orchestrator::ExecutePersistedTodoOptions {
+            workspace_target_override,
+            model_override,
+            use_mock: req.use_mock,
+        },
+    )
+    .await?;
+
+    let resolved_ws = match updated_item.workspace_id.as_deref() {
+        Some(ws_id) => state.store.get_workspace(ws_id).await.ok(),
+        None => None,
+    };
+    let enriched = enrich_todo_item(
+        &state,
+        updated_item,
+        resolved_ws.as_ref(),
+        req.refresh.unwrap_or(false),
+    )
+    .await?;
+    let normalized_root_path = execution
+        .normalized_root_path
+        .clone()
+        .or_else(|| {
+            enriched
+                .workspace_binding
+                .as_ref()
+                .and_then(|b| b.normalized_root_path.clone())
+        });
+    let workspace_created = execution.workspace_created;
+
+    Ok(Json(ExecuteTodoResponse {
+        todo: enriched,
+        workspace: resolved_ws,
+        normalized_root_path,
+        workspace_created,
+        execution,
     }))
 }

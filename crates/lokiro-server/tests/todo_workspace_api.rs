@@ -450,3 +450,192 @@ async fn todo_endpoints_enrich_antigravity_workspace_binding_statuses() {
     srv_handle.abort();
     ls_handle.abort();
 }
+
+#[tokio::test]
+async fn todo_api_filters_aliases_and_execute_persisted_todo_end_to_end() {
+    let tmp = TempDirGuard::new("lokiro-todo-api-exec");
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    // 1. Create bound workspace with a pinned Master Context doc + shared_lock isolation.
+    let alpha_dir = tmp.path.join("alpha-exec");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    let ws_alpha_id = create_ws_body(
+        addr,
+        json!({
+            "name": "Alpha Exec",
+            "root_path": alpha_dir.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        }),
+    )
+    .await;
+
+    let _doc = api_post(
+        addr,
+        &format!("/api/v1/workspaces/{ws_alpha_id}/context/docs"),
+        json!({
+            "slug": "todo-exec-rules",
+            "title": "To-Do Exec Rules",
+            "content": "Pinned invariant for automated todo execution.",
+            "pinned": true
+        }),
+        201,
+    )
+    .await;
+
+    // 2. Create a bound todo with mock_write_file metadata and verify mutation response includes
+    //    `workspace` and `normalized_root_path` alongside `item` and `workspace_binding`.
+    let created_bound = api_post(
+        addr,
+        "/api/v1/todos",
+        json!({
+            "title": "Generate release health check",
+            "description": "Verify workspace status and record artifact",
+            "priority": "p0",
+            "workspace_id": ws_alpha_id,
+            "metadata": {
+                "mock_write_file": {
+                    "relative_path": "artifacts/persisted_exec.txt",
+                    "content": "persisted-todo-executed"
+                }
+            }
+        }),
+        201,
+    )
+    .await;
+    let bound_todo_id = jid(&created_bound["item"]);
+    assert_eq!(created_bound["workspace"]["id"], ws_alpha_id);
+    assert!(created_bound["normalized_root_path"].as_str().is_some());
+
+    // 3. Create an unbound todo and test priority + q filters and frontend field aliases (`error_message`, `started_at`).
+    let created_unbound = api_post(
+        addr,
+        "/api/v1/todos",
+        json!({
+            "title": "Global security digest",
+            "description": "Summarize cross-repo advisories",
+            "priority": "p2",
+            "error_message": "initial-warning"
+        }),
+        201,
+    )
+    .await;
+    let unbound_todo_id = jid(&created_unbound["item"]);
+    assert_eq!(created_unbound["item"]["last_error"], "initial-warning");
+
+    let p0_search = api_get(addr, "/api/v1/todos?priority=p0&q=release+health").await;
+    assert_eq!(p0_search.as_array().unwrap().len(), 1);
+    assert_eq!(p0_search[0]["item"]["id"], bound_todo_id);
+
+    let ws_search = api_get(
+        addr,
+        &format!("/api/v1/workspaces/{ws_alpha_id}/todos?priority=p0&q=health"),
+    )
+    .await;
+    assert_eq!(ws_search.as_array().unwrap().len(), 1);
+
+    let aliased_patch = api_patch(
+        addr,
+        &format!("/api/v1/todos/{unbound_todo_id}"),
+        json!({
+            "error_message": null,
+            "started_at": "2026-12-23T08:00:00Z"
+        }),
+        200,
+    )
+    .await;
+    assert!(aliased_patch["item"]["last_error"].is_null());
+    assert!(aliased_patch["item"]["executed_at"].as_str().is_some());
+
+    // 4. Execute persisted bound todo via POST /api/v1/todos/{id}/execute -> completes, writes in
+    //    bound workspace, injects pinned context, persists summary/payload, and emits audit events.
+    let exec_bound = api_post(
+        addr,
+        &format!("/api/v1/todos/{bound_todo_id}/execute"),
+        json!({ "use_mock": true }),
+        200,
+    )
+    .await;
+    assert_eq!(exec_bound["execution"]["succeeded"], true);
+    assert_eq!(exec_bound["execution"]["workspace_id"], ws_alpha_id);
+    assert_eq!(exec_bound["item"]["status"], "completed");
+    assert!(exec_bound["item"]["result_summary"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(exec_bound["item"]["result_payload"]["succeeded"], true);
+    assert_eq!(exec_bound["workspace"]["id"], ws_alpha_id);
+    assert_eq!(
+        exec_bound["execution"]["raw_output"]["todo_context"]["pinned_context_injected"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(alpha_dir.join("artifacts/persisted_exec.txt")).unwrap(),
+        "persisted-todo-executed"
+    );
+
+    // 5. Execute persisted unbound todo with `working_path` override -> auto-creates workspace,
+    //    binds persisted todo in SQLite, and executes cleanly.
+    let beta_dir = tmp.path.join("beta-auto-exec");
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    let exec_by_path = api_post(
+        addr,
+        &format!("/api/v1/todos/{unbound_todo_id}/execute"),
+        json!({
+            "use_mock": true,
+            "working_path": beta_dir.to_string_lossy(),
+            "workspace_name": "Beta Auto Exec"
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(exec_by_path["execution"]["succeeded"], true);
+    assert_eq!(exec_by_path["workspace_created"], true);
+    let ws_beta_id = exec_by_path["item"]["workspace_id"].as_str().unwrap().to_string();
+    assert_eq!(exec_by_path["workspace"]["id"], ws_beta_id);
+    assert_eq!(exec_by_path["workspace_binding"]["workspace_name"], "Beta Auto Exec");
+    assert_eq!(exec_by_path["item"]["status"], "completed");
+
+    // 6. Execute truly unbound todo (no workspace) -> succeeds safely in isolated ReadOnly mode with zero FK errors.
+    let pure_unbound = api_post(
+        addr,
+        "/api/v1/todos",
+        json!({
+            "title": "Read-only standalone reminder",
+            "metadata": {
+                "mock_write_file": {
+                    "relative_path": "should_never_write.txt",
+                    "content": "forbidden"
+                }
+            }
+        }),
+        201,
+    )
+    .await;
+    let pure_unbound_id = jid(&pure_unbound["item"]);
+
+    let exec_unbound = api_post(
+        addr,
+        &format!("/api/v1/todos/{pure_unbound_id}/execute"),
+        json!({ "use_mock": true }),
+        200,
+    )
+    .await;
+    assert_eq!(exec_unbound["execution"]["succeeded"], true);
+    assert!(exec_unbound["item"]["workspace_id"].is_null());
+    assert!(exec_unbound["workspace_binding"].is_null());
+    assert_eq!(exec_unbound["item"]["status"], "completed");
+    assert_eq!(
+        exec_unbound["execution"]["raw_output"]["todo_context"]["isolation_mode"],
+        "read_only"
+    );
+
+    // 7. Invalid override (nonexistent workspace_id) returns 404 without corrupting todo status.
+    let bad_exec = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/todos/{pure_unbound_id}/execute"),
+        Some(json!({ "use_mock": true, "workspace_id": "ws-missing-exec" })),
+    )
+    .await;
+    assert_eq!(bad_exec.status, 404);
+    let unchanged = api_get(addr, &format!("/api/v1/todos/{pure_unbound_id}")).await;
+    assert_eq!(unchanged["item"]["status"], "completed");
+}

@@ -1627,6 +1627,7 @@ export function useLokiroStore() {
       if (backendMode === "live") {
         const updated = await lokiroApi.updateTodo(todoId, payload);
         setTodos((prev) => upsertById(prev, [updated]));
+        const boundWsId = resolveTodoWorkspaceId(updated);
         if (updated.workspace) {
           const isNewWs = !workspacesRef.current.some((ws) => ws.id === updated.workspace!.id);
           setWorkspaces((prev) => upsertById(prev, [updated.workspace!]));
@@ -1634,6 +1635,14 @@ export function useLokiroStore() {
             void refreshWorkspaceSummaries({ skipWorkspaceId: activeWorkspaceIdRef.current });
             void refreshAntigravityProjects({ silent: true });
           }
+        } else if (boundWsId && !workspacesRef.current.some((ws) => ws.id === boundWsId)) {
+          void lokiroApi
+            .listWorkspaces()
+            .then((wsList) => {
+              setWorkspaces(wsList);
+              void refreshAntigravityProjects({ silent: true });
+            })
+            .catch(() => {});
         }
         return updated;
       }
@@ -1733,6 +1742,7 @@ export function useLokiroStore() {
         const res = await lokiroApi.bindTodoWorkspace(todoId, payload);
         setTodos((prev) => upsertById(prev, [res.todo]));
 
+        const boundWsId = resolveTodoWorkspaceId(res.todo);
         if (res.workspace) {
           const isNewWs = Boolean(res.workspace_created) || !workspacesRef.current.some((ws) => ws.id === res.workspace!.id);
           setWorkspaces((prev) => upsertById(prev, [res.workspace!]));
@@ -1741,27 +1751,34 @@ export function useLokiroStore() {
             void refreshAntigravityProjects({ silent: true });
             void refreshWorkspaceSessions({ silent: true });
           }
-        } else if (res.todo.workspace_id && !workspacesRef.current.some((ws) => ws.id === res.todo.workspace_id)) {
+        } else if (boundWsId && (res.workspace_created || !workspacesRef.current.some((ws) => ws.id === boundWsId))) {
           void lokiroApi
             .listWorkspaces()
             .then((wsList) => {
               setWorkspaces(wsList);
+              void refreshWorkspaceSummaries({ skipWorkspaceId: activeWorkspaceIdRef.current });
               void refreshAntigravityProjects({ silent: true });
+              void refreshWorkspaceSessions({ silent: true });
             })
             .catch(() => {});
         }
 
-        if (res.workspace) {
+        if (boundWsId) {
+          const wsDisplayName =
+            res.workspace?.name ??
+            res.workspace_binding?.workspace_name ??
+            workspacesRef.current.find((ws) => ws.id === boundWsId)?.name ??
+            boundWsId;
           notify(
             "success",
             res.workspace_created
               ? tr(
-                  `已创建工作区 "${res.workspace.name}" 并绑定到待办 "${res.todo.title}"。`,
-                  `Created workspace "${res.workspace.name}" and bound todo "${res.todo.title}".`
+                  `已创建工作区 "${wsDisplayName}" 并绑定到待办 "${res.todo.title}"。`,
+                  `Created workspace "${wsDisplayName}" and bound todo "${res.todo.title}".`
                 )
               : tr(
-                  `已将待办 "${res.todo.title}" 绑定到工作区 "${res.workspace.name}"。`,
-                  `Bound todo "${res.todo.title}" to workspace "${res.workspace.name}".`
+                  `已将待办 "${res.todo.title}" 绑定到工作区 "${wsDisplayName}"。`,
+                  `Bound todo "${res.todo.title}" to workspace "${wsDisplayName}".`
                 )
           );
         } else {

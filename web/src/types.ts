@@ -533,11 +533,14 @@ export interface TodoItem {
   linked_task_id?: string | null;
   linked_run_id?: string | null;
   result_summary?: string | null;
+  result_payload?: Record<string, unknown>;
   error_message?: string | null;
+  last_error?: string | null;
   metadata?: Record<string, unknown>;
   created_at: string;
   updated_at: string;
   started_at?: string | null;
+  executed_at?: string | null;
   completed_at?: string | null;
 }
 
@@ -600,7 +603,9 @@ export interface UpdateTodoRequest {
   scheduled_at?: string | null;
   due_at?: string | null;
   result_summary?: string | null;
+  result_payload?: Record<string, unknown>;
   error_message?: string | null;
+  last_error?: string | null;
   metadata?: Record<string, unknown>;
 }
 
@@ -619,4 +624,44 @@ export interface BindTodoWorkspaceResponse {
   workspace_binding?: TodoWorkspaceBinding | null;
   workspace_created?: boolean;
   normalized_root_path?: string | null;
+}
+
+export interface ExecuteTodoRequest {
+  use_mock?: boolean;
+  provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  workspace_id?: string | null;
+  working_path?: string;
+  workspace_name?: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+  refresh?: boolean;
+}
+
+export interface TodoExecResult {
+  todo_id: string;
+  workspace_id?: string | null;
+  workspace_created: boolean;
+  normalized_root_path?: string | null;
+  antigravity_project_id?: string | null;
+  conversation_id?: string | null;
+  provider: AgentProvider;
+  transport: AgentTransport;
+  model?: string | null;
+  summary: string;
+  raw_output?: Record<string, unknown> | null;
+  duration_ms: number;
+  succeeded: boolean;
+  error?: string | null;
+}
+
+export interface ExecuteTodoResponse {
+  todo: TodoItemWithWorkspace;
+  workspace?: Workspace | null;
+  workspace_binding?: TodoWorkspaceBinding | null;
+  workspace_created: boolean;
+  normalized_root_path?: string | null;
+  execution: TodoExecResult;
 }

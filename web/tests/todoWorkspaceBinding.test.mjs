@@ -43,6 +43,7 @@ const {
   ApiError,
   lokiroApi,
   normalizeBindTodoWorkspaceResponse,
+  normalizeExecuteTodoResponse,
   normalizeTodoItem,
 } = await import("../src/api/client.ts");
 
@@ -1211,4 +1212,143 @@ test("accumulateWsEventRefresh sets batch.todos = true for todo.* WebSocket even
   );
   assert.equal(otherBatch.tasks, true);
   assert.equal(otherBatch.todos, false);
+});
+
+// ---------------------------------------------------------------------------
+// 9. Cross-child backend wire contract ({ item, workspace_binding, workspace_created, execution })
+// ---------------------------------------------------------------------------
+
+test("lokiroApi Todo client normalizes canonical Rust { item, workspace_binding } envelopes, aliases, and executeTodo", async () => {
+  const ws = makeWorkspace({
+    id: "ws-rust-alpha",
+    name: "Alpha Repo",
+    root_path: "D:/repos/alpha",
+    antigravity_project_id: "outside-of-project",
+  });
+  const rustItem = {
+    id: "todo-rust-1",
+    workspace_id: ws.id,
+    title: "Audit alpha migrations",
+    description: "Check SQLite WAL migration 0013",
+    source: "webhook",
+    status: "failed",
+    priority: "p0",
+    result_summary: "Ran migration smoke check",
+    result_payload: { checked: 4 },
+    last_error: "Simulated timeout",
+    created_at: "2026-12-23T07:00:00Z",
+    updated_at: "2026-12-23T07:05:00Z",
+    executed_at: "2026-12-23T07:01:00Z",
+    completed_at: "2026-12-23T07:05:00Z",
+  };
+  const rustBinding = {
+    workspace_id: ws.id,
+    workspace_name: "Alpha Repo",
+    normalized_root_path: "D:/repos/alpha",
+    antigravity_project_id: "outside-of-project",
+    project_binding_status: "bound",
+  };
+
+  // 1. listTodos unwraps Rust Vec<TodoItemWithWorkspace> (`[{ item, workspace_binding }]`)
+  await withMockFetch(
+    async () => jsonResponse([{ item: rustItem, workspace_binding: rustBinding }]),
+    async () => {
+      const items = await lokiroApi.listTodos({ workspace_id: ws.id, priority: "p0", q: "alpha" });
+      assert.equal(items.length, 1);
+      assert.equal(items[0].id, "todo-rust-1");
+      assert.equal(items[0].title, "Audit alpha migrations");
+      assert.equal(items[0].workspace_id, ws.id);
+      assert.equal(items[0].error_message, "Simulated timeout");
+      assert.equal(items[0].last_error, "Simulated timeout");
+      assert.equal(items[0].started_at, "2026-12-23T07:01:00Z");
+      assert.equal(items[0].executed_at, "2026-12-23T07:01:00Z");
+      assert.deepEqual(items[0].result_payload, { checked: 4 });
+      assert.equal(items[0].workspace_binding?.workspace_id, ws.id);
+      assert.equal(items[0].workspace_binding?.root_path, "D:/repos/alpha");
+      assert.equal(items[0].workspace_binding?.normalized_root_path, "D:/repos/alpha");
+      assert.equal(items[0].workspace_binding?.project_binding_status, "bound");
+    }
+  );
+
+  // 2. bindTodoWorkspace unwraps Rust TodoWorkspaceMutationResponse (with AND without embedded `workspace`)
+  const bindMinimal = normalizeBindTodoWorkspaceResponse({
+    item: rustItem,
+    workspace_binding: rustBinding,
+    workspace_created: true,
+  });
+  assert.equal(bindMinimal.todo.id, "todo-rust-1");
+  assert.equal(bindMinimal.todo.workspace_id, ws.id);
+  assert.equal(bindMinimal.workspace_created, true);
+  assert.equal(bindMinimal.normalized_root_path, "D:/repos/alpha");
+  assert.equal(bindMinimal.workspace_binding?.root_path, "D:/repos/alpha");
+
+  const bindEnriched = normalizeBindTodoWorkspaceResponse({
+    item: rustItem,
+    workspace_binding: rustBinding,
+    workspace: ws,
+    normalized_root_path: "D:/repos/alpha",
+    workspace_created: false,
+  });
+  assert.equal(bindEnriched.workspace?.id, ws.id);
+  assert.equal(bindEnriched.todo.workspace?.id, ws.id);
+  assert.equal(bindEnriched.workspace_created, false);
+
+  // 3. executeTodo posts to /api/v1/todos/:todoId/execute and unwraps ExecuteTodoResponse
+  await withMockFetch(
+    async () =>
+      jsonResponse({
+        item: { ...rustItem, status: "completed", last_error: null },
+        workspace_binding: rustBinding,
+        workspace: ws,
+        normalized_root_path: "D:/repos/alpha",
+        workspace_created: false,
+        execution: {
+          todo_id: "todo-rust-1",
+          workspace_id: ws.id,
+          workspace_created: false,
+          normalized_root_path: "D:/repos/alpha",
+          antigravity_project_id: "outside-of-project",
+          provider: "mock",
+          transport: "in_process",
+          summary: "Mock execution completed",
+          duration_ms: 42,
+          succeeded: true,
+          error: null,
+        },
+      }),
+    async (calls) => {
+      const execRes = await lokiroApi.executeTodo("todo-rust-1", { use_mock: true });
+      assert.equal(calls[0].method, "POST");
+      assert.equal(calls[0].url, "/api/v1/todos/todo-rust-1/execute");
+      assert.deepEqual(calls[0].parsedBody, { use_mock: true });
+      assert.equal(execRes.todo.id, "todo-rust-1");
+      assert.equal(execRes.todo.status, "completed");
+      assert.equal(execRes.todo.error_message, null);
+      assert.equal(execRes.workspace?.id, ws.id);
+      assert.equal(execRes.execution.succeeded, true);
+      assert.equal(execRes.execution.provider, "mock");
+      assert.equal(execRes.execution.duration_ms, 42);
+    }
+  );
+
+  // 4. Direct normalizeExecuteTodoResponse handles unbound read-only execution
+  const unboundExec = normalizeExecuteTodoResponse({
+    item: { ...rustItem, workspace_id: null, status: "completed", last_error: null },
+    workspace_created: false,
+    execution: {
+      todo_id: "todo-rust-1",
+      workspace_id: null,
+      workspace_created: false,
+      provider: "mock",
+      transport: "in_process",
+      summary: "Unbound ok",
+      duration_ms: 12,
+      succeeded: true,
+      error: null,
+    },
+  });
+  assert.equal(unboundExec.todo.workspace_id, null);
+  assert.equal(unboundExec.workspace, null);
+  assert.equal(unboundExec.workspace_binding, null);
+  assert.equal(unboundExec.execution.succeeded, true);
 });

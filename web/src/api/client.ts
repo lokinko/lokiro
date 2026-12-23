@@ -5,14 +5,14 @@ import type {
   CreateSubtaskRequest, CreateSubtaskResponse, CreateTaskByPathRequest, CreateTaskByPathResponse, CreateTaskRequest,
   CreateTodoRequest, CreateWorkspaceRequest, DashboardRange, DashboardSnapshot, DecomposeBatchRequest,
   DecomposeBatchResponse, DecomposeTaskRequest, DecomposeTaskResponse, DiscussionChannel, DiscussionMessage,
-  FileLease, GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest,
+  ExecuteTodoRequest, ExecuteTodoResponse, FileLease, GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest,
   InitConnectorsResponse, ListDirectoriesResponse, ListTodosQuery, LlmUsageRecord, MasterContextDoc,
   MasterContextRevision, PickDirectoryRequest, PickDirectoryResponse, PostChannelMessageRequest,
   PostTaskSessionMessageRequest, PostTaskSessionMessageResponse, ResolveApprovalRequest, ResolvePatchProposalRequest,
   ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest, ResolveWorkspaceResult,
   RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse, SummarizePendingApprovalsRequest,
   SummarizePendingApprovalsResponse, TaskContextPacketPreview, TaskEdge, TaskNode, TaskSessionDetail,
-  TodoItemWithWorkspace, TodoWorkspaceBinding, UpdateConnectorProfileRequest, UpdateContextDocRequest,
+  TodoExecResult, TodoItemWithWorkspace, TodoWorkspaceBinding, UpdateConnectorProfileRequest, UpdateContextDocRequest,
   UpdateRunModeRequest, UpdateTaskRequest, UpdateTodoRequest, UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail,
   Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse, WorkspaceSessionGroup, WorkspaceSessionsResponse,
   WorktreeMergeConflict,
@@ -116,27 +116,91 @@ function unwrapArray<T>(raw: unknown, key: string): T[] {
   return [];
 }
 
+function normalizeTodoWorkspaceBinding(
+  rawBinding: unknown,
+  workspace: Workspace | null,
+  fallbackWorkspaceId: string | null
+): TodoWorkspaceBinding | null {
+  if (!rawBinding || typeof rawBinding !== "object") return null;
+  const b = rawBinding as Record<string, unknown>;
+  const workspaceId =
+    (typeof b.workspace_id === "string" && b.workspace_id.trim() ? b.workspace_id : null) ??
+    workspace?.id ??
+    fallbackWorkspaceId ??
+    "";
+  const normalizedRootPath =
+    (typeof b.normalized_root_path === "string" && b.normalized_root_path.trim()
+      ? b.normalized_root_path
+      : null) ??
+    (typeof b.root_path === "string" && b.root_path.trim() ? b.root_path : null) ??
+    workspace?.root_path ??
+    "";
+  const rootPath =
+    (typeof b.root_path === "string" && b.root_path.trim() ? b.root_path : null) ??
+    workspace?.root_path ??
+    normalizedRootPath;
+  const workspaceName =
+    (typeof b.workspace_name === "string" && b.workspace_name.trim() ? b.workspace_name : null) ??
+    workspace?.name ??
+    workspaceId;
+
+  return {
+    ...(b as unknown as TodoWorkspaceBinding),
+    workspace_id: workspaceId,
+    workspace_name: workspaceName,
+    root_path: rootPath,
+    normalized_root_path: normalizedRootPath,
+    default_isolation: (b.default_isolation as TodoWorkspaceBinding["default_isolation"]) ?? workspace?.default_isolation,
+    default_run_mode: (b.default_run_mode as TodoWorkspaceBinding["default_run_mode"]) ?? workspace?.default_run_mode,
+    antigravity_project_id:
+      b.antigravity_project_id !== undefined
+        ? (b.antigravity_project_id as string | null)
+        : workspace?.antigravity_project_id ?? null,
+  };
+}
+
 /**
- * Normalizes a Todo response from either a flat `TodoItemWithWorkspace` object (`#[serde(flatten)]`)
- * or a wrapped `{ todo, workspace, workspace_binding }` envelope into a single `TodoItemWithWorkspace`.
+ * Normalizes a Todo response from:
+ * 1. Canonical Rust `TodoItemWithWorkspace` / `TodoWorkspaceMutationResponse` (`{ item, workspace_binding, workspace? }`),
+ * 2. Wrapped `{ todo, workspace, workspace_binding }` envelopes (including `{ todo: { item, workspace_binding } }`), or
+ * 3. Flat `TodoItemWithWorkspace` objects
+ * into a single canonical `TodoItemWithWorkspace`.
  */
 export function normalizeTodoItem(raw: unknown): TodoItemWithWorkspace {
   const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const nestedItem =
+    obj.item && typeof obj.item === "object" ? (obj.item as Record<string, unknown>) : null;
   const nestedTodo =
-    obj.todo && typeof obj.todo === "object" ? (obj.todo as Record<string, unknown>) : null;
-  const base = (nestedTodo ?? obj) as unknown as TodoItemWithWorkspace;
+    !nestedItem && obj.todo && typeof obj.todo === "object"
+      ? (obj.todo as Record<string, unknown>)
+      : null;
+  const deeplyNestedItem =
+    nestedTodo && nestedTodo.item && typeof nestedTodo.item === "object"
+      ? (nestedTodo.item as Record<string, unknown>)
+      : null;
+
+  const base = (deeplyNestedItem ?? nestedItem ?? nestedTodo ?? obj) as unknown as TodoItemWithWorkspace;
   const workspace =
     (obj.workspace as Workspace | null | undefined) ??
     (nestedTodo?.workspace as Workspace | null | undefined) ??
+    (nestedItem?.workspace as Workspace | null | undefined) ??
     base.workspace ??
     null;
-  const workspaceBinding =
-    (obj.workspace_binding as TodoWorkspaceBinding | null | undefined) ??
-    (nestedTodo?.workspace_binding as TodoWorkspaceBinding | null | undefined) ??
+  const rawBinding =
+    obj.workspace_binding ??
+    nestedTodo?.workspace_binding ??
+    nestedItem?.workspace_binding ??
     base.workspace_binding ??
     null;
+  const rawBindingWsId =
+    rawBinding && typeof rawBinding === "object" && typeof (rawBinding as Record<string, unknown>).workspace_id === "string"
+      ? ((rawBinding as Record<string, unknown>).workspace_id as string)
+      : null;
   const resolvedWorkspaceId =
-    base.workspace_id ?? workspaceBinding?.workspace_id ?? workspace?.id ?? null;
+    base.workspace_id ?? rawBindingWsId ?? workspace?.id ?? null;
+  const workspaceBinding = normalizeTodoWorkspaceBinding(rawBinding, workspace, resolvedWorkspaceId);
+  const errorMessage = base.error_message ?? base.last_error ?? null;
+  const startedAt = base.started_at ?? base.executed_at ?? null;
 
   return {
     ...base,
@@ -144,18 +208,25 @@ export function normalizeTodoItem(raw: unknown): TodoItemWithWorkspace {
     workspace_id: resolvedWorkspaceId,
     workspace,
     workspace_binding: workspaceBinding,
+    error_message: errorMessage,
+    last_error: errorMessage,
+    started_at: startedAt,
+    executed_at: startedAt,
   };
 }
 
 /**
- * Normalizes `POST /api/v1/todos/:todoId/bind-workspace` responses across wrapped and flat forms.
+ * Normalizes `POST /api/v1/todos/:todoId/bind-workspace` responses across Rust `{ item, workspace_binding, workspace_created }`
+ * and wrapped/flat `{ todo, workspace, workspace_binding }` forms.
  */
 export function normalizeBindTodoWorkspaceResponse(raw: unknown): BindTodoWorkspaceResponse {
   const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const todo = normalizeTodoItem(raw);
   const workspace = (obj.workspace as Workspace | null | undefined) ?? todo.workspace ?? null;
   const workspaceBinding =
-    (obj.workspace_binding as TodoWorkspaceBinding | null | undefined) ?? todo.workspace_binding ?? null;
+    normalizeTodoWorkspaceBinding(obj.workspace_binding, workspace, todo.workspace_id ?? null) ??
+    todo.workspace_binding ??
+    null;
   const normalizedRootPath =
     (typeof obj.normalized_root_path === "string" ? obj.normalized_root_path : null) ??
     workspaceBinding?.normalized_root_path ??
@@ -168,6 +239,22 @@ export function normalizeBindTodoWorkspaceResponse(raw: unknown): BindTodoWorksp
     workspace_binding: workspaceBinding,
     workspace_created: Boolean(obj.workspace_created),
     normalized_root_path: normalizedRootPath,
+  };
+}
+
+/**
+ * Normalizes `POST /api/v1/todos/:todoId/execute` responses into a canonical `ExecuteTodoResponse`.
+ */
+export function normalizeExecuteTodoResponse(raw: unknown): ExecuteTodoResponse {
+  const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const bound = normalizeBindTodoWorkspaceResponse(raw);
+  return {
+    todo: bound.todo,
+    workspace: bound.workspace ?? null,
+    workspace_binding: bound.workspace_binding ?? null,
+    workspace_created: Boolean(bound.workspace_created),
+    normalized_root_path: bound.normalized_root_path ?? null,
+    execution: (obj.execution ?? {}) as TodoExecResult,
   };
 }
 
@@ -400,5 +487,12 @@ export const lokiroApi = {
   ): Promise<BindTodoWorkspaceResponse> =>
     normalizeBindTodoWorkspaceResponse(
       await post<unknown>(`/api/v1/todos/${enc(todoId)}/bind-workspace`, payload)
+    ),
+  executeTodo: async (
+    todoId: string,
+    payload: ExecuteTodoRequest = {}
+  ): Promise<ExecuteTodoResponse> =>
+    normalizeExecuteTodoResponse(
+      await post<unknown>(`/api/v1/todos/${enc(todoId)}/execute`, payload, 180_000)
     ),
 };

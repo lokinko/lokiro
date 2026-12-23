@@ -475,3 +475,79 @@ async fn consolidate_duplicate_path_workspaces_migrates_todo_items() {
     assert_eq!(ws_todos[0].id, "todo-dup");
     assert_eq!(ws_todos[1].id, "todo-primary");
 }
+
+#[tokio::test]
+async fn list_todos_supports_priority_and_escaped_text_search_filters() {
+    let store = Store::in_memory().await.unwrap();
+    store
+        .create_workspace(make_workspace("ws-search", "/tmp/todo-search"))
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let mut t1 = make_todo(
+        "t-search-1",
+        Some("ws-search"),
+        "Audit 100%_WAL lock contention",
+        TodoStatus::Pending,
+        TodoPriority::P0,
+        now,
+    );
+    t1.source = "ci_webhook".to_string();
+    store.create_todo(t1).await.unwrap();
+
+    let mut t2 = make_todo(
+        "t-search-2",
+        Some("ws-search"),
+        "Check routine digest",
+        TodoStatus::Pending,
+        TodoPriority::P2,
+        now + Duration::seconds(1),
+    );
+    t2.description = "Reviews weekly SQLite telemetry metrics".to_string();
+    t2.source = "cron".to_string();
+    store.create_todo(t2).await.unwrap();
+
+    // Priority filter
+    let p0_only = store
+        .list_todos(TodoListFilter {
+            priority: Some(TodoPriority::P0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(p0_only.len(), 1);
+    assert_eq!(p0_only[0].id, "t-search-1");
+
+    // Case-insensitive search across description & escaped LIKE wildcards (`%` and `_`)
+    let by_desc = store
+        .list_todos(TodoListFilter {
+            workspace_id: Some("ws-search".to_string()),
+            q: Some("sqlite telemetry".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_desc.len(), 1);
+    assert_eq!(by_desc[0].id, "t-search-2");
+
+    let by_escaped = store
+        .list_todos(TodoListFilter {
+            q: Some("100%_wal".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_escaped.len(), 1);
+    assert_eq!(by_escaped[0].id, "t-search-1");
+
+    let by_source = store
+        .list_todos(TodoListFilter {
+            q: Some("CI_WEBHOOK".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_source.len(), 1);
+    assert_eq!(by_source[0].id, "t-search-1");
+}

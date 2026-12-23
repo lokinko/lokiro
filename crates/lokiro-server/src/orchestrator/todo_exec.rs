@@ -1356,6 +1356,170 @@ pub async fn execute_todo_in_workspace(
     }
 }
 
+/// Execution options for [`execute_persisted_todo`].
+#[derive(Debug, Clone, Default)]
+pub struct ExecutePersistedTodoOptions {
+    /// Optional workspace override; when `None`, uses the persisted `todo.workspace_id` (or `Unbound`).
+    pub workspace_target_override: Option<TodoWorkspaceTarget>,
+    /// Optional model/provider/effort override; falls back to `todo.preferred_provider` when unset.
+    pub model_override: Option<OrchestratorModelOverride>,
+    /// When `true`, executes via the deterministic in-process mock adapter.
+    pub use_mock: bool,
+}
+
+/// Loads a persisted [`lokiro_core::TodoItem`], marks it `running`, executes it inside its
+/// bound workspace (or isolated read-only unbound sandbox) via [`execute_todo_in_workspace`],
+/// and persists the final status, workspace binding (if resolved from `working_path`), summary,
+/// payload, and error back to `todo_items`.
+pub async fn execute_persisted_todo(
+    state: &AppState,
+    todo_id: &str,
+    opts: ExecutePersistedTodoOptions,
+) -> LokiroResult<(lokiro_core::TodoItem, TodoExecResult)> {
+    let todo = state.store.get_todo(todo_id).await?;
+
+    // Validate explicit target overrides before mutating persisted status so invalid requests
+    // fail cleanly without leaving the todo marked `failed`.
+    if let Some(ref target) = opts.workspace_target_override {
+        match target {
+            TodoWorkspaceTarget::WorkspaceId(raw_id) => {
+                let trimmed = raw_id.trim();
+                if trimmed.is_empty() {
+                    return Err(LokiroError::Validation(
+                        "workspace_id must not be empty".to_string(),
+                    ));
+                }
+                let _ = state.store.get_workspace(trimmed).await?;
+            }
+            TodoWorkspaceTarget::WorkingPath { path, .. } => {
+                if path.trim().is_empty() {
+                    return Err(LokiroError::Validation(
+                        "working_path must not be empty".to_string(),
+                    ));
+                }
+            }
+            TodoWorkspaceTarget::Unbound => {}
+        }
+    }
+
+    let workspace_target = opts.workspace_target_override.unwrap_or_else(|| {
+        todo.workspace_id
+            .clone()
+            .map(TodoWorkspaceTarget::WorkspaceId)
+            .unwrap_or(TodoWorkspaceTarget::Unbound)
+    });
+
+    let model_override = if opts.use_mock {
+        opts.model_override
+    } else {
+        match (opts.model_override, todo.preferred_provider) {
+            (Some(mut ov), Some(pref)) => {
+                if ov.provider.is_none() {
+                    ov.provider = Some(pref);
+                }
+                Some(ov)
+            }
+            (Some(ov), None) => Some(ov),
+            (None, Some(pref)) => Some(OrchestratorModelOverride {
+                provider: Some(pref),
+                model: None,
+                effort: None,
+            }),
+            (None, None) => None,
+        }
+    };
+
+    let started_at = Utc::now();
+    let _ = state
+        .store
+        .update_todo(
+            &todo.id,
+            lokiro_store::TodoUpdatePatch {
+                status: Some(lokiro_core::TodoStatus::Running),
+                last_error: Some(None),
+                executed_at: Some(Some(started_at)),
+                completed_at: Some(None),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let exec_req = TodoExecRequest {
+        todo_id: todo.id.clone(),
+        title: todo.title.clone(),
+        description: todo.description.clone(),
+        source: todo.source.clone(),
+        workspace_target,
+        model_override,
+        use_mock: opts.use_mock,
+        metadata: todo.metadata.clone(),
+    };
+
+    match execute_todo_in_workspace(state, exec_req).await {
+        Ok(exec_res) => {
+            let final_status = if exec_res.succeeded {
+                lokiro_core::TodoStatus::Completed
+            } else {
+                lokiro_core::TodoStatus::Failed
+            };
+            let ws_patch = if exec_res.workspace_id != todo.workspace_id {
+                Some(exec_res.workspace_id.clone())
+            } else {
+                None
+            };
+            let summary_patch = if exec_res.summary.trim().is_empty() {
+                None
+            } else {
+                Some(Some(exec_res.summary.clone()))
+            };
+            let result_payload = json!({
+                "provider": exec_res.provider,
+                "transport": exec_res.transport,
+                "model": exec_res.model,
+                "conversation_id": exec_res.conversation_id,
+                "workspace_id": exec_res.workspace_id,
+                "workspace_created": exec_res.workspace_created,
+                "normalized_root_path": exec_res.normalized_root_path,
+                "antigravity_project_id": exec_res.antigravity_project_id,
+                "duration_ms": exec_res.duration_ms,
+                "succeeded": exec_res.succeeded,
+                "raw_output": exec_res.raw_output,
+            });
+            let updated = state
+                .store
+                .update_todo(
+                    &todo.id,
+                    lokiro_store::TodoUpdatePatch {
+                        workspace_id: ws_patch,
+                        status: Some(final_status),
+                        result_summary: summary_patch,
+                        result_payload: Some(result_payload),
+                        last_error: Some(exec_res.error.clone()),
+                        completed_at: Some(Some(Utc::now())),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            Ok((updated, exec_res))
+        }
+        Err(err) => {
+            let _ = state
+                .store
+                .update_todo(
+                    &todo.id,
+                    lokiro_store::TodoUpdatePatch {
+                        status: Some(lokiro_core::TodoStatus::Failed),
+                        last_error: Some(Some(err.to_string())),
+                        completed_at: Some(Some(Utc::now())),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

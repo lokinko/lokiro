@@ -42,7 +42,25 @@ pub struct TodoListFilter {
     pub workspace_id: Option<String>,
     pub unbound_only: bool,
     pub status: Option<TodoStatus>,
+    pub priority: Option<TodoPriority>,
+    pub q: Option<String>,
     pub limit: Option<usize>,
+}
+
+fn escape_sql_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.to_lowercase().chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('%');
+    out
 }
 
 fn row_to_todo(row: &SqliteRow) -> LokiroResult<TodoItem> {
@@ -238,6 +256,21 @@ impl Store {
             str_binds.push(status.as_str().to_string());
         }
 
+        if let Some(priority) = filter.priority {
+            sql.push_str(" AND priority = ?");
+            str_binds.push(priority.as_str().to_string());
+        }
+
+        if let Some(query) = clean_opt_str(filter.q.as_deref()) {
+            let pattern = escape_sql_like_pattern(&query);
+            sql.push_str(
+                " AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(description) LIKE ? ESCAPE '\\' OR LOWER(source) LIKE ? ESCAPE '\\')",
+            );
+            str_binds.push(pattern.clone());
+            str_binds.push(pattern.clone());
+            str_binds.push(pattern);
+        }
+
         sql.push_str(" ORDER BY priority ASC, created_at ASC, id ASC");
         if filter.limit.is_some() {
             sql.push_str(" LIMIT ?");
@@ -270,6 +303,8 @@ impl Store {
             workspace_id: Some(workspace_id.to_string()),
             unbound_only: false,
             status,
+            priority: None,
+            q: None,
             limit,
         })
         .await

@@ -130,6 +130,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/todos", get(list_todos).post(create_todo))
         .route("/api/v1/todos/{todo_id}", get(get_todo).patch(update_todo).delete(delete_todo))
         .route("/api/v1/todos/{todo_id}/bind-workspace", post(bind_todo_workspace))
+        .route("/api/v1/todos/{todo_id}/execute", post(execute_todo))
         .route("/api/v1/workspaces/{id}/todos", get(list_workspace_todos).post(create_workspace_todo))
 }
 
