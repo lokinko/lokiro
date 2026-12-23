@@ -490,8 +490,11 @@ test("WS refresh batcher, auditReducer, taskActivity, and compiledPlanPreview su
 
   // 4. compiledPlanPreview exposes priorityLevel on TaskPreviewItem
   const demo = createDemoSnapshot();
-  const boostedTasks = demo.tasks.map((task, i) =>
-    i === 0 ? { ...task, priority: 100, metadata: { ...task.metadata, priority_level: "P0" } } : task
+  const targetTaskId = demo.runs[0].compiled_plan.tasks[0].task_id;
+  const boostedTasks = demo.tasks.map((task) =>
+    task.id === targetTaskId
+      ? { ...task, priority: 100, metadata: { ...task.metadata, priority_level: "P0" } }
+      : task
   );
   const preview = buildCompiledPlanPreview({
     plan: demo.runs[0].compiled_plan,
@@ -503,7 +506,7 @@ test("WS refresh batcher, auditReducer, taskActivity, and compiledPlanPreview su
     resetDoneTasks: false,
     locale: "en",
   });
-  const firstTask = preview.tasks.find((item) => item.taskId === boostedTasks[0].id);
+  const firstTask = preview.tasks.find((item) => item.taskId === targetTaskId);
   assert.ok(firstTask);
   assert.equal(firstTask.priorityLevel, "P0");
   assert.equal(firstTask.priority, 100);

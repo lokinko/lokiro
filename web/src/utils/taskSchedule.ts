@@ -278,7 +278,7 @@ export function validateScheduleLocal(
       error: null,
       next_runs: [iso],
       next_run_at: iso,
-      summary: formatScheduleSummary({ enabled: true, kind: "once", run_at: iso }, "en"),
+      summary: formatScheduleSummary({ kind: "once", run_at: iso }, "en"),
     };
   }
 
@@ -301,7 +301,7 @@ export function validateScheduleLocal(
       error: null,
       next_runs: nextRuns,
       next_run_at: nextRuns[0] ?? null,
-      summary: formatScheduleSummary({ enabled: true, kind: "interval", interval_seconds: sec }, "en"),
+      summary: formatScheduleSummary({ kind: "interval", interval_seconds: sec }, "en"),
     };
   }
 
@@ -316,7 +316,7 @@ export function validateScheduleLocal(
       error: null,
       next_runs: res.nextRuns,
       next_run_at: res.nextRuns[0] ?? null,
-      summary: formatScheduleSummary({ enabled: true, kind: "cron", cron_expr: expr }, "en"),
+      summary: formatScheduleSummary({ kind: "cron", cron_expr: expr }, "en"),
     };
   }
 

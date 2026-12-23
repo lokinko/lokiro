@@ -188,11 +188,11 @@ export function matchesPriorityFilter(
   selectedLevels?: ReadonlySet<PriorityLevel> | readonly PriorityLevel[] | null
 ): boolean {
   if (!selectedLevels) return true;
-  if (selectedLevels instanceof Set) {
-    if (selectedLevels.size === 0) return true;
-    return selectedLevels.has(resolveTaskPriorityLevel(task));
+  if (Array.isArray(selectedLevels)) {
+    if (selectedLevels.length === 0) return true;
+    return selectedLevels.includes(resolveTaskPriorityLevel(task));
   }
-  if (selectedLevels.length === 0) return true;
-  const level = resolveTaskPriorityLevel(task);
-  return selectedLevels.includes(level);
+  const set = selectedLevels as ReadonlySet<PriorityLevel>;
+  if (set.size === 0) return true;
+  return set.has(resolveTaskPriorityLevel(task));
 }
