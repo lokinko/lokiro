@@ -21,9 +21,9 @@ use lokiro_core::{
 use crate::adapter::{
     AdapterEvent, ApprovalDecision, BoxFuture, CancelRegistry, EventSink, ExecutionContext,
     ExecutionOutcome, RuntimeAdapter, RuntimeApprovalRequest, RuntimeHealth, SessionContinuation,
-    build_resolved_command, command_for_resolved_path, detect_local_runtimes,
-    extract_json_error_message, finalize_usage_stats, find_binary_in_path, insert_conversation_id,
-    resolve_binary_path, run_streaming_cli_child, strip_system_prefix,
+    apply_working_dir_switch_context, build_resolved_command, command_for_resolved_path,
+    detect_local_runtimes, extract_json_error_message, finalize_usage_stats, find_binary_in_path,
+    insert_conversation_id, resolve_binary_path, run_streaming_cli_child, strip_system_prefix,
 };
 use crate::{TtlCache, non_empty_trimmed};
 
@@ -803,7 +803,7 @@ impl CodexExecAdapter {
 
     pub fn compose_prompt(ctx: &ExecutionContext) -> String {
         let sys = ctx.system_prompt.as_deref().and_then(non_empty_trimmed);
-        match (&ctx.session_continuation, sys) {
+        let base = match (&ctx.session_continuation, sys) {
             (None, Some(prefix)) => {
                 if ctx.prompt.trim_start().starts_with(prefix) {
                     ctx.prompt.clone()
@@ -815,7 +815,8 @@ impl CodexExecAdapter {
             }
             (Some(_), Some(_)) => strip_system_prefix(sys, &ctx.prompt).to_string(),
             (_, None) => ctx.prompt.clone(),
-        }
+        };
+        apply_working_dir_switch_context(ctx, base)
     }
 
     pub fn build_args(ctx: &ExecutionContext) -> Vec<String> {
@@ -1495,7 +1496,10 @@ impl CodexAppServerAdapter {
     }
 
     pub fn effective_turn_prompt(ctx: &ExecutionContext) -> String {
-        strip_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt).to_string()
+        apply_working_dir_switch_context(
+            ctx,
+            strip_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt).to_string(),
+        )
     }
 
     pub fn build_turn_start_request(thread_id: &str, prompt: &str) -> Value {
@@ -1571,11 +1575,18 @@ impl CodexAppServerAdapter {
             }
         };
 
+        let resumed_thread_id = match &ctx.session_continuation {
+            Some(SessionContinuation::Resume { session_id }) => non_empty_trimmed(session_id),
+            _ => None,
+        };
         let thread_id = thread_resp
             .get("thread")
             .and_then(|t| t.get("id"))
             .or_else(|| thread_resp.get("threadId"))
+            .or_else(|| thread_resp.get("thread_id"))
             .and_then(Value::as_str)
+            .and_then(non_empty_trimmed)
+            .or(resumed_thread_id)
             .ok_or_else(|| LokiroError::Runtime("codex app-server thread/start missing threadId".into()))?
             .to_string();
         let mut active_model = thread_resp

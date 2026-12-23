@@ -366,7 +366,7 @@ macro_rules! row_mapper {
 
 row_mapper!(row_to_workspace(row) -> Workspace {
     s: [id, name, root_path], os: [description], parsed: [default_isolation],
-    parsed_or_default: [default_run_mode], dt: [created_at, updated_at];
+    parsed_or_default: [default_run_mode, default_execution_mode], dt: [created_at, updated_at];
     antigravity_project_id: clean_opt_str(row.try_get::<Option<String>, _>("antigravity_project_id").ok().flatten().as_deref()),
 });
 row_mapper!(row_to_doc -> MasterContextDoc {
@@ -391,7 +391,7 @@ row_mapper!(row_to_edge -> TaskEdge {
 });
 row_mapper!(row_to_run -> WorkflowRun {
     s: [id, workspace_id, plan_hash, triggered_by], jsuf: [compiled_plan],
-    parsed: [status], parsed_or_default: [run_mode], dt: [created_at], odt: [started_at, finished_at]
+    parsed: [status], parsed_or_default: [run_mode, execution_mode], dt: [created_at], odt: [started_at, finished_at]
 });
 row_mapper!(row_to_run_step -> RunStep {
     s: [id, run_id, task_id], os: [agent_id, worktree_path, diff_summary, handoff_summary, error_message], parsed: [status], odt: [started_at, finished_at]
@@ -488,4 +488,53 @@ pub fn collect_cascade_delete_task_ids(root_task_id: &str, tasks: &[(String, Opt
         }
     }
     ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lokiro_core::{ExecutionMode, IsolationMode, RunMode};
+
+    #[tokio::test]
+    async fn row_mappers_default_execution_mode_when_legacy_columns_are_absent() {
+        let pool = crate::db::init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let now = fmt_dt(Utc::now());
+
+        // Simulate a legacy workspaces SELECT row lacking `default_execution_mode` and `default_run_mode`.
+        let ws_row = sqlx::query(
+            "SELECT 'ws-legacy' AS id, 'Legacy' AS name, '/tmp/legacy' AS root_path, NULL AS description, 'git_worktree' AS default_isolation, ? AS created_at, ? AS updated_at",
+        )
+        .bind(&now)
+        .bind(&now)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let ws = row_to_workspace(&ws_row).unwrap();
+        assert_eq!(ws.default_isolation, IsolationMode::GitWorktree);
+        assert_eq!(ws.default_run_mode, RunMode::Default);
+        assert_eq!(ws.default_execution_mode, ExecutionMode::SequentialSingleWindow);
+
+        // Simulate a legacy workflow_runs SELECT row lacking `execution_mode` and `run_mode`.
+        let plan_json = json!({
+            "plan_hash": "hash-legacy",
+            "workspace_id": "ws-legacy",
+            "entry_task_ids": [],
+            "included_task_ids": [],
+            "has_errors": false,
+            "compiled_at": now
+        })
+        .to_string();
+        let run_row = sqlx::query(
+            "SELECT 'run-legacy' AS id, 'ws-legacy' AS workspace_id, 'hash-legacy' AS plan_hash, ? AS compiled_plan_json, 'running' AS status, 'human_director' AS triggered_by, ? AS started_at, NULL AS finished_at, ? AS created_at",
+        )
+        .bind(&plan_json)
+        .bind(&now)
+        .bind(&now)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let run = row_to_run(&run_row).unwrap();
+        assert_eq!(run.run_mode, RunMode::Default);
+        assert_eq!(run.execution_mode, ExecutionMode::SequentialSingleWindow);
+    }
 }

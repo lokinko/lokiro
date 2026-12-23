@@ -6,8 +6,8 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use lokiro_core::{
-    AgentInfo, AgentStatus, ApprovalKind, ApprovalRequest, ApprovalStatus, AuditEvent, ConnectorProfile, DiscussionChannel, DiscussionMessage, FileLease, LlmUsageRecord, LokiroError,
-    LokiroResult, RunStatus, SenderType, TaskStatus, compiler::normalize_scope_pattern, compiler::scopes_overlap, default_context_window, estimate_usage_cost, policy::can_post_message,
+    AgentInfo, AgentStatus, ApprovalKind, ApprovalRequest, ApprovalStatus, AuditEvent, ConnectorProfile, DialogueAdjustmentRecord, DiscussionChannel, DiscussionMessage, FileLease, IncrementalDialogueNote, LlmUsageRecord, LokiroError,
+    LokiroResult, METADATA_INCREMENTAL_DIALOGUE_NOTES, RunStatus, SenderType, TaskNode, TaskStatus, compiler::normalize_scope_pattern, compiler::scopes_overlap, default_context_window, estimate_usage_cost, policy::can_post_message,
 };
 
 use super::rows::{
@@ -999,6 +999,115 @@ impl Store {
     pub async fn delete_shared_sessions_for_scope(&self, scope_key: &str) -> LokiroResult<()> {
         sqlx::query("DELETE FROM shared_sessions WHERE scope_key = ?").bind(scope_key).execute(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(())
+    }
+
+    pub async fn delete_shared_session(&self, scope_key: &str, parent_task_id: &str) -> LokiroResult<bool> {
+        let res = sqlx::query("DELETE FROM shared_sessions WHERE scope_key = ? AND parent_task_id = ?")
+            .bind(scope_key)
+            .bind(parent_task_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Transactionally appends an [`IncrementalDialogueNote`] onto `task.metadata["incremental_dialogue_notes"]`
+    /// and emits a `dialogue.note_appended` audit event so subsequent sequential turns pick it up.
+    pub async fn append_task_incremental_dialogue_note(
+        &self,
+        task_id: &str,
+        note: &IncrementalDialogueNote,
+        actor: &str,
+    ) -> LokiroResult<TaskNode> {
+        let now_str = fmt_dt(Utc::now());
+        in_tx!(self, conn, events, {
+            let row = sqlx::query("SELECT * FROM tasks WHERE id = ?")
+                .bind(task_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?
+                .ok_or_else(|| LokiroError::NotFound(format!("task '{task_id}'")))?;
+            let task = row_to_task(&row)?;
+
+            let mut meta_map = match task.metadata {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            let mut notes = meta_map
+                .get(METADATA_INCREMENTAL_DIALOGUE_NOTES)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let note_val = serde_json::to_value(note).map_err(|e| LokiroError::Internal(e.to_string()))?;
+            notes.push(note_val.clone());
+            meta_map.insert(METADATA_INCREMENTAL_DIALOGUE_NOTES.to_string(), Value::Array(notes));
+            meta_map.insert("latest_incremental_dialogue_note".to_string(), note_val.clone());
+
+            let meta_str = to_json_string(&Value::Object(meta_map))?;
+            sqlx::query("UPDATE tasks SET metadata_json = ?, version = version + 1, updated_at = ? WHERE id = ?")
+                .bind(&meta_str)
+                .bind(&now_str)
+                .bind(task_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+
+            events.push(
+                insert_audit_tx(
+                    &mut conn,
+                    &task.workspace_id,
+                    note.run_id.as_deref(),
+                    Some(task_id),
+                    None,
+                    "dialogue.note_appended",
+                    actor,
+                    json!({ "note": note_val }),
+                )
+                .await?,
+            );
+
+            let updated_row = sqlx::query("SELECT * FROM tasks WHERE id = ?")
+                .bind(task_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            row_to_task(&updated_row)
+        })
+    }
+
+    /// Persists a [`DialogueAdjustmentRecord`] into the append-only audit stream as `dialogue.adjusted`.
+    pub async fn record_dialogue_adjustment(&self, record: &DialogueAdjustmentRecord) -> LokiroResult<AuditEvent> {
+        let payload = serde_json::to_value(record).map_err(|e| LokiroError::Internal(e.to_string()))?;
+        let actor = if record.actor.trim().is_empty() { "orchestrator" } else { record.actor.as_str() };
+        self.append_audit_event(
+            &record.workspace_id,
+            record.run_id.as_deref(),
+            Some(&record.source_task_id),
+            None,
+            "dialogue.adjusted",
+            actor,
+            payload,
+        )
+        .await
+    }
+
+    /// Lists persisted [`DialogueAdjustmentRecord`] entries from the audit timeline in chronological order.
+    pub async fn list_dialogue_adjustments(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> LokiroResult<Vec<DialogueAdjustmentRecord>> {
+        let events = self
+            .list_timeline(workspace_id, run_id, Some(0), Some("dialogue.adjusted"), limit)
+            .await?;
+        let mut records = Vec::with_capacity(events.len());
+        for ev in events {
+            if let Ok(rec) = serde_json::from_value::<DialogueAdjustmentRecord>(ev.payload) {
+                records.push(rec);
+            }
+        }
+        Ok(records)
     }
 
     pub async fn upsert_worktree_merge_conflict(&self, mut rec: WorktreeMergeConflictRecord) -> LokiroResult<WorktreeMergeConflictRecord> {

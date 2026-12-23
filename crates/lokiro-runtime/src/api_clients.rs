@@ -16,8 +16,8 @@ use lokiro_core::{
 
 use crate::adapter::{
     AdapterEvent, BoxFuture, ConversationTurn, EventSink, ExecutionContext, ExecutionOutcome,
-    RuntimeAdapter, RuntimeHealth, detect_local_runtimes, extract_json_error_message,
-    finalize_usage_stats, insert_conversation_id, strip_system_prefix,
+    RuntimeAdapter, RuntimeHealth, apply_working_dir_switch_context, detect_local_runtimes,
+    extract_json_error_message, finalize_usage_stats, insert_conversation_id, strip_system_prefix,
 };
 use crate::non_empty_trimmed;
 
@@ -328,9 +328,15 @@ impl RuntimeAdapter for CodexApiAdapter {
             let retention = read_nonempty_json_str(&ctx.metadata, "prompt_cache_retention");
 
             let build_body = |use_cont: bool, prompt_text: &str| -> Value {
+                let delta = strip_system_prefix(ctx.system_prompt.as_deref(), prompt_text).to_string();
+                let effective_input = if use_cont {
+                    apply_working_dir_switch_context(&ctx, delta)
+                } else {
+                    delta
+                };
                 let mut body = json!({
                     "model": model,
-                    "input": strip_system_prefix(ctx.system_prompt.as_deref(), prompt_text),
+                    "input": effective_input,
                     "stream": true,
                 });
                 if let Some(effort) = ctx.effort {
@@ -363,12 +369,14 @@ impl RuntimeAdapter for CodexApiAdapter {
             };
 
             let started_at = Instant::now();
-            let mut resp = send_req(&build_body(ctx.session_continuation.is_some(), &ctx.prompt))
+            let mut used_continuation = ctx.session_continuation.is_some();
+            let mut resp = send_req(&build_body(used_continuation, &ctx.prompt))
                 .await
                 .map_err(|err| LokiroError::Runtime(format!("OpenAI Responses request failed: {err}")))?;
             if matches!(resp.status(), StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
-                && ctx.session_continuation.is_some()
+                && used_continuation
             {
+                used_continuation = false;
                 let fallback = read_nonempty_json_str(&ctx.metadata, "fallback_full_prompt")
                     .unwrap_or_else(|| ctx.prompt.clone());
                 resp = send_req(&build_body(false, &fallback))
@@ -412,6 +420,20 @@ impl RuntimeAdapter for CodexApiAdapter {
             } else {
                 acc.accumulated
             };
+            let previous_response_id = used_continuation
+                .then(|| ctx.session_continuation.as_ref().map(|c| c.session_id().to_string()))
+                .flatten();
+            if acc.response_id.is_none()
+                && let Some(ref prev_id) = previous_response_id
+            {
+                acc.response_id = Some(prev_id.clone());
+            }
+            if let Some(ref prev_id) = previous_response_id {
+                let raw_obj = acc.raw_completed.get_or_insert_with(|| json!({}));
+                if let Some(map) = raw_obj.as_object_mut() {
+                    map.entry("previous_response_id".to_string()).or_insert_with(|| json!(prev_id));
+                }
+            }
             if let Some(ref rid) = acc.response_id {
                 sink.conv_state(rid, AgentProvider::Codex, Some(model.into()), "RUN_STATE_IDLE", Some(summary.clone())).await;
                 insert_conversation_id(&mut acc.raw_completed, rid);
@@ -531,11 +553,22 @@ impl RuntimeAdapter for GeminiApiAdapter {
             let mut contents: Vec<Value> = Self::compact_conversation_history(&ctx.conversation_history, history_budget)
                 .into_iter()
                 .map(|turn| {
-                    let role = if matches!(turn.role.as_str(), "assistant" | "model") { "model" } else { "user" };
+                    let trimmed_role = turn.role.trim();
+                    let role = if trimmed_role.eq_ignore_ascii_case("assistant")
+                        || trimmed_role.eq_ignore_ascii_case("model")
+                    {
+                        "model"
+                    } else {
+                        "user"
+                    };
                     json!({ "role": role, "parts": [{ "text": turn.text }] })
                 })
                 .collect();
-            contents.push(json!({ "role": "user", "parts": [{ "text": strip_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt) }] }));
+            let effective_prompt = apply_working_dir_switch_context(
+                &ctx,
+                strip_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt).to_string(),
+            );
+            contents.push(json!({ "role": "user", "parts": [{ "text": effective_prompt }] }));
 
             let cached_content = read_nonempty_json_str(&ctx.metadata, "gemini_cached_content");
             let build_body = |use_cached: bool| -> Value {

@@ -47,6 +47,22 @@ pub struct WorkspaceAntigravityBinding {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[serde(rename_all = "snake_case")] pub enum RunMode { #[default] Default, Turbo }
 
+/// Multi-task scheduling & conversation window topology for a workspace or workflow run.
+///
+/// - `SequentialSingleWindow` (default): executes tasks strictly sequentially inside a single
+///   continuous conversation window, triaging follow-up questions and incremental details between turns.
+/// - `Parallel`: explicitly allows concurrent multi-task execution across separate windows.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "snake_case")] pub enum ExecutionMode { #[default] SequentialSingleWindow, Parallel }
+
+impl ExecutionMode {
+    /// Returns `true` when this mode enforces sequential single-window execution.
+    pub const fn is_sequential_single_window(self) -> bool { matches!(self, Self::SequentialSingleWindow) }
+
+    /// Returns `true` when this mode explicitly enables parallel execution.
+    pub const fn is_parallel(self) -> bool { matches!(self, Self::Parallel) }
+}
+
 /// A collaborative Lokiro working space bound to a repository root.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct Workspace {
@@ -56,6 +72,7 @@ pub struct Workspace {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub description: Option<String>,
     pub default_isolation: IsolationMode,
     #[serde(default)] pub default_run_mode: RunMode,
+    #[serde(default)] pub default_execution_mode: ExecutionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub antigravity_project_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -471,6 +488,7 @@ pub struct WorkflowRun {
     pub compiled_plan: CompiledPlan,
     pub status: RunStatus,
     #[serde(default)] pub run_mode: RunMode,
+    #[serde(default)] pub execution_mode: ExecutionMode,
     pub triggered_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub finished_at: Option<DateTime<Utc>>,
@@ -730,5 +748,7 @@ impl_snake_enum_conv!(TaskAuthorType, Human => "human", Agent => "agent");
 impl_snake_enum_conv!(ExecutionOrder, TopDown => "top_down", BottomUp => "bottom_up");
 
 impl_snake_enum_conv!(RunMode, Default => "default", Turbo => "turbo");
+
+impl_snake_enum_conv!(ExecutionMode, SequentialSingleWindow => "sequential_single_window", Parallel => "parallel");
 
 impl_snake_enum_conv!(TodoScheduleKind, Once => "once", Interval => "interval", Cron => "cron");

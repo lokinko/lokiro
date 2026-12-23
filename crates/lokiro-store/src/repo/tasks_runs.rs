@@ -7,7 +7,7 @@ use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
 use lokiro_core::{
-    AgentProvider, AgentStatus, ApprovalKind, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompiledPlan, DiscussionChannel, EdgeKind, FileLease, IsolationMode, LokiroError,
+    AgentProvider, AgentStatus, ApprovalKind, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompiledPlan, DiscussionChannel, EdgeKind, ExecutionMode, FileLease, IsolationMode, LokiroError,
     LokiroResult, MAX_CHILDREN_PER_PARENT, PRIORITY_LEVEL_METADATA_KEY, PriorityLevel, RunMode, RunStatus, RunStep, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, compiler::{normalize_scope_pattern, scopes_overlap},
 };
 
@@ -622,7 +622,12 @@ impl Store {
             workspace_id,
             plan,
             triggered_by,
-            StartRunOptions { resume_from_checkpoint: false, supersede_active_runs: false, run_mode: RunMode::Default },
+            StartRunOptions {
+                resume_from_checkpoint: false,
+                supersede_active_runs: false,
+                run_mode: RunMode::Default,
+                execution_mode: ExecutionMode::default(),
+            },
         ).await?;
         Ok((res.run, res.steps, res.channels))
     }
@@ -666,12 +671,12 @@ impl Store {
 
             let run = WorkflowRun {
                 id: run_id.clone(), workspace_id: workspace_id.to_string(), plan_hash: plan.plan_hash.clone(), compiled_plan: plan.clone(),
-                status: if plan.tasks.is_empty() { RunStatus::Completed } else { RunStatus::Running }, run_mode: options.run_mode, triggered_by: triggered_by.to_string(), started_at: Some(now), finished_at: plan.tasks.is_empty().then_some(now), created_at: now,
+                status: if plan.tasks.is_empty() { RunStatus::Completed } else { RunStatus::Running }, run_mode: options.run_mode, execution_mode: options.execution_mode, triggered_by: triggered_by.to_string(), started_at: Some(now), finished_at: plan.tasks.is_empty().then_some(now), created_at: now,
             };
 
             sqlx::query(
-                "INSERT INTO workflow_runs (id, workspace_id, plan_hash, compiled_plan_json, status, run_mode, triggered_by, started_at, finished_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ).bind(&run.id).bind(&run.workspace_id).bind(&run.plan_hash).bind(compiled_plan_json).bind(run.status.as_str()).bind(run.run_mode.as_str()).bind(&run.triggered_by).bind(run.started_at.map(fmt_dt)).bind(run.finished_at.map(fmt_dt)).bind(fmt_dt(run.created_at)).execute(&mut *conn).await.map_err(map_sqlx_err)?;
+                "INSERT INTO workflow_runs (id, workspace_id, plan_hash, compiled_plan_json, status, run_mode, execution_mode, triggered_by, started_at, finished_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ).bind(&run.id).bind(&run.workspace_id).bind(&run.plan_hash).bind(compiled_plan_json).bind(run.status.as_str()).bind(run.run_mode.as_str()).bind(run.execution_mode.as_str()).bind(&run.triggered_by).bind(run.started_at.map(fmt_dt)).bind(run.finished_at.map(fmt_dt)).bind(fmt_dt(run.created_at)).execute(&mut *conn).await.map_err(map_sqlx_err)?;
 
             // Re-link pending task_completion approvals & pending worktree merges for preserved InReview tasks to the new run_id.
             for tid in &preserved_in_review_ids {
@@ -792,7 +797,7 @@ impl Store {
 
             events.push(insert_audit_tx(
                 &mut conn, workspace_id, Some(&run.id), None, None, "run.started", triggered_by,
-                json!({ "plan_hash": run.plan_hash, "task_count": plan.included_task_ids.len(), "run_mode": run.run_mode, "resume_from_checkpoint": options.resume_from_checkpoint, "superseded_run_ids": &superseded_run_ids }),
+                json!({ "plan_hash": run.plan_hash, "task_count": plan.included_task_ids.len(), "run_mode": run.run_mode, "execution_mode": run.execution_mode, "resume_from_checkpoint": options.resume_from_checkpoint, "superseded_run_ids": &superseded_run_ids }),
             ).await?);
 
             for (tid, next_status, prev_status) in status_updates {
@@ -1150,6 +1155,47 @@ impl Store {
                         json!({
                             "run_mode": run_mode,
                             "previous_run_mode": previous_run_mode,
+                        }),
+                    )
+                    .await?,
+                );
+            }
+
+            load_run_tx(&mut conn, run_id).await
+        })
+    }
+
+    pub async fn update_run_execution_mode(&self, run_id: &str, execution_mode: ExecutionMode, actor: &str) -> LokiroResult<WorkflowRun> {
+        in_tx!(self, conn, events, {
+            let run = load_run_tx(&mut conn, run_id).await?;
+            if matches!(run.status, RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled) {
+                return Err(LokiroError::Conflict(format!(
+                    "workflow run '{run_id}' is already {:?} and its execution_mode cannot be changed",
+                    run.status
+                )));
+            }
+
+            let previous_execution_mode = run.execution_mode;
+            if previous_execution_mode != execution_mode {
+                sqlx::query("UPDATE workflow_runs SET execution_mode = ? WHERE id = ?")
+                    .bind(execution_mode.as_str())
+                    .bind(run_id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_err)?;
+
+                events.push(
+                    insert_audit_tx(
+                        &mut conn,
+                        &run.workspace_id,
+                        Some(run_id),
+                        None,
+                        None,
+                        "run.execution_mode_changed",
+                        actor,
+                        json!({
+                            "execution_mode": execution_mode,
+                            "previous_execution_mode": previous_execution_mode,
                         }),
                     )
                     .await?,

@@ -35,9 +35,9 @@ use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 
 use lokiro_core::{
-    AgentProvider, AgentTransport, ApprovalPolicy, AuditEvent, DiscoveryPolicy, EdgeKind, FileLease,
-    IsolationMode, LokiroError, LokiroResult, ReasoningEffort, RunMode, RunStep, TaskAuthorType,
-    TaskEdge, TaskNode, TaskStatus,
+    AgentProvider, AgentTransport, ApprovalPolicy, AuditEvent, DiscoveryPolicy, EdgeKind,
+    ExecutionMode, FileLease, IsolationMode, LokiroError, LokiroResult, ReasoningEffort, RunMode,
+    RunStep, TaskAuthorType, TaskEdge, TaskNode, TaskStatus,
 };
 
 pub use rows::collect_cascade_delete_task_ids;
@@ -69,6 +69,7 @@ pub struct WorkspaceUpdatePatch {
     pub description: Option<Option<String>>,
     pub default_isolation: Option<IsolationMode>,
     pub default_run_mode: Option<RunMode>,
+    pub default_execution_mode: Option<ExecutionMode>,
     pub antigravity_project_id: Option<Option<String>>,
 }
 
@@ -147,10 +148,22 @@ pub struct CreateSubtaskInput {
 pub struct CreateSubtaskResult { pub task: TaskNode, pub edge: TaskEdge, pub remaining_child_slots: usize }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StartRunOptions { pub resume_from_checkpoint: bool, pub supersede_active_runs: bool, pub run_mode: RunMode }
+pub struct StartRunOptions {
+    pub resume_from_checkpoint: bool,
+    pub supersede_active_runs: bool,
+    pub run_mode: RunMode,
+    pub execution_mode: ExecutionMode,
+}
 
 impl Default for StartRunOptions {
-    fn default() -> Self { Self { resume_from_checkpoint: true, supersede_active_runs: true, run_mode: RunMode::Default } }
+    fn default() -> Self {
+        Self {
+            resume_from_checkpoint: true,
+            supersede_active_runs: true,
+            run_mode: RunMode::Default,
+            execution_mode: ExecutionMode::SequentialSingleWindow,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

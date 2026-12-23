@@ -74,6 +74,7 @@ fn todo_workspace_binding_conversions_and_json_roundtrip() {
         description: None,
         default_isolation: IsolationMode::GitWorktree,
         default_run_mode: RunMode::Default,
+        default_execution_mode: ExecutionMode::SequentialSingleWindow,
         antigravity_project_id: Some("proj-lokiro".to_string()),
         created_at: now,
         updated_at: now,

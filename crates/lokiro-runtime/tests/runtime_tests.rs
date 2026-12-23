@@ -4869,3 +4869,509 @@ async fn antigravity_models_discovery_ls_rpc_fallback_ttl_cache_and_fingerprint_
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn antigravity_capture_waiting_for_user_returns_structured_outcome_without_send_message() {
+    for waiting_state in [
+        "RUN_STATE_WAITING_FOR_USER",
+        "RUN_STATE_AWAITING_INPUT",
+        "RUN_STATE_INPUT_REQUIRED",
+    ] {
+        let brain = TempDirGuard::new("lokiro-agy-wait-capture");
+        let conv_id = format!("conv-cap-{}", waiting_state.to_ascii_lowercase());
+        let log_dir = brain.path.join(&conv_id).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let expected_question = format!("Clarification needed ({waiting_state}): keep SQLite default sequential?");
+        std::fs::write(
+            log_dir.join("transcript.jsonl"),
+            format!(
+                "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"role\":\"assistant\",\"response\":{}}}\n",
+                serde_json::to_string(&expected_question).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let (listener, addr) = bind_mock().await;
+        let conv_id_srv = conv_id.clone();
+        let state_srv = waiting_state.to_string();
+        let srv = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            // CreateConversation -> GetConversation (poll 1) -> GetConversation (poll 2 -> hits max_polls=2)
+            for i in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, _body) = read_http_request(&mut sock).await;
+                paths.push(path);
+                let resp = if i == 0 {
+                    json!({ "conversation": { "id": conv_id_srv, "state": { "runState": "RUN_STATE_RUNNING", "summary": "" } } })
+                } else {
+                    json!({ "conversation": { "id": conv_id_srv, "state": { "runState": state_srv, "summary": "Waiting for user confirmation" } } })
+                };
+                write_http_json(&mut sock, "200 OK", &resp).await;
+            }
+            paths
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-cap", None)
+            .with_brain_dir(&brain.path)
+            .with_poll_interval(Duration::from_millis(10))
+            .with_waiting_state_max_polls(2);
+        let task = sample_task("t-wait-cap", vec!["crates/**"], IsolationMode::GitWorktree);
+        let mut ctx = sample_ctx(PathBuf::from("."), task);
+        ctx.metadata = json!({ "capture_waiting_for_user": true });
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let outcome = adapter.execute(ctx, tx).await.expect("capture_waiting_for_user must return structured outcome");
+        assert_eq!(outcome.summary, expected_question);
+        let raw = outcome.raw_output.expect("raw_output");
+        assert_eq!(raw["waiting_for_user"], json!(true));
+        assert_eq!(raw["waiting_run_state"], json!(waiting_state));
+        assert_eq!(raw["assistant_text"], json!(expected_question));
+        assert_eq!(raw["conversation_id"], json!(conv_id));
+
+        let mut final_conv_state = None;
+        while let Ok(evt) = rx.try_recv() {
+            if let AdapterEvent::ConversationState { run_state, .. } = evt {
+                final_conv_state = Some(run_state);
+            }
+        }
+        assert_eq!(final_conv_state.as_deref(), Some(waiting_state));
+
+        let paths = srv.await.unwrap();
+        assert!(!paths.iter().any(|p| p.ends_with("/SendMessage")), "must not probe undocumented SendMessage: {paths:?}");
+    }
+
+    // Non-capturable RUN_STATE_PAUSED still fails even if capture_waiting_for_user == true.
+    {
+        let (listener, addr) = bind_mock().await;
+        let srv = tokio::spawn(async move {
+            for i in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut sock).await;
+                let resp = if i == 0 {
+                    json!({ "conversation": { "id": "conv-paused-1", "state": { "runState": "RUN_STATE_RUNNING", "summary": "" } } })
+                } else {
+                    json!({ "conversation": { "id": "conv-paused-1", "state": { "runState": "RUN_STATE_PAUSED", "summary": "Paused" } } })
+                };
+                write_http_json(&mut sock, "200 OK", &resp).await;
+            }
+        });
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-paused", None)
+            .with_poll_interval(Duration::from_millis(10))
+            .with_waiting_state_max_polls(2);
+        let task = sample_task("t-paused", vec!["crates/**"], IsolationMode::SharedLock);
+        let mut ctx = sample_ctx(PathBuf::from("."), task);
+        ctx.metadata = json!({ "capture_waiting_for_user": true });
+        let (tx, _rx) = mpsc::channel(16);
+        let err = adapter.execute(ctx, tx).await.expect_err("RUN_STATE_PAUSED must still fail");
+        assert!(err.to_string().contains("RUN_STATE_PAUSED"), "{err}");
+        srv.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn antigravity_resume_fallback_context_enriches_bounded_history_and_incremental_notes() {
+    use lokiro_core::{DialogueTriageAction, IncrementalDialogueNote};
+    use lokiro_runtime::format_prior_conversation_fallback_context;
+
+    // 1. Pure formatter bounds long conversation_history and includes incremental notes even without prior transcript.
+    let now = chrono::Utc::now();
+    let long_history: Vec<ConversationTurn> = (0..8)
+        .map(|i| ConversationTurn {
+            role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+            text: format!("Turn {i} details: {}", "x".repeat(320)),
+        })
+        .collect();
+    let note = IncrementalDialogueNote {
+        id: "n-1".to_string(),
+        run_id: Some("run-sw-1".to_string()),
+        source_task_id: Some("t1".to_string()),
+        target_task_id: Some("t2".to_string()),
+        conversation_id: Some("conv-prev-1".to_string()),
+        action: DialogueTriageAction::AppendIncrementalContext,
+        content: "Keep default execution_mode as sequential_single_window.".to_string(),
+        rationale: Some("Confirmed by user directive".to_string()),
+        author: "orchestrator".to_string(),
+        applied: false,
+        created_at: now,
+        applied_at: None,
+    };
+    let meta = json!({
+        "fallback_history_token_budget": 180,
+        "fallback_incremental_token_budget": 120,
+        "incremental_dialogue_notes": [note],
+        "previous_working_dir": "/tmp/wt-task-1"
+    });
+    let formatted = format_prior_conversation_fallback_context(
+        "conv-prev-1",
+        None,
+        &long_history,
+        &meta,
+        Some(std::path::Path::new("/tmp/wt-task-2")),
+    )
+    .expect("fallback context must be emitted even without transcript when history/notes exist");
+    assert!(formatted.contains("conv-prev-1"), "formatted={formatted}");
+    assert!(formatted.contains("### Recent Conversation Turns"), "formatted={formatted}");
+    assert!(formatted.contains("Turn 7 details:"), "must retain latest turn: {formatted}");
+    assert!(formatted.contains("### Incremental Dialogue Context"), "formatted={formatted}");
+    assert!(formatted.contains("Keep default execution_mode as sequential_single_window."), "formatted={formatted}");
+    assert!(formatted.contains("/tmp/wt-task-1") && formatted.contains("/tmp/wt-task-2"), "formatted={formatted}");
+    assert!(
+        lokiro_core::estimate_tokens(&formatted) <= 420,
+        "fallback context should remain tightly token-bounded, got {} tokens",
+        lokiro_core::estimate_tokens(&formatted)
+    );
+
+    // 2. End-to-end Resume on RUN_STATE_IDLE injects bounded history + incremental notes into CreateConversation without probing SendMessage.
+    let (listener, addr) = bind_mock().await;
+    let srv = tokio::spawn(async move {
+        let mut paths = Vec::new();
+        let mut sent_prompt = None;
+        for i in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (path, body) = read_http_request(&mut sock).await;
+            paths.push(path);
+            match i {
+                0 => {
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({ "conversation": { "id": "conv-prev-sw", "state": { "runState": "RUN_STATE_IDLE", "summary": "New Conversation" } } }),
+                    )
+                    .await;
+                }
+                1 => {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    sent_prompt = parsed["prompt"][0]["text"].as_str().map(ToString::to_string);
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({ "conversation": { "id": "conv-next-sw", "state": { "runState": "RUN_STATE_RUNNING", "summary": "" } } }),
+                    )
+                    .await;
+                }
+                _ => {
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        &json!({ "conversation": { "id": "conv-next-sw", "state": { "runState": "RUN_STATE_IDLE", "summary": "Continued cleanly" } } }),
+                    )
+                    .await;
+                }
+            }
+        }
+        (paths, sent_prompt)
+    });
+
+    let adapter = AntigravityConversationAdapter::with_endpoint(format!("http://{addr}"), "csrf-sw", None)
+        .with_poll_interval(Duration::from_millis(10));
+    let task = sample_task("t-sw-2", vec!["crates/**"], IsolationMode::GitWorktree);
+    let mut ctx = sample_ctx(PathBuf::from("/tmp/wt-task-2"), task);
+    ctx.prompt = "Execute task 2 in single window".to_string();
+    ctx.conversation_history = vec![
+        ConversationTurn { role: "user".to_string(), text: "Task 1: define ExecutionMode".to_string() },
+        ConversationTurn { role: "assistant".to_string(), text: "Defined ExecutionMode::SequentialSingleWindow".to_string() },
+    ];
+    ctx.metadata = json!({
+        "incremental_context": "Carry forward migration version 15 requirement",
+        "previous_working_dir": "/tmp/wt-task-1"
+    });
+    ctx.session_continuation = Some(SessionContinuation::Resume { session_id: "conv-prev-sw".to_string() });
+    let (tx, _rx) = mpsc::channel(32);
+
+    let out = adapter.execute(ctx, tx).await.expect("resume fallback with history & incremental context");
+    assert_eq!(out.summary, "Continued cleanly");
+    let (paths, sent_prompt) = srv.await.unwrap();
+    assert!(!paths.iter().any(|p| p.ends_with("/SendMessage")), "must not probe undocumented SendMessage: {paths:?}");
+    let prompt_str = sent_prompt.expect("CreateConversation prompt");
+    assert!(prompt_str.contains("Task 1: define ExecutionMode"), "prompt={prompt_str}");
+    assert!(prompt_str.contains("Defined ExecutionMode::SequentialSingleWindow"), "prompt={prompt_str}");
+    assert!(prompt_str.contains("Carry forward migration version 15 requirement"), "prompt={prompt_str}");
+    assert!(prompt_str.contains("/tmp/wt-task-1") && prompt_str.contains("/tmp/wt-task-2"), "prompt={prompt_str}");
+}
+
+#[tokio::test]
+async fn cross_task_single_window_resume_preserves_conversation_id_and_workdir_switch() {
+    use lokiro_runtime::find_binary_in_path;
+
+    static SINGLE_WINDOW_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _env_guard = SINGLE_WINDOW_ENV_LOCK.lock().await;
+    unsafe {
+        std::env::set_var("OPENAI_API_KEY", "test-openai-sw-key");
+        std::env::set_var("GEMINI_API_KEY", "test-gemini-sw-key");
+    }
+
+    let tmp = TempDirGuard::new("lokiro-single-window-resume");
+    let wt1 = tmp.path.join("wt-task-1");
+    let wt2 = tmp.path.join("wt-task-2");
+    std::fs::create_dir_all(&wt1).unwrap();
+    std::fs::create_dir_all(&wt2).unwrap();
+
+    // 1. CodexAppServerAdapter & CodexExecAdapter end-to-end cross-task Resume across wt1 -> wt2.
+    if let Some(node_bin) = find_binary_in_path("node") {
+        let script_path = tmp.path.join("fake_codex_sw.js");
+        std::fs::write(
+            &script_path,
+            r#"
+const readline = require('readline');
+const args = process.argv.slice(2);
+if (args[0] === 'exec') {
+  let stdinData = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', c => { stdinData += c; });
+  process.stdin.on('end', () => {
+    const isResume = args[1] === 'resume';
+    if (!isResume) {
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: 'th-exec-sw-42' }));
+    }
+    // Intentionally omit thread.started on resume to verify adapter retains resumed conversation_id!
+    console.log(JSON.stringify({
+      type: 'item.completed',
+      item: { type: 'agent_message', text: `mode=${isResume ? 'resume' : 'fresh'}|cwd=${process.cwd()}|args=${args.join(' ')}|prompt=${stdinData.trim()}` }
+    }));
+    console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }));
+  });
+} else if (args[0] === 'app-server') {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let resumedFrom = null;
+  let threadCwd = '';
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake-codex/sw' } }));
+    } else if (msg.method === 'thread/start') {
+      threadCwd = msg.params?.cwd || '';
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'th-app-sw-77' }, model: 'gpt-6.3-astra' } }));
+    } else if (msg.method === 'thread/resume') {
+      resumedFrom = msg.params?.threadId || '';
+      threadCwd = msg.params?.cwd || '';
+      // Intentionally omit thread.id from response to verify fallback to resumed session_id!
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { model: 'gpt-6.3-astra' } }));
+    } else if (msg.method === 'turn/start') {
+      const promptText = msg.params?.input?.[0]?.text || '';
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-sw', status: 'inProgress', items: [] } } }));
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', method: 'item/agentMessage/delta',
+        params: { delta: `tid=${msg.params?.threadId}|resumed=${resumedFrom || 'none'}|paramCwd=${threadCwd}|procCwd=${process.cwd()}|prompt=${promptText}` }
+      }));
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', method: 'turn/completed',
+        params: { threadId: msg.params?.threadId, turn: { id: 'turn-sw', status: 'completed', items: [], error: null } }
+      }));
+    }
+  });
+}
+"#,
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let shim_path = {
+            let cmd_path = tmp.path.join("fake_codex_sw.cmd");
+            std::fs::write(
+                &cmd_path,
+                format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node_bin.display(), script_path.display()),
+            )
+            .unwrap();
+            cmd_path
+        };
+        #[cfg(not(windows))]
+        let shim_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let sh_path = tmp.path.join("fake_codex_sw.sh");
+            std::fs::write(
+                &sh_path,
+                format!("#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n", node_bin.display(), script_path.display()),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+        let shim_str = shim_path.to_string_lossy().into_owned();
+
+        // 1A. CodexAppServerAdapter: Task 1 (wt1) -> Task 2 Resume (wt2) retains thread id + switches cwd.
+        let app = CodexAppServerAdapter::new(&shim_str);
+        let t1 = sample_task("t-app-1", vec!["crates/lokiro-core/**"], IsolationMode::GitWorktree);
+        let mut ctx1 = sample_ctx(wt1.clone(), t1);
+        ctx1.prompt = "Task 1 work".to_string();
+        let (tx1, _rx1) = mpsc::channel(32);
+        let out1 = app.execute(ctx1, tx1).await.expect("app-server turn 1");
+        let conv_id_1 = out1.raw_output.as_ref().unwrap()["conversation_id"].as_str().unwrap().to_string();
+        assert_eq!(conv_id_1, "th-app-sw-77");
+
+        let t2 = sample_task("t-app-2", vec!["crates/lokiro-store/**"], IsolationMode::GitWorktree);
+        let mut ctx2 = sample_ctx(wt2.clone(), t2);
+        ctx2.prompt = "Task 2 work".to_string();
+        ctx2.session_continuation = Some(SessionContinuation::Resume { session_id: conv_id_1.clone() });
+        ctx2.metadata = json!({ "previous_working_dir": wt1.to_string_lossy() });
+        let (tx2, _rx2) = mpsc::channel(32);
+        let out2 = app.execute(ctx2, tx2).await.expect("app-server turn 2 resume");
+        let conv_id_2 = out2.raw_output.as_ref().unwrap()["conversation_id"].as_str().unwrap().to_string();
+        assert_eq!(conv_id_2, conv_id_1, "CodexAppServerAdapter must preserve conversation_id across tasks");
+        assert!(out2.summary.contains("resumed=th-app-sw-77"), "summary={}", out2.summary);
+        assert!(out2.summary.contains("wt-task-2"), "expected switched cwd in summary: {}", out2.summary);
+        assert!(
+            out2.summary.contains("[Working Directory Switched:"),
+            "expected working directory switch header in resumed prompt: {}",
+            out2.summary
+        );
+
+        // 1B. CodexExecAdapter: Task 1 (wt1) -> Task 2 exec resume (wt2) retains thread id + switches cwd.
+        let exec = CodexExecAdapter::new(&shim_str);
+        let et1 = sample_task("t-exec-1", vec!["crates/lokiro-core/**"], IsolationMode::GitWorktree);
+        let mut ectx1 = sample_ctx(wt1.clone(), et1);
+        ectx1.prompt = "Exec task 1".to_string();
+        let (etx1, _erx1) = mpsc::channel(32);
+        let eout1 = exec.execute(ectx1, etx1).await.expect("codex exec turn 1");
+        let econv1 = eout1.raw_output.as_ref().unwrap()["conversation_id"].as_str().unwrap().to_string();
+        assert_eq!(econv1, "th-exec-sw-42");
+
+        let et2 = sample_task("t-exec-2", vec!["crates/lokiro-store/**"], IsolationMode::GitWorktree);
+        let mut ectx2 = sample_ctx(wt2.clone(), et2);
+        ectx2.prompt = "Exec task 2".to_string();
+        ectx2.session_continuation = Some(SessionContinuation::Resume { session_id: econv1.clone() });
+        ectx2.metadata = json!({ "previous_working_dir": wt1.to_string_lossy() });
+        let (etx2, _erx2) = mpsc::channel(32);
+        let eout2 = exec.execute(ectx2, etx2).await.expect("codex exec turn 2 resume");
+        let econv2 = eout2.raw_output.as_ref().unwrap()["conversation_id"].as_str().unwrap().to_string();
+        assert_eq!(econv2, econv1, "CodexExecAdapter must preserve conversation_id across exec resume");
+        assert!(eout2.summary.contains("mode=resume"), "summary={}", eout2.summary);
+        assert!(eout2.summary.contains("wt-task-2"), "expected switched cwd: {}", eout2.summary);
+        assert!(
+            eout2.summary.contains("[Working Directory Switched:"),
+            "expected working directory switch header: {}",
+            eout2.summary
+        );
+    }
+
+    // 2. CodexApiAdapter: multi-task previous_response_id chain + working_dir switch + response_id fallback.
+    {
+        let (listener, addr) = bind_mock().await;
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let bodies_srv = Arc::clone(&bodies);
+        let srv = tokio::spawn(async move {
+            for turn_idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (_path, raw_body) = read_http_request(&mut sock).await;
+                let parsed: serde_json::Value = serde_json::from_str(&raw_body).unwrap_or_default();
+                bodies_srv.lock().unwrap().push(parsed);
+                let sse = match turn_idx {
+                    0 => "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-sw-1\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Turn 1 ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sw-1\",\"model\":\"gpt-5-codex\"}}\n\n",
+                    1 => "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-sw-2\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Turn 2 ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-sw-2\",\"model\":\"gpt-5-codex\"}}\n\n",
+                    // Turn 3 omits response id to verify adapter preserves resumed conversation_id.
+                    _ => "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Turn 3 ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-codex\"}}\n\n",
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                sock.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        let api = CodexApiAdapter::new()
+            .with_endpoint(format!("http://{addr}/v1/responses"))
+            .with_default_model("gpt-5-codex");
+
+        let mut c1 = sample_ctx(wt1.clone(), sample_task("t-api-1", vec!["src/**"], IsolationMode::GitWorktree));
+        c1.prompt = "API task 1".to_string();
+        c1.cache_key = Some("lokiro:ws:single-win".to_string());
+        let (tx1, _rx1) = mpsc::channel(16);
+        let o1 = api.execute(c1, tx1).await.unwrap();
+        let id1 = o1.raw_output.as_ref().unwrap()["conversation_id"].as_str().unwrap().to_string();
+        assert_eq!(id1, "resp-sw-1");
+
+        let mut c2 = sample_ctx(wt2.clone(), sample_task("t-api-2", vec!["src/**"], IsolationMode::GitWorktree));
+        c2.prompt = "API task 2".to_string();
+        c2.cache_key = Some("lokiro:ws:single-win".to_string());
+        c2.session_continuation = Some(SessionContinuation::Resume { session_id: id1.clone() });
+        c2.metadata = json!({ "previous_working_dir": wt1.to_string_lossy() });
+        let (tx2, _rx2) = mpsc::channel(16);
+        let o2 = api.execute(c2, tx2).await.unwrap();
+        let raw2 = o2.raw_output.as_ref().unwrap();
+        assert_eq!(raw2["conversation_id"], "resp-sw-2");
+        assert_eq!(raw2["previous_response_id"], "resp-sw-1");
+
+        let mut c3 = sample_ctx(wt2.clone(), sample_task("t-api-3", vec!["src/**"], IsolationMode::GitWorktree));
+        c3.prompt = "API task 3".to_string();
+        c3.cache_key = Some("lokiro:ws:single-win".to_string());
+        c3.session_continuation = Some(SessionContinuation::Resume { session_id: "resp-sw-2".to_string() });
+        let (tx3, _rx3) = mpsc::channel(16);
+        let o3 = api.execute(c3, tx3).await.unwrap();
+        assert_eq!(o3.raw_output.as_ref().unwrap()["conversation_id"], "resp-sw-2");
+
+        srv.await.unwrap();
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert!(captured[0].get("previous_response_id").is_none());
+        assert_eq!(captured[1]["previous_response_id"], "resp-sw-1");
+        assert!(
+            captured[1]["input"].as_str().unwrap().contains("[Working Directory Switched:"),
+            "input={}",
+            captured[1]["input"]
+        );
+        assert_eq!(captured[2]["previous_response_id"], "resp-sw-2");
+    }
+
+    // 3. GeminiApiAdapter: multi-task Resume preserves identical conversation_id, history, and working_dir switch.
+    {
+        let (listener, addr) = bind_mock().await;
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let bodies_srv = Arc::clone(&bodies);
+        let srv = tokio::spawn(async move {
+            for turn_idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (_path, raw_body) = read_http_request(&mut sock).await;
+                let parsed: serde_json::Value = serde_json::from_str(&raw_body).unwrap_or_default();
+                bodies_srv.lock().unwrap().push(parsed);
+                let text = if turn_idx == 0 { "Gemini task 1 done" } else { "Gemini task 2 done" };
+                write_http_json(
+                    &mut sock,
+                    "200 OK",
+                    &json!({ "candidates": [{ "content": { "parts": [{ "text": text }] } }] }),
+                )
+                .await;
+            }
+        });
+
+        let gem = GeminiApiAdapter::new()
+            .with_base_url(format!("http://{addr}/v1beta"))
+            .with_default_model("gemini-2.5-flash");
+
+        let mut g1 = sample_ctx(wt1.clone(), sample_task("t-gem-1", vec!["src/**"], IsolationMode::GitWorktree));
+        g1.cache_key = Some("gem-single-win-session".to_string());
+        g1.prompt = "Gemini task 1".to_string();
+        let (tx1, _rx1) = mpsc::channel(16);
+        let go1 = gem.execute(g1, tx1).await.unwrap();
+        let gconv1 = go1.raw_output.as_ref().unwrap()["conversation_id"].as_str().unwrap().to_string();
+        assert_eq!(gconv1, "gem-single-win-session");
+
+        let mut g2 = sample_ctx(wt2.clone(), sample_task("t-gem-2", vec!["src/**"], IsolationMode::GitWorktree));
+        g2.session_continuation = Some(SessionContinuation::Resume { session_id: gconv1.clone() });
+        g2.conversation_history = vec![
+            ConversationTurn { role: "user".to_string(), text: "Gemini task 1".to_string() },
+            ConversationTurn { role: "ASSISTANT".to_string(), text: go1.summary.clone() },
+        ];
+        g2.prompt = "Gemini task 2".to_string();
+        g2.metadata = json!({ "previous_working_dir": wt1.to_string_lossy() });
+        let (tx2, _rx2) = mpsc::channel(16);
+        let go2 = gem.execute(g2, tx2).await.unwrap();
+        let gconv2 = go2.raw_output.as_ref().unwrap()["conversation_id"].as_str().unwrap().to_string();
+        assert_eq!(gconv2, gconv1, "GeminiApiAdapter must preserve exact conversation_id across tasks");
+
+        srv.await.unwrap();
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let contents_t2 = captured[1]["contents"].as_array().unwrap();
+        assert_eq!(contents_t2.len(), 3);
+        assert_eq!(contents_t2[1]["role"], "model");
+        assert_eq!(contents_t2[1]["parts"][0]["text"], "Gemini task 1 done");
+        let t2_text = contents_t2[2]["parts"][0]["text"].as_str().unwrap();
+        assert!(t2_text.contains("[Working Directory Switched:"), "t2_text={t2_text}");
+        assert!(t2_text.contains("Gemini task 2"), "t2_text={t2_text}");
+    }
+}
