@@ -38,8 +38,10 @@ import {
   type TaskPreviewItem,
 } from "../../utils/compiledPlanPreview";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
+import { extractTaskSchedule } from "../../utils/taskSchedule";
 import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
+import { PriorityBadge } from "../shared/PriorityBadge";
 import {
   AuthorBadge,
   HumanConfirmBadge,
@@ -47,6 +49,7 @@ import {
   ProviderBadge,
   TaskStatusPill,
 } from "../shared/StatusBadges";
+import { ScheduleBadge } from "../shared/TaskScheduleEditor";
 
 interface RunConfirmModalProps {
   store: LokiroStore;
@@ -415,6 +418,7 @@ export function RunConfirmModal({
   const renderTaskCard = (item: TaskPreviewItem) => {
     const taskNode = taskMap.get(item.taskId);
     const fullTitle = taskNode ? resolveReadableTaskTitle(taskNode).fullTitle : item.title;
+    const taskSchedule = extractTaskSchedule(taskNode, store.schedulesByTaskId);
     const isHighlighted = highlightedTaskId === item.taskId;
     const listSep = t("、", ", ");
     const depPreview =
@@ -471,6 +475,7 @@ export function RunConfirmModal({
                 <span className="shrink-0 font-mono text-[10px] text-zinc-400">
                   #{item.orderIndex + 1}
                 </span>
+                <PriorityBadge level={item.priorityLevel} compact />
                 <span className="truncate">{item.title}</span>
               </div>
             </div>
@@ -487,6 +492,7 @@ export function RunConfirmModal({
 
           {/* Effective Provider / Model / Effort (role already indicated by outer group section) */}
           <div title={modelTooltip} className="mt-1.5 flex flex-wrap items-center gap-1">
+            {taskSchedule && <ScheduleBadge schedule={taskSchedule} compact />}
             {item.effectiveModel.provider ? (
               <ProviderBadge provider={item.effectiveModel.provider} />
             ) : (

@@ -22,6 +22,71 @@ export type RunStatus = "pending" | "running" | "paused" | "waiting_approval" | 
 
 export type RunMode = "default" | "turbo";
 
+export type PriorityLevel = "P0" | "P1" | "P2" | "P3";
+
+export type ScheduleKind = "once" | "interval" | "cron";
+
+export type ScheduleRunStatus = "idle" | "triggered" | "skipped_busy" | "completed" | "failed";
+
+export type ScheduleDispatchMode = "live" | "mock";
+
+export interface TaskScheduleConfig {
+  enabled: boolean;
+  kind: ScheduleKind;
+  cron_expr?: string | null;
+  interval_seconds?: number | null;
+  run_at?: string | null;
+  timezone?: string;
+  run_mode?: RunMode;
+  dispatch_mode?: ScheduleDispatchMode;
+  next_run_at?: string | null;
+  last_run_at?: string | null;
+  last_run_id?: string | null;
+  last_status?: ScheduleRunStatus;
+  last_error?: string | null;
+  run_count?: number;
+  max_runs?: number | null;
+}
+
+export interface TaskScheduleView {
+  task_id: string;
+  workspace_id: string;
+  task_title?: string;
+  task_status?: TaskStatus;
+  priority?: number;
+  priority_level?: PriorityLevel;
+  schedule: TaskScheduleConfig;
+  updated_at?: string;
+}
+
+export interface ValidateScheduleRequest {
+  kind: ScheduleKind;
+  cron_expr?: string | null;
+  interval_seconds?: number | null;
+  run_at?: string | null;
+  timezone?: string;
+  preview_count?: number;
+}
+
+export interface ValidateScheduleResponse {
+  valid: boolean;
+  error?: string | null;
+  next_runs: string[];
+  next_run_at?: string | null;
+  summary?: string | null;
+}
+
+export interface TriggerScheduleResponse {
+  task_id: string;
+  triggered: boolean;
+  skipped?: boolean;
+  reason?: string | null;
+  run_id?: string | null;
+  run?: WorkflowRun | null;
+  schedule?: TaskScheduleConfig | null;
+  status?: ScheduleRunStatus;
+}
+
 export type AgentProvider = "antigravity" | "codex" | "gemini" | "claude" | "custom" | "mock";
 
 export type AgentTransport = | "mcp_streamable_http"
@@ -81,6 +146,7 @@ export interface DiscoveryPolicy { mode: DiscoveryMode; allowed_peer_ids: string
 export interface TaskMetadata { acceptance_criteria?: string; role_tag?: string; runtime_hint?: string; model?: string; effort?: ReasoningEffort;
   connector_profile_id?: string; group_id?: string; allowed_roles?: string[]; original_title?: string; conversation_generated_title?: string;
   conversation_generated_title_source?: string; title_manually_edited?: boolean; title_auto_compacted?: boolean;
+  priority_level?: PriorityLevel; schedule?: TaskScheduleConfig | null;
   subagent_assist?: boolean; subagent_max_parallel?: number; subagent_allow_write?: boolean; subagent_model?: string;
   subagent_policy?: { enabled?: boolean; max_parallel_subagents?: number; allow_write_delegation?: boolean; preferred_model?: string | null };
   [key: string]: unknown; }
@@ -303,12 +369,12 @@ export interface UpdateContextDocRequest { title?: string; content?: string; pin
 
 export interface ResolvePatchProposalRequest { decision: "approved" | "rejected"; reviewed_by?: string; review_comment?: string; }
 
-export interface CreateTaskRequest { title: string; description?: string; status?: TaskStatus; priority?: number; isolation_mode?: IsolationMode;
+export interface CreateTaskRequest { title: string; description?: string; status?: TaskStatus; priority?: number; priority_level?: PriorityLevel; schedule?: TaskScheduleConfig | null; isolation_mode?: IsolationMode;
   approval_policy?: ApprovalPolicy; discovery_policy?: DiscoveryPolicy; write_scope?: string[]; read_scope?: string[]; context_doc_ids?: string[];
   preferred_provider?: AgentProvider | null; kanban_column?: string; position_x?: number; position_y?: number; metadata?: TaskMetadata; created_by_type?: TaskAuthorType;
   created_by_id?: string; parent_task_id?: string | null; }
 
-export interface CreateSubtaskRequest { title: string; description?: string; created_by_type?: TaskAuthorType; created_by_id?: string; priority?: number;
+export interface CreateSubtaskRequest { title: string; description?: string; created_by_type?: TaskAuthorType; created_by_id?: string; priority?: number; priority_level?: PriorityLevel; schedule?: TaskScheduleConfig | null;
   isolation_mode?: IsolationMode; approval_policy?: ApprovalPolicy; write_scope?: string[]; read_scope?: string[]; preferred_provider?: AgentProvider | null;
   edge_kind?: EdgeKind; metadata?: TaskMetadata; }
 
@@ -326,7 +392,7 @@ export interface DecomposeBatchItemOutcome { task_id: string; ok: boolean; outco
 
 export interface DecomposeBatchResponse { workspace_id: string; total_requested: number; succeeded: number; failed: number; results: DecomposeBatchItemOutcome[]; }
 
-export interface UpdateTaskRequest { title?: string; description?: string; status?: TaskStatus; priority?: number; isolation_mode?: IsolationMode;
+export interface UpdateTaskRequest { title?: string; description?: string; status?: TaskStatus; priority?: number; priority_level?: PriorityLevel; schedule?: TaskScheduleConfig | null; isolation_mode?: IsolationMode;
   approval_policy?: ApprovalPolicy; discovery_policy?: DiscoveryPolicy; write_scope?: string[]; read_scope?: string[]; context_doc_ids?: string[];
   assigned_agent_id?: string | null; preferred_provider?: AgentProvider | null; kanban_column?: string; position_x?: number; position_y?: number; metadata?: TaskMetadata;
   expected_version: number; }

@@ -10,8 +10,9 @@ import type {
   ResolvePatchProposalRequest, ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest,
   ResolveWorkspaceResult, RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse,
   SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskContextPacketPreview, TaskEdge, TaskNode,
-  TaskSessionDetail, UpdateConnectorProfileRequest, UpdateContextDocRequest, UpdateRunModeRequest, UpdateTaskRequest,
-  UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse,
+  TaskScheduleConfig, TaskScheduleView, TaskSessionDetail, TriggerScheduleResponse, UpdateConnectorProfileRequest,
+  UpdateContextDocRequest, UpdateRunModeRequest, UpdateTaskRequest, UpdateWorkspaceRequest, ValidateScheduleRequest,
+  ValidateScheduleResponse, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse,
   WorkspaceSessionGroup, WorkspaceSessionsResponse, WorktreeMergeConflict,
 } from "../types";
 import { computeWorkspaceSummary, type WorkspaceSummary } from "../state/workspaceSync";
@@ -217,6 +218,56 @@ export const lokiroApi = {
     post<DecomposeBatchResponse>(wsUrl(workspaceId, "/tasks/decompose-batch"), payload, 180_000),
   updateTask: (taskId: string, payload: UpdateTaskRequest) => patch<TaskNode>(`/api/v1/tasks/${enc(taskId)}`, payload),
   deleteTask: (taskId: string) => del(`/api/v1/tasks/${enc(taskId)}`),
+
+  // Task Schedules
+  listWorkspaceSchedules: (workspaceId: string) =>
+    getList<TaskScheduleView>(wsUrl(workspaceId, "/schedules"), "schedules"),
+  upsertTaskSchedule: async (taskId: string, payload: TaskScheduleConfig): Promise<TaskScheduleView> => {
+    const raw = await put<TaskScheduleView | { task?: TaskNode; schedule?: TaskScheduleConfig } | TaskScheduleConfig>(
+      `/api/v1/tasks/${enc(taskId)}/schedule`,
+      payload
+    );
+    if (raw && typeof raw === "object" && "schedule" in raw && raw.schedule) {
+      const view = raw as Partial<TaskScheduleView> & { task?: TaskNode; schedule: TaskScheduleConfig };
+      return {
+        task_id: view.task_id ?? view.task?.id ?? taskId,
+        workspace_id: view.workspace_id ?? view.task?.workspace_id ?? "",
+        task_title: view.task_title ?? view.task?.title,
+        task_status: view.task_status ?? view.task?.status,
+        priority: view.priority ?? view.task?.priority,
+        priority_level: view.priority_level ?? view.task?.metadata?.priority_level,
+        schedule: view.schedule,
+        updated_at: view.updated_at ?? view.task?.updated_at,
+      };
+    }
+    return {
+      task_id: taskId,
+      workspace_id: "",
+      schedule: (raw as TaskScheduleConfig) ?? payload,
+    };
+  },
+  deleteTaskSchedule: (taskId: string) => del(`/api/v1/tasks/${enc(taskId)}/schedule`),
+  triggerTaskSchedule: (taskId: string) =>
+    post<TriggerScheduleResponse>(`/api/v1/tasks/${enc(taskId)}/schedule/trigger`),
+  validateSchedule: async (payload: ValidateScheduleRequest): Promise<ValidateScheduleResponse> => {
+    const res = await post<ValidateScheduleResponse & { next_run_ats?: string[] }>(
+      "/api/v1/schedules/validate",
+      payload
+    );
+    const nextRuns = Array.isArray(res?.next_runs)
+      ? res.next_runs
+      : Array.isArray(res?.next_run_ats)
+        ? res.next_run_ats
+        : [];
+    return {
+      valid: Boolean(res?.valid),
+      error: res?.error ?? null,
+      next_runs: nextRuns,
+      next_run_at: res?.next_run_at ?? nextRuns[0] ?? null,
+      summary: res?.summary ?? null,
+    };
+  },
+
   listEdges: (workspaceId: string) => getList<TaskEdge>(wsUrl(workspaceId, "/edges"), "edges"),
   createEdge: (workspaceId: string, payload: CreateEdgeRequest) => post<TaskEdge>(wsUrl(workspaceId, "/edges"), payload),
   deleteEdge: (edgeId: string) => del(`/api/v1/edges/${enc(edgeId)}`),

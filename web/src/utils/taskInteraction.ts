@@ -1,4 +1,9 @@
-import type { AgentProvider, ApprovalPolicy, DiscoveryMode, IsolationMode, MasterContextDoc, ReasoningEffort, TaskMetadata, TaskNode, TaskStatus } from "../types";
+import type {
+  AgentProvider, ApprovalPolicy, DiscoveryMode, IsolationMode, MasterContextDoc, PriorityLevel,
+  ReasoningEffort, TaskMetadata, TaskNode, TaskScheduleConfig, TaskStatus,
+} from "../types";
+import { resolveTaskPriorityLevel } from "./taskPriority";
+import { extractTaskSchedule, schedulesEqual } from "./taskSchedule";
 export { isEditableElement as isEditableKeyboardTarget } from "./keyboardNav";
 
 export const CANVAS_ZOOM_MIN = 0.6;
@@ -55,6 +60,8 @@ export interface TaskFormDraft {
   effortOverride: ReasoningEffort | "";
   status: TaskStatus;
   priority: number;
+  priorityLevel: PriorityLevel;
+  schedule: TaskScheduleConfig | null;
   isolationMode: IsolationMode;
   approvalPolicy: ApprovalPolicy;
   preferredProvider: AgentProvider | "";
@@ -134,7 +141,8 @@ export function taskNodeToFormDraft(task: TaskNode): TaskFormDraft {
   return {
     title: task.title, description: task.description, acceptanceCriteria: String(meta.acceptance_criteria ?? ""), roleTag: String(meta.role_tag ?? ""),
     runtimeHint: String(meta.runtime_hint ?? ""), connectorProfileId: String(meta.connector_profile_id ?? ""), modelOverride: String(meta.model ?? ""),
-    effortOverride: (meta.effort as ReasoningEffort | undefined) ?? "", status: task.status, priority: task.priority, isolationMode: task.isolation_mode,
+    effortOverride: (meta.effort as ReasoningEffort | undefined) ?? "", status: task.status, priority: task.priority,
+    priorityLevel: resolveTaskPriorityLevel(task), schedule: extractTaskSchedule(task), isolationMode: task.isolation_mode,
     approvalPolicy: task.approval_policy, preferredProvider: task.preferred_provider ?? "", writeScope: [...task.write_scope], readScope: [...task.read_scope],
     contextDocIds: [...task.context_doc_ids], discMode: task.discovery_policy.mode, groupId: String(meta.group_id ?? ""),
     maxMessages: task.discovery_policy.max_messages_per_run, allowedRoles: Array.isArray(meta.allowed_roles) ? [...(meta.allowed_roles as string[])] : [],
@@ -148,10 +156,11 @@ export function isTaskFormDirty(task: TaskNode, draft: TaskFormDraft): boolean {
   const base = taskNodeToFormDraft(task);
   const scalars: Array<keyof TaskFormDraft> = [
     "title", "description", "acceptanceCriteria", "roleTag", "runtimeHint", "connectorProfileId", "modelOverride", "effortOverride",
-    "status", "isolationMode", "approvalPolicy", "preferredProvider", "discMode", "groupId", "allowDirectPeer", "subagentAssist",
+    "status", "priorityLevel", "isolationMode", "approvalPolicy", "preferredProvider", "discMode", "groupId", "allowDirectPeer", "subagentAssist",
   ];
   return scalars.some((k) => draft[k] !== base[k]) ||
     normNum(draft.priority, 0) !== normNum(base.priority, 0) ||
+    !schedulesEqual(draft.schedule, base.schedule) ||
     normNum(draft.maxMessages, 20) !== normNum(base.maxMessages, 20) ||
     clampSubagentMaxParallel(draft.subagentMaxParallel) !== clampSubagentMaxParallel(base.subagentMaxParallel) ||
     !strArrEq(draft.writeScope, base.writeScope) || !strArrEq(draft.readScope, base.readScope) ||

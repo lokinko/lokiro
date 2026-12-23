@@ -41,11 +41,16 @@ import {
   type TaskContextPacketPreview,
   type TaskEdge,
   type TaskNode,
+  type TaskScheduleConfig,
+  type TaskScheduleView,
   type TaskSessionDetail,
+  type TriggerScheduleResponse,
   type UpdateConnectorProfileRequest,
   type UpdateContextDocRequest,
   type UpdateTaskRequest,
   type UpdateWorkspaceRequest,
+  type ValidateScheduleRequest,
+  type ValidateScheduleResponse,
   type WorkflowRun,
   type Workspace,
   type WorkspaceAntigravityBinding,
@@ -62,6 +67,8 @@ import {
 import { collectCascadeDeleteTaskIds } from "../utils/taskHierarchy";
 import { compactLocalTaskTitle, mergePreservedTaskDescription } from "../utils/taskTitle";
 import { normalizeRunMode } from "../utils/runMode";
+import { priorityLevelToWeight } from "../utils/taskPriority";
+import { isScheduleConfigLike, normalizeScheduleConfig, validateScheduleLocal } from "../utils/taskSchedule";
 import { applyAuditEventToRunSteps, applyAuditEventToTasks, applyOfflineResumeRunState, deriveTaskActivities, sumRecoveryReportActions } from "./taskActivity";
 import {
   computeWorkspaceSummary, createWorkspaceSwitchResetState, DEFAULT_MAX_CACHED_AUDIT_EVENTS, mergeWorkspaceAuditEvents, persistActiveWorkspaceId, pruneWorkspaceSummaries, readPersistedWorkspaceId, readTabFromSearch, readTaskIdFromSearch, readWorkspaceIdFromSearch, resolveInitialWorkspaceId, syncNavigationStateToUrl, syncWorkspaceIdToUrl, WorkspaceSwitchCoordinator, type WorkspaceSummary,
@@ -104,15 +111,17 @@ function upsertById<T extends { id: string }>(prev: T[], incoming: readonly T[])
 }
 
 const TASK_REFRESH_EVENTS = new Set([
-  "orchestrator.step_dispatched", "task.created", "task.subtask_created", "task.updated", "task.deleted", "task.edge_deleted", "task.claimed", "task.handoff", "task.completed", "task.released", "task.failed", "task.decompose_completed", "task.decompose_failed", "approval.requested", "approval.resolved",
+  "orchestrator.step_dispatched", "task.created", "task.subtask_created", "task.updated", "task.deleted", "task.edge_deleted", "task.claimed", "task.handoff", "task.completed", "task.released", "task.failed", "task.decompose_completed", "task.decompose_failed", "task.schedule_updated", "task.schedule_triggered", "task.schedule_skipped", "task.schedule_failed", "approval.requested", "approval.resolved",
   "approval.summarized", "approval.continued", "turbo.review_started", "turbo.review_decided", "turbo.review_escalated", "worktree.merge_started", "worktree.merged", "worktree.merge_conflict", "worktree.merge_conflict_resolved", "worktree.merge_conflict_escalated", "worktree.merge_failed", "worktree.removed",
 ]);
+const SCHEDULE_REFRESH_EVENTS = new Set(["task.schedule_updated", "task.schedule_triggered", "task.schedule_skipped", "task.schedule_failed", "task.deleted"]);
 const APPROVAL_REFRESH_EVENTS = new Set(["worktree.merge_conflict_escalated", "worktree.merge_conflict_resolved", "task.updated", "task.deleted", "run.started", "run.mode_changed", "run.cancelled", "run.failed", "turbo.review_started", "turbo.review_decided", "turbo.review_escalated"]);
 const LEASE_AGENT_REFRESH_EVENTS = new Set(["task.claimed", "task.handoff", "task.completed", "task.released", "task.failed", "task.updated", "task.deleted", "run.step_recovered", "run.started", "run.cancelled", "run.failed", "run.completed"]);
 const DASHBOARD_REFRESH_EVENTS = new Set(["telemetry.usage_recorded", "run.completed", "task.handoff", "task.completed"]);
 
 export interface PendingWsRefreshBatch {
   tasks: boolean;
+  schedules: boolean;
   approvals: boolean;
   leases: boolean;
   agents: boolean;
@@ -128,6 +137,7 @@ export interface PendingWsRefreshBatch {
 export function createEmptyPendingWsRefreshBatch(): PendingWsRefreshBatch {
   return {
     tasks: false,
+    schedules: false,
     approvals: false,
     leases: false,
     agents: false,
@@ -151,6 +161,7 @@ export function accumulateWsEventRefresh(
     et === "task.progress" &&
     (ev.payload?.transitioned_to_running === true || ev.payload?.status === "running");
   const shouldRefreshTasks = et.startsWith("run.") || TASK_REFRESH_EVENTS.has(et) || progressTransitioned;
+  const shouldRefreshSchedules = SCHEDULE_REFRESH_EVENTS.has(et);
   const shouldRefreshApprovals = et.startsWith("approval.") || APPROVAL_REFRESH_EVENTS.has(et);
   const shouldRefreshLeases = et.startsWith("lease.") || LEASE_AGENT_REFRESH_EVENTS.has(et);
   const shouldRefreshAgents = et.startsWith("agent.") || LEASE_AGENT_REFRESH_EVENTS.has(et);
@@ -178,6 +189,7 @@ export function accumulateWsEventRefresh(
     if (targetRunId) batch.runId = targetRunId;
     dirty = true;
   }
+  if (shouldRefreshSchedules) { batch.schedules = true; dirty = true; }
   if (shouldRefreshApprovals) { batch.approvals = true; dirty = true; }
   if (shouldRefreshLeases) { batch.leases = true; dirty = true; }
   if (shouldRefreshAgents) { batch.agents = true; dirty = true; }
@@ -261,6 +273,24 @@ export function needsAdditionalRunAuditFetch(
   return matchingCount < windowLimit;
 }
 
+function buildSchedulesMap(
+  taskList: ReadonlyArray<TaskNode>,
+  views: ReadonlyArray<TaskScheduleView> = []
+): Record<string, TaskScheduleConfig> {
+  const map: Record<string, TaskScheduleConfig> = {};
+  for (const t of taskList) {
+    if (isScheduleConfigLike(t.metadata?.schedule)) {
+      map[t.id] = t.metadata.schedule;
+    }
+  }
+  for (const view of views) {
+    if (view.task_id && isScheduleConfigLike(view.schedule)) {
+      map[view.task_id] = view.schedule;
+    }
+  }
+  return map;
+}
+
 function buildDemoTask(
   wsId: string,
   req: Partial<CreateTaskRequest> & { title: string; kanban_column?: TaskNode["kanban_column"] },
@@ -269,11 +299,19 @@ function buildDemoTask(
 ): TaskNode {
   const status = req.status ?? defaults?.status ?? "backlog";
   const authorType = req.created_by_type ?? "human";
+  const resolvedPriority =
+    req.priority ??
+    (req.priority_level ? priorityLevelToWeight(req.priority_level) : defaults?.priority ?? 40);
+  const metadata = {
+    ...(req.metadata ?? {}),
+    ...(req.priority_level ? { priority_level: req.priority_level } : {}),
+    ...(req.schedule ? { schedule: normalizeScheduleConfig(req.schedule) } : {}),
+  };
   return {
-    id: makeId("task"), workspace_id: wsId, title: req.title, description: req.description ?? "", status, priority: req.priority ?? defaults?.priority ?? 5, isolation_mode: req.isolation_mode ?? defaults?.isolation ?? "git_worktree", approval_policy: req.approval_policy ?? defaults?.approval ?? "none",
+    id: makeId("task"), workspace_id: wsId, title: req.title, description: req.description ?? "", status, priority: resolvedPriority, isolation_mode: req.isolation_mode ?? defaults?.isolation ?? "git_worktree", approval_policy: req.approval_policy ?? defaults?.approval ?? "none",
     discovery_policy: req.discovery_policy ?? defaults?.discovery ?? { mode: "up_down_only", allowed_peer_ids: [], allowed_channels: [], max_messages_per_run: 20, allow_direct_peer_messaging: false }, write_scope: req.write_scope ?? [], read_scope: req.read_scope ?? [], context_doc_ids: req.context_doc_ids ?? defaults?.contextDocs ?? [],
     assigned_agent_id: null, preferred_provider: req.preferred_provider ?? defaults?.provider ?? null, created_by_type: authorType, created_by_id: req.created_by_id ?? (authorType === "agent" ? "agent_worker" : "human_director"), parent_task_id: req.parent_task_id ?? defaults?.parentId ?? null, kanban_column: req.kanban_column ?? status,
-    position_x: req.position_x ?? defaults?.px ?? 180 + (taskCount % 4) * 260, position_y: req.position_y ?? defaults?.py ?? 120 + Math.floor(taskCount / 4) * 160, version: 1, metadata: req.metadata ?? {}, created_at: nowIso, updated_at: nowIso,
+    position_x: req.position_x ?? defaults?.px ?? 180 + (taskCount % 4) * 260, position_y: req.position_y ?? defaults?.py ?? 120 + Math.floor(taskCount / 4) * 160, version: 1, metadata, created_at: nowIso, updated_at: nowIso,
   };
 }
 
@@ -303,6 +341,7 @@ export function useLokiroStore() {
   const [summariesRefreshing, setSummariesRefreshing] = useState(false);
 
   const [tasks, setTasks] = useState<TaskNode[]>([]);
+  const [schedulesByTaskId, setSchedulesByTaskId] = useState<Record<string, TaskScheduleConfig>>({});
   const [edges, setEdges] = useState<TaskEdge[]>([]);
   const [docs, setDocs] = useState<MasterContextDoc[]>([]);
   const [revisionsByDoc, setRevisionsByDoc] = useState<Record<string, MasterContextRevision[]>>({});
@@ -424,6 +463,7 @@ export function useLokiroStore() {
       setHydratedWorkspaceId(reset.hydratedWorkspaceId);
       setActiveWorkspaceId(wsId);
       setTasks(reset.tasks);
+      setSchedulesByTaskId(reset.schedulesByTaskId);
       setEdges(reset.edges);
       setDocs(reset.docs);
       setRevisionsByDoc(reset.revisionsByDoc);
@@ -577,7 +617,7 @@ export function useLokiroStore() {
     setLiveDashboard(reset.liveDashboard);
     setDashboardLoading(reset.dashboardLoading);
     setDashboardError(reset.dashboardError);
-    setTasks(d.tasks); setEdges(d.edges); setDocs(d.docs); setRevisionsByDoc(d.revisions); setProposals(d.proposals);
+    setTasks(d.tasks); setSchedulesByTaskId(buildSchedulesMap(d.tasks)); setEdges(d.edges); setDocs(d.docs); setRevisionsByDoc(d.revisions); setProposals(d.proposals);
     setRuns(d.runs);
     const latestRun = d.runs[0] ?? null;
     activeRunIdRef.current = latestRun?.id ?? null;
@@ -677,14 +717,16 @@ export function useLokiroStore() {
       const isStale = () => !wsSyncRef.current.isLoadCurrent(wsId, loadGen, switchGen);
       try {
         const [
-          taskList, edgeList, ctxRes, runList, agentList, leaseList, channelList, approvalList, auditList, connectorStatus, conflictList,
+          taskList, edgeList, ctxRes, runList, agentList, leaseList, channelList, approvalList, auditList, connectorStatus, conflictList, scheduleList,
         ] = await Promise.all([
           lokiroApi.listTasks(wsId), lokiroApi.listEdges(wsId), lokiroApi.getContext(wsId), lokiroApi.listRuns(wsId), lokiroApi.listAgents(wsId), lokiroApi.listLeases(wsId), lokiroApi.listChannels(wsId), lokiroApi.listApprovals(wsId), lokiroApi.listAuditEvents(wsId, { latest: true, limit: 300 }),
-          lokiroApi.getConnectorsStatus(wsId).catch(() => null), lokiroApi.listWorktreeConflicts(wsId).catch(() => []),
+          lokiroApi.getConnectorsStatus(wsId).catch(() => null), lokiroApi.listWorktreeConflicts(wsId).catch(() => []), lokiroApi.listWorkspaceSchedules(wsId).catch(() => []),
         ]);
 
         if (isStale()) return;
 
+        const mergedSchedules = buildSchedulesMap(taskList, scheduleList);
+        setSchedulesByTaskId(mergedSchedules);
         setTasks(taskList);
         if (activeTabRef.current !== "sessions") {
           const validTaskIds = new Set(taskList.map((t) => t.id));
@@ -864,6 +906,44 @@ export function useLokiroStore() {
             `Turbo review escalated to human approval${reason ? `: ${reason.slice(0, 80)}` : " — check Approvals queue."}`
           )
         );
+      } else if (et === "task.schedule_updated") {
+        const tid = ev.task_id ?? (typeof ev.payload?.task_id === "string" ? ev.payload.task_id : null);
+        if (tid) {
+          if (ev.payload?.schedule === null) {
+            setSchedulesByTaskId((prev) => { const next = { ...prev }; delete next[tid]; return next; });
+          } else if (isScheduleConfigLike(ev.payload?.schedule)) {
+            const incomingSchedule = ev.payload.schedule;
+            setSchedulesByTaskId((prev) => ({ ...prev, [tid]: incomingSchedule }));
+          }
+        }
+      } else if (et === "task.schedule_triggered") {
+        const tid = ev.task_id ?? (typeof ev.payload?.task_id === "string" ? ev.payload.task_id : null);
+        const taskTitle = tid ? tasksRef.current.find((t) => t.id === tid)?.title : undefined;
+        notify(
+          "info",
+          tr(
+            `定时任务已触发${taskTitle ? `：「${taskTitle}」` : "。"}`,
+            `Scheduled task triggered${taskTitle ? `: "${taskTitle}"` : "."}`
+          )
+        );
+      } else if (et === "task.schedule_skipped") {
+        const reason = typeof ev.payload?.reason === "string" ? ev.payload.reason : "";
+        notify(
+          "info",
+          tr(
+            `定时任务本次已跳过${reason ? `（${reason}）` : "（任务仍在执行中）。"}`,
+            `Scheduled run skipped${reason ? ` (${reason})` : " (task busy)."}`
+          )
+        );
+      } else if (et === "task.schedule_failed") {
+        const reason = typeof ev.payload?.error === "string" ? ev.payload.error : typeof ev.payload?.reason === "string" ? ev.payload.reason : "";
+        notify(
+          "error",
+          tr(
+            `定时任务触发失败${reason ? `：${reason}` : "。"}`,
+            `Scheduled task failed${reason ? `: ${reason}` : "."}`
+          )
+        );
       }
 
       // Immediately patch task & runStep state from authoritative lifecycle events so the DAG
@@ -932,6 +1012,17 @@ export function useLokiroStore() {
                   if (isCurrentWs() && (!activeRunIdRef.current || activeRunIdRef.current === d.run.id)) { setRunSteps(d.steps); }
                 });
               }
+            }
+            if (snap.schedules) {
+              queue.schedule("schedules", async () => {
+                const rows = await lokiroApi.listWorkspaceSchedules(reqWsId).catch(() => null);
+                if (isCurrentWs() && rows) {
+                  setSchedulesByTaskId((prev) => {
+                    const next = buildSchedulesMap(tasksRef.current, rows);
+                    return Object.keys(next).length > 0 || Object.keys(prev).length > 0 ? next : prev;
+                  });
+                }
+              });
             }
             if (snap.approvals) {
               queue.schedule("approvals", async () => {
@@ -1065,6 +1156,10 @@ export function useLokiroStore() {
           queue.schedule("worktreeConflicts", async () => {
             const rows = await lokiroApi.listWorktreeConflicts(reqWsId);
             if (isCurrentWs()) setWorktreeConflicts(rows);
+          });
+          queue.schedule("schedules", async () => {
+            const rows = await lokiroApi.listWorkspaceSchedules(reqWsId).catch(() => null);
+            if (isCurrentWs() && rows) setSchedulesByTaskId(buildSchedulesMap(tasksRef.current, rows));
           });
           const viewedRunId = activeRunIdRef.current;
           if (viewedRunId) {
@@ -1742,6 +1837,10 @@ export function useLokiroStore() {
       }
       const created = buildDemoTask(activeWorkspaceId, req, new Date().toISOString(), tasks.length);
       setTasks((prev) => [...prev, created]);
+      if (isScheduleConfigLike(created.metadata?.schedule)) {
+        const sched = created.metadata.schedule;
+        setSchedulesByTaskId((prev) => ({ ...prev, [created.id]: sched }));
+      }
       appendLocalAudit("task.created", "human_director", { task_id: created.id, title: created.title, status: created.status });
       notify("success", tr(`已创建任务 "${created.title}"。`, `Task "${created.title}" created.`));
       return created;
@@ -1906,11 +2005,18 @@ export function useLokiroStore() {
       const clearAssignment = patch.assigned_agent_id === undefined &&
         nextStatus !== currentTask.status &&
         (nextStatus === "backlog" || nextStatus === "ready" || nextStatus === "blocked" || nextStatus === "cancelled");
+      const resolvedPriority =
+        patch.priority ??
+        (patch.priority_level ? priorityLevelToWeight(patch.priority_level) : currentTask.priority);
+      const mergedMetadata = {
+        ...(patch.metadata ?? currentTask.metadata),
+        ...(patch.priority_level ? { priority_level: patch.priority_level } : {}),
+      };
       const result: TaskNode = {
-        ...currentTask, title: patch.title ?? currentTask.title, description: patch.description ?? currentTask.description, status: nextStatus, priority: patch.priority ?? currentTask.priority, isolation_mode: patch.isolation_mode ?? currentTask.isolation_mode,
+        ...currentTask, title: patch.title ?? currentTask.title, description: patch.description ?? currentTask.description, status: nextStatus, priority: resolvedPriority, isolation_mode: patch.isolation_mode ?? currentTask.isolation_mode,
         approval_policy: patch.approval_policy ?? currentTask.approval_policy, discovery_policy: patch.discovery_policy ?? currentTask.discovery_policy, write_scope: patch.write_scope ?? currentTask.write_scope, read_scope: patch.read_scope ?? currentTask.read_scope,
         context_doc_ids: patch.context_doc_ids ?? currentTask.context_doc_ids, assigned_agent_id: patch.assigned_agent_id !== undefined ? patch.assigned_agent_id : clearAssignment ? null : currentTask.assigned_agent_id, preferred_provider: patch.preferred_provider !== undefined ? patch.preferred_provider : currentTask.preferred_provider,
-        kanban_column: patch.kanban_column ?? patch.status ?? currentTask.kanban_column, position_x: patch.position_x ?? currentTask.position_x, position_y: patch.position_y ?? currentTask.position_y, metadata: patch.metadata ?? currentTask.metadata, version: currentTask.version + 1, updated_at: new Date().toISOString(),
+        kanban_column: patch.kanban_column ?? patch.status ?? currentTask.kanban_column, position_x: patch.position_x ?? currentTask.position_x, position_y: patch.position_y ?? currentTask.position_y, metadata: mergedMetadata, version: currentTask.version + 1, updated_at: new Date().toISOString(),
       };
       setTasks((prev) => prev.map((t) => (t.id === taskId ? result : t)));
       if (nextStatus !== currentTask.status) {
@@ -1956,6 +2062,14 @@ export function useLokiroStore() {
       const nowIso = new Date().toISOString();
 
       setTasks((prev) => prev.filter((t) => !deletedSet.has(t.id)));
+      setSchedulesByTaskId((prev) => {
+        let changed = false;
+        for (const id of deletedIds) { if (id in prev) { changed = true; break; } }
+        if (!changed) return prev;
+        const next = { ...prev };
+        for (const id of deletedIds) delete next[id];
+        return next;
+      });
       setEdges((prev) => prev.filter((e) => !deletedSet.has(e.from_task_id) && !deletedSet.has(e.to_task_id)));
       setRunSteps((prev) => prev.filter((s) => !deletedSet.has(s.task_id)));
       setLeases((prev) => prev.filter((l) => !deletedSet.has(l.task_id)));
@@ -3304,6 +3418,271 @@ export function useLokiroStore() {
     [activeWorkspaceId, backendMode, notify]
   );
 
+  // Task Schedule actions
+  const refreshSchedules = useCallback(
+    async (wsIdOverride?: string): Promise<TaskScheduleView[]> => {
+      const targetWsId = wsIdOverride || activeWorkspaceId;
+      if (!targetWsId) return [];
+      if (backendMode === "live") {
+        const views = await lokiroApi.listWorkspaceSchedules(targetWsId).catch(() => []);
+        if (targetWsId === activeWorkspaceIdRef.current) {
+          setSchedulesByTaskId(buildSchedulesMap(tasksRef.current, views));
+        }
+        return views;
+      }
+      return tasksRef.current
+        .filter((t) => isScheduleConfigLike(t.metadata?.schedule) || Boolean(schedulesByTaskId[t.id]))
+        .map((t) => ({
+          task_id: t.id,
+          workspace_id: t.workspace_id,
+          task_title: t.title,
+          task_status: t.status,
+          priority: t.priority,
+          priority_level: t.metadata?.priority_level,
+          schedule: schedulesByTaskId[t.id] ?? (t.metadata.schedule as TaskScheduleConfig),
+          updated_at: t.updated_at,
+        }));
+    },
+    [activeWorkspaceId, backendMode, schedulesByTaskId]
+  );
+
+  const validateSchedule = useCallback(
+    async (req: ValidateScheduleRequest): Promise<ValidateScheduleResponse> => {
+      const local = validateScheduleLocal(req);
+      if (backendMode !== "live") return local;
+      try {
+        return await lokiroApi.validateSchedule(req);
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 0 || err.status === 404 || err.status === 405 || err.status === 501)) {
+          return local;
+        }
+        return local;
+      }
+    },
+    [backendMode]
+  );
+
+  const upsertTaskSchedule = useCallback(
+    async (taskId: string, config: TaskScheduleConfig): Promise<TaskScheduleView> => {
+      const normalized = normalizeScheduleConfig(config);
+      if (backendMode === "live") {
+        try {
+          const view = await lokiroApi.upsertTaskSchedule(taskId, normalized);
+          const savedSchedule = isScheduleConfigLike(view.schedule) ? view.schedule : normalized;
+          setSchedulesByTaskId((prev) => ({ ...prev, [taskId]: savedSchedule }));
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === taskId ? { ...t, metadata: { ...(t.metadata ?? {}), schedule: savedSchedule } } : t
+            )
+          );
+          notify("success", tr("已保存定时配置。", "Task schedule saved."));
+          return { ...view, task_id: view.task_id || taskId, workspace_id: view.workspace_id || activeWorkspaceId, schedule: savedSchedule };
+        } catch (err) {
+          notify("error", err instanceof Error ? err.message : tr("保存定时配置失败。", "Failed to save schedule."));
+          throw err;
+        }
+      }
+
+      const validation = validateScheduleLocal({
+        kind: normalized.kind,
+        cron_expr: normalized.cron_expr,
+        interval_seconds: normalized.interval_seconds,
+        run_at: normalized.run_at,
+        timezone: normalized.timezone,
+        preview_count: 1,
+      });
+      if (!validation.valid) {
+        const msg = validation.error ?? tr("定时配置无效。", "Invalid schedule configuration.");
+        notify("error", msg);
+        throw new ApiError(msg, 400, "VALIDATION_ERROR");
+      }
+
+      const savedSchedule: TaskScheduleConfig = {
+        ...normalized,
+        next_run_at: normalized.enabled ? validation.next_run_at ?? validation.next_runs[0] ?? null : null,
+      };
+      const targetTask = tasksRef.current.find((t) => t.id === taskId);
+      setSchedulesByTaskId((prev) => ({ ...prev, [taskId]: savedSchedule }));
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.id === taskId
+            ? { ...t, metadata: { ...(t.metadata ?? {}), schedule: savedSchedule }, updated_at: new Date().toISOString() }
+            : t
+        )
+      );
+      appendLocalAudit("task.schedule_updated", "human_director", { task_id: taskId, schedule: savedSchedule }, { task_id: taskId });
+      notify("success", tr("已保存定时配置（演示模式）。", "Task schedule saved (Demo Mode)."));
+      return {
+        task_id: taskId,
+        workspace_id: activeWorkspaceId,
+        task_title: targetTask?.title,
+        task_status: targetTask?.status,
+        priority: targetTask?.priority,
+        priority_level: targetTask?.metadata?.priority_level,
+        schedule: savedSchedule,
+        updated_at: new Date().toISOString(),
+      };
+    },
+    [activeWorkspaceId, appendLocalAudit, backendMode, notify]
+  );
+
+  const deleteTaskSchedule = useCallback(
+    async (taskId: string): Promise<void> => {
+      if (backendMode === "live") {
+        try {
+          await lokiroApi.deleteTaskSchedule(taskId);
+        } catch (err) {
+          notify("error", err instanceof Error ? err.message : tr("移除定时配置失败。", "Failed to remove schedule."));
+          throw err;
+        }
+      }
+      setSchedulesByTaskId((prev) => {
+        if (!(taskId in prev)) return prev;
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+      setTasks((prev) =>
+        prev.map((t) => {
+          if (t.id !== taskId) return t;
+          const nextMeta = { ...(t.metadata ?? {}) };
+          delete nextMeta.schedule;
+          return { ...t, metadata: nextMeta, updated_at: new Date().toISOString() };
+        })
+      );
+      if (backendMode !== "live") {
+        appendLocalAudit("task.schedule_updated", "human_director", { task_id: taskId, schedule: null }, { task_id: taskId });
+      }
+      notify("info", tr("已移除定时配置。", "Task schedule removed."));
+    },
+    [appendLocalAudit, backendMode, notify]
+  );
+
+  const triggerTaskSchedule = useCallback(
+    async (taskId: string): Promise<TriggerScheduleResponse> => {
+      if (backendMode === "live") {
+        try {
+          const res = await lokiroApi.triggerTaskSchedule(taskId);
+          if (res.schedule && isScheduleConfigLike(res.schedule)) {
+            const sched = res.schedule;
+            setSchedulesByTaskId((prev) => ({ ...prev, [taskId]: sched }));
+            setTasks((prev) =>
+              prev.map((t) =>
+                t.id === taskId ? { ...t, metadata: { ...(t.metadata ?? {}), schedule: sched } } : t
+              )
+            );
+          }
+          if (res.run) {
+            setRuns((prev) => upsertById(prev, [res.run!]));
+            activeRunIdRef.current = res.run.id;
+            setActiveRunId(res.run.id);
+          }
+          if (res.triggered) {
+            notify("success", tr("已手动触发定时任务执行。", "Scheduled task triggered."));
+          } else {
+            notify("info", res.reason || tr("任务仍在执行中，本次触发已跳过。", "Task is busy; scheduled trigger skipped."));
+          }
+          return res;
+        } catch (err) {
+          notify("error", err instanceof Error ? err.message : tr("手动触发定时任务失败。", "Failed to trigger scheduled task."));
+          throw err;
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const targetTask = tasksRef.current.find((t) => t.id === taskId);
+      const currentSchedule =
+        schedulesByTaskId[taskId] ??
+        (isScheduleConfigLike(targetTask?.metadata?.schedule) ? targetTask!.metadata.schedule : null);
+
+      if (targetTask && (targetTask.status === "running" || targetTask.status === "claimed")) {
+        const skippedSchedule: TaskScheduleConfig | null = currentSchedule
+          ? { ...currentSchedule, last_status: "skipped_busy" }
+          : null;
+        if (skippedSchedule) {
+          setSchedulesByTaskId((prev) => ({ ...prev, [taskId]: skippedSchedule }));
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === taskId ? { ...t, metadata: { ...(t.metadata ?? {}), schedule: skippedSchedule } } : t
+            )
+          );
+        }
+        appendLocalAudit(
+          "task.schedule_skipped",
+          "human_director",
+          { task_id: taskId, reason: "Task is currently active" },
+          { task_id: taskId }
+        );
+        notify("info", tr("任务正在执行中，本次定时触发已跳过。", "Task is already running; trigger skipped."));
+        return {
+          task_id: taskId,
+          triggered: false,
+          skipped: true,
+          reason: "Task is currently active",
+          schedule: skippedSchedule,
+          status: "skipped_busy",
+        };
+      }
+
+      const demoRunId = makeId("run");
+      const nextCount = (currentSchedule?.run_count ?? 0) + 1;
+      const reachedMax = Boolean(currentSchedule?.max_runs && nextCount >= currentSchedule.max_runs);
+      const nextEnabled = currentSchedule
+        ? currentSchedule.kind === "once" || reachedMax
+          ? false
+          : currentSchedule.enabled
+        : false;
+      let nextRunAt: string | null = null;
+      if (currentSchedule && nextEnabled) {
+        const v = validateScheduleLocal({
+          kind: currentSchedule.kind,
+          cron_expr: currentSchedule.cron_expr,
+          interval_seconds: currentSchedule.interval_seconds,
+          run_at: currentSchedule.run_at,
+          timezone: currentSchedule.timezone,
+          preview_count: 1,
+        });
+        if (v.valid) nextRunAt = v.next_run_at ?? v.next_runs[0] ?? null;
+      }
+      const updatedSchedule: TaskScheduleConfig | null = currentSchedule
+        ? {
+            ...currentSchedule,
+            enabled: nextEnabled,
+            run_count: nextCount,
+            last_run_at: nowIso,
+            last_run_id: demoRunId,
+            last_status: "triggered",
+            last_error: null,
+            next_run_at: nextRunAt,
+          }
+        : null;
+      if (updatedSchedule) {
+        setSchedulesByTaskId((prev) => ({ ...prev, [taskId]: updatedSchedule }));
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === taskId ? { ...t, metadata: { ...(t.metadata ?? {}), schedule: updatedSchedule }, updated_at: nowIso } : t
+          )
+        );
+      }
+      appendLocalAudit(
+        "task.schedule_triggered",
+        "human_director",
+        { task_id: taskId, run_id: demoRunId, run_count: nextCount, next_run_at: nextRunAt, schedule: updatedSchedule },
+        { task_id: taskId, run_id: demoRunId }
+      );
+      notify("success", tr("已手动触发定时任务（演示模式）。", "Scheduled task triggered (Demo Mode)."));
+      return {
+        task_id: taskId,
+        triggered: true,
+        skipped: false,
+        run_id: demoRunId,
+        schedule: updatedSchedule,
+        status: "triggered",
+      };
+    },
+    [appendLocalAudit, backendMode, notify, schedulesByTaskId]
+  );
+
   const activeWorkspace = useMemo(() => workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? null, [workspaces, activeWorkspaceId]);
 
   const activeRun = useMemo(() => runs.find((r) => r.id === activeRunId) ?? runs[0] ?? null, [runs, activeRunId]);
@@ -3387,7 +3766,7 @@ export function useLokiroStore() {
     workspaces, workspaceSummaries, summariesRefreshing, refreshWorkspaceSummaries, isWorkspaceLoading, activeWorkspace, activeWorkspaceId, selectWorkspace, createWorkspace,
     updateWorkspace, antigravityProjects, hostAntigravityProjectId, hostWorkspaceRoot, antigravityProjectsAvailable, antigravityWorkspaceBindings, antigravityProjectsLoading,
     refreshAntigravityProjects, resolveWorkspaceAntigravityProject, resolveOrCreateWorkspaceByPath, createTaskByWorkingPath, workspaceSessionGroups, workspaceSessionsLoading,
-    refreshWorkspaceSessions, loadTaskSession, postTaskSessionMessage, tasks, edges, docs, revisionsByDoc, proposals, runs, activeRun, activeRunId, selectRun, runSteps, agents, leases,
+    refreshWorkspaceSessions, loadTaskSession, postTaskSessionMessage, tasks, schedulesByTaskId, refreshSchedules, upsertTaskSchedule, deleteTaskSchedule, triggerTaskSchedule, validateSchedule, edges, docs, revisionsByDoc, proposals, runs, activeRun, activeRunId, selectRun, runSteps, agents, leases,
     channels, messagesByChannel, focusedChannelId, setFocusedChannelId, approvals, worktreeConflicts, pendingApprovalsCount, pendingProposalsCount, auditEvents, taskActivityById, runTaskActivityByKey, decomposingTaskIds,
     connectors, selectedTaskId, setSelectedTaskId, navigateToTask, openDiscussionChannel, compileModalEntryIds, setCompileModalEntryIds, lastCompiledPlan, connectOrRetry, createTask, createSubtask, generateTaskTitle,
     decomposeTask, decomposeTasksBatch, updateTask, deleteTask, createEdge, deleteEdge, compileWorkflow, startWorkflowRun, controlRun, updateRunMode, setWorkspaceRunMode, recoverRun, createContextDoc, updateContextDoc,
