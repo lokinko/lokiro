@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use lokiro_core::{
     AgentProvider, AgentStatus, ApprovalKind, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompiledPlan, DiscussionChannel, EdgeKind, FileLease, IsolationMode, LokiroError,
-    LokiroResult, MAX_CHILDREN_PER_PARENT, RunMode, RunStatus, RunStep, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, compiler::{normalize_scope_pattern, scopes_overlap},
+    LokiroResult, MAX_CHILDREN_PER_PARENT, PRIORITY_LEVEL_METADATA_KEY, PriorityLevel, RunMode, RunStatus, RunStep, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, compiler::{normalize_scope_pattern, scopes_overlap},
 };
 
 use super::rows::{
@@ -237,9 +237,22 @@ impl Store {
                 None => { if parent.isolation_mode == IsolationMode::ReadOnly { IsolationMode::ReadOnly } else { IsolationMode::GitWorktree } }
             };
 
+            let resolved_priority = input.priority.unwrap_or(parent.priority);
+            if input.priority.is_none()
+                && !merged_meta.contains_key(PRIORITY_LEVEL_METADATA_KEY)
+                && let Some(parent_level) = parent.metadata.get(PRIORITY_LEVEL_METADATA_KEY)
+            {
+                merged_meta.insert(PRIORITY_LEVEL_METADATA_KEY.to_string(), parent_level.clone());
+            } else if merged_meta.contains_key(PRIORITY_LEVEL_METADATA_KEY) {
+                merged_meta.insert(
+                    PRIORITY_LEVEL_METADATA_KEY.to_string(),
+                    Value::String(PriorityLevel::from_weight(resolved_priority).as_str().to_string()),
+                );
+            }
+
             let task = TaskNode {
                 id: child_id, workspace_id: input.workspace_id.clone(), title: input.title.trim().to_string(), description: input.description, status: TaskStatus::Ready,
-                priority: input.priority.unwrap_or(parent.priority), isolation_mode: resolved_isolation,
+                priority: resolved_priority, isolation_mode: resolved_isolation,
                 approval_policy: input.approval_policy.unwrap_or_else(|| { if input.created_by_type == TaskAuthorType::Human { ApprovalPolicy::None } else { ApprovalPolicy::OnComplete } }),
                 discovery_policy: parent.discovery_policy.clone(), write_scope, read_scope, context_doc_ids: parent.context_doc_ids.clone(), assigned_agent_id: None,
                 preferred_provider: input.preferred_provider.or(parent.preferred_provider), created_by_type: input.created_by_type, created_by_id: author_id.clone(),
@@ -323,6 +336,15 @@ impl Store {
             if let Some(v) = patch.position_x { task.position_x = v; }
             if let Some(v) = patch.position_y { task.position_y = v; }
             if let Some(v) = patch.metadata { task.metadata = v; }
+            if let Some(v) = patch.priority
+                && let Some(obj) = task.metadata.as_object_mut()
+                && obj.contains_key(PRIORITY_LEVEL_METADATA_KEY)
+            {
+                obj.insert(
+                    PRIORITY_LEVEL_METADATA_KEY.to_string(),
+                    Value::String(PriorityLevel::from_weight(v).as_str().to_string()),
+                );
+            }
 
             let status_changed = task.status != old_status;
             if status_changed

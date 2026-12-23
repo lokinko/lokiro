@@ -379,6 +379,24 @@ pub struct TaskNode {
     pub updated_at: DateTime<Utc>,
 }
 
+impl TaskNode {
+    /// Returns the canonical [`crate::PriorityLevel`] tier derived from this task's numeric `priority`.
+    pub fn priority_level(&self) -> crate::PriorityLevel {
+        crate::PriorityLevel::from_weight(self.priority)
+    }
+
+    /// Updates `self.priority` to the tier's canonical weight and stores `"priority_level"` in `self.metadata`.
+    pub fn apply_priority_level(&mut self, level: crate::PriorityLevel) {
+        self.priority = level.weight();
+        level.write_to_task_metadata(&mut self.metadata);
+    }
+
+    /// Reads an optional [`crate::TaskScheduleSpec`] stored in `self.metadata["schedule"]`.
+    pub fn schedule_spec(&self) -> Option<crate::TaskScheduleSpec> {
+        crate::TaskScheduleSpec::from_task_metadata(&self.metadata)
+    }
+}
+
 /// A directed edge between two task nodes in a workspace DAG.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct TaskEdge {

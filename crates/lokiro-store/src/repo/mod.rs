@@ -21,6 +21,7 @@ macro_rules! in_tx {
 
 mod collab_runtime;
 mod rows;
+mod schedules;
 mod tasks_runs;
 mod workspaces_context;
 
