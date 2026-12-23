@@ -22,6 +22,7 @@ macro_rules! in_tx {
 mod collab_runtime;
 mod rows;
 mod tasks_runs;
+mod todo;
 mod workspaces_context;
 
 use std::path::Path;
@@ -39,6 +40,7 @@ use lokiro_core::{
 };
 
 pub use rows::collect_cascade_delete_task_ids;
+pub use todo::{TodoListFilter, TodoUpdatePatch};
 
 const AUDIT_BROADCAST_CAPACITY: usize = 256;
 pub(super) const MAX_CONFLICT_RESOLUTION_SUMMARY_BYTES: usize = 8 * 1024;
