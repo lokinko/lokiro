@@ -503,19 +503,20 @@ pub fn infer_antigravity_tier_hint(model: &str) -> Option<AntigravityModelTier> 
     if s.is_empty() { return None; }
     if is_flash_lite_alias(s) { return Some(AntigravityModelTier::FlashLite); }
     if s.contains("flash") || has_model_segment(s, "haiku") { return Some(AntigravityModelTier::Flash); }
-    if ["orchestrator", "helium", "neon", "hydrogen", "carbon", "argon", "sonnet", "opus", "ultra"]
+    if (s.starts_with("gemini-") || s.starts_with("gemini_"))
+        && (has_model_segment(s, "lite") || has_model_segment(s, "nano"))
+    { return Some(AntigravityModelTier::FlashLite); }
+    if ["orchestrator", "helium", "neon", "hydrogen", "carbon", "argon", "sonnet", "opus", "ultra", "pro"]
         .iter()
         .any(|k| has_model_segment(s, k))
     { return Some(AntigravityModelTier::Pro); }
+    if s.starts_with("claude-") || s.starts_with("claude_") { return Some(AntigravityModelTier::Pro); }
     if has_model_segment(s, "minimal") { return Some(AntigravityModelTier::FlashLite); }
     if has_model_segment(s, "low") || has_model_segment(s, "medium") { return Some(AntigravityModelTier::Flash); }
-    if ["pro", "high", "xhigh", "max"].iter().any(|k| has_model_segment(s, k)) { return Some(AntigravityModelTier::Pro); }
-    if s.starts_with("claude-") || s.starts_with("claude_") { return Some(AntigravityModelTier::Pro); }
-    if s.starts_with("gemini-") || s.starts_with("gemini_") {
-        if has_model_segment(s, "lite") || has_model_segment(s, "nano") { return Some(AntigravityModelTier::FlashLite); }
+    if ["high", "xhigh", "max"].iter().any(|k| has_model_segment(s, k)) { return Some(AntigravityModelTier::Pro); }
+    if s.starts_with("gemini-") || s.starts_with("gemini_") || s.starts_with("model_placeholder_") {
         return Some(AntigravityModelTier::Pro);
     }
-    if s.starts_with("model_placeholder_") { return Some(AntigravityModelTier::Pro); }
     None
 }
 
@@ -1690,9 +1691,20 @@ impl AntigravityConversationAdapter {
     ) -> LokiroResult<(Value, String, bool)> {
         let fallback_tier_str = fallback_tier.as_str().to_string();
         let mut fallback_candidates = Vec::new();
+        let req_lower = requested_model.to_ascii_lowercase();
+        if has_model_segment(&req_lower, "orchestrator") {
+            let stable_candidate = Self::resolve_cache_stable_model(Some(requested_model), None).request_model;
+            if stable_candidate != requested_model
+                && stable_candidate != fallback_tier_str
+                && !fallback_candidates.contains(&stable_candidate)
+            {
+                fallback_candidates.push(stable_candidate);
+            }
+        }
         if fallback_tier == AntigravityModelTier::Pro
             && requested_model != FALLBACK_ANTIGRAVITY_NEON_MODEL
             && requested_model != fallback_tier_str
+            && !fallback_candidates.iter().any(|c| c == FALLBACK_ANTIGRAVITY_NEON_MODEL)
         {
             fallback_candidates.push(FALLBACK_ANTIGRAVITY_NEON_MODEL.to_string());
         }

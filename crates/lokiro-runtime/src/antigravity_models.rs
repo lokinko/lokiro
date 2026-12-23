@@ -8,7 +8,7 @@
 //!   [`ANTIGRAVITY_MODEL_PRESETS`].
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -400,6 +400,7 @@ fn humanize_model_id(id: &str) -> String {
 
 fn infer_cache_stable_id(
     id: &str,
+    tier: AntigravityModelTier,
     preset: Option<&'static AntigravityModelPreset>,
     is_abstract_tier: bool,
     dynamic_routing: bool,
@@ -413,24 +414,29 @@ fn infer_cache_stable_id(
     }
     let lower = id.to_ascii_lowercase();
     if is_abstract_tier {
-        return match lower.as_str() {
-            "pro" => Some(FALLBACK_ANTIGRAVITY_NEON_MODEL.to_string()),
-            "flash" => Some("gemini-3.8-flash-high".to_string()),
-            "flash_lite" => Some("flash_lite".to_string()),
-            _ => None,
+        return match tier {
+            AntigravityModelTier::Pro => Some(FALLBACK_ANTIGRAVITY_NEON_MODEL.to_string()),
+            AntigravityModelTier::Flash => Some("gemini-3.8-flash-high".to_string()),
+            AntigravityModelTier::FlashLite => Some("flash_lite".to_string()),
         };
     }
     if dynamic_routing || has_model_segment(&lower, "orchestrator") {
-        let stable = if has_model_segment(&lower, "helium") {
-            "gemini-4-helium-high"
-        } else if has_model_segment(&lower, "hydrogen") {
-            "gemini-4-hydrogen-high"
-        } else if has_model_segment(&lower, "carbon") {
-            "gemini-4-carbon-high"
-        } else if has_model_segment(&lower, "argon") {
-            "gemini-4-argon-high"
-        } else {
-            FALLBACK_ANTIGRAVITY_NEON_MODEL
+        let stable = match tier {
+            AntigravityModelTier::Flash => "gemini-3.8-flash-high",
+            AntigravityModelTier::FlashLite => "flash_lite",
+            AntigravityModelTier::Pro => {
+                if has_model_segment(&lower, "helium") {
+                    "gemini-4-helium-high"
+                } else if has_model_segment(&lower, "hydrogen") {
+                    "gemini-4-hydrogen-high"
+                } else if has_model_segment(&lower, "carbon") {
+                    "gemini-4-carbon-high"
+                } else if has_model_segment(&lower, "argon") {
+                    "gemini-4-argon-high"
+                } else {
+                    FALLBACK_ANTIGRAVITY_NEON_MODEL
+                }
+            }
         };
         return Some(stable.to_string());
     }
@@ -499,36 +505,68 @@ fn extract_default_model_hint(val: &Value) -> Option<String> {
     None
 }
 
+fn extract_default_override_config(val: &Value) -> Option<&Value> {
+    let obj = val.as_object()?;
+    for key in ["defaultOverrideModelConfig", "default_override_model_config"] {
+        if let Some(cfg) = obj.get(key)
+            && cfg.is_object()
+        {
+            return Some(cfg);
+        }
+    }
+    for container_key in [
+        "cascadeModelConfigData",
+        "cascade_model_config_data",
+        "userStatus",
+        "user_status",
+        "modelConfig",
+        "model_config",
+        "config",
+        "data",
+        "result",
+        "response",
+    ] {
+        if let Some(child) = obj.get(container_key)
+            && let Some(found) = extract_default_override_config(child)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn choose_preferred_id(
     explicit_id: Option<&str>,
     moa_model: Option<&str>,
     moa_alias: Option<&str>,
     name_fallback: Option<&str>,
 ) -> Option<String> {
-    let raw_primary = explicit_id
-        .or_else(|| match (moa_model, moa_alias) {
-            (Some(m), Some(a)) if is_placeholder_id(m) && !is_enum_alias_id(a) => Some(a),
-            (Some(m), _) => Some(m),
-            (None, Some(a)) => Some(a),
-            (None, None) => None,
-        })
-        .or(name_fallback)?;
-
-    let trimmed = non_empty_trimmed(raw_primary)?;
-    if let Some(preset) = find_antigravity_model_preset(trimmed) {
-        return Some(preset.id.to_string());
-    }
-    // Check secondary candidates against known presets when primary is an opaque placeholder.
-    if is_placeholder_id(trimmed) {
-        for cand in [moa_alias, moa_model, name_fallback].into_iter().flatten() {
-            if let Some(preset) = find_antigravity_model_preset(cand) {
-                return Some(preset.id.to_string());
-            }
+    let candidates = [explicit_id, moa_model, moa_alias, name_fallback];
+    // 1. Canonicalize known presets when any explicit/modelOrAlias candidate matches a static preset.
+    for cand in candidates.into_iter().flatten() {
+        if let Some(trimmed) = non_empty_trimmed(cand)
+            && let Some(preset) = find_antigravity_model_preset(trimmed)
+        {
+            return Some(preset.id.to_string());
         }
     }
-    let clean = strip_antigravity_namespace_preserving_case(trimmed).trim();
+
+    // 2. Prefer a concrete non-placeholder/non-enum ID if available over opaque placeholders.
+    let raw_primary = [explicit_id, moa_model, moa_alias, name_fallback]
+        .into_iter()
+        .flatten()
+        .filter_map(non_empty_trimmed)
+        .find(|c| !is_enum_alias_id(c))
+        .or_else(|| {
+            [explicit_id, moa_model, moa_alias, name_fallback]
+                .into_iter()
+                .flatten()
+                .find_map(non_empty_trimmed)
+        })?;
+
+    let clean = strip_antigravity_namespace_preserving_case(raw_primary).trim();
     if clean.is_empty() {
-        Some(trimmed.to_string())
+        Some(raw_primary.to_string())
     } else {
         Some(clean.to_string())
     }
@@ -553,7 +591,7 @@ fn parse_single_model_item(item: &Value, source: &str) -> Option<AntigravityDisc
         let dynamic_model_routing =
             is_abstract_tier || has_model_segment(&id.to_ascii_lowercase(), "orchestrator");
         let cache_stable_model_id =
-            infer_cache_stable_id(&id, None, is_abstract_tier, dynamic_model_routing, None);
+            infer_cache_stable_id(&id, tier, None, is_abstract_tier, dynamic_model_routing, None);
         let (maps_to, description) = default_maps_to_and_description(
             &id,
             &label,
@@ -604,9 +642,7 @@ fn parse_single_model_item(item: &Value, source: &str) -> Option<AntigravityDisc
         name_field.as_deref(),
     )?;
 
-    let preset = find_antigravity_model_preset(&id)
-        .or_else(|| moa_model.as_deref().and_then(find_antigravity_model_preset))
-        .or_else(|| moa_alias.as_deref().and_then(find_antigravity_model_preset));
+    let preset = find_antigravity_model_preset(&id);
 
     let label = read_first_nonempty_json_str(
         item,
@@ -709,8 +745,14 @@ fn parse_single_model_item(item: &Value, source: &str) -> Option<AntigravityDisc
 
     let explicit_stable =
         read_first_nonempty_json_str(item, &["cache_stable_model_id", "cacheStableModelId"]);
-    let cache_stable_model_id =
-        infer_cache_stable_id(&id, preset, is_abstract_tier, dynamic_model_routing, explicit_stable);
+    let cache_stable_model_id = infer_cache_stable_id(
+        &id,
+        tier,
+        preset,
+        is_abstract_tier,
+        dynamic_model_routing,
+        explicit_stable,
+    );
 
     let (default_maps_to, default_desc) = default_maps_to_and_description(
         &id,
@@ -837,14 +879,19 @@ fn extract_model_arrays<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
                 "modelConfigs",
                 "model_configs",
             ] {
-                if let Some(Value::Array(arr)) = map.get(list_key) {
+                if let Some(Value::Array(arr)) = map.get(list_key)
+                    && !arr.is_empty()
+                {
                     for item in arr {
                         out.push(item);
                     }
                     found_list = true;
                 }
             }
-            if !found_list && let Some(Value::Array(arr)) = map.get("data") {
+            if !found_list
+                && let Some(Value::Array(arr)) = map.get("data")
+                && !arr.is_empty()
+            {
                 for item in arr {
                     out.push(item);
                 }
@@ -891,13 +938,20 @@ fn parse_antigravity_models_response_with_source(
         }
     }
 
-    // If no list was present, fall back to single `defaultOverrideModelConfig` / `defaultModel` entry.
-    if results.is_empty()
-        && let Some(ref hint) = default_hint
-        && let Some(mut single) = parse_single_model_item(&Value::String(hint.clone()), source)
-    {
-        single.is_default = true;
-        results.push(single);
+    // If no list was present, fall back to single `defaultOverrideModelConfig` (preserving its
+    // label/tier/effort metadata) or `defaultModel` hint entry.
+    if results.is_empty() {
+        if let Some(cfg) = extract_default_override_config(payload)
+            && let Some(mut single) = parse_single_model_item(cfg, source)
+        {
+            single.is_default = true;
+            results.push(single);
+        } else if let Some(ref hint) = default_hint
+            && let Some(mut single) = parse_single_model_item(&Value::String(hint.clone()), source)
+        {
+            single.is_default = true;
+            results.push(single);
+        }
     }
 
     if let Some(ref hint) = default_hint
@@ -925,6 +979,12 @@ fn looks_like_cli_model_id(token: &str) -> bool {
     if trimmed.is_empty() || trimmed.len() > 128 {
         return false;
     }
+    if !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || trimmed.ends_with('-')
+        || trimmed.ends_with(':')
+    {
+        return false;
+    }
     if !trimmed
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
@@ -934,10 +994,9 @@ fn looks_like_cli_model_id(token: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "id" | "model" | "models" | "name" | "label" | "tier" | "usage" | "usage:" | "error"
-            | "error:" | "options" | "options:" | "commands" | "commands:" | "available"
-    ) || lower.starts_with("--")
-        || lower.starts_with("http://")
+        "id" | "model" | "models" | "name" | "label" | "tier" | "usage" | "error" | "options"
+            | "commands" | "available"
+    ) || lower.starts_with("http://")
         || lower.starts_with("https://")
     {
         return false;
@@ -951,6 +1010,22 @@ fn looks_like_cli_model_id(token: &str) -> bool {
         || stripped.starts_with("model_placeholder_")
         || stripped.starts_with("model_alias_")
         || (stripped.contains('-') && stripped.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+fn strip_default_marker_case_insensitive(raw: &str) -> String {
+    let mut out = raw.to_string();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let found = lower
+            .find("(default)")
+            .map(|i| (i, "(default)".len()))
+            .or_else(|| lower.find("[default]").map(|i| (i, "[default]".len())));
+        match found {
+            Some((start, len)) => out.replace_range(start..start + len, ""),
+            None => break,
+        }
+    }
+    out
 }
 
 /// Parses output from `agy models --json` or plain-text `agy models`.
@@ -968,7 +1043,7 @@ pub fn parse_agy_cli_models_output(output: &str) -> Vec<AntigravityDiscoveredMod
     for raw_line in cleaned.lines() {
         let mut line = raw_line.trim();
         if line.is_empty()
-            || line.chars().all(|c| matches!(c, '-' | '=' | '─' | '═' | ' '))
+            || line.chars().all(|c| matches!(c, '-' | '=' | '─' | '═' | '|' | '+' | ' '))
             || line.to_ascii_lowercase().starts_with("available models")
         {
             continue;
@@ -986,16 +1061,17 @@ pub fn parse_agy_cli_models_output(output: &str) -> Vec<AntigravityDiscoveredMod
             is_default = true;
         }
 
-        let (id_part, label_part) = if let Some((l, r)) = line.split_once('\t') {
+        let pipe_trimmed = line.trim_matches('|').trim();
+        let (id_part, label_part) = if let Some((l, r)) = pipe_trimmed.split_once('\t') {
             (l.trim(), Some(r.trim()))
-        } else if let Some((l, r)) = line.split_once("  ") {
+        } else if let Some((l, r)) = pipe_trimmed.split_once('|') {
             (l.trim(), Some(r.trim()))
-        } else if let Some((l, r)) = line.split_once('|') {
+        } else if let Some((l, r)) = pipe_trimmed.split_once("  ") {
             (l.trim(), Some(r.trim()))
-        } else if let Some((l, r)) = line.split_once(" - ") {
+        } else if let Some((l, r)) = pipe_trimmed.split_once(" - ") {
             (l.trim(), Some(r.trim()))
         } else {
-            let mut parts = line.split_whitespace();
+            let mut parts = pipe_trimmed.split_whitespace();
             let first = parts.next().unwrap_or("");
             let rest: Vec<&str> = parts.collect();
             let label = (!rest.is_empty()).then(|| rest.join(" "));
@@ -1003,12 +1079,7 @@ pub fn parse_agy_cli_models_output(output: &str) -> Vec<AntigravityDiscoveredMod
                 continue;
             }
             let cleaned_label = label
-                .map(|s| {
-                    s.replace("(default)", "")
-                        .replace("[default]", "")
-                        .trim()
-                        .to_string()
-                })
+                .map(|s| strip_default_marker_case_insensitive(&s).trim().to_string())
                 .filter(|s| !s.is_empty());
             let mut item_json = json!({ "id": first, "isDefault": is_default });
             if let Some(lbl) = cleaned_label {
@@ -1025,8 +1096,7 @@ pub fn parse_agy_cli_models_output(output: &str) -> Vec<AntigravityDiscoveredMod
         }
         let cleaned_label = label_part
             .map(|s| {
-                s.replace("(default)", "")
-                    .replace("[default]", "")
+                strip_default_marker_case_insensitive(s)
                     .trim_matches(|c: char| c.is_whitespace() || c == '|')
                     .to_string()
             })
@@ -1068,7 +1138,12 @@ fn build_live_catalog(
                 .position(|m| !m.deprecated && m.id.eq_ignore_ascii_case(DEFAULT_ANTIGRAVITY_MODEL))
         })
         .or_else(|| discovered.iter().position(|m| !m.deprecated && !m.is_abstract_tier))
+        .or_else(|| discovered.iter().position(|m| !m.deprecated))
         .or_else(|| (!discovered.is_empty()).then_some(0));
+
+    for model in &mut discovered {
+        model.is_default = false;
+    }
 
     let (default_model, default_effort) = if let Some(idx) = default_idx {
         discovered[idx].is_default = true;
@@ -1120,7 +1195,9 @@ async fn probe_ls_models_rpc(base_url: &str, csrf_token: &str) -> Vec<Antigravit
             }
             continue;
         }
-        if is_connect_unimplemented_error(status, &text) || status == StatusCode::BAD_REQUEST {
+        if is_connect_unimplemented_error(status, &text)
+            || matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+        {
             continue;
         }
         break;
@@ -1129,7 +1206,13 @@ async fn probe_ls_models_rpc(base_url: &str, csrf_token: &str) -> Vec<Antigravit
     Vec::new()
 }
 
-async fn run_agy_models_command(agy_path: &PathBuf, args: &[&str]) -> Option<Vec<AntigravityDiscoveredModel>> {
+enum AgyCliProbeResult {
+    Models(Vec<AntigravityDiscoveredModel>),
+    JsonFlagUnsupported,
+    UnavailableOrTimedOut,
+}
+
+async fn run_agy_models_command(agy_path: &Path, args: &[&str]) -> AgyCliProbeResult {
     let fut = Command::new(agy_path)
         .args(args)
         .stdin(Stdio::null())
@@ -1141,11 +1224,24 @@ async fn run_agy_models_command(agy_path: &PathBuf, args: &[&str]) -> Option<Vec
     match tokio::time::timeout(AGY_CLI_MODELS_TIMEOUT, fut).await {
         Ok(Ok(out)) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let parsed = parse_agy_cli_models_output(&stdout);
-            Some(parsed)
+            AgyCliProbeResult::Models(parse_agy_cli_models_output(&stdout))
         }
-        Ok(_) => Some(Vec::new()),
-        Err(_) => None, // Timed out
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            let combined = format!("{stderr}\n{stdout}");
+            if combined.contains("--json")
+                && (combined.contains("unknown")
+                    || combined.contains("unexpected")
+                    || combined.contains("unrecognized")
+                    || combined.contains("invalid"))
+            {
+                AgyCliProbeResult::JsonFlagUnsupported
+            } else {
+                AgyCliProbeResult::UnavailableOrTimedOut
+            }
+        }
+        _ => AgyCliProbeResult::UnavailableOrTimedOut,
     }
 }
 
@@ -1159,14 +1255,17 @@ async fn probe_agy_cli_models() -> Vec<AntigravityDiscoveredModel> {
     };
 
     match run_agy_models_command(&agy_path, &["models", "--json"]).await {
-        Some(models) if !models.is_empty() => return models,
-        None => return Vec::new(), // Timed out; skip second attempt
-        Some(_) => {}
+        AgyCliProbeResult::Models(models) if !models.is_empty() => return models,
+        AgyCliProbeResult::JsonFlagUnsupported => {}
+        AgyCliProbeResult::Models(_) | AgyCliProbeResult::UnavailableOrTimedOut => {
+            return Vec::new();
+        }
     }
 
-    run_agy_models_command(&agy_path, &["models"])
-        .await
-        .unwrap_or_default()
+    match run_agy_models_command(&agy_path, &["models"]).await {
+        AgyCliProbeResult::Models(models) => models,
+        _ => Vec::new(),
+    }
 }
 
 fn scan_local_model_catalog_files_sync(files: Vec<PathBuf>) -> Vec<AntigravityDiscoveredModel> {

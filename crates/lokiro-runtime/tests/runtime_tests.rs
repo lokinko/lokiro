@@ -12,12 +12,12 @@ use uuid::Uuid;
 
 use lokiro_core::{ AgentProvider, AgentTransport, ApprovalKind, ApprovalPolicy, DiscoveryPolicy, FileLease, IsolationMode, LokiroError, LokiroResult, ReasoningEffort, TaskNode, TaskStatus };
 use lokiro_runtime::{
-    ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_SUPPORTED_EFFORTS, AdapterEvent, AntigravityCliAdapter, AntigravityConnector, AntigravityConversationAdapter, AntigravityModelTier, ApprovalBridge,
+    ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_SUPPORTED_EFFORTS, AdapterEvent, AntigravityCliAdapter, AntigravityConnector, AntigravityConversationAdapter, AntigravityModelCatalog, AntigravityModelTier, ApprovalBridge,
     ApprovalDecision, BoxFuture, CliProjectEnvAction, CodexApiAdapter, CodexAppServerAdapter, CodexExecAdapter, ConversationTurn, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
-    ExecutionContext, GeminiApiAdapter, JsonRpcFrame, LeaseAcquireRequest, LeaseEvaluator, LeaseManager, MAX_CODEX_API_CONCURRENCY, MAX_PROMPT_CACHE_KEY_LEN, MockAgentAdapter,
-    MockAgentConfig, MockFileWrite, MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation, WorktreeManager, WorktreeResumeState, antigravity_default_effort_for_model, antigravity_preset_model_ids, antigravity_project_path_matches, antigravity_tier_for_effort,
-    compact_gemini_conversation_history, detect_local_runtimes, find_antigravity_model_preset, format_codex_approval_response, normalize_antigravity_project_path, normalize_prompt_cache_key,
-    parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame, resolve_git_binary,
+    DEFAULT_ANTIGRAVITY_MODELS_CACHE_TTL, ExecutionContext, GeminiApiAdapter, JsonRpcFrame, LeaseAcquireRequest, LeaseEvaluator, LeaseManager, LocalProjectDiscoveryPaths, MAX_CODEX_API_CONCURRENCY, MAX_PROMPT_CACHE_KEY_LEN, MockAgentAdapter,
+    MockAgentConfig, MockFileWrite, MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation, WorktreeManager, WorktreeResumeState, antigravity_default_effort_for_model, antigravity_models_cache_ttl, antigravity_preset_model_ids, antigravity_project_path_matches, antigravity_tier_for_effort,
+    compact_gemini_conversation_history, compute_antigravity_models_fingerprint, detect_local_runtimes, discover_antigravity_models, find_antigravity_model_preset, format_codex_approval_response, infer_antigravity_tier_hint, invalidate_antigravity_models_cache, normalize_antigravity_project_path, normalize_prompt_cache_key,
+    parse_agy_cli_models_output, parse_antigravity_models_response, parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame, resolve_git_binary,
 };
 
 struct TempDirGuard { path: PathBuf }
@@ -3844,4 +3844,549 @@ async fn subagent_assist_policy_flows_through_antigravity_and_codex_adapters_wit
     assert!(seen_tags[1].iter().any(|t| t == "subagents-disabled"));
 
     srv.abort();
+}
+
+#[test]
+fn antigravity_models_parse_flexible_payloads_and_cli_output() {
+    // 1. Standard ListModels payload with explicit fields, aliases, and deprecated flag
+    let list_models_payload = json!({
+        "models": [
+            {
+                "id": "gemini-4-helium-high",
+                "displayName": "Gemini 4 Helium (High)",
+                "description": "Next-gen Helium reasoning model",
+                "tier": "pro",
+                "defaultEffort": "high",
+                "supportedEfforts": ["low", "medium", "high", "xhigh"],
+                "aliases": ["helium-high"],
+                "isDefault": true,
+                "deprecated": false
+            },
+            {
+                "id": "gemini-3.5-legacy-flash",
+                "label": "Gemini 3.5 Legacy Flash",
+                "deprecated": true
+            }
+        ]
+    });
+    let parsed_list = parse_antigravity_models_response(&list_models_payload);
+    assert_eq!(parsed_list.len(), 2);
+    assert_eq!(parsed_list[0].id, "gemini-4-helium-high");
+    assert_eq!(parsed_list[0].label, "Gemini 4 Helium (High)");
+    assert_eq!(parsed_list[0].tier, AntigravityModelTier::Pro);
+    assert_eq!(parsed_list[0].default_effort, ReasoningEffort::High);
+    assert_eq!(
+        parsed_list[0].supported_efforts,
+        vec![ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh]
+    );
+    assert!(parsed_list[0].is_default);
+    assert!(!parsed_list[0].deprecated);
+    assert!(parsed_list[0].matches("helium-high"));
+    assert!(parsed_list[0].matches("antigravity/gemini-4-helium-high"));
+    assert_eq!(parsed_list[1].tier, AntigravityModelTier::Flash);
+    assert!(parsed_list[1].deprecated);
+
+    // 2. cascadeModelConfigData.clientModelConfigs + defaultOverrideModelConfig + modelOrAlias
+    let cascade_payload = json!({
+        "userStatus": {
+            "cascadeModelConfigData": {
+                "clientModelConfigs": [
+                    {
+                        "label": "Orchestrator (Neon)",
+                        "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M537" }
+                    },
+                    {
+                        "label": "Gemini 4 Helium (XHigh)",
+                        "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M610" }
+                    },
+                    {
+                        "label": "Gemini 4 Neon (Low)",
+                        "modelOrAlias": { "alias": "gemini-4-neon-low" }
+                    },
+                    {
+                        "label": "Disabled Beta",
+                        "modelOrAlias": { "model": "gemini-4-disabled" },
+                        "disabled": true
+                    }
+                ],
+                "defaultOverrideModelConfig": {
+                    "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M610" }
+                }
+            }
+        }
+    });
+    let parsed_cascade = parse_antigravity_models_response(&cascade_payload);
+    assert_eq!(parsed_cascade.len(), 3, "disabled item must be filtered out: {parsed_cascade:?}");
+    assert_eq!(parsed_cascade[0].id, "gemini-pro-orchestrator-neon");
+    assert_eq!(parsed_cascade[0].label, "Orchestrator (Neon)");
+    assert!(parsed_cascade[0].dynamic_model_routing);
+    assert_eq!(parsed_cascade[0].cache_stable_model_id.as_deref(), Some("gemini-4-neon-high"));
+    assert!(parsed_cascade[0].matches("MODEL_PLACEHOLDER_M537"));
+
+    assert_eq!(parsed_cascade[1].id, "MODEL_PLACEHOLDER_M610");
+    assert_eq!(parsed_cascade[1].label, "Gemini 4 Helium (XHigh)");
+    assert_eq!(parsed_cascade[1].tier, AntigravityModelTier::Pro);
+    assert_eq!(parsed_cascade[1].default_effort, ReasoningEffort::XHigh);
+    assert!(parsed_cascade[1].is_default, "defaultOverrideModelConfig should mark matched model as default");
+
+    assert_eq!(parsed_cascade[2].id, "gemini-4-neon-low");
+    assert_eq!(parsed_cascade[2].tier, AntigravityModelTier::Pro);
+    assert_eq!(parsed_cascade[2].default_effort, ReasoningEffort::Low);
+    assert!(!parsed_cascade[2].is_default);
+
+    // 3. items (with models/ prefix), availableModels (string array), and modelOptions
+    let items_parsed = parse_antigravity_models_response(&json!({
+        "items": [{ "name": "models/gemini-4-helium-medium", "displayName": "Gemini 4 Helium (Medium)" }]
+    }));
+    assert_eq!(items_parsed.len(), 1);
+    assert_eq!(items_parsed[0].id, "gemini-4-helium-medium");
+    assert_eq!(items_parsed[0].tier, AntigravityModelTier::Pro);
+    assert_eq!(items_parsed[0].default_effort, ReasoningEffort::Medium);
+
+    let avail_parsed = parse_antigravity_models_response(&json!({
+        "availableModels": ["gemini-4-helium-high", "claude-haiku-5-low"]
+    }));
+    assert_eq!(avail_parsed.len(), 2);
+    assert_eq!(avail_parsed[0].tier, AntigravityModelTier::Pro);
+    assert_eq!(avail_parsed[1].tier, AntigravityModelTier::Flash);
+    assert_eq!(avail_parsed[1].default_effort, ReasoningEffort::Low);
+
+    let options_parsed = parse_antigravity_models_response(&json!({
+        "modelOptions": [{ "id": "gemini-4-argon-xhigh", "label": "Gemini 4 Argon (XHigh)", "mapped_tier": "pro", "default_effort": "xhigh" }]
+    }));
+    assert_eq!(options_parsed.len(), 1);
+    assert_eq!(options_parsed[0].id, "gemini-4-argon-xhigh");
+    assert_eq!(options_parsed[0].default_effort, ReasoningEffort::XHigh);
+
+    // 4. agy CLI output parsing (JSON and plain-text list, ignoring usage/header noise)
+    let cli_json = parse_agy_cli_models_output(
+        r#"{"models":[{"id":"gemini-4-helium-high","label":"Gemini 4 Helium (High)","isDefault":true}]}"#,
+    );
+    assert_eq!(cli_json.len(), 1);
+    assert_eq!(cli_json[0].source, "agy_cli");
+    assert!(cli_json[0].is_default);
+
+    let cli_text = parse_agy_cli_models_output(
+        "Available models:\n-----------------\n* gemini-4-helium-high  Gemini 4 Helium (High) (Default)\n| gemini-4-neon-low | Gemini 4 Neon (Low) |\n-h  Show help\nUsage: agy models [options]\n",
+    );
+    assert_eq!(cli_text.len(), 2, "cli_text={cli_text:?}");
+    assert_eq!(cli_text[0].id, "gemini-4-helium-high");
+    assert_eq!(cli_text[0].label, "Gemini 4 Helium (High)");
+    assert!(cli_text[0].is_default);
+    assert_eq!(cli_text[0].source, "agy_cli");
+    assert_eq!(cli_text[1].id, "gemini-4-neon-low");
+    assert_eq!(cli_text[1].label, "Gemini 4 Neon (Low)");
+    assert!(!cli_text[1].is_default);
+
+    // 5. Empty top-level `models: []` still falls through to nested `cascadeModelConfigData`,
+    //    and standalone `defaultOverrideModelConfig` preserves its label/metadata.
+    let nested_after_empty = parse_antigravity_models_response(&json!({
+        "models": [],
+        "cascadeModelConfigData": {
+            "clientModelConfigs": [
+                { "label": "Gemini 4 Helium (High)", "modelOrAlias": { "model": "gemini-4-helium-high" } }
+            ]
+        }
+    }));
+    assert_eq!(nested_after_empty.len(), 1);
+    assert_eq!(nested_after_empty[0].id, "gemini-4-helium-high");
+
+    let override_only = parse_antigravity_models_response(&json!({
+        "defaultOverrideModelConfig": {
+            "label": "Gemini 4 Helium Override",
+            "modelOrAlias": { "model": "gemini-4-helium-high" }
+        }
+    }));
+    assert_eq!(override_only.len(), 1);
+    assert_eq!(override_only[0].id, "gemini-4-helium-high");
+    assert_eq!(override_only[0].label, "Gemini 4 Helium Override");
+    assert!(override_only[0].is_default);
+}
+
+#[test]
+fn antigravity_dynamic_model_family_tier_effort_and_cache_stable_resolution() {
+    // Helium family (newly added model family)
+    let helium_high = AntigravityConversationAdapter::resolve_model_with_effort(Some("gemini-4-helium-high"), None);
+    assert_eq!(helium_high.request_model, "gemini-4-helium-high");
+    assert_eq!(helium_high.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(helium_high.effective_effort, ReasoningEffort::High);
+    assert_eq!(infer_antigravity_tier_hint("gemini-4-helium-high"), Some(AntigravityModelTier::Pro));
+
+    let helium_low = AntigravityConversationAdapter::resolve_model_with_effort(Some("antigravity/gemini-4-helium-low"), None);
+    assert_eq!(helium_low.request_model, "gemini-4-helium-low");
+    assert_eq!(helium_low.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(helium_low.effective_effort, ReasoningEffort::Low);
+
+    let helium_xhigh = AntigravityConversationAdapter::resolve_model_with_effort(Some("gemini-4-helium-xhigh"), None);
+    assert_eq!(helium_xhigh.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(helium_xhigh.effective_effort, ReasoningEffort::XHigh);
+
+    // Neon / Carbon / Hydrogen / Argon families
+    let neon_low = AntigravityConversationAdapter::resolve_model_with_effort(Some("gemini-4-neon-low"), None);
+    assert_eq!(neon_low.request_model, "gemini-4-neon-low");
+    assert_eq!(neon_low.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(neon_low.effective_effort, ReasoningEffort::Low);
+
+    let argon_xhigh = AntigravityConversationAdapter::resolve_model_with_effort(Some("gemini-4-argon-xhigh"), None);
+    assert_eq!(argon_xhigh.request_model, "gemini-4-argon-xhigh");
+    assert_eq!(argon_xhigh.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(argon_xhigh.effective_effort, ReasoningEffort::XHigh);
+
+    // Newer Gemini 4 concrete pro/flash/flash-lite models stay concrete while legacy 2.5 maps to tiers
+    let g4_pro = AntigravityConversationAdapter::resolve_model_with_effort(Some("gemini-4-pro-high"), None);
+    assert_eq!(g4_pro.request_model, "gemini-4-pro-high");
+    assert_eq!(g4_pro.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(g4_pro.effective_effort, ReasoningEffort::High);
+
+    let g4_pro_low = AntigravityConversationAdapter::resolve_model_with_effort(Some("gemini-4-pro-low"), None);
+    assert_eq!(g4_pro_low.request_model, "gemini-4-pro-low");
+    assert_eq!(g4_pro_low.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(g4_pro_low.effective_effort, ReasoningEffort::Low);
+
+    let g4_lite_low = AntigravityConversationAdapter::resolve_model_with_effort(Some("gemini-4-lite-low"), None);
+    assert_eq!(g4_lite_low.fallback_tier, AntigravityModelTier::FlashLite);
+    assert_eq!(g4_lite_low.effective_effort, ReasoningEffort::Low);
+
+    let g4_flash_lite = AntigravityConversationAdapter::resolve_model_with_effort(Some("gemini-4-flash-lite-low"), None);
+    assert_eq!(g4_flash_lite.request_model, "gemini-4-flash-lite-low");
+    assert_eq!(g4_flash_lite.fallback_tier, AntigravityModelTier::FlashLite);
+    assert_eq!(g4_flash_lite.effective_effort, ReasoningEffort::Low);
+
+    // Claude families & opaque MODEL_PLACEHOLDER_* IDs
+    let claude_haiku = AntigravityConversationAdapter::resolve_model_with_effort(Some("claude-haiku-5-low"), None);
+    assert_eq!(claude_haiku.fallback_tier, AntigravityModelTier::Flash);
+    assert_eq!(claude_haiku.effective_effort, ReasoningEffort::Low);
+
+    let claude_medium = AntigravityConversationAdapter::resolve_model_with_effort(Some("claude-5-medium"), None);
+    assert_eq!(claude_medium.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(claude_medium.effective_effort, ReasoningEffort::Medium);
+
+    let claude_opus = AntigravityConversationAdapter::resolve_model_with_effort(Some("claude-opus-6-xhigh"), None);
+    assert_eq!(claude_opus.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(claude_opus.effective_effort, ReasoningEffort::XHigh);
+
+    let placeholder = AntigravityConversationAdapter::resolve_model_with_effort(Some("MODEL_PLACEHOLDER_M610"), None);
+    assert_eq!(placeholder.request_model, "MODEL_PLACEHOLDER_M610");
+    assert_eq!(placeholder.fallback_tier, AntigravityModelTier::Pro);
+    assert_eq!(placeholder.effective_effort, ReasoningEffort::High);
+
+    // Dynamic orchestrator cache-stable resolution supports new families
+    assert_eq!(
+        AntigravityConversationAdapter::resolve_cache_stable_model(Some("gemini-pro-orchestrator-helium"), None).request_model,
+        "gemini-4-helium-high"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::resolve_cache_stable_model(Some("gemini-pro-orchestrator-hydrogen"), None).request_model,
+        "gemini-4-hydrogen-high"
+    );
+    assert_eq!(
+        AntigravityConversationAdapter::resolve_cache_stable_model(Some("gemini-4-helium-high"), None).request_model,
+        "gemini-4-helium-high"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_models_discovery_ls_rpc_fallback_ttl_cache_and_fingerprint_change() {
+    use tokio::sync::Mutex;
+
+    // Part 1: Mock LS ListModels + Connect header validation + TTL cache + force_refresh + fingerprint change
+    {
+        let phase = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let phase_srv = Arc::clone(&phase);
+        let hits_srv = Arc::clone(&hits);
+
+        let (addr, srv) = spawn_http_json_mock(None, move |_idx, raw_req| {
+            let phase_ref = Arc::clone(&phase_srv);
+            let hits_ref = Arc::clone(&hits_srv);
+            async move {
+                hits_ref.fetch_add(1, Ordering::SeqCst);
+                let lower_req = raw_req.to_ascii_lowercase();
+                assert!(
+                    raw_req.starts_with("POST /product.v1.ConversationService/ListModels "),
+                    "unexpected request line: {raw_req}"
+                );
+                assert!(
+                    lower_req.contains("connect-protocol-version: 1"),
+                    "missing Connect-Protocol-Version header: {raw_req}"
+                );
+                assert!(
+                    lower_req.contains("x-antigravity-csrf-token: csrf-models-live"),
+                    "missing CSRF header: {raw_req}"
+                );
+
+                if phase_ref.load(Ordering::SeqCst) == 0 {
+                    (
+                        "200 OK",
+                        json!({
+                            "models": [
+                                { "id": "gemini-4-helium-high", "displayName": "Gemini 4 Helium (High)", "isDefault": true },
+                                { "id": "gemini-4-neon-low", "displayName": "Gemini 4 Neon (Low)" }
+                            ]
+                        }),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({
+                            "models": [
+                                { "id": "gemini-4-helium-high", "displayName": "Gemini 4 Helium (High)", "isDefault": true },
+                                { "id": "gemini-4-neon-low", "displayName": "Gemini 4 Neon (Low)" },
+                                { "id": "gemini-4-argon-xhigh", "displayName": "Gemini 4 Argon (XHigh)" }
+                            ]
+                        }),
+                    )
+                }
+            }
+        })
+        .await;
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-models-live",
+            None,
+        );
+
+        let cat1 = adapter.list_models(false).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cat1.source, "antigravity_ls");
+        assert!(cat1.live_available);
+        assert_eq!(cat1.default_model, "gemini-4-helium-high");
+        assert_eq!(cat1.default_effort, ReasoningEffort::High);
+        assert!(cat1.find_model("gemini-4-helium-high").is_some());
+        assert!(cat1.find_model("gemini-4-neon-low").is_some());
+        // Always preserves server-managed tier aliases (`pro`, `flash`, `flash_lite`)
+        for tier_id in ["pro", "flash", "flash_lite"] {
+            let tier_entry = cat1.find_model(tier_id).unwrap_or_else(|| panic!("missing tier {tier_id}"));
+            assert!(tier_entry.is_abstract_tier);
+        }
+
+        // Warm TTL cache hit -> zero additional HTTP requests
+        let cat2 = adapter.list_models(false).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cat2.fingerprint, cat1.fingerprint);
+
+        // Forced refresh with unchanged models -> hits LS, keeps IDENTICAL fingerprint
+        let cat3 = adapter.list_models(true).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(cat3.fingerprint, cat1.fingerprint);
+        assert_eq!(
+            cat3.fingerprint,
+            compute_antigravity_models_fingerprint(&cat3.models, &cat3.default_model)
+        );
+
+        // Switch mock LS to publish a new model -> warm cache still returns old snapshot
+        phase.store(1, Ordering::SeqCst);
+        let cat_stale = adapter.list_models(false).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(cat_stale.fingerprint, cat1.fingerprint);
+        assert!(cat_stale.find_model("gemini-4-argon-xhigh").is_none());
+
+        // force_refresh=true picks up the newly added model and changes fingerprint
+        let cat_updated = adapter.list_models(true).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(cat_updated.find_model("gemini-4-argon-xhigh").is_some());
+        assert_ne!(
+            cat_updated.fingerprint, cat1.fingerprint,
+            "fingerprint must change when mock LS updates available models"
+        );
+
+        // Explicit cache invalidation forces next non-forced call to hit LS
+        invalidate_antigravity_models_cache();
+        let cat_after_inv = adapter.list_models(false).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert_eq!(cat_after_inv.fingerprint, cat_updated.fingerprint);
+
+        srv.abort();
+    }
+
+    // Part 2: 404 unimplemented fallback across candidate methods -> succeeds on GetCascadeModelConfigData
+    {
+        let probed_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let probed_srv = Arc::clone(&probed_paths);
+
+        let (addr, srv) = spawn_http_json_mock(None, move |_idx, raw_req| {
+            let paths_ref = Arc::clone(&probed_srv);
+            async move {
+                let req_path = raw_req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths_ref.lock().await.push(req_path.clone());
+                if req_path == "/product.v1.ConversationService/GetCascadeModelConfigData" {
+                    (
+                        "200 OK",
+                        json!({
+                            "cascadeModelConfigData": {
+                                "clientModelConfigs": [
+                                    {
+                                        "label": "Gemini 4 Helium (High)",
+                                        "modelOrAlias": { "model": "gemini-4-helium-high" }
+                                    },
+                                    {
+                                        "label": "Gemini 4 Neon (Low)",
+                                        "modelOrAlias": { "alias": "gemini-4-neon-low" }
+                                    }
+                                ],
+                                "defaultOverrideModelConfig": {
+                                    "modelOrAlias": { "model": "gemini-4-helium-high" }
+                                }
+                            }
+                        }),
+                    )
+                } else {
+                    ("404 Not Found", json!({ "code": "unimplemented", "message": "unknown method" }))
+                }
+            }
+        })
+        .await;
+
+        let cat = discover_antigravity_models(
+            Some(&format!("http://{addr}")),
+            Some("csrf-cascade"),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(cat.source, "antigravity_ls");
+        assert!(cat.live_available);
+        assert_eq!(cat.default_model, "gemini-4-helium-high");
+        assert!(cat.find_model("gemini-4-neon-low").is_some());
+        assert_eq!(
+            *probed_paths.lock().await,
+            vec![
+                "/product.v1.ConversationService/ListModels".to_string(),
+                "/product.v1.ModelService/ListModels".to_string(),
+                "/product.v1.ConversationService/GetModels".to_string(),
+                "/product.v1.ConversationService/GetCascadeModelConfigData".to_string(),
+            ]
+        );
+        srv.abort();
+    }
+
+    // Part 3: All 6 Connect methods return 404 unimplemented -> deterministic fallback to ANTIGRAVITY_MODEL_PRESETS
+    {
+        let probed_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let probed_srv = Arc::clone(&probed_paths);
+
+        let (addr, srv) = spawn_http_json_mock(None, move |_idx, raw_req| {
+            let paths_ref = Arc::clone(&probed_srv);
+            async move {
+                let req_path = raw_req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths_ref.lock().await.push(req_path);
+                ("404 Not Found", json!({ "code": "unimplemented", "message": "method not implemented" }))
+            }
+        })
+        .await;
+
+        let adapter = AntigravityConversationAdapter::with_endpoint(
+            format!("http://{addr}"),
+            "csrf-404",
+            None,
+        );
+        let fallback = adapter.list_models(true).await.unwrap();
+        assert_eq!(fallback.source, "static_fallback");
+        assert!(!fallback.live_available);
+        assert_eq!(fallback.default_model, DEFAULT_ANTIGRAVITY_MODEL);
+        assert_eq!(fallback.default_effort, DEFAULT_ANTIGRAVITY_EFFORT);
+        let fallback_ids: Vec<&str> = fallback.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(fallback_ids, antigravity_preset_model_ids());
+        assert_eq!(fallback.fingerprint, AntigravityModelCatalog::static_fallback().fingerprint);
+        assert_eq!(
+            *probed_paths.lock().await,
+            vec![
+                "/product.v1.ConversationService/ListModels".to_string(),
+                "/product.v1.ModelService/ListModels".to_string(),
+                "/product.v1.ConversationService/GetModels".to_string(),
+                "/product.v1.ConversationService/GetCascadeModelConfigData".to_string(),
+                "/product.v1.ConversationService/GetModelConfig".to_string(),
+                "/product.v1.ConversationService/GetUserStatus".to_string(),
+            ]
+        );
+        srv.abort();
+    }
+
+    // Part 4: Source 3 optional local non-secret catalog metadata & None isolation
+    {
+        let tmp = TempDirGuard::new("lokiro-agy-local-models");
+        let cfg_dir = tmp.path.join("config");
+        let proj_dir = cfg_dir.join("projects");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("models.json"),
+            json!({
+                "models": [
+                    { "id": "gemini-4-helium-xhigh", "label": "Gemini 4 Helium (XHigh)", "isDefault": true }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let isolated = discover_antigravity_models(None, None, None, true).await;
+        assert_eq!(isolated.source, "static_fallback");
+        assert!(!isolated.live_available);
+
+        let local_paths = LocalProjectDiscoveryPaths {
+            antigravity_projects_dirs: vec![proj_dir],
+            antigravity_summaries_dbs: vec![],
+            codex_homes: vec![],
+        };
+        let local_cat = discover_antigravity_models(None, None, Some(&local_paths), true).await;
+        assert_eq!(local_cat.source, "local_config");
+        assert!(local_cat.live_available);
+        assert_eq!(local_cat.default_model, "gemini-4-helium-xhigh");
+        assert_eq!(local_cat.default_effort, ReasoningEffort::XHigh);
+        assert!(local_cat.find_model("pro").is_some());
+        assert!(local_cat.find_model("flash").is_some());
+        assert!(local_cat.find_model("flash_lite").is_some());
+    }
+
+    // Part 5: LOKIRO_ANTIGRAVITY_MODELS_CACHE_TTL_SECS=0 disables caching
+    {
+        static TTL_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = TTL_ENV_LOCK.lock().await;
+
+        struct EnvRestoreGuard(Option<String>);
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.as_ref() {
+                        Some(prev) => std::env::set_var("LOKIRO_ANTIGRAVITY_MODELS_CACHE_TTL_SECS", prev),
+                        None => std::env::remove_var("LOKIRO_ANTIGRAVITY_MODELS_CACHE_TTL_SECS"),
+                    }
+                }
+            }
+        }
+        let _restore = EnvRestoreGuard(std::env::var("LOKIRO_ANTIGRAVITY_MODELS_CACHE_TTL_SECS").ok());
+        unsafe { std::env::remove_var("LOKIRO_ANTIGRAVITY_MODELS_CACHE_TTL_SECS"); }
+        assert_eq!(antigravity_models_cache_ttl(), DEFAULT_ANTIGRAVITY_MODELS_CACHE_TTL);
+
+        unsafe { std::env::set_var("LOKIRO_ANTIGRAVITY_MODELS_CACHE_TTL_SECS", "0"); }
+        assert_eq!(antigravity_models_cache_ttl(), Duration::ZERO);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let (addr, srv) = spawn_http_json_mock(None, move |_idx, _req| {
+            let hits_ref = Arc::clone(&hits_srv);
+            async move {
+                hits_ref.fetch_add(1, Ordering::SeqCst);
+                ("200 OK", json!({ "models": [{ "id": "gemini-4-helium-high" }] }))
+            }
+        })
+        .await;
+
+        let url = format!("http://{addr}");
+        let _ = discover_antigravity_models(Some(&url), Some("csrf-zero-ttl"), None, false).await;
+        let _ = discover_antigravity_models(Some(&url), Some("csrf-zero-ttl"), None, false).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "TTL=0 must bypass cache on every call");
+        srv.abort();
+    }
 }
