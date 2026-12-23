@@ -6,7 +6,7 @@ pub(super) use std::path::{Path, PathBuf};
 pub(super) use axum::extract::{Path as AxumPath, Query, State};
 pub(super) use axum::http::StatusCode;
 pub(super) use axum::response::{IntoResponse, Response};
-pub(super) use axum::routing::{delete, get, post, put};
+pub(super) use axum::routing::{delete, get, post};
 pub(super) use axum::{Json, Router};
 pub(super) use chrono::{DateTime, Utc};
 pub(super) use serde::{Deserialize, Deserializer, Serialize};
