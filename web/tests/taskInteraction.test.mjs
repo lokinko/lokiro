@@ -188,7 +188,17 @@ test("isTaskFormDirty detects edits across scalar, metadata, discovery, and arra
   assert.equal(isTaskFormDirty(task, { ...baseDraft, title: "Updated Title" }), true);
   assert.equal(isTaskFormDirty(task, { ...baseDraft, description: "New description" }), true);
   assert.equal(isTaskFormDirty(task, { ...baseDraft, status: "in_review" }), true);
+  assert.equal(baseDraft.priorityLevel, "P3");
+  assert.equal(baseDraft.schedule, null);
   assert.equal(isTaskFormDirty(task, { ...baseDraft, priority: 20 }), true);
+  assert.equal(isTaskFormDirty(task, { ...baseDraft, priorityLevel: "P0" }), true);
+  assert.equal(
+    isTaskFormDirty(task, {
+      ...baseDraft,
+      schedule: { enabled: true, kind: "cron", cron_expr: "0 9 * * *", timezone: "UTC" },
+    }),
+    true
+  );
   assert.equal(isTaskFormDirty(task, { ...baseDraft, isolationMode: "shared_lock" }), true);
   assert.equal(isTaskFormDirty(task, { ...baseDraft, approvalPolicy: "always" }), true);
   assert.equal(isTaskFormDirty(task, { ...baseDraft, preferredProvider: "codex" }), true);

@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod antigravity;
+pub mod antigravity_models;
 pub mod api_clients;
 pub mod codex_cli;
 pub mod leases;
@@ -15,7 +16,8 @@ pub use adapter::{
     AdapterEvent, ApprovalBridge, ApprovalCallback, ApprovalDecision, BoxFuture, ConversationTurn,
     ExecutionContext, ExecutionOutcome, PendingApprovalPrompt, RuntimeAdapter,
     RuntimeApprovalRequest, RuntimeBinaryStatus, RuntimeHealth, SessionContinuation,
-    StepExecutionContext, detect_local_runtimes, find_binary_in_path,
+    StepExecutionContext, build_resolved_command, command_for_resolved_path, detect_local_runtimes,
+    detect_local_runtimes_with_refresh, find_binary_in_path, resolve_binary_path,
 };
 pub use antigravity::{
     ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS,
@@ -25,8 +27,14 @@ pub use antigravity::{
     CliProjectEnvAction, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
     FALLBACK_ANTIGRAVITY_NEON_MODEL, antigravity_default_effort_for_model,
     antigravity_model_presets, antigravity_preset_model_ids, antigravity_project_path_matches,
-    antigravity_tier_for_effort, find_antigravity_model_preset, is_codex_project_id,
-    is_standalone_antigravity_project_id, normalize_antigravity_project_path,
+    antigravity_tier_for_effort, find_antigravity_model_preset, infer_antigravity_tier_hint,
+    is_codex_project_id, is_standalone_antigravity_project_id, normalize_antigravity_project_path,
+};
+pub use antigravity_models::{
+    AntigravityDiscoveredModel, AntigravityModelCatalog, DEFAULT_ANTIGRAVITY_MODELS_CACHE_TTL,
+    antigravity_models_cache_ttl, compute_antigravity_models_fingerprint,
+    discover_antigravity_models, invalidate_antigravity_models_cache, parse_agy_cli_models_output,
+    parse_antigravity_models_response,
 };
 pub use api_clients::{
     CodexApiAdapter, DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_BASE_URL,
@@ -35,8 +43,13 @@ pub use api_clients::{
     compact_gemini_conversation_history, normalize_prompt_cache_key,
 };
 pub use codex_cli::{
-    CodexAppServerAdapter, CodexExecAdapter, JsonRpcFrame, format_codex_approval_response,
-    parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame,
+    CodexAppServerAdapter, CodexDiscoveredModel, CodexDiscoverySnapshot, CodexExecAdapter,
+    CodexModelServiceTier, CodexReasoningEffortOption, CodexSubscriptionStatus, JsonRpcFrame,
+    discover_codex_models, format_codex_approval_response,
+    format_codex_approval_response_for_request, parse_codex_account_response,
+    parse_codex_approval_request, parse_codex_login_status, parse_codex_model_list_response,
+    parse_codex_notification, parse_codex_reasoning_effort, parse_jsonrpc_frame,
+    probe_codex_discovery, probe_codex_discovery_with_bin, probe_codex_subscription,
 };
 pub use leases::{
     DEFAULT_LEASE_TTL_SECONDS, LeaseAcquireRequest, LeaseEvaluator, LeaseManager,

@@ -51,7 +51,8 @@ fn embedded_migrator() -> Migrator {
             (10, "remove waves", include_str!("../migrations/0010_remove_waves.sql")),
             (11, "exec efficiency indexes", include_str!("../migrations/0011_exec_efficiency_indexes.sql")),
             (12, "run modes", include_str!("../migrations/0012_run_modes.sql")),
-            (13, "task priority and schedules", include_str!("../migrations/0013_task_priority_and_schedules.sql")),
+            (13, "todo items workspace", include_str!("../migrations/0013_todo_items_workspace.sql")),
+            (14, "task priority and schedules", include_str!("../migrations/0013_task_priority_and_schedules.sql")),
         ];
         RAW.iter().map(|&(v, desc, sql)| Migration::new(v, Cow::Borrowed(desc), MigrationType::Simple, Cow::Borrowed(sql), false)).collect()
     });

@@ -1,8 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Search, Sparkles, X } from "lucide-react";
+import { Check, ChevronDown, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { AgentProvider, ProviderModelPreset } from "../../types";
-import { ANTIGRAVITY_TIER_GUIDE, findModelOption, findProviderPreset, normalizeModelOptions, type NormalizedModelOption } from "../../utils/modelPresets";
+import { formatRelativeTime } from "../../utils/diff";
+import {
+  buildAntigravityTierGuide,
+  findModelOption,
+  findProviderPreset,
+  isLiveModelCatalogSource,
+  normalizeModelOptions,
+  type NormalizedModelOption,
+} from "../../utils/modelPresets";
 
 interface ModelSelectorProps {
   value: string;
@@ -16,23 +24,54 @@ interface ModelSelectorProps {
   ariaLabel?: string;
   className?: string;
   dropdownClassName?: string;
+  onRefreshModels?: (opts?: { silent?: boolean; force?: boolean }) => void | Promise<unknown>;
+  refreshingModels?: boolean;
+  autoRefreshOnOpen?: boolean;
 }
 
 const AG_MODELS = new Set(["gemini-pro-orchestrator-neon", "gemini-4-neon-high", "pro", "flash", "flash_lite"]);
 
 export function ModelSelector({
-  value, onChange, presets, provider, placement = "bottom", allowEmpty = false, emptyLabel, placeholder, ariaLabel, className = "", dropdownClassName = "w-full min-w-[280px]",
+  value,
+  onChange,
+  presets,
+  provider,
+  placement = "bottom",
+  allowEmpty = false,
+  emptyLabel,
+  placeholder,
+  ariaLabel,
+  className = "",
+  dropdownClassName = "w-full min-w-[280px]",
+  onRefreshModels,
+  refreshingModels = false,
+  autoRefreshOnOpen = false,
 }: ModelSelectorProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const onRefreshModelsRef = useRef(onRefreshModels);
+  onRefreshModelsRef.current = onRefreshModels;
 
   const activePreset = useMemo(() => findProviderPreset(presets, provider), [presets, provider]);
+  const antigravityPreset = useMemo(() => findProviderPreset(presets, "antigravity"), [presets]);
+  const showAntigravityFreshness =
+    (!provider || provider === "antigravity") && Boolean(antigravityPreset);
+  const antigravityIsLive = isLiveModelCatalogSource(antigravityPreset?.models_source);
+  const antigravityRefreshedAt = antigravityPreset?.models_refreshed_at ?? null;
+
   const groupedOptions = useMemo(() => {
     const src = activePreset ? [activePreset] : presets.filter((p) => normalizeModelOptions(p).length > 0);
-    return src.map((p) => ({ provider: p.provider, label: p.label, options: normalizeModelOptions(p) })).filter((g) => g.options.length > 0);
+    return src
+      .map((p) => ({
+        provider: p.provider,
+        label: p.label,
+        defaultModel: p.default_model,
+        options: normalizeModelOptions(p),
+      }))
+      .filter((g) => g.options.length > 0);
   }, [activePreset, presets]);
   const allOptions = useMemo(() => groupedOptions.flatMap((g) => g.options), [groupedOptions]);
   const selectedOption = useMemo(() => findModelOption(presets, provider, value), [presets, provider, value]);
@@ -47,6 +86,11 @@ export function ModelSelector({
     window.addEventListener("keydown", onKey, true);
     return () => { window.clearTimeout(timer); document.removeEventListener("mousedown", onDown); window.removeEventListener("keydown", onKey, true); };
   }, [open]);
+
+  useEffect(() => {
+    if (!open || !autoRefreshOnOpen || !showAntigravityFreshness) return;
+    void onRefreshModelsRef.current?.({ silent: true });
+  }, [open, autoRefreshOnOpen, showAntigravityFreshness]);
 
   const q = query.trim().toLowerCase();
   const filteredGroups = useMemo(() => {
@@ -72,8 +116,9 @@ export function ModelSelector({
 
   const pick = (next: string) => { onChange(next); setOpen(false); };
 
-  const renderRow = (opt: NormalizedModelOption) => {
+  const renderRow = (opt: NormalizedModelOption, groupDefaultModel?: string) => {
     const selected = value === opt.id;
+    const isDefaultOption = Boolean(opt.isDefault) || (Boolean(groupDefaultModel) && opt.id === groupDefaultModel);
     return (
       <button
         key={opt.id}
@@ -86,6 +131,16 @@ export function ModelSelector({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="font-mono text-[11px] font-semibold">{opt.id}</span>
+            {isDefaultOption && (
+              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300">
+                {t("默认", "Default")}
+              </span>
+            )}
+            {opt.deprecated && (
+              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-medium text-amber-700 dark:text-amber-300">
+                {t("已弃用", "Deprecated")}
+              </span>
+            )}
             {opt.kind === "tier" ? (
               <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[9px] font-medium text-indigo-700 dark:text-indigo-300">{t("档位", "Tier")}</span>
             ) : opt.tier ? (
@@ -166,10 +221,66 @@ export function ModelSelector({
             {filteredGroups.map((g) => (
               <div key={g.provider} className="space-y-0.5">
                 {!activePreset && <div className="px-2 pt-1.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">{g.label}</div>}
-                {g.options.map(renderRow)}
+                {g.options.map((opt) => renderRow(opt, g.defaultModel))}
               </div>
             ))}
           </div>
+
+          {showAntigravityFreshness && (
+            <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-zinc-200/70 px-2 pt-1.5 pb-0.5 text-[10px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span
+                  title={
+                    antigravityPreset?.models_source
+                      ? `${t("来源：", "Source: ")}${antigravityPreset.models_source}${antigravityPreset.models_fingerprint ? ` (${antigravityPreset.models_fingerprint.slice(0, 8)})` : ""}`
+                      : antigravityIsLive
+                      ? t("实时 Antigravity 应用目录", "Live Antigravity app catalog")
+                      : t("本地静态回退预设", "Static fallback presets")
+                  }
+                  className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-medium ${
+                    antigravityIsLive
+                      ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      : "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      antigravityIsLive ? "bg-emerald-500" : "bg-amber-500"
+                    }`}
+                  />
+                  {antigravityIsLive ? t("实时", "Live") : t("回退预设", "Fallback")}
+                </span>
+                <span
+                  title={antigravityRefreshedAt ?? undefined}
+                  className="truncate text-[10px] text-zinc-400 dark:text-zinc-500"
+                >
+                  {refreshingModels
+                    ? t("刷新中...", "Refreshing...")
+                    : antigravityRefreshedAt
+                    ? t(
+                        `更新于 ${formatRelativeTime(antigravityRefreshedAt, locale)}`,
+                        `Updated ${formatRelativeTime(antigravityRefreshedAt, locale)}`
+                      )
+                    : t("尚未同步", "Not synced")}
+                </span>
+              </div>
+              {onRefreshModels && (
+                <button
+                  type="button"
+                  disabled={Boolean(refreshingModels)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void onRefreshModels({ force: true });
+                  }}
+                  title={t("从当前 Antigravity 应用刷新模型列表", "Refresh live models from Antigravity app")}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  <RefreshCw className={`h-2.5 w-2.5 ${refreshingModels ? "animate-spin" : ""}`} />
+                  {t("刷新", "Refresh")}
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -181,29 +292,62 @@ interface ModelTierCorrespondenceHintProps {
   selectedModel?: string;
   onSelectModel?: (modelId: string) => void;
   compact?: boolean;
+  preset?: ProviderModelPreset | null;
 }
 
-export function ModelTierCorrespondenceHint({ provider, selectedModel, onSelectModel, compact = false }: ModelTierCorrespondenceHintProps) {
+export function ModelTierCorrespondenceHint({
+  provider,
+  selectedModel,
+  onSelectModel,
+  compact = false,
+  preset,
+}: ModelTierCorrespondenceHintProps) {
   const { t } = useI18n();
-  if (provider !== "antigravity" && !(selectedModel && AG_MODELS.has(selectedModel))) return null;
+  const guide = useMemo(() => buildAntigravityTierGuide(preset), [preset]);
+  const knownAgModels = useMemo(() => {
+    const set = new Set<string>(AG_MODELS);
+    set.add(guide.defaultModel);
+    if (preset?.provider === "antigravity") {
+      for (const m of preset.models ?? []) set.add(m);
+      for (const o of preset.model_options ?? []) set.add(o.id);
+    }
+    return set;
+  }, [guide.defaultModel, preset]);
+
+  if (provider && provider !== "antigravity") return null;
+  if (provider !== "antigravity" && !(selectedModel && knownAgModels.has(selectedModel))) return null;
 
   const chipCls = (active: boolean) =>
     `inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${active ? "bg-indigo-500/20 text-indigo-800 ring-1 ring-indigo-500/40 dark:text-indigo-200" : "bg-white/80 text-zinc-600 hover:bg-indigo-500/10 dark:bg-zinc-900/80 dark:text-zinc-300"}`;
+
+  const showSecondaryDefaultLabel =
+    guide.defaultLabel && guide.defaultLabel !== guide.defaultModel;
 
   return (
     <div className={`rounded-lg border border-indigo-500/20 bg-indigo-500/5 text-[10px] text-zinc-600 dark:text-zinc-300 ${compact ? "px-2 py-1" : "px-2.5 py-2"}`}>
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="inline-flex items-center gap-1 font-medium text-indigo-700 dark:text-indigo-300"><Sparkles className="h-2.5 w-2.5" /> {t("Antigravity 推荐默认：", "Antigravity default:")}</span>
         {onSelectModel ? (
-          <button type="button" onClick={() => onSelectModel("gemini-pro-orchestrator-neon")} title={t("点击选择 Orchestrator (Neon) — gemini-pro-orchestrator-neon（默认）", "Select Orchestrator (Neon) — gemini-pro-orchestrator-neon (default)")} className={chipCls(!selectedModel || selectedModel === "gemini-pro-orchestrator-neon")}>
-            <span className="font-mono font-semibold">gemini-pro-orchestrator-neon</span> <span className="opacity-70">(Orchestrator Neon)</span>
+          <button
+            type="button"
+            onClick={() => onSelectModel(guide.defaultModel)}
+            title={t(
+              `点击选择 ${guide.defaultLabel} — ${guide.defaultModel}（默认）`,
+              `Select ${guide.defaultLabel} — ${guide.defaultModel} (default)`
+            )}
+            className={chipCls(!selectedModel || selectedModel === guide.defaultModel)}
+          >
+            <span className="font-mono font-semibold">{guide.defaultModel}</span>
+            {showSecondaryDefaultLabel && <span className="opacity-70">({guide.defaultLabel})</span>}
           </button>
         ) : (
-          <span className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono font-semibold text-indigo-800 dark:text-indigo-200">gemini-pro-orchestrator-neon</span>
+          <span className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono font-semibold text-indigo-800 dark:text-indigo-200">
+            {guide.defaultModel}
+          </span>
         )}
         <span className="text-zinc-400">·</span>
         <span className="text-zinc-500 dark:text-zinc-400">{t("服务端档位：", "Server tiers:")}</span>
-        {ANTIGRAVITY_TIER_GUIDE.map((item) => {
+        {guide.tiers.map((item) => {
           const active = selectedModel === item.tier;
           const body = (<><span className="font-mono font-semibold">{item.label}</span> <span className="opacity-70">→</span> <span className="font-mono">{item.mapsTo}</span>{!compact && <span className="opacity-65">({t(item.effortHintZh, item.effortHintEn)})</span>}</>);
           return onSelectModel ? (
