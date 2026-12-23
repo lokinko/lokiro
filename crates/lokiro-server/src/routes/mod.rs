@@ -20,8 +20,8 @@ pub(super) use lokiro_core::{
     TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs, read_nonempty_json_str,
 };
 pub(super) use lokiro_runtime::{
-    ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityConnector, AntigravityModelPreset, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
-    DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_MODEL, antigravity_model_presets, antigravity_preset_model_ids, antigravity_tier_for_effort, detect_local_runtimes, is_standalone_antigravity_project_id,
+    ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityConnector,
+    DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_MODEL, antigravity_tier_for_effort, detect_local_runtimes, is_standalone_antigravity_project_id,
 };
 pub(super) use lokiro_store::repo::WorkspaceSummary;
 pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntimeState, TaskUpdatePatch, WorkspaceUpdatePatch, WorktreeMergeConflictRecord };
@@ -47,6 +47,9 @@ use tasks_runs::*;
 use workspaces::*;
 use worktrees::*;
 
+pub use connectors::{AntigravityModelsResponse, ProviderModelOption, ProviderModelPreset};
+pub(crate) use workspaces::{AntigravitySessionInfo, resolve_antigravity_session_info};
+
 async fn sync_and_enrich_workspace_audit(state: &AppState, workspace_id: &str, run_id: Option<&str>) -> ApiResult<Vec<AuditEvent>> {
     let mut events = state.store.list_latest_timeline(workspace_id, run_id, Some(0), None, Some(2000)).await?;
     orchestrator::enrich_audit_events(&state.store, workspace_id, &mut events).await;
@@ -67,6 +70,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}", get(get_workspace).patch(update_workspace))
         .route("/api/v1/workspaces/{id}/antigravity-project/resolve", post(resolve_workspace_antigravity_project))
         .route("/api/v1/antigravity/projects", get(list_antigravity_projects))
+        .route("/api/v1/antigravity/models", get(get_antigravity_models))
         .route("/api/v1/workspaces/{id}/context", get(get_workspace_context))
         .route("/api/v1/workspaces/{id}/context/arch-map", get(get_workspace_arch_map))
         .route("/api/v1/workspaces/{id}/context/docs", post(create_context_doc))

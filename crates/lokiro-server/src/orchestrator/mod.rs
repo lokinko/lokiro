@@ -31,6 +31,20 @@ pub(super) use crate::state::{ AppState, OrchestratorCommand, OrchestratorModelO
 /// Default interval for sweeping expired file leases and running the recovery watchdog (15 seconds).
 pub const LEASE_REAPER_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Default interval for background Antigravity model catalog polling (`LOKIRO_ANTIGRAVITY_MODELS_POLL_SECS`).
+pub const DEFAULT_ANTIGRAVITY_MODELS_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Reads the effective Antigravity model catalog background poll interval from
+/// `LOKIRO_ANTIGRAVITY_MODELS_POLL_SECS` (default `60s`; `0` disables background polling).
+pub fn antigravity_models_poll_interval_from_env() -> Option<Duration> {
+    if let Ok(raw) = std::env::var("LOKIRO_ANTIGRAVITY_MODELS_POLL_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return if secs == 0 { None } else { Some(Duration::from_secs(secs)) };
+    }
+    Some(DEFAULT_ANTIGRAVITY_MODELS_POLL_INTERVAL)
+}
+
 /// Default maximum number of concurrent top-down task decompositions across branches/batches (`< 16`).
 pub const MAX_PARALLEL_DECOMPOSES: usize = 12;
 
@@ -367,6 +381,20 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
         reaper.tick().await;
         let mut reaper_ticks: u64 = 0;
 
+        let models_poll_interval = state
+            .antigravity_models_poll_interval
+            .or_else(antigravity_models_poll_interval_from_env);
+        let mut models_poller = models_poll_interval.map(|dur| {
+            let mut iv = tokio::time::interval(dur);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            iv
+        });
+        if let Some(ref mut poller) = models_poller {
+            // Consume the immediate first tick so startup doesn't probe before overrides are ready.
+            poller.tick().await;
+        }
+        let models_poll_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         loop {
             tokio::select! {
                 cmd = cmd_rx.recv() => {
@@ -485,6 +513,35 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                             trim_process_memory(false);
                         }
                     });
+                }
+                _ = async {
+                    match models_poller.as_mut() {
+                        Some(poller) => { poller.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if models_poll_running
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        let state_c = state.clone();
+                        let flag_c = Arc::clone(&models_poll_running);
+                        tokio::spawn(async move {
+                            struct PollGuard(Arc<std::sync::atomic::AtomicBool>);
+                            impl Drop for PollGuard {
+                                fn drop(&mut self) {
+                                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                            let _guard = PollGuard(flag_c);
+                            let _ = crate::antigravity_models::poll_antigravity_models_and_notify(&state_c).await;
+                        });
+                    }
                 }
             }
         }
