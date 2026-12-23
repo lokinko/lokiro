@@ -42,6 +42,8 @@ pub enum OrchestratorCommand {
     SetRunTurboMode { run_id: String, enabled: bool },
     /// Sweep and auto-review all pending approvals for a Turbo-enabled `run_id`.
     TurboSweepRun { run_id: String },
+    /// Manually trigger a due-schedules sweep across all workspaces.
+    SweepDueSchedules,
 }
 
 /// Bookkeeping for a task worktree awaiting approval before merge/cleanup.
@@ -174,6 +176,9 @@ pub struct AppState {
     pub run_dispatch_coalesce: Arc<StdMutex<HashMap<String, RunDispatchCoalesceEntry>>>,
     pub max_parallel_steps: usize,
     pub watchdog_running: Arc<AtomicBool>,
+    pub scheduler_running: Arc<AtomicBool>,
+    pub scheduler_tick_lock: Arc<Mutex<()>>,
+    pub in_flight_scheduled_tasks: Arc<Mutex<HashSet<String>>>,
     pub in_flight_conflicts: Arc<Mutex<HashSet<String>>>,
     pub conflict_resolution_semaphore: Arc<Semaphore>,
     pub handled_approvals: Arc<Mutex<HashSet<String>>>,
@@ -240,6 +245,9 @@ impl AppState {
             run_dispatch_coalesce: Arc::new(StdMutex::new(HashMap::new())),
             max_parallel_steps: Self::max_parallel_steps_from_env(),
             watchdog_running: Arc::new(AtomicBool::new(false)),
+            scheduler_running: Arc::new(AtomicBool::new(false)),
+            scheduler_tick_lock: Arc::new(Mutex::new(())),
+            in_flight_scheduled_tasks: Arc::new(Mutex::new(HashSet::new())),
             in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),
             conflict_resolution_semaphore: Arc::new(Semaphore::new(Self::max_concurrent_conflict_resolutions_from_env())), handled_approvals: Arc::new(Mutex::new(HashSet::new())),
             handled_approval_order: Arc::new(Mutex::new(VecDeque::new())),
@@ -303,6 +311,27 @@ impl AppState {
     /// Releases the watchdog tick anti-reentrancy flag.
     pub fn end_watchdog_tick(&self) {
         self.watchdog_running.store(false, Ordering::Release);
+    }
+
+    /// Attempts to acquire the background scheduler tick anti-reentrancy flag.
+    pub fn try_begin_scheduler_tick(&self) -> bool {
+        self.scheduler_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// Releases the background scheduler tick anti-reentrancy flag.
+    pub fn end_scheduler_tick(&self) {
+        self.scheduler_running.store(false, Ordering::Release);
+    }
+
+    /// Acquires single-flight ownership for triggering a scheduled task `task_id`.
+    /// Returns `true` if newly acquired, or `false` if a trigger is already in flight.
+    pub async fn try_begin_scheduled_task(&self, task_id: &str) -> bool {
+        self.in_flight_scheduled_tasks.lock().await.insert(task_id.to_string())
+    }
+
+    /// Releases single-flight scheduled-trigger ownership for `task_id`.
+    pub async fn end_scheduled_task(&self, task_id: &str) {
+        self.in_flight_scheduled_tasks.lock().await.remove(task_id);
     }
 
     /// Registers an abortable worker handle and initial activity timestamp for `(run_id, task_id)`.
