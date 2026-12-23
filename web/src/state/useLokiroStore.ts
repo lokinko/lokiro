@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, lokiroApi } from "../api/client";
 import { LokiroEventStream, type WsConnectionState } from "../api/ws";
 import {
-  MAX_CHILDREN_PER_PARENT, type AgentInfo, type AntigravityModelsResponse, type AntigravityProjectInfo, type ApprovalAiSummary, type ApprovalRequest, type AuditEvent, type CompileOptions, type CompiledPlan, type ConnectorProfile, type ConnectorsStatusResponse, type ConsoleTab, type ContextPatchProposal, type CreateConnectorProfileRequest, type CreateContextDocRequest,
+  MAX_CHILDREN_PER_PARENT, type AgentInfo, type AntigravityModelsResponse, type AntigravityProjectInfo, type ApprovalAiSummary, type ApprovalRequest, type AuditEvent, type BindTodoWorkspaceRequest, type BindTodoWorkspaceResponse, type CompileOptions, type CompiledPlan, type ConnectorProfile, type ConnectorsStatusResponse, type ConsoleTab, type ContextPatchProposal, type CreateConnectorProfileRequest, type CreateContextDocRequest,
   type CreateEdgeRequest,
   type CreateSubtaskRequest,
   type CreateTaskByPathRequest,
   type CreateTaskByPathResponse,
   type CreateTaskRequest,
+  type CreateTodoRequest,
   type CreateWorkspaceRequest,
   type DashboardSettings,
   type DashboardSnapshot,
@@ -20,6 +21,7 @@ import {
   type GenerateTaskTitleResponse,
   type InitConnectorsRequest,
   type InitConnectorsResponse,
+  type ListTodosQuery,
   type LlmUsageRecord,
   type MasterContextDoc,
   type MasterContextRevision,
@@ -42,9 +44,12 @@ import {
   type TaskEdge,
   type TaskNode,
   type TaskSessionDetail,
+  type TodoItemWithWorkspace,
+  type TodoWorkspaceFilter,
   type UpdateConnectorProfileRequest,
   type UpdateContextDocRequest,
   type UpdateTaskRequest,
+  type UpdateTodoRequest,
   type UpdateWorkspaceRequest,
   type WorkflowRun,
   type Workspace,
@@ -56,6 +61,9 @@ import {
 import { compilePlanLocally, createDemoSnapshot, makeUsageRecord, type DemoWorkspaceSlice } from "./demoData";
 import { aggregateDashboardLocally, estimateUsageCost, loadDashboardSettings, saveDashboardSettings } from "../utils/dashboardAggregator";
 import { buildFallbackTaskSessionDetail, buildFallbackWorkspaceSessionGroups, isSessionEndpointUnsupported } from "../utils/sessionWorkbench";
+import {
+  applyBindTodoWorkspaceLocally, buildTodoWorkspaceBinding, resolveTodoWorkspaceId,
+} from "../utils/todoWorkspace";
 import {
   ANTIGRAVITY_STANDALONE_PROJECT_ID, antigravityProjectPathMatches, deriveWorkspaceAntigravityBinding, deriveWorkspaceNameFromPath, findWorkspaceByWorkingPath, isStandaloneAntigravityProjectId, normalizeWorkingPath, workingPathKey,
 } from "../utils/workspacePath";
@@ -123,6 +131,7 @@ export interface PendingWsRefreshBatch {
   context: boolean;
   connectors: boolean;
   dashboard: boolean;
+  todos: boolean;
   runId: string | null;
 }
 
@@ -138,6 +147,7 @@ export function createEmptyPendingWsRefreshBatch(): PendingWsRefreshBatch {
     context: false,
     connectors: false,
     dashboard: false,
+    todos: false,
     runId: null,
   };
 }
@@ -164,6 +174,7 @@ export function accumulateWsEventRefresh(
   const shouldRefreshContext = et.startsWith("context.");
   const shouldRefreshConnectors =
     et.startsWith("connector_profile.") || et === "connectors.models_refreshed";
+  const shouldRefreshTodos = et.startsWith("todo.");
   const shouldRefreshDashboard =
     options.activeTab === "dashboard" && DASHBOARD_REFRESH_EVENTS.has(et);
 
@@ -188,6 +199,7 @@ export function accumulateWsEventRefresh(
   if (channelId) { batch.channelIds.add(channelId); dirty = true; }
   if (shouldRefreshContext) { batch.context = true; dirty = true; }
   if (shouldRefreshConnectors) { batch.connectors = true; dirty = true; }
+  if (shouldRefreshTodos) { batch.todos = true; dirty = true; }
   if (shouldRefreshDashboard) { batch.dashboard = true; dirty = true; }
   return dirty;
 }
@@ -494,6 +506,17 @@ export function useLokiroStore() {
     WorkspaceSessionGroup[]
   >([]);
   const [workspaceSessionsLoading, setWorkspaceSessionsLoading] = useState(false);
+
+  // To-Do List & workspace binding state
+  const [todos, setTodos] = useState<TodoItemWithWorkspace[]>([]);
+  const [todosLoading, setTodosLoading] = useState(false);
+  const [todoWorkspaceFilter, setTodoWorkspaceFilter] = useState<TodoWorkspaceFilter>({
+    mode: "all",
+    workspaceId: null,
+  });
+  const todosRef = useRef<TodoItemWithWorkspace[]>(todos);
+  todosRef.current = todos;
+
   const [demoSlicesByWorkspace, setDemoSlicesByWorkspace] = useState<
     Record<string, DemoWorkspaceSlice>
   >({});
@@ -744,6 +767,7 @@ export function useLokiroStore() {
       setBannerError(reason ?? tr("Lokiro 后端服务尚未连接 —— 已切换为可交互的本地演示模式。", "Lokiro server is not reachable yet — interactive Demo Mode is active."));
       const demoSeed = getDemoSeed();
       setWorkspaces(demoSeed.workspaces);
+      setTodos(demoSeed.todos);
       setDemoSlicesByWorkspace(demoSeed.workspaceSlices);
       demoSlicesRef.current = demoSeed.workspaceSlices;
       const wsId =
@@ -939,6 +963,20 @@ export function useLokiroStore() {
         .catch(() => {
           // Older backend without /api/v1/antigravity/projects — fail silently
         });
+      void lokiroApi
+        .listTodos()
+        .then((todoList) => {
+          setTodos(todoList);
+          const embeddedWorkspaces = todoList
+            .map((item) => item.workspace)
+            .filter((ws): ws is Workspace => Boolean(ws));
+          if (embeddedWorkspaces.length > 0) {
+            setWorkspaces((prev) => upsertById(prev, embeddedWorkspaces));
+          }
+        })
+        .catch(() => {
+          // Older backend without /api/v1/todos — fail silently
+        });
     } catch (err) {
       if (isServerUnreachable(err)) {
         hydrateDemoWorkspace(
@@ -1117,6 +1155,14 @@ export function useLokiroStore() {
                 if (isCurrentWs()) {
                   setConnectors(status);
                   agModelsRefreshCoordRef.current.markRefreshed();
+                }
+              });
+            }
+            if (snap.todos) {
+              queue.schedule("todos", async () => {
+                const rows = await lokiroApi.listTodos().catch(() => null);
+                if (rows && backendModeRef.current === "live") {
+                  setTodos(rows);
                 }
               });
             }
@@ -1503,12 +1549,34 @@ export function useLokiroStore() {
     [backendMode, notify]
   );
 
+  const syncTodosForWorkspaceUpdate = useCallback(
+    (updatedWorkspace: Workspace) => {
+      setTodos((prev) =>
+        prev.map((todo) => {
+          if (resolveTodoWorkspaceId(todo) !== updatedWorkspace.id) return todo;
+          return {
+            ...todo,
+            workspace_id: updatedWorkspace.id,
+            workspace: updatedWorkspace,
+            workspace_binding: buildTodoWorkspaceBinding(updatedWorkspace, {
+              projects: antigravityProjects,
+              hostProjectId: hostAntigravityProjectId,
+              hostWorkspaceRoot,
+            }),
+          };
+        })
+      );
+    },
+    [antigravityProjects, hostAntigravityProjectId, hostWorkspaceRoot]
+  );
+
   const updateWorkspace = useCallback(
     async (id: string, payload: UpdateWorkspaceRequest): Promise<Workspace> => {
       const normalizedRoot = payload.root_path !== undefined ? normalizeWorkingPath(payload.root_path) : undefined;
       if (backendMode === "live") {
         const updated = await lokiroApi.updateWorkspace(id, { ...payload, ...(normalizedRoot !== undefined ? { root_path: normalizedRoot } : {}), });
         setWorkspaces((prev) => upsertById(prev, [updated]));
+        syncTodosForWorkspaceUpdate(updated);
         void refreshAntigravityProjects({ silent: true });
         void refreshWorkspaceSessions({ silent: true });
         if (id === activeWorkspaceId) { void lokiroApi.getConnectorsStatus(id).then((status) => setConnectors(status)).catch(() => {}); }
@@ -1540,10 +1608,11 @@ export function useLokiroStore() {
         antigravity_project_id: nextProjectId, updated_at: new Date().toISOString(),
       };
       setWorkspaces((prev) => prev.map((w) => (w.id === id ? updated : w)));
+      syncTodosForWorkspaceUpdate(updated);
       notify("success", tr(`已更新演示工作区 "${updated.name}"。`, `Demo workspace "${updated.name}" updated.`));
       return updated;
     },
-    [activeWorkspaceId, backendMode, notify, refreshAntigravityProjects, refreshWorkspaceSessions, workspaces]
+    [activeWorkspaceId, backendMode, notify, refreshAntigravityProjects, refreshWorkspaceSessions, syncTodosForWorkspaceUpdate, workspaces]
   );
 
   const resolveWorkspaceAntigravityProject = useCallback(
@@ -1551,6 +1620,7 @@ export function useLokiroStore() {
       if (backendMode === "live") {
         const res = await lokiroApi.resolveWorkspaceAntigravityProject(id, payload);
         setWorkspaces((prev) => upsertById(prev, [res.workspace]));
+        syncTodosForWorkspaceUpdate(res.workspace);
         setAntigravityWorkspaceBindings((prev) => ({ ...prev, [res.workspace.id]: res.binding }));
         void refreshAntigravityProjects({ silent: true });
         void refreshWorkspaceSessions({ silent: true });
@@ -1598,6 +1668,7 @@ export function useLokiroStore() {
 
       const updated: Workspace = { ...target, antigravity_project_id: boundId, updated_at: new Date().toISOString() };
       setWorkspaces((prev) => prev.map((w) => (w.id === id ? updated : w)));
+      syncTodosForWorkspaceUpdate(updated);
       const derived = deriveWorkspaceAntigravityBinding(updated, nextProjects, hostAntigravityProjectId, hostWorkspaceRoot);
       const binding: WorkspaceAntigravityBinding = {
         workspace_id: updated.id, workspace_name: updated.name, normalized_root_path: derived.normalizedRootPath, antigravity_project_id: updated.antigravity_project_id, host_antigravity_project_id: hostAntigravityProjectId, host_workspace_root: hostWorkspaceRoot, matched_project_id: derived.matchedProject?.id ?? null,
@@ -1609,7 +1680,412 @@ export function useLokiroStore() {
       );
       return { workspace: updated, binding, resolved, created_project: createdProject, source, message: null };
     },
-    [activeWorkspaceId, antigravityProjects, backendMode, hostAntigravityProjectId, hostWorkspaceRoot, notify, refreshAntigravityProjects, refreshWorkspaceSessions, workspaces]
+    [activeWorkspaceId, antigravityProjects, backendMode, hostAntigravityProjectId, hostWorkspaceRoot, notify, refreshAntigravityProjects, refreshWorkspaceSessions, syncTodosForWorkspaceUpdate, workspaces]
+  );
+
+  // To-Do List & Workspace Binding Actions
+  const refreshTodos = useCallback(
+    async (opts: { silent?: boolean; query?: ListTodosQuery; workspaceId?: string } = {}): Promise<TodoItemWithWorkspace[]> => {
+      if (backendMode !== "live") {
+        const q = opts.query?.q?.trim().toLowerCase() ?? "";
+        const targetWsId = opts.workspaceId?.trim() || opts.query?.workspace_id?.trim() || "";
+        return todosRef.current.filter((todo) => {
+          const boundId = resolveTodoWorkspaceId(todo);
+          if (opts.query?.unbound_only && boundId !== null) return false;
+          if (targetWsId && boundId !== targetWsId) return false;
+          if (opts.query?.status && todo.status !== opts.query.status) return false;
+          if (opts.query?.priority && todo.priority !== opts.query.priority) return false;
+          if (q && !`${todo.title} ${todo.description} ${(todo.tags ?? []).join(" ")}`.toLowerCase().includes(q)) return false;
+          return true;
+        });
+      }
+
+      if (!opts.silent) setTodosLoading(true);
+      try {
+        const rows = opts.workspaceId
+          ? await lokiroApi.listWorkspaceTodos(opts.workspaceId, opts.query)
+          : await lokiroApi.listTodos(opts.query);
+        const embeddedWorkspaces = rows
+          .map((item) => item.workspace)
+          .filter((ws): ws is Workspace => Boolean(ws));
+        if (embeddedWorkspaces.length > 0) {
+          setWorkspaces((prev) => upsertById(prev, embeddedWorkspaces));
+        }
+
+        const isFullRefresh =
+          !opts.workspaceId &&
+          !opts.query?.workspace_id &&
+          !opts.query?.unbound_only &&
+          !opts.query?.status &&
+          !opts.query?.priority &&
+          !opts.query?.q &&
+          !opts.query?.limit;
+        if (isFullRefresh) {
+          setTodos(rows);
+        } else if (opts.workspaceId && !opts.query?.status && !opts.query?.priority && !opts.query?.q && !opts.query?.limit) {
+          const targetId = opts.workspaceId;
+          setTodos((prev) => [...prev.filter((item) => resolveTodoWorkspaceId(item) !== targetId), ...rows]);
+        } else if (rows.length > 0) {
+          setTodos((prev) => upsertById(prev, rows));
+        }
+        return rows;
+      } catch (err) {
+        if (!opts.silent && !isSessionEndpointUnsupported(err)) {
+          notify("error", err instanceof Error ? err.message : tr("加载待办列表失败。", "Failed to load to-do items."));
+        }
+        return todosRef.current;
+      } finally {
+        if (!opts.silent) setTodosLoading(false);
+      }
+    },
+    [backendMode, notify]
+  );
+
+  const createTodo = useCallback(
+    async (req: CreateTodoRequest): Promise<TodoItemWithWorkspace> => {
+      const title = req.title.trim();
+      if (!title) {
+        throw new ApiError(tr("待办标题不能为空。", "Todo title must not be empty."), 400, "VALIDATION_ERROR");
+      }
+      const normalizedPath = req.working_path?.trim() ? normalizeWorkingPath(req.working_path) : undefined;
+      const normalizedProjectId =
+        req.antigravity_project_id !== undefined ? normalizeProjectIdInput(req.antigravity_project_id) : undefined;
+      const payload: CreateTodoRequest = {
+        ...req,
+        title,
+        ...(normalizedPath !== undefined ? { working_path: normalizedPath } : {}),
+        ...(normalizedProjectId !== undefined ? { antigravity_project_id: normalizedProjectId } : {}),
+      };
+
+      if (backendMode === "live") {
+        const created =
+          payload.workspace_id && !payload.working_path
+            ? await lokiroApi.createWorkspaceTodo(payload.workspace_id, payload)
+            : await lokiroApi.createTodo(payload);
+        setTodos((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+
+        const boundWsId = resolveTodoWorkspaceId(created);
+        if (created.workspace) {
+          const isNewWs = !workspacesRef.current.some((ws) => ws.id === created.workspace!.id);
+          setWorkspaces((prev) => upsertById(prev, [created.workspace!]));
+          if (isNewWs) {
+            void refreshWorkspaceSummaries({ skipWorkspaceId: activeWorkspaceIdRef.current });
+            void refreshAntigravityProjects({ silent: true });
+          }
+        } else if (boundWsId && !workspacesRef.current.some((ws) => ws.id === boundWsId)) {
+          void lokiroApi
+            .listWorkspaces()
+            .then((wsList) => {
+              setWorkspaces(wsList);
+              void refreshAntigravityProjects({ silent: true });
+            })
+            .catch(() => {});
+        }
+        notify("success", tr(`已创建待办 "${created.title}"。`, `Created todo "${created.title}".`));
+        return created;
+      }
+
+      // Offline Demo Mode
+      const nowIso = new Date().toISOString();
+      const baseTodo: TodoItemWithWorkspace = {
+        id: makeId("todo"),
+        workspace_id: null,
+        workspace: null,
+        workspace_binding: null,
+        title,
+        description: payload.description ?? "",
+        status: payload.status ?? "pending",
+        priority: payload.priority ?? "p2",
+        source: payload.source ?? "manual",
+        tags: payload.tags ?? [],
+        preferred_provider: payload.preferred_provider ?? null,
+        model: payload.model ?? null,
+        effort: payload.effort ?? null,
+        isolation_mode: payload.isolation_mode ?? null,
+        cron_expr: payload.cron_expr ?? null,
+        scheduled_at: payload.scheduled_at ?? null,
+        due_at: payload.due_at ?? null,
+        linked_task_id: null,
+        linked_run_id: null,
+        result_summary: null,
+        error_message: null,
+        metadata: payload.metadata ?? {},
+        created_at: nowIso,
+        updated_at: nowIso,
+        started_at: null,
+        completed_at: null,
+      };
+
+      const seedTodos = [baseTodo, ...todosRef.current];
+      if (payload.working_path || payload.workspace_id) {
+        const boundResult = applyBindTodoWorkspaceLocally(
+          seedTodos,
+          workspacesRef.current,
+          baseTodo.id,
+          {
+            workspace_id: payload.workspace_id,
+            working_path: payload.working_path,
+            workspace_name: payload.workspace_name,
+            default_isolation: payload.default_isolation,
+            default_run_mode: payload.default_run_mode,
+            antigravity_project_id: payload.antigravity_project_id,
+          },
+          {
+            projects: antigravityProjects,
+            hostProjectId: hostAntigravityProjectId,
+            hostWorkspaceRoot,
+            nowIso,
+            createWorkspaceId: () => makeId("ws"),
+          }
+        );
+        setTodos(boundResult.todos);
+        if (boundResult.response.workspace_created && boundResult.response.workspace) {
+          const newWs = boundResult.response.workspace;
+          const nextSlices = { ...demoSlicesRef.current, [newWs.id]: emptyDemoSlice() };
+          demoSlicesRef.current = nextSlices;
+          setDemoSlicesByWorkspace(nextSlices);
+          setWorkspaces(boundResult.workspaces);
+          setWorkspaceSummaries((prev) => ({ ...prev, [newWs.id]: computeWorkspaceSummary(newWs.id, [], [], [], nowIso) }));
+          notify(
+            "success",
+            tr(
+              `已创建演示工作区 "${newWs.name}" 并添加待办 "${boundResult.response.todo.title}"。`,
+              `Created demo workspace "${newWs.name}" and added todo "${boundResult.response.todo.title}".`
+            )
+          );
+        } else {
+          setWorkspaces(boundResult.workspaces);
+          notify("success", tr(`已创建演示待办 "${boundResult.response.todo.title}"。`, `Created demo todo "${boundResult.response.todo.title}".`));
+        }
+        return boundResult.response.todo;
+      }
+
+      setTodos(seedTodos);
+      notify("success", tr(`已创建全局演示待办 "${baseTodo.title}"。`, `Created global demo todo "${baseTodo.title}".`));
+      return baseTodo;
+    },
+    [antigravityProjects, backendMode, emptyDemoSlice, hostAntigravityProjectId, hostWorkspaceRoot, notify, refreshAntigravityProjects, refreshWorkspaceSummaries]
+  );
+
+  const updateTodo = useCallback(
+    async (todoId: string, patch: UpdateTodoRequest): Promise<TodoItemWithWorkspace> => {
+      const normalizedPath = patch.working_path?.trim() ? normalizeWorkingPath(patch.working_path) : undefined;
+      const normalizedProjectId =
+        patch.antigravity_project_id !== undefined ? normalizeProjectIdInput(patch.antigravity_project_id) : undefined;
+      const payload: UpdateTodoRequest = {
+        ...patch,
+        ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
+        ...(normalizedPath !== undefined ? { working_path: normalizedPath } : {}),
+        ...(normalizedProjectId !== undefined ? { antigravity_project_id: normalizedProjectId } : {}),
+      };
+
+      if (backendMode === "live") {
+        const updated = await lokiroApi.updateTodo(todoId, payload);
+        setTodos((prev) => upsertById(prev, [updated]));
+        const boundWsId = resolveTodoWorkspaceId(updated);
+        if (updated.workspace) {
+          const isNewWs = !workspacesRef.current.some((ws) => ws.id === updated.workspace!.id);
+          setWorkspaces((prev) => upsertById(prev, [updated.workspace!]));
+          if (isNewWs) {
+            void refreshWorkspaceSummaries({ skipWorkspaceId: activeWorkspaceIdRef.current });
+            void refreshAntigravityProjects({ silent: true });
+          }
+        } else if (boundWsId && !workspacesRef.current.some((ws) => ws.id === boundWsId)) {
+          void lokiroApi
+            .listWorkspaces()
+            .then((wsList) => {
+              setWorkspaces(wsList);
+              void refreshAntigravityProjects({ silent: true });
+            })
+            .catch(() => {});
+        }
+        return updated;
+      }
+
+      const existing = todosRef.current.find((item) => item.id === todoId);
+      if (!existing) {
+        throw new ApiError(tr("未找到目标待办。", "Todo not found."), 404, "NOT_FOUND");
+      }
+      const nowIso = new Date().toISOString();
+      const patched: TodoItemWithWorkspace = {
+        ...existing,
+        ...(payload.title !== undefined && payload.title ? { title: payload.title } : {}),
+        ...(payload.description !== undefined ? { description: payload.description } : {}),
+        ...(payload.status !== undefined ? { status: payload.status } : {}),
+        ...(payload.priority !== undefined ? { priority: payload.priority } : {}),
+        ...(payload.source !== undefined ? { source: payload.source } : {}),
+        ...(payload.tags !== undefined ? { tags: payload.tags } : {}),
+        ...(payload.preferred_provider !== undefined ? { preferred_provider: payload.preferred_provider } : {}),
+        ...(payload.model !== undefined ? { model: payload.model } : {}),
+        ...(payload.effort !== undefined ? { effort: payload.effort } : {}),
+        ...(payload.isolation_mode !== undefined ? { isolation_mode: payload.isolation_mode } : {}),
+        ...(payload.cron_expr !== undefined ? { cron_expr: payload.cron_expr } : {}),
+        ...(payload.scheduled_at !== undefined ? { scheduled_at: payload.scheduled_at } : {}),
+        ...(payload.due_at !== undefined ? { due_at: payload.due_at } : {}),
+        ...(payload.result_summary !== undefined ? { result_summary: payload.result_summary } : {}),
+        ...(payload.error_message !== undefined ? { error_message: payload.error_message } : {}),
+        ...(payload.metadata !== undefined ? { metadata: payload.metadata } : {}),
+        updated_at: nowIso,
+        ...(payload.status === "completed" && !existing.completed_at ? { completed_at: nowIso } : {}),
+        ...(payload.status === "running" && !existing.started_at ? { started_at: nowIso } : {}),
+      };
+
+      const nextTodosBase = todosRef.current.map((item) => (item.id === todoId ? patched : item));
+      const hasWorkspacePatch = payload.working_path !== undefined || payload.workspace_id !== undefined;
+      if (hasWorkspacePatch) {
+        const boundResult = applyBindTodoWorkspaceLocally(
+          nextTodosBase,
+          workspacesRef.current,
+          todoId,
+          {
+            workspace_id: payload.workspace_id,
+            working_path: payload.working_path,
+            workspace_name: payload.workspace_name,
+            default_isolation: payload.default_isolation,
+            default_run_mode: payload.default_run_mode,
+            antigravity_project_id: payload.antigravity_project_id,
+          },
+          {
+            projects: antigravityProjects,
+            hostProjectId: hostAntigravityProjectId,
+            hostWorkspaceRoot,
+            nowIso,
+            createWorkspaceId: () => makeId("ws"),
+          }
+        );
+        setTodos(boundResult.todos);
+        if (boundResult.response.workspace_created && boundResult.response.workspace) {
+          const newWs = boundResult.response.workspace;
+          const nextSlices = { ...demoSlicesRef.current, [newWs.id]: emptyDemoSlice() };
+          demoSlicesRef.current = nextSlices;
+          setDemoSlicesByWorkspace(nextSlices);
+          setWorkspaceSummaries((prev) => ({ ...prev, [newWs.id]: computeWorkspaceSummary(newWs.id, [], [], [], nowIso) }));
+        }
+        setWorkspaces(boundResult.workspaces);
+        return boundResult.response.todo;
+      }
+
+      setTodos(nextTodosBase);
+      return patched;
+    },
+    [antigravityProjects, backendMode, emptyDemoSlice, hostAntigravityProjectId, hostWorkspaceRoot, refreshAntigravityProjects, refreshWorkspaceSummaries]
+  );
+
+  const deleteTodo = useCallback(
+    async (todoId: string): Promise<void> => {
+      if (backendMode === "live") {
+        await lokiroApi.deleteTodo(todoId);
+      }
+      setTodos((prev) => prev.filter((item) => item.id !== todoId));
+      notify("info", tr("已删除待办事项。", "Todo item deleted."));
+    },
+    [backendMode, notify]
+  );
+
+  const bindTodoWorkspace = useCallback(
+    async (todoId: string, req: BindTodoWorkspaceRequest): Promise<BindTodoWorkspaceResponse> => {
+      const normalizedPath = req.working_path?.trim() ? normalizeWorkingPath(req.working_path) : undefined;
+      const normalizedProjectId =
+        req.antigravity_project_id !== undefined ? normalizeProjectIdInput(req.antigravity_project_id) : undefined;
+      const payload: BindTodoWorkspaceRequest = {
+        ...req,
+        ...(normalizedPath !== undefined ? { working_path: normalizedPath } : {}),
+        ...(normalizedProjectId !== undefined ? { antigravity_project_id: normalizedProjectId } : {}),
+      };
+
+      if (backendMode === "live") {
+        const res = await lokiroApi.bindTodoWorkspace(todoId, payload);
+        setTodos((prev) => upsertById(prev, [res.todo]));
+
+        const boundWsId = resolveTodoWorkspaceId(res.todo);
+        if (res.workspace) {
+          const isNewWs = Boolean(res.workspace_created) || !workspacesRef.current.some((ws) => ws.id === res.workspace!.id);
+          setWorkspaces((prev) => upsertById(prev, [res.workspace!]));
+          if (isNewWs) {
+            void refreshWorkspaceSummaries({ skipWorkspaceId: activeWorkspaceIdRef.current });
+            void refreshAntigravityProjects({ silent: true });
+            void refreshWorkspaceSessions({ silent: true });
+          }
+        } else if (boundWsId && (res.workspace_created || !workspacesRef.current.some((ws) => ws.id === boundWsId))) {
+          void lokiroApi
+            .listWorkspaces()
+            .then((wsList) => {
+              setWorkspaces(wsList);
+              void refreshWorkspaceSummaries({ skipWorkspaceId: activeWorkspaceIdRef.current });
+              void refreshAntigravityProjects({ silent: true });
+              void refreshWorkspaceSessions({ silent: true });
+            })
+            .catch(() => {});
+        }
+
+        if (boundWsId) {
+          const wsDisplayName =
+            res.workspace?.name ??
+            res.workspace_binding?.workspace_name ??
+            workspacesRef.current.find((ws) => ws.id === boundWsId)?.name ??
+            boundWsId;
+          notify(
+            "success",
+            res.workspace_created
+              ? tr(
+                  `已创建工作区 "${wsDisplayName}" 并绑定到待办 "${res.todo.title}"。`,
+                  `Created workspace "${wsDisplayName}" and bound todo "${res.todo.title}".`
+                )
+              : tr(
+                  `已将待办 "${res.todo.title}" 绑定到工作区 "${wsDisplayName}"。`,
+                  `Bound todo "${res.todo.title}" to workspace "${wsDisplayName}".`
+                )
+          );
+        } else {
+          notify("info", tr(`已解绑待办 "${res.todo.title}" 的工作区（转为全局事件）。`, `Unbound todo "${res.todo.title}" from workspace (now a global event).`));
+        }
+        return res;
+      }
+
+      // Offline Demo Mode
+      const nowIso = new Date().toISOString();
+      const result = applyBindTodoWorkspaceLocally(
+        todosRef.current,
+        workspacesRef.current,
+        todoId,
+        payload,
+        {
+          projects: antigravityProjects,
+          hostProjectId: hostAntigravityProjectId,
+          hostWorkspaceRoot,
+          nowIso,
+          createWorkspaceId: () => makeId("ws"),
+        }
+      );
+      setTodos(result.todos);
+      if (result.response.workspace_created && result.response.workspace) {
+        const newWs = result.response.workspace;
+        const nextSlices = { ...demoSlicesRef.current, [newWs.id]: emptyDemoSlice() };
+        demoSlicesRef.current = nextSlices;
+        setDemoSlicesByWorkspace(nextSlices);
+        setWorkspaceSummaries((prev) => ({ ...prev, [newWs.id]: computeWorkspaceSummary(newWs.id, [], [], [], nowIso) }));
+      }
+      setWorkspaces(result.workspaces);
+
+      if (result.response.workspace) {
+        notify(
+          "success",
+          result.response.workspace_created
+            ? tr(
+                `已按路径创建演示工作区 "${result.response.workspace.name}" 并绑定待办。`,
+                `Created demo workspace "${result.response.workspace.name}" and bound todo.`
+              )
+            : tr(
+                `已将待办绑定到工作区 "${result.response.workspace.name}"。`,
+                `Bound todo to workspace "${result.response.workspace.name}".`
+              )
+        );
+      } else {
+        notify("info", tr("已解绑待办工作区（转为全局事件）。", "Unbound todo workspace (now a global event)."));
+      }
+      return result.response;
+    },
+    [antigravityProjects, backendMode, emptyDemoSlice, hostAntigravityProjectId, hostWorkspaceRoot, notify, refreshAntigravityProjects, refreshWorkspaceSessions, refreshWorkspaceSummaries]
   );
 
   const resolveOrCreateWorkspaceByPath = useCallback(
@@ -3643,7 +4119,7 @@ export function useLokiroStore() {
     updateWorkspace, antigravityProjects, hostAntigravityProjectId, hostWorkspaceRoot, antigravityProjectsAvailable, antigravityWorkspaceBindings, antigravityProjectsLoading,
     antigravityModelsRefreshing, refreshAntigravityModels,
     refreshAntigravityProjects, resolveWorkspaceAntigravityProject, resolveOrCreateWorkspaceByPath, createTaskByWorkingPath, workspaceSessionGroups, workspaceSessionsLoading,
-    refreshWorkspaceSessions, loadTaskSession, postTaskSessionMessage, tasks, edges, docs, revisionsByDoc, proposals, runs, activeRun, activeRunId, selectRun, runSteps, agents, leases,
+    refreshWorkspaceSessions, loadTaskSession, postTaskSessionMessage, todos, todosLoading, todoWorkspaceFilter, setTodoWorkspaceFilter, refreshTodos, createTodo, updateTodo, deleteTodo, bindTodoWorkspace, tasks, edges, docs, revisionsByDoc, proposals, runs, activeRun, activeRunId, selectRun, runSteps, agents, leases,
     channels, messagesByChannel, focusedChannelId, setFocusedChannelId, approvals, worktreeConflicts, pendingApprovalsCount, pendingProposalsCount, auditEvents, taskActivityById, runTaskActivityByKey, decomposingTaskIds,
     connectors, selectedTaskId, setSelectedTaskId, navigateToTask, openDiscussionChannel, compileModalEntryIds, setCompileModalEntryIds, lastCompiledPlan, connectOrRetry, createTask, createSubtask, generateTaskTitle,
     decomposeTask, decomposeTasksBatch, updateTask, deleteTask, createEdge, deleteEdge, compileWorkflow, startWorkflowRun, controlRun, updateRunMode, setWorkspaceRunMode, recoverRun, createContextDoc, updateContextDoc,

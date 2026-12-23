@@ -17,14 +17,15 @@ pub(super) use lokiro_core::{
     AgentInfo, AgentProvider, AgentTransport, AntigravityProjectDescriptor, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan, CompilerDiagnostic,
     ConnectorProfile, ContextPatchProposal, DashboardQueryOptions, DashboardSnapshot, DiagnosticSeverity, DiscoveryPolicy, DiscussionChannel, DiscussionMessage, EdgeKind, FileLease,
     IsolationMode, LlmUsageRecord, LokiroError, MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, PatchStatus, ReasoningEffort, RunMode, RunStatus, RunStep, SenderType,
-    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs, read_nonempty_json_str,
+    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, TodoItem, TodoItemWithWorkspace, TodoPriority, TodoStatus, TodoWorkspaceBinding, WorkflowRun, Workspace, WorkspaceAntigravityBinding,
+    WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs, read_nonempty_json_str,
 };
 pub(super) use lokiro_runtime::{
     ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityConnector, AntigravityModelPreset, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
     DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_MODEL, antigravity_model_presets, antigravity_preset_model_ids, antigravity_tier_for_effort, detect_local_runtimes, is_standalone_antigravity_project_id,
 };
 pub(super) use lokiro_store::repo::WorkspaceSummary;
-pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntimeState, TaskUpdatePatch, WorkspaceUpdatePatch, WorktreeMergeConflictRecord };
+pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntimeState, TaskUpdatePatch, TodoListFilter, TodoUpdatePatch, WorkspaceUpdatePatch, WorktreeMergeConflictRecord };
 
 pub(super) use crate::orchestrator;
 pub(super) use crate::state::{AppState, OrchestratorCommand, OrchestratorModelOverride};
@@ -37,6 +38,7 @@ mod collab_context;
 mod connectors;
 pub mod fs;
 mod tasks_runs;
+mod todos;
 mod workspaces;
 mod worktrees;
 
@@ -44,6 +46,7 @@ use collab_context::*;
 use connectors::*;
 use fs::*;
 use tasks_runs::*;
+use todos::*;
 use workspaces::*;
 use worktrees::*;
 
@@ -124,6 +127,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}/audit", get(list_workspace_audit))
         .route("/api/v1/workspaces/{id}/dashboard", get(get_workspace_dashboard))
         .route("/api/v1/workspaces/{id}/telemetry/usage", get(list_workspace_telemetry_usage).post(record_workspace_telemetry_usage))
+        .route("/api/v1/todos", get(list_todos).post(create_todo))
+        .route("/api/v1/todos/{todo_id}", get(get_todo).patch(update_todo).delete(delete_todo))
+        .route("/api/v1/todos/{todo_id}/bind-workspace", post(bind_todo_workspace))
+        .route("/api/v1/todos/{todo_id}/execute", post(execute_todo))
+        .route("/api/v1/workspaces/{id}/todos", get(list_workspace_todos).post(create_workspace_todo))
 }
 
 // =============================================================================
