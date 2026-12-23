@@ -282,7 +282,13 @@ pub(super) async fn build_connectors_status(
     root_path: &Path, port: u16, profiles: Vec<ConnectorProfile>, binding: Option<&WorkspaceAntigravityBinding>, session: &AntigravitySessionInfo, refresh: bool,
 ) -> ConnectorsStatusResponse {
     let (health, codex_discovery) = tokio::join!(
-        lokiro_runtime::detect_local_runtimes_with_refresh(refresh),
+        async {
+            if refresh {
+                lokiro_runtime::detect_local_runtimes_with_refresh(true).await
+            } else {
+                detect_local_runtimes().await
+            }
+        },
         lokiro_runtime::probe_codex_discovery(refresh),
     );
     let config_path = root_path.join(".agents").join("mcp_config.json");

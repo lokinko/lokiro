@@ -3424,12 +3424,13 @@ async fn write_mcp_config_is_idempotent_and_skips_overwrite_when_unchanged() {
     assert_eq!(parsed["mcpServers"]["sibling"]["serverUrl"], "http://127.0.0.1:9999/mcp");
 }
 
+static ENV_PATH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn find_binary_in_path_caches_and_invalidates_on_path_change() {
     use lokiro_runtime::find_binary_in_path;
 
-    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = PATH_LOCK.lock().unwrap();
+    let _guard = ENV_PATH_TEST_LOCK.lock().unwrap();
 
     struct PathRestoreGuard(Option<std::ffi::OsString>);
     impl Drop for PathRestoreGuard {
@@ -3498,8 +3499,7 @@ async fn windows_pathext_precedence_resolved_command_and_codex_v2_discovery_pars
     // 1. Windows PATHEXT precedence over extensionless POSIX shims & resolved .cmd execution
     #[cfg(windows)]
     {
-        static WIN_PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = WIN_PATH_LOCK.lock().unwrap();
+        let _guard = ENV_PATH_TEST_LOCK.lock().unwrap();
 
         struct EnvRestoreGuard {
             path: Option<std::ffi::OsString>,
@@ -3682,6 +3682,193 @@ async fn windows_pathext_precedence_resolved_command_and_codex_v2_discovery_pars
     assert_eq!(models[0].service_tiers[0].id, "priority");
     assert!(models[1].hidden);
     assert_eq!(models[1].upgrade.as_deref(), Some("gpt-6.3-astra"));
+}
+
+#[tokio::test]
+async fn codex_exec_stdin_delivery_and_app_server_v2_end_to_end_via_mock_shim() {
+    use lokiro_runtime::{find_binary_in_path, probe_codex_discovery_with_bin};
+
+    let Some(node_bin) = find_binary_in_path("node") else {
+        return;
+    };
+    let tmp = TempDirGuard::new("lokiro-codex-e2e-shim");
+    let script_path = tmp.path.join("fake_codex.js");
+    std::fs::write(
+        &script_path,
+        r#"
+const fs = require('fs');
+const readline = require('readline');
+const args = process.argv.slice(2);
+if (args[0] === 'exec') {
+  let stdinData = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', chunk => { stdinData += chunk; });
+  process.stdin.on('end', () => {
+    const lastArg = args[args.length - 1];
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'th-exec-stdin-1' }));
+    console.log(JSON.stringify({
+      type: 'item.completed',
+      item: { type: 'agent_message', text: `last=${lastArg};lines=${stdinData.split('\n').length};body=${stdinData.trim()}` }
+    }));
+    console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 12, output_tokens: 8 } }));
+  });
+} else if (args[0] === 'app-server') {
+  const mode = process.env.FAKE_CODEX_APP_SERVER_MODE || 'ok';
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let mcpFlag = '';
+  for (let i = 0; i < args.length - 1; i++) {
+    if (args[i] === '-c' && args[i + 1].includes('mcp_servers.lokiro.url')) {
+      mcpFlag = args[i + 1];
+    }
+  }
+  let sawPermResp = null;
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'fake-codex/0.167.0' } }));
+    } else if (msg.method === 'account/read') {
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        result: {
+          account: { type: 'chatgpt', email: 'hidden@example.com', planType: 'pro', workspaceName: 'Test WS' },
+          requiresOpenaiAuth: true
+        }
+      }));
+    } else if (msg.method === 'model/list') {
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        result: {
+          data: [{
+            id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra',
+            description: 'Flagship model', isDefault: true, hidden: false,
+            defaultReasoningEffort: 'high',
+            supportedReasoningEfforts: [{ reasoningEffort: 'high', description: 'Deep' }],
+            serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x' }],
+            upgrade: null
+          }],
+          nextCursor: null
+        }
+      }));
+    } else if (msg.method === 'thread/start') {
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        result: { thread: { id: 'th-v2-e2e-1' }, model: msg.params?.model || 'gpt-6.3-astra' }
+      }));
+    } else if (msg.method === 'turn/start') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-1', status: 'inProgress', items: [] } } }));
+      if (mode === 'fail_turn') {
+        console.log(JSON.stringify({
+          jsonrpc: '2.0', method: 'turn/completed',
+          params: { threadId: 'th-v2-e2e-1', turn: { id: 'turn-1', status: 'failed', items: [], error: { message: 'quota exhausted' } } }
+        }));
+      } else {
+        console.log(JSON.stringify({
+          jsonrpc: '2.0', id: 'perm-1', method: 'item/permissions/requestApproval',
+          params: { cwd: process.cwd(), itemId: 'it-1', threadId: 'th-v2-e2e-1', turnId: 'turn-1', reason: 'Need network', permissions: { network: { enabled: true } } }
+        }));
+      }
+    } else if (msg.id === 'perm-1' && msg.result) {
+      sawPermResp = msg.result;
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', method: 'model/rerouted',
+        params: { threadId: 'th-v2-e2e-1', turnId: 'turn-1', fromModel: 'gpt-6.3-astra', toModel: 'gpt-6.2-sol', reason: 'highRiskCyberActivity' }
+      }));
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', method: 'item/agentMessage/delta',
+        params: { delta: `mcp=${mcpFlag};permScope=${sawPermResp.scope};net=${sawPermResp.permissions?.network?.enabled}` }
+      }));
+      console.log(JSON.stringify({
+        jsonrpc: '2.0', method: 'turn/completed',
+        params: { threadId: 'th-v2-e2e-1', turn: { id: 'turn-1', status: 'completed', items: [], error: null } }
+      }));
+    }
+  });
+}
+"#,
+    )
+    .unwrap();
+
+    #[cfg(windows)]
+    let shim_path = {
+        let cmd_path = tmp.path.join("fake_codex.cmd");
+        std::fs::write(
+            &cmd_path,
+            format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node_bin.display(), script_path.display()),
+        )
+        .unwrap();
+        cmd_path
+    };
+    #[cfg(not(windows))]
+    let shim_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let sh_path = tmp.path.join("fake_codex.sh");
+        std::fs::write(
+            &sh_path,
+            format!("#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n", node_bin.display(), script_path.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&sh_path, perms).unwrap();
+        sh_path
+    };
+
+    let shim_str = shim_path.to_string_lossy().into_owned();
+
+    // 1. CodexExecAdapter delivers multi-line prompt via stdin (`-`) cleanly even over Windows `.cmd` shim.
+    let exec_adapter = CodexExecAdapter::new(&shim_str);
+    let task = sample_task("t-stdin", vec!["src/**"], IsolationMode::SharedLock);
+    let mut exec_ctx = sample_ctx(tmp.path.clone(), task.clone());
+    exec_ctx.prompt = "Line 1 with & | < > \"quotes\"\nLine 2 Master Context".to_string();
+    let (tx_exec, _rx_exec) = mpsc::channel(32);
+    let exec_out = exec_adapter.execute(exec_ctx, tx_exec).await.expect("codex exec stdin e2e");
+    assert!(exec_out.summary.contains("last=-"), "expected stdin `-` marker: {}", exec_out.summary);
+    assert!(exec_out.summary.contains("lines=2"), "expected multiline stdin delivery: {}", exec_out.summary);
+    assert!(exec_out.summary.contains("Line 2 Master Context"), "expected full prompt body: {}", exec_out.summary);
+
+    // 2. Live discovery probe (`account/read` + `model/list`) over the shim + caching.
+    let snap = probe_codex_discovery_with_bin(&shim_str, true).await;
+    assert!(snap.subscription.authenticated);
+    assert_eq!(snap.subscription.auth_type.as_deref(), Some("chatgpt"));
+    assert_eq!(snap.subscription.plan_type.as_deref(), Some("pro"));
+    assert_eq!(snap.subscription.workspace_name.as_deref(), Some("Test WS"));
+    assert_eq!(snap.models.len(), 1);
+    assert_eq!(snap.models[0].id, "gpt-6.3-astra");
+
+    // 3. CodexAppServerAdapter v2 e2e: MCP `-c` propagation, permissions approval response, model/rerouted.
+    let app_adapter = CodexAppServerAdapter::new(&shim_str);
+    let mut app_ctx = sample_ctx(tmp.path.clone(), task);
+    app_ctx.task.approval_policy = ApprovalPolicy::BeforeExecute;
+    app_ctx.model = Some("gpt-6.3-astra".to_string());
+    let (bridge, mut appr_rx) = ApprovalBridge::channel(4);
+    app_ctx.approval_handler = Some(bridge.into_callback());
+    let approver = tokio::spawn(async move {
+        let prompt = appr_rx.recv().await.expect("receive permissions approval");
+        assert_eq!(prompt.request.kind, ApprovalKind::Custom);
+        prompt.responder.send(ApprovalDecision::Accept).unwrap();
+    });
+    let (tx_app, mut rx_app) = mpsc::channel(32);
+    let app_out = app_adapter.execute(app_ctx, tx_app).await.expect("codex app-server v2 e2e");
+    approver.await.unwrap();
+    assert!(
+        app_out.summary.contains("http://127.0.0.1:8787/mcp"),
+        "expected -c mcp_servers.lokiro.url to reach app-server through shim: {}",
+        app_out.summary
+    );
+    assert!(app_out.summary.contains("permScope=turn"), "expected v2 permissions scope: {}", app_out.summary);
+    assert!(app_out.summary.contains("net=true"), "expected v2 permissions payload: {}", app_out.summary);
+    assert_eq!(app_out.raw_output.as_ref().and_then(|v| v["effective_model"].as_str()), Some("gpt-6.2-sol"));
+
+    let mut saw_reroute_event = false;
+    while let Ok(ev) = rx_app.try_recv() {
+        if let AdapterEvent::ConversationState { model: Some(m), .. } = ev
+            && m == "gpt-6.2-sol"
+        {
+            saw_reroute_event = true;
+        }
+    }
+    assert!(saw_reroute_event, "expected model/rerouted ConversationState event");
 }
 
 #[tokio::test]
