@@ -90,6 +90,7 @@ mod prompts;
 mod recovery;
 mod telemetry;
 mod titles_summary;
+mod todo_exec;
 mod turbo_review;
 mod worktree_gc;
 
@@ -98,6 +99,10 @@ pub use decompose::*;
 pub use prompts::build_cacheable_context_prefix;
 pub use recovery::{recover_orchestrator_state, recover_run, recover_run_with_options};
 pub use titles_summary::{ ApprovalAiSummary, GenerateTaskTitleOutcome, SubmitApprovalSummaryInput, compact_readable_title, generate_concise_task_title, is_overly_long_task_title, submit_approval_summary, summarize_approval_with_model };
+pub use todo_exec::{
+    TodoExecRequest, TodoExecResult, TodoWorkspaceExecContext, TodoWorkspaceTarget,
+    execute_todo_in_workspace, resolve_todo_workspace_context,
+};
 pub use turbo_review::{ MAX_TURBO_REVISIONS_PER_TASK, TurboReviewDecision, evaluate_turbo_approval_decision };
 pub use worktree_gc::{ WorkspaceWorktreeInfo, WorkspaceWorktreesInventory, WorktreeProtectionStatus, inspect_workspace_worktrees, prune_workspace_stale_worktrees, reap_stale_worktrees_all_workspaces, shutdown_orchestrator_and_store };
 pub(crate) use live_exec::cleanup_worktree_checkpoints_for_tasks;
