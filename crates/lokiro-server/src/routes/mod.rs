@@ -17,14 +17,15 @@ pub(super) use lokiro_core::{
     AgentInfo, AgentProvider, AgentTransport, AntigravityProjectDescriptor, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan, CompilerDiagnostic,
     ConnectorProfile, ContextPatchProposal, DashboardQueryOptions, DashboardSnapshot, DiagnosticSeverity, DiscoveryPolicy, DiscussionChannel, DiscussionMessage, EdgeKind, FileLease,
     IsolationMode, LlmUsageRecord, LokiroError, MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, PatchStatus, ReasoningEffort, RunMode, RunStatus, RunStep, SenderType,
-    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs, read_nonempty_json_str,
+    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, TodoItem, TodoItemWithWorkspace, TodoPriority, TodoStatus, TodoWorkspaceBinding, WorkflowRun, Workspace, WorkspaceAntigravityBinding,
+    WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs, read_nonempty_json_str,
 };
 pub(super) use lokiro_runtime::{
     ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityConnector,
     DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_MODEL, antigravity_tier_for_effort, detect_local_runtimes, is_standalone_antigravity_project_id,
 };
 pub(super) use lokiro_store::repo::WorkspaceSummary;
-pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntimeState, TaskUpdatePatch, WorkspaceUpdatePatch, WorktreeMergeConflictRecord };
+pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntimeState, TaskUpdatePatch, TodoListFilter, TodoUpdatePatch, WorkspaceUpdatePatch, WorktreeMergeConflictRecord };
 
 pub(super) use crate::orchestrator;
 pub(super) use crate::state::{AppState, OrchestratorCommand, OrchestratorModelOverride};
@@ -36,14 +37,18 @@ pub(super) use crate::workspace_path::{
 mod collab_context;
 mod connectors;
 pub mod fs;
+mod schedules;
 mod tasks_runs;
+mod todos;
 mod workspaces;
 mod worktrees;
 
 use collab_context::*;
 use connectors::*;
 use fs::*;
+use schedules::*;
 use tasks_runs::*;
+use todos::*;
 use workspaces::*;
 use worktrees::*;
 
@@ -79,9 +84,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}/context/proposals", get(list_context_proposals).post(propose_context_patch))
         .route("/api/v1/context/proposals/{proposal_id}/resolve", post(resolve_context_proposal))
         .route("/api/v1/workspaces/{id}/tasks", get(list_tasks).post(create_task))
+        .route("/api/v1/workspaces/{id}/schedules", get(list_workspace_schedules))
         .route("/api/v1/workspaces/{id}/tasks/generate-title", post(generate_task_title))
         .route("/api/v1/tasks/by-path", post(create_task_by_path))
         .route("/api/v1/tasks/{task_id}", get(get_task).patch(update_task).delete(delete_task))
+        .route("/api/v1/tasks/{task_id}/schedule", get(get_task_schedule_handler).put(upsert_task_schedule_handler).delete(delete_task_schedule_handler))
+        .route("/api/v1/tasks/{task_id}/schedule/trigger", post(trigger_task_schedule_handler))
+        .route("/api/v1/schedules/validate", post(validate_schedule_handler))
         .route("/api/v1/tasks/{task_id}/context-packet", get(get_task_context_packet))
         .route("/api/v1/tasks/{task_id}/session", get(get_task_session))
         .route("/api/v1/tasks/{task_id}/session/message", post(post_task_session_message))
@@ -128,6 +137,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}/audit", get(list_workspace_audit))
         .route("/api/v1/workspaces/{id}/dashboard", get(get_workspace_dashboard))
         .route("/api/v1/workspaces/{id}/telemetry/usage", get(list_workspace_telemetry_usage).post(record_workspace_telemetry_usage))
+        .route("/api/v1/todos", get(list_todos).post(create_todo))
+        .route("/api/v1/todos/{todo_id}", get(get_todo).patch(update_todo).delete(delete_todo))
+        .route("/api/v1/todos/{todo_id}/bind-workspace", post(bind_todo_workspace))
+        .route("/api/v1/todos/{todo_id}/execute", post(execute_todo))
+        .route("/api/v1/workspaces/{id}/todos", get(list_workspace_todos).post(create_workspace_todo))
 }
 
 // =============================================================================

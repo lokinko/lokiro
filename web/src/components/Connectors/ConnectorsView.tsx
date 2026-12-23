@@ -5,7 +5,14 @@ import {
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider, AgentTransport, ConnectorProfile, ProviderModelPreset, ReasoningEffort } from "../../types";
-import { DEFAULT_PROVIDER_PRESETS, findProviderPreset, mergeProviderPresets, normalizeModelOptions } from "../../utils/modelPresets";
+import {
+  DEFAULT_PROVIDER_PRESETS,
+  findProviderPreset,
+  getAntigravityDefaultModel,
+  isLiveModelCatalogSource,
+  mergeProviderPresets,
+  normalizeModelOptions,
+} from "../../utils/modelPresets";
 import { deriveWorkspaceAntigravityBinding, isCodexProjectId } from "../../utils/workspacePath";
 import { formatRelativeTime } from "../../utils/diff";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
@@ -20,7 +27,7 @@ const EFFORT_LABELS: { value: ReasoningEffort | ""; zh: string; en: string }[] =
 const FALLBACK_PRESETS: ProviderModelPreset[] = DEFAULT_PROVIDER_PRESETS;
 
 export function ConnectorsView({ store }: ConnectorsViewProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [sectionTab, setSectionTab] = useState<"setup" | "agents">("setup");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [initializing, setInitializing] = useState(false);
@@ -58,8 +65,16 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
   const [profileName, setProfileName] = useState("Antigravity Architect");
   const [provider, setProvider] = useState<AgentProvider>("antigravity");
   const [transport, setTransport] = useState<AgentTransport>("antigravity_conversation");
-  const [model, setModel] = useState("gemini-pro-orchestrator-neon");
-  const [effort, setEffort] = useState<ReasoningEffort | "">("high");
+  const [model, setModel] = useState(() =>
+    getAntigravityDefaultModel(store.connectors?.provider_presets)
+  );
+  const [effort, setEffort] = useState<ReasoningEffort | "">(
+    () =>
+      findProviderPreset(mergeProviderPresets(store.connectors?.provider_presets), "antigravity")
+        ?.default_effort ?? "high"
+  );
+  const [modelTouched, setModelTouched] = useState(false);
+  const [effortTouched, setEffortTouched] = useState(false);
   const [mcpAlias, setMcpAlias] = useState("lokiro");
   const [customMcpUrl, setCustomMcpUrl] = useState("");
   const [rolesInput, setRolesInput] = useState("architect, reviewer");
@@ -69,16 +84,44 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
     () => findProviderPreset(presets, provider) ?? presets[0],
     [presets, provider]
   );
+  const antigravityPreset = useMemo(
+    () => findProviderPreset(presets, "antigravity"),
+    [presets]
+  );
   const activeModelOptions = useMemo(
     () => normalizeModelOptions(activePreset),
     [activePreset]
   );
 
+  const handleModelChange = (nextModel: string) => {
+    setModelTouched(true);
+    setModel(nextModel);
+  };
+
+  const handleEffortChange = (nextEffort: ReasoningEffort | "") => {
+    setEffortTouched(true);
+    setEffort(nextEffort);
+  };
+
   useEffect(() => {
     if (editingProfileId) return;
     if (!activePreset) return;
-    if (!activePreset.supported_transports.includes(transport)) { setTransport(activePreset.default_transport); }
-  }, [activePreset, editingProfileId, transport]);
+    if (!activePreset.supported_transports.includes(transport)) {
+      setTransport(activePreset.default_transport);
+    }
+    if (!modelTouched) {
+      const nextDefaultModel = activePreset.default_model ?? "";
+      if (nextDefaultModel && model !== nextDefaultModel) {
+        setModel(nextDefaultModel);
+      }
+    }
+    if (!effortTouched) {
+      const nextDefaultEffort = activePreset.default_effort ?? "";
+      if (effort !== nextDefaultEffort) {
+        setEffort(nextDefaultEffort);
+      }
+    }
+  }, [activePreset, editingProfileId, effort, effortTouched, model, modelTouched, transport]);
 
   const taskMap = new Map(store.tasks.map((item) => [item.id, item]));
   const mcpUrl = customMcpUrl.trim() || store.connectors?.mcp_http_url || "http://127.0.0.1:7420/mcp";
@@ -133,6 +176,8 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
   const handleProviderChange = (nextProvider: AgentProvider) => {
     setEditingProfileId(null);
     setProvider(nextProvider);
+    setModelTouched(false);
+    setEffortTouched(false);
     const preset = findProviderPreset(presets, nextProvider);
     if (preset) {
       setTransport(preset.default_transport);
@@ -156,6 +201,8 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
     setProfileName(profile.name);
     setProvider(profile.provider);
     setTransport(profile.transport);
+    setModelTouched(true);
+    setEffortTouched(true);
     setModel(profile.model ?? "");
     setEffort(profile.effort ?? "");
     setMcpAlias(profile.mcp_server_name || "lokiro");
@@ -314,8 +361,60 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
 
                   {/* Unified Model Selector + Full Presets */}
                   <div className="space-y-1.5">
-                    <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("模型", "Model")}</label>
-                    <ModelSelector ariaLabel={t("模型", "Model")} value={model} onChange={setModel} presets={presets} provider={provider} allowEmpty emptyLabel={t("默认（跟随提供方/推理强度）", "Default (follow provider / effort)")} placeholder={t("选择预设或输入任意模型 ID...", "Choose preset or type any model ID...")} />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("模型", "Model")}</label>
+                      {provider === "antigravity" && (
+                        <div className="flex items-center gap-1.5 text-[10px]">
+                          <span
+                            title={antigravityPreset?.models_source ?? undefined}
+                            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium ${
+                              isLiveModelCatalogSource(antigravityPreset?.models_source)
+                                ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                                : "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                isLiveModelCatalogSource(antigravityPreset?.models_source)
+                                  ? "bg-emerald-500"
+                                  : "bg-amber-500"
+                              }`}
+                            />
+                            {isLiveModelCatalogSource(antigravityPreset?.models_source)
+                              ? t("实时", "Live")
+                              : t("回退预设", "Fallback")}
+                          </span>
+                          {antigravityPreset?.models_refreshed_at && (
+                            <span className="text-zinc-400 dark:text-zinc-500">
+                              {formatRelativeTime(antigravityPreset.models_refreshed_at, locale)}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            disabled={store.antigravityModelsRefreshing}
+                            onClick={() => void store.refreshAntigravityModels({ force: true })}
+                            title={t("从当前 Antigravity 应用刷新模型列表", "Refresh live models from Antigravity app")}
+                            className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-1.5 py-0.5 font-medium text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                          >
+                            <RefreshCw className={`h-2.5 w-2.5 ${store.antigravityModelsRefreshing ? "animate-spin" : ""}`} />
+                            {t("刷新", "Refresh")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <ModelSelector
+                      ariaLabel={t("模型", "Model")}
+                      value={model}
+                      onChange={handleModelChange}
+                      presets={presets}
+                      provider={provider}
+                      allowEmpty
+                      emptyLabel={t("默认（跟随提供方/推理强度）", "Default (follow provider / effort)")}
+                      placeholder={t("选择预设或输入任意模型 ID...", "Choose preset or type any model ID...")}
+                      onRefreshModels={store.refreshAntigravityModels}
+                      refreshingModels={store.antigravityModelsRefreshing}
+                      autoRefreshOnOpen
+                    />
                     {activeModelOptions.length > 0 && (
                       <div className="flex flex-wrap gap-1">
                         {activeModelOptions.map((opt) => (
@@ -327,7 +426,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                                 .filter(Boolean)
                                 .join(" · ")
                             }
-                            onClick={() => setModel(opt.id)}
+                            onClick={() => handleModelChange(opt.id)}
                             className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] transition ${
                               model === opt.id
                                 ? "bg-indigo-500/15 text-indigo-700 ring-1 ring-indigo-500/30 dark:text-indigo-300"
@@ -340,7 +439,12 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                         ))}
                       </div>
                     )}
-                    <ModelTierCorrespondenceHint provider={provider} selectedModel={model} onSelectModel={setModel} />
+                    <ModelTierCorrespondenceHint
+                      provider={provider}
+                      selectedModel={model}
+                      onSelectModel={handleModelChange}
+                      preset={antigravityPreset}
+                    />
                   </div>
 
                   {/* Reasoning Effort */}
@@ -356,7 +460,7 @@ export function ConnectorsView({ store }: ConnectorsViewProps) {
                           <button
                             key={item.en}
                             type="button"
-                            onClick={() => setEffort(item.value)}
+                            onClick={() => handleEffortChange(item.value)}
                             className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                               active
                                 ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950"

@@ -42,6 +42,8 @@ pub enum OrchestratorCommand {
     SetRunTurboMode { run_id: String, enabled: bool },
     /// Sweep and auto-review all pending approvals for a Turbo-enabled `run_id`.
     TurboSweepRun { run_id: String },
+    /// Manually trigger a due-schedules sweep across all workspaces.
+    SweepDueSchedules,
 }
 
 /// Bookkeeping for a task worktree awaiting approval before merge/cleanup.
@@ -176,6 +178,9 @@ pub struct AppState {
     pub run_dispatch_coalesce: Arc<StdMutex<HashMap<String, RunDispatchCoalesceEntry>>>,
     pub max_parallel_steps: usize,
     pub watchdog_running: Arc<AtomicBool>,
+    pub scheduler_running: Arc<AtomicBool>,
+    pub scheduler_tick_lock: Arc<Mutex<()>>,
+    pub in_flight_scheduled_tasks: Arc<StdMutex<HashSet<String>>>,
     pub in_flight_conflicts: Arc<Mutex<HashSet<String>>>,
     pub conflict_resolution_semaphore: Arc<Semaphore>,
     pub handled_approvals: Arc<Mutex<HashSet<String>>>,
@@ -242,6 +247,9 @@ impl AppState {
             run_dispatch_coalesce: Arc::new(StdMutex::new(HashMap::new())),
             max_parallel_steps: Self::max_parallel_steps_from_env(),
             watchdog_running: Arc::new(AtomicBool::new(false)),
+            scheduler_running: Arc::new(AtomicBool::new(false)),
+            scheduler_tick_lock: Arc::new(Mutex::new(())),
+            in_flight_scheduled_tasks: Arc::new(StdMutex::new(HashSet::new())),
             in_flight_conflicts: Arc::new(Mutex::new(HashSet::new())),
             conflict_resolution_semaphore: Arc::new(Semaphore::new(Self::max_concurrent_conflict_resolutions_from_env())), handled_approvals: Arc::new(Mutex::new(HashSet::new())),
             handled_approval_order: Arc::new(Mutex::new(VecDeque::new())),
@@ -311,6 +319,33 @@ impl AppState {
     /// Releases the watchdog tick anti-reentrancy flag.
     pub fn end_watchdog_tick(&self) {
         self.watchdog_running.store(false, Ordering::Release);
+    }
+
+    /// Attempts to acquire the background scheduler tick anti-reentrancy flag.
+    pub fn try_begin_scheduler_tick(&self) -> bool {
+        self.scheduler_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// Releases the background scheduler tick anti-reentrancy flag.
+    pub fn end_scheduler_tick(&self) {
+        self.scheduler_running.store(false, Ordering::Release);
+    }
+
+    /// Acquires single-flight ownership for triggering a scheduled task `task_id`.
+    /// Returns `true` if newly acquired, or `false` if a trigger is already in flight.
+    pub fn try_begin_scheduled_task(&self, task_id: &str) -> bool {
+        self.in_flight_scheduled_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id.to_string())
+    }
+
+    /// Releases single-flight scheduled-trigger ownership for `task_id`.
+    pub fn end_scheduled_task(&self, task_id: &str) {
+        self.in_flight_scheduled_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
     }
 
     /// Registers an abortable worker handle and initial activity timestamp for `(run_id, task_id)`.
@@ -446,6 +481,44 @@ impl AppState {
             self.deferred_redispatch_steps.lock().await.insert(key);
             true
         } else { false }
+    }
+
+    /// Atomically finishes `finished` while promoting `next_to_promote` (when present) out of
+    /// `shared_batch_extra_steps` so a sequential `serial_resume` chain keeps holding its single
+    /// active concurrency slot continuously without waking another run prematurely.
+    pub async fn finish_in_flight_step_and_promote_next(
+        &self,
+        finished: (String, String),
+        next_to_promote: Option<(String, String)>,
+    ) {
+        let runs_to_wake: Vec<String> = {
+            let mut in_flight = self.in_flight_steps.lock().await;
+            let mut batch_extra = self.shared_batch_extra_steps.lock().await;
+            let mut handles = self.in_flight_step_handles.lock().await;
+            let mut deferred = self.deferred_redispatch_steps.lock().await;
+            let mut runs = Vec::new();
+            if let Some(ref next_key) = next_to_promote {
+                batch_extra.remove(next_key);
+            }
+            in_flight.remove(&finished);
+            batch_extra.remove(&finished);
+            handles.remove(&finished);
+            if deferred.remove(&finished) && !runs.contains(&finished.0) {
+                runs.push(finished.0.clone());
+            }
+            if Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps {
+                let mut throttled = self.throttled_dispatch_runs.lock().await;
+                for run_id in throttled.drain() {
+                    if !runs.contains(&run_id) {
+                        runs.push(run_id);
+                    }
+                }
+            }
+            runs
+        };
+        for run_id in runs_to_wake {
+            let _ = self.orchestrator_tx.send(OrchestratorCommand::RunResumed { run_id }).await;
+        }
     }
 
     /// Removes `keys` from `in_flight_steps` and triggers `RunResumed` for any deferred re-dispatches

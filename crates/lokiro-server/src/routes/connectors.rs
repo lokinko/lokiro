@@ -156,7 +156,7 @@ pub(super) async fn get_workspace_connectors_status(
     )?;
     crate::antigravity_models::observe_antigravity_models_catalog(&state, &agy_catalog).await;
     let binding = evaluate_workspace_antigravity_binding(&ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
-    Ok(Json(build_connectors_status(Path::new(&binding.normalized_root_path), state.http_port, profiles, Some(&binding), &session, &agy_catalog).await))
+    Ok(Json(build_connectors_status(Path::new(&binding.normalized_root_path), state.http_port, profiles, Some(&binding), &session, &agy_catalog, refresh).await))
 }
 
 pub(super) async fn get_global_connectors_status(State(state): State<AppState>, Query(q): Query<ConnectorsStatusQuery>) -> ApiResult<Json<ConnectorsStatusResponse>> {
@@ -186,7 +186,7 @@ pub(super) async fn get_global_connectors_status(State(state): State<AppState>, 
         crate::antigravity_models::resolve_antigravity_model_catalog_for_session(&session, refresh),
     );
     crate::antigravity_models::observe_antigravity_models_catalog(&state, &agy_catalog).await;
-    Ok(Json(build_connectors_status(&root, state.http_port, profiles, binding.as_ref(), &session, &agy_catalog).await))
+    Ok(Json(build_connectors_status(&root, state.http_port, profiles, binding.as_ref(), &session, &agy_catalog, refresh).await))
 }
 
 fn antigravity_effort_tier_map() -> BTreeMap<String, String> {
@@ -351,11 +351,102 @@ pub(super) fn provider_presets_with_antigravity_catalog(
     ]
 }
 
+fn apply_codex_discovery_to_presets(
+    presets: &mut [ProviderModelPreset],
+    codex_available: bool,
+    discovery: &lokiro_runtime::CodexDiscoverySnapshot,
+) {
+    let Some(codex_preset) = presets.iter_mut().find(|p| p.provider == AgentProvider::Codex) else {
+        return;
+    };
+    if codex_available {
+        codex_preset.default_transport = AgentTransport::CodexAppServer;
+        codex_preset.supported_transports = vec![
+            AgentTransport::CodexAppServer,
+            AgentTransport::CodexExec,
+            AgentTransport::McpStreamableHttp,
+            AgentTransport::McpStdio,
+            AgentTransport::CodexApi,
+        ];
+    }
+
+    let visible: Vec<&lokiro_runtime::CodexDiscoveredModel> = discovery
+        .models
+        .iter()
+        .filter(|m| !m.hidden && !m.model.trim().is_empty())
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+
+    let mut model_options = Vec::with_capacity(visible.len());
+    let mut supported_efforts = Vec::new();
+    for m in &visible {
+        let label = if m.display_name.trim().is_empty() {
+            m.model.clone()
+        } else {
+            m.display_name.clone()
+        };
+        let description = if m.description.trim().is_empty() {
+            format!("Codex model {label}")
+        } else {
+            m.description.clone()
+        };
+        for eff in m.parsed_supported_efforts() {
+            if !supported_efforts.contains(&eff) {
+                supported_efforts.push(eff);
+            }
+        }
+        model_options.push(ProviderModelOption {
+            id: m.model.clone(),
+            label,
+            mapped_tier: None,
+            description,
+            tier: None,
+            kind: Some("model".to_string()),
+            maps_to: m.upgrade.as_ref().map(|u| format!("upgrade -> {u}")),
+            default_effort: m.parsed_default_effort().or(Some(ReasoningEffort::High)),
+            is_default: m.is_default.then_some(true),
+            deprecated: None,
+            source: None,
+        });
+    }
+
+    let default_entry = visible.iter().copied().find(|m| m.is_default).unwrap_or(visible[0]);
+    codex_preset.model_options = model_options;
+    codex_preset.models = codex_preset.model_options.iter().map(|opt| opt.id.clone()).collect();
+    codex_preset.default_model = default_entry.model.clone();
+    codex_preset.default_effort = default_entry.parsed_default_effort().or(Some(ReasoningEffort::High));
+    if !supported_efforts.is_empty() {
+        let ordered = [
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ];
+        codex_preset.efforts = ordered
+            .into_iter()
+            .filter(|e| supported_efforts.contains(e))
+            .collect();
+    }
+}
+
 pub(super) async fn build_connectors_status(
     root_path: &Path, port: u16, profiles: Vec<ConnectorProfile>, binding: Option<&WorkspaceAntigravityBinding>, session: &AntigravitySessionInfo,
-    agy_catalog: &crate::antigravity_models::AntigravityModelCatalog,
+    agy_catalog: &crate::antigravity_models::AntigravityModelCatalog, refresh: bool,
 ) -> ConnectorsStatusResponse {
-    let health = detect_local_runtimes().await;
+    let (health, codex_discovery) = tokio::join!(
+        async {
+            if refresh {
+                lokiro_runtime::detect_local_runtimes_with_refresh(true).await
+            } else {
+                detect_local_runtimes().await
+            }
+        },
+        lokiro_runtime::probe_codex_discovery(refresh),
+    );
     let config_path = root_path.join(".agents").join("mcp_config.json");
     let config_exists_text = tokio::fs::read_to_string(&config_path).await.ok();
     let antigravity_configured = config_exists_text.as_deref().is_some_and(|raw| raw.contains("lokiro"));
@@ -366,12 +457,20 @@ pub(super) async fn build_connectors_status(
     env_keys.insert("OPENAI_API_KEY".to_string(), health.openai_api_key_present);
     env_keys.insert("GEMINI_API_KEY".to_string(), health.gemini_api_key_present);
 
+    let codex_detail = if health.codex.available {
+        codex_discovery.subscription.detail_summary()
+    } else {
+        "Official Codex CLI / App-Server (not detected on PATH)".to_string()
+    };
+    let mut provider_presets = provider_presets_with_antigravity_catalog(agy_catalog);
+    apply_codex_discovery_to_presets(&mut provider_presets, health.codex.available, &codex_discovery);
+
     ConnectorsStatusResponse {
         mcp_http_url: AntigravityConnector::mcp_url(port), antigravity_config_path: Some(config_path.to_string_lossy().into_owned()), antigravity_configured,
         antigravity_config_json: config_exists_text.unwrap_or(rendered), codex_mcp_add_command: AntigravityConnector::codex_mcp_add_command(port),
         runtimes: vec![
             RuntimeToolHealth { name: "git", available: health.git.available, version: health.git.version, path: health.git.path.map(|p| p.to_string_lossy().into_owned()), detail: None },
-            RuntimeToolHealth { name: "codex", available: health.codex.available, version: health.codex.version, path: health.codex.path.map(|p| p.to_string_lossy().into_owned()), detail: Some("Official Codex CLI / App-Server".to_string()) },
+            RuntimeToolHealth { name: "codex", available: health.codex.available, version: health.codex.version, path: health.codex.path.map(|p| p.to_string_lossy().into_owned()), detail: Some(codex_detail) },
             RuntimeToolHealth { name: "agy", available: health.agy.available, version: health.agy.version, path: health.agy.path.map(|p| p.to_string_lossy().into_owned()), detail: Some("Antigravity CLI (`agy`)".to_string()) },
             RuntimeToolHealth {
                 name: "antigravity-conversation", available: health.antigravity_conversation.available
@@ -380,7 +479,7 @@ pub(super) async fn build_connectors_status(
                 version: health.antigravity_conversation.version, path: None, detail: Some("Official Antigravity ConversationService (Active Session Env)".to_string()),
             },
         ],
-        env_keys, profiles, provider_presets: provider_presets_with_antigravity_catalog(agy_catalog), antigravity_project_id: binding.and_then(|b| b.antigravity_project_id.clone()),
+        env_keys, profiles, provider_presets, antigravity_project_id: binding.and_then(|b| b.antigravity_project_id.clone()),
         host_antigravity_project_id: binding.and_then(|b| b.host_antigravity_project_id.clone()).or_else(|| session.host_project_id.clone()),
         host_workspace_root: binding.and_then(|b| b.host_workspace_root.clone()).or_else(|| session.host_workspace_root.clone()), project_binding_status: binding.map(|b| b.status), project_binding_warning: binding.and_then(|b| b.warning.clone()),
     }

@@ -10,11 +10,51 @@ pub(super) async fn dispatch_mock_run(state: &AppState, run_id: &str) -> LokiroR
 
     let decomposing_tasks_for_run = state.store.get_active_decomposing_task_ids(run_id).await.unwrap_or_default();
 
-    let ready_steps: Vec<_> = steps.into_iter().filter(|s| { s.status == TaskStatus::Ready && !decomposing_tasks_for_run.contains(&s.task_id) }).collect();
+    let ready_steps: Vec<_> = steps
+        .into_iter()
+        .filter(|s| s.status == TaskStatus::Ready && !decomposing_tasks_for_run.contains(&s.task_id))
+        .collect();
+    if ready_steps.is_empty() { return Ok(()); }
 
+    let workspace_tasks: HashMap<String, TaskNode> = state
+        .store
+        .list_tasks(&run.workspace_id, None)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| (t.id.clone(), t))
+        .collect();
+
+    let mut candidates: Vec<(lokiro_core::RunStep, TaskNode)> = Vec::with_capacity(ready_steps.len());
     for step in ready_steps {
         let key = (run_id.to_string(), step.task_id.clone());
-        { let mut in_flight = state.in_flight_steps.lock().await; if !in_flight.insert(key.clone()) { continue; } }
+        if state.in_flight_steps.lock().await.contains(&key) { continue; }
+        let task = match workspace_tasks.get(&step.task_id) {
+            Some(t) => t.clone(),
+            None => match state.store.get_task(&step.task_id).await {
+                Ok(t) => t,
+                Err(_) => continue,
+            },
+        };
+        candidates.push((step, task));
+    }
+
+    candidates.sort_by(|(_, a), (_, b)| compare_tasks_by_priority(a, b));
+
+    let max_parallel = state.max_parallel_steps.max(1);
+
+    for (step, _task) in candidates {
+        let key = (run_id.to_string(), step.task_id.clone());
+        {
+            let mut in_flight = state.in_flight_steps.lock().await;
+            let batch_extra = state.shared_batch_extra_steps.lock().await;
+            let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
+            if occupied >= max_parallel {
+                state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
+                break;
+            }
+            if !in_flight.insert(key.clone()) { continue; }
+        }
 
         let state_cloned = state.clone();
         let workspace_cloned = workspace.clone();

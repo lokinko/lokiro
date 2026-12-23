@@ -102,8 +102,10 @@ mod merge_conflict;
 mod mock_exec;
 mod prompts;
 mod recovery;
+mod scheduler;
 mod telemetry;
 mod titles_summary;
+mod todo_exec;
 mod turbo_review;
 mod worktree_gc;
 
@@ -111,7 +113,13 @@ pub use context_cache::*;
 pub use decompose::*;
 pub use prompts::build_cacheable_context_prefix;
 pub use recovery::{recover_orchestrator_state, recover_run, recover_run_with_options};
+pub use scheduler::*;
 pub use titles_summary::{ ApprovalAiSummary, GenerateTaskTitleOutcome, SubmitApprovalSummaryInput, compact_readable_title, generate_concise_task_title, is_overly_long_task_title, submit_approval_summary, summarize_approval_with_model };
+pub use todo_exec::{
+    ExecutePersistedTodoOptions, TodoExecRequest, TodoExecResult, TodoWorkspaceExecContext,
+    TodoWorkspaceTarget, execute_persisted_todo, execute_todo_in_workspace,
+    resolve_todo_workspace_context,
+};
 pub use turbo_review::{ MAX_TURBO_REVISIONS_PER_TASK, TurboReviewDecision, evaluate_turbo_approval_decision };
 pub use worktree_gc::{ WorkspaceWorktreeInfo, WorkspaceWorktreesInventory, WorktreeProtectionStatus, inspect_workspace_worktrees, prune_workspace_stale_worktrees, reap_stale_worktrees_all_workspaces, shutdown_orchestrator_and_store };
 pub(crate) use live_exec::cleanup_worktree_checkpoints_for_tasks;
@@ -366,6 +374,16 @@ impl Drop for WatchdogGuard {
     }
 }
 
+struct SchedulerTickGuard {
+    state: AppState,
+}
+
+impl Drop for SchedulerTickGuard {
+    fn drop(&mut self) {
+        self.state.end_scheduler_tick();
+    }
+}
+
 /// Spawns the background orchestrator loop listening to `store.subscribe_audit()`,
 /// orchestrator commands, and the periodic lease TTL + recovery watchdog reaper.
 pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<OrchestratorCommand>) -> JoinHandle<()> {
@@ -475,6 +493,20 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                                 sweep_turbo_pending_approvals_for_run(&state_c, &run_id).await;
                             });
                         }
+                        Some(OrchestratorCommand::SweepDueSchedules) => {
+                            if state.try_begin_scheduler_tick() {
+                                let state_c = state.clone();
+                                tokio::spawn(async move {
+                                    let _guard = SchedulerTickGuard { state: state_c.clone() };
+                                    let report = run_due_schedules_tick(&state_c, Utc::now()).await;
+                                    if report.triggered > 0 || report.failed > 0 {
+                                        tracing::info!(?report, "scheduled task sweep finished");
+                                    }
+                                });
+                            } else {
+                                tracing::debug!("skipping overlapping manual SweepDueSchedules tick");
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -494,6 +526,18 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                 }
                 _ = reaper.tick() => {
                     reaper_ticks = reaper_ticks.wrapping_add(1);
+                    if state.try_begin_scheduler_tick() {
+                        let state_sched = state.clone();
+                        tokio::spawn(async move {
+                            let _guard = SchedulerTickGuard { state: state_sched.clone() };
+                            let report = run_due_schedules_tick(&state_sched, Utc::now()).await;
+                            if report.triggered > 0 || report.failed > 0 {
+                                tracing::info!(?report, "periodic due schedule sweep finished");
+                            }
+                        });
+                    } else {
+                        tracing::debug!(reaper_ticks, "skipping overlapping orchestrator scheduler tick");
+                    }
                     if !state.try_begin_watchdog_tick() {
                         tracing::debug!(reaper_ticks, "skipping overlapping orchestrator watchdog tick");
                         continue;
