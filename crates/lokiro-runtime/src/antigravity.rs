@@ -447,21 +447,22 @@ pub fn antigravity_default_effort_for_model(model: Option<&str>) -> ReasoningEff
     DEFAULT_ANTIGRAVITY_EFFORT
 }
 
-fn strip_antigravity_namespace(lower: &str) -> &str {
+pub(crate) fn strip_antigravity_namespace(lower: &str) -> &str {
     for prefix in ["antigravity/", "antigravity:", "models/"] { if let Some(rest) = lower.strip_prefix(prefix) { return rest; } }
     lower
 }
 
-fn strip_antigravity_namespace_preserving_case(raw: &str) -> &str {
+pub(crate) fn strip_antigravity_namespace_preserving_case(raw: &str) -> &str {
     let lower = raw.to_ascii_lowercase();
     for prefix in ["antigravity/", "antigravity:", "models/"] { if lower.starts_with(prefix) { return &raw[prefix.len()..]; } }
     raw
 }
 
-fn has_model_segment(lower: &str, token: &str) -> bool { lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| seg == token) }
+pub(crate) fn has_model_segment(lower: &str, token: &str) -> bool { lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| seg == token) }
 
-fn infer_effort_from_model_suffix(lower: &str) -> Option<ReasoningEffort> {
-    let stripped = strip_antigravity_namespace(lower);
+pub(crate) fn infer_effort_from_model_suffix(lower: &str) -> Option<ReasoningEffort> {
+    let normalized = lower.trim().to_ascii_lowercase();
+    let stripped = strip_antigravity_namespace(&normalized);
     for (tok, eff) in [
         ("xhigh", ReasoningEffort::XHigh), ("max", ReasoningEffort::Max), ("high", ReasoningEffort::High), ("medium", ReasoningEffort::Medium), ("low", ReasoningEffort::Low), ("minimal", ReasoningEffort::Minimal),
     ] {
@@ -470,11 +471,19 @@ fn infer_effort_from_model_suffix(lower: &str) -> Option<ReasoningEffort> {
     None
 }
 
-fn is_flash_lite_alias(lower: &str) -> bool {
+pub(crate) fn is_flash_lite_alias(lower: &str) -> bool {
     lower.contains("flash-lite")
         || lower.contains("flash_lite")
         || lower.contains("flashlite")
         || (has_model_segment(lower, "flash") && has_model_segment(lower, "lite"))
+}
+
+fn is_legacy_gemini_flash_lite_alias(stripped: &str) -> bool {
+    matches!(
+        stripped,
+        "flash-lite" | "flash_lite" | "flashlite" | "flash lite" | "gemini-flash-lite"
+    ) || ((stripped.starts_with("gemini-1.") || stripped.starts_with("gemini-2."))
+        && is_flash_lite_alias(stripped))
 }
 
 fn is_legacy_gemini_flash_alias(stripped: &str) -> bool {
@@ -482,19 +491,31 @@ fn is_legacy_gemini_flash_alias(stripped: &str) -> bool {
 }
 
 fn is_legacy_gemini_pro_alias(stripped: &str) -> bool {
-    matches!(stripped, "gemini-2.5-pro" | "gemini-1.5-pro" | "gemini-pro")
-        || (stripped.starts_with("gemini-") && has_model_segment(stripped, "pro") && !has_model_segment(stripped, "orchestrator"))
+    matches!(stripped, "gemini-2.5-pro" | "gemini-2.0-pro" | "gemini-1.5-pro" | "gemini-pro")
+        || ((stripped.starts_with("gemini-1.") || stripped.starts_with("gemini-2."))
+            && has_model_segment(stripped, "pro")
+            && !has_model_segment(stripped, "orchestrator"))
 }
 
-fn infer_antigravity_tier_hint(lower: &str) -> Option<AntigravityModelTier> {
-    let s = strip_antigravity_namespace(lower);
+pub fn infer_antigravity_tier_hint(model: &str) -> Option<AntigravityModelTier> {
+    let lower = model.trim().to_ascii_lowercase();
+    let s = strip_antigravity_namespace(&lower);
+    if s.is_empty() { return None; }
     if is_flash_lite_alias(s) { return Some(AntigravityModelTier::FlashLite); }
-    if ["orchestrator", "neon", "hydrogen", "carbon", "argon", "sonnet", "opus"].iter().any(|k| has_model_segment(s, k))
-    { return Some(AntigravityModelTier::Pro); }
     if s.contains("flash") || has_model_segment(s, "haiku") { return Some(AntigravityModelTier::Flash); }
+    if ["orchestrator", "helium", "neon", "hydrogen", "carbon", "argon", "sonnet", "opus", "ultra"]
+        .iter()
+        .any(|k| has_model_segment(s, k))
+    { return Some(AntigravityModelTier::Pro); }
     if has_model_segment(s, "minimal") { return Some(AntigravityModelTier::FlashLite); }
     if has_model_segment(s, "low") || has_model_segment(s, "medium") { return Some(AntigravityModelTier::Flash); }
-    if ["pro", "high", "xhigh"].iter().any(|k| has_model_segment(s, k)) { return Some(AntigravityModelTier::Pro); }
+    if ["pro", "high", "xhigh", "max"].iter().any(|k| has_model_segment(s, k)) { return Some(AntigravityModelTier::Pro); }
+    if s.starts_with("claude-") || s.starts_with("claude_") { return Some(AntigravityModelTier::Pro); }
+    if s.starts_with("gemini-") || s.starts_with("gemini_") {
+        if has_model_segment(s, "lite") || has_model_segment(s, "nano") { return Some(AntigravityModelTier::FlashLite); }
+        return Some(AntigravityModelTier::Pro);
+    }
+    if s.starts_with("model_placeholder_") { return Some(AntigravityModelTier::Pro); }
     None
 }
 
@@ -869,7 +890,7 @@ impl AntigravityConversationAdapter {
                 };
             }
             for (cond, tier_name, tier, def_eff) in [
-                (is_flash_lite_alias(stripped), "flash_lite", AntigravityModelTier::FlashLite, ReasoningEffort::Minimal), (is_legacy_gemini_flash_alias(stripped), "flash", AntigravityModelTier::Flash, ReasoningEffort::Medium),
+                (is_legacy_gemini_flash_lite_alias(stripped), "flash_lite", AntigravityModelTier::FlashLite, ReasoningEffort::Minimal), (is_legacy_gemini_flash_alias(stripped), "flash", AntigravityModelTier::Flash, ReasoningEffort::Medium),
                 (is_legacy_gemini_pro_alias(stripped), "pro", AntigravityModelTier::Pro, ReasoningEffort::High),
             ] {
                 if cond {
@@ -904,7 +925,17 @@ impl AntigravityConversationAdapter {
         }
         let lower = res.request_model.to_ascii_lowercase();
         if has_model_segment(&lower, "orchestrator") {
-            let stable_id = if has_model_segment(&lower, "carbon") { "gemini-4-carbon-high" } else if has_model_segment(&lower, "argon") { "gemini-4-argon-high" } else { FALLBACK_ANTIGRAVITY_NEON_MODEL };
+            let stable_id = if has_model_segment(&lower, "helium") {
+                "gemini-4-helium-high"
+            } else if has_model_segment(&lower, "hydrogen") {
+                "gemini-4-hydrogen-high"
+            } else if has_model_segment(&lower, "carbon") {
+                "gemini-4-carbon-high"
+            } else if has_model_segment(&lower, "argon") {
+                "gemini-4-argon-high"
+            } else {
+                FALLBACK_ANTIGRAVITY_NEON_MODEL
+            };
             res.request_model = stable_id.to_string();
             res.preset = find_antigravity_model_preset(stable_id);
         }
@@ -1357,11 +1388,24 @@ impl AntigravityConversationAdapter {
         ExecutionOutcome { step_id, summary: conv_summary, changed_files: Vec::new(), raw_output: Some(telemetry_output), usage: Some(usage), completed_at: Utc::now() }
     }
 
+    pub async fn list_models(
+        &self,
+        force_refresh: bool,
+    ) -> LokiroResult<crate::antigravity_models::AntigravityModelCatalog> {
+        Ok(crate::antigravity_models::discover_antigravity_models(
+            Some(self.base_url.as_str()),
+            Some(self.csrf_token.as_str()),
+            self.local_discovery_paths.as_ref(),
+            force_refresh,
+        )
+        .await)
+    }
+
     async fn call_service(&self, method: &str, body: &Value) -> Result<Value, (StatusCode, String)> {
         self.call_connect_method("product.v1.ConversationService", method, body).await
     }
 
-    async fn call_connect_method(&self, service: &str, method: &str, body: &Value) -> Result<Value, (StatusCode, String)> {
+    pub async fn call_connect_method(&self, service: &str, method: &str, body: &Value) -> Result<Value, (StatusCode, String)> {
         let url = format!("{}/{service}/{method}", self.base_url);
         let short_service = service.rsplit('.').next().unwrap_or(service);
         let resp = self.client.post(&url).header("Content-Type", "application/json").header("Connect-Protocol-Version", "1").header("x-antigravity-csrf-token", &self.csrf_token).json(body).send().await.map_err(|err| {
@@ -1537,33 +1581,15 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
             if let Some(pid) = project_resolution.project_id.as_deref() { create_body["projectId"] = json!(pid); }
 
             let fallback_title_source = read_nonempty_json_str(&ctx.metadata, "conversation_title").unwrap_or_else(|| ctx.task.title.clone());
-            let mut fallback_candidates = Vec::new();
-            if resolution.fallback_tier == AntigravityModelTier::Pro
-                && requested_model != FALLBACK_ANTIGRAVITY_NEON_MODEL
-                && requested_model != fallback_tier
-            { fallback_candidates.push(FALLBACK_ANTIGRAVITY_NEON_MODEL.to_string()); }
-            if requested_model != fallback_tier && !fallback_candidates.contains(&fallback_tier) { fallback_candidates.push(fallback_tier.clone()); }
-
-            let mut sent_model = requested_model.clone();
-            let mut fallback_used = false;
             let started_at = Instant::now();
-            let created = match adapter.create_with_title_retry(&mut create_body, &fallback_title_source).await {
-                Ok(v) => v,
-                Err((mut last_status, mut last_err)) => {
-                    let mut recovered = None;
-                    for candidate in fallback_candidates {
-                        if !matches!(last_status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY) { break; }
-                        create_body["model"] = json!(candidate);
-                        sent_model = candidate;
-                        fallback_used = true;
-                        match adapter.create_with_title_retry(&mut create_body, &fallback_title_source).await {
-                            Ok(v) => { recovered = Some(v); break; }
-                            Err((st, msg)) => { last_status = st; last_err = msg; }
-                        }
-                    }
-                    recovered.ok_or(LokiroError::Runtime(last_err))?
-                }
-            };
+            let (created, sent_model, fallback_used) = adapter
+                .create_with_model_fallbacks(
+                    &mut create_body,
+                    &fallback_title_source,
+                    &requested_model,
+                    resolution.fallback_tier,
+                )
+                .await?;
 
             let conv_obj = created.get("conversation");
             let conv_id = conv_obj.and_then(|c| c.get("id")).and_then(Value::as_str).ok_or_else(|| LokiroError::Runtime("ConversationService/CreateConversation response missing conversation.id".into()))?
@@ -1652,6 +1678,53 @@ impl AntigravityConversationAdapter {
                 self.call_service("CreateConversation", create_body).await
             }
             Err(e) => Err(e),
+        }
+    }
+
+    async fn create_with_model_fallbacks(
+        &self,
+        create_body: &mut Value,
+        fallback_title_source: &str,
+        requested_model: &str,
+        fallback_tier: AntigravityModelTier,
+    ) -> LokiroResult<(Value, String, bool)> {
+        let fallback_tier_str = fallback_tier.as_str().to_string();
+        let mut fallback_candidates = Vec::new();
+        if fallback_tier == AntigravityModelTier::Pro
+            && requested_model != FALLBACK_ANTIGRAVITY_NEON_MODEL
+            && requested_model != fallback_tier_str
+        {
+            fallback_candidates.push(FALLBACK_ANTIGRAVITY_NEON_MODEL.to_string());
+        }
+        if requested_model != fallback_tier_str && !fallback_candidates.contains(&fallback_tier_str) {
+            fallback_candidates.push(fallback_tier_str);
+        }
+
+        let mut sent_model = requested_model.to_string();
+        let mut fallback_used = false;
+        match self.create_with_title_retry(create_body, fallback_title_source).await {
+            Ok(v) => Ok((v, sent_model, fallback_used)),
+            Err((mut last_status, mut last_err)) => {
+                for candidate in fallback_candidates {
+                    if !matches!(
+                        last_status,
+                        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+                    ) {
+                        break;
+                    }
+                    create_body["model"] = json!(candidate);
+                    sent_model = candidate;
+                    fallback_used = true;
+                    match self.create_with_title_retry(create_body, fallback_title_source).await {
+                        Ok(v) => return Ok((v, sent_model, fallback_used)),
+                        Err((st, msg)) => {
+                            last_status = st;
+                            last_err = msg;
+                        }
+                    }
+                }
+                Err(LokiroError::Runtime(last_err))
+            }
         }
     }
 }

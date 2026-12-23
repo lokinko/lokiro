@@ -161,6 +161,58 @@ impl LocalProjectDiscoveryPaths {
             codex_homes,
         }
     }
+
+    /// Derives non-credential Antigravity config and app-data directories from the explicitly
+    /// configured `antigravity_projects_dirs` and `antigravity_summaries_dbs` paths.
+    ///
+    /// Does not inspect process environment variables, keeping test runs isolated when callers
+    /// construct custom paths or pass `None`.
+    pub fn antigravity_config_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut seen = HashSet::new();
+        for proj_dir in &self.antigravity_projects_dirs {
+            let is_projects_leaf = proj_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("projects"));
+            if is_projects_leaf
+                && let Some(parent) = proj_dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                push_unique_path(&mut dirs, &mut seen, parent.to_path_buf());
+            } else {
+                push_unique_path(&mut dirs, &mut seen, proj_dir.clone());
+            }
+        }
+        for db_path in &self.antigravity_summaries_dbs {
+            if let Some(parent) = db_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                push_unique_path(&mut dirs, &mut seen, parent.to_path_buf());
+            }
+        }
+        dirs
+    }
+
+    /// Returns candidate non-credential Antigravity model catalog JSON file paths under
+    /// [`Self::antigravity_config_dirs`]. Strictly excludes any OAuth, token, cookie, or
+    /// credential files.
+    pub fn antigravity_model_catalog_files(&self) -> Vec<PathBuf> {
+        const NON_SECRET_MODEL_FILENAMES: &[&str] = &[
+            "models.json",
+            "model_catalog.json",
+            "model_config.json",
+            "cascade_model_config.json",
+        ];
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for dir in self.antigravity_config_dirs() {
+            for filename in NON_SECRET_MODEL_FILENAMES {
+                push_unique_path(&mut files, &mut seen, dir.join(filename));
+            }
+        }
+        files
+    }
 }
 
 fn is_internal_antigravity_worktree_path(norm: &str) -> bool {
