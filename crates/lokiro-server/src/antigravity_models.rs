@@ -104,16 +104,14 @@ pub fn antigravity_models_cache_ttl() -> Duration {
     DEFAULT_ANTIGRAVITY_MODELS_CACHE_TTL
 }
 
-/// Clears cached Antigravity model catalogs (for a specific session or globally).
-pub async fn invalidate_antigravity_models_cache(session: Option<&AntigravitySessionInfo>) {
+/// Clears cached Antigravity model catalogs (for a specific `(ls_base_url, csrf_token)` pair or globally).
+pub async fn invalidate_antigravity_models_cache(endpoint: Option<(&str, &str)>) {
     let mut guard = antigravity_models_cache().write().await;
-    if let Some(s) = session {
-        if let (Some(base_url), Some(csrf_token)) = (s.ls_base_url.as_ref(), s.csrf_token.as_ref()) {
-            guard.remove(&ModelsCacheKey {
-                ls_base_url: base_url.clone(),
-                csrf_token: csrf_token.clone(),
-            });
-        }
+    if let Some((base_url, csrf_token)) = endpoint {
+        guard.remove(&ModelsCacheKey {
+            ls_base_url: base_url.to_string(),
+            csrf_token: csrf_token.to_string(),
+        });
     } else {
         guard.clear();
     }
