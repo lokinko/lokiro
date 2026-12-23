@@ -551,8 +551,31 @@ pub fn build_or_get_workspace_arch_map(workspace_root: &Path) -> String {
     rendered
 }
 
+/// Number of recent turns retained verbatim for single-window multi-task sessions so
+/// sequential KV-cache prefixes (especially Gemini `contents[]`) stay byte-identical.
+pub const SINGLE_WINDOW_SESSION_RECENT_TURNS: usize = 16;
+
 pub(super) async fn save_shared_session(store: &lokiro_store::Store, scope_key: &str, parent_task_id: &str, session: &SharedConversationSession) {
-    let compacted_turns = compact_shared_session_turns(&session.turns, DEFAULT_SHARED_SESSION_RECENT_TURNS, DEFAULT_SHARED_SESSION_MAX_TOKENS);
+    save_shared_session_with_limits(
+        store,
+        scope_key,
+        parent_task_id,
+        session,
+        DEFAULT_SHARED_SESSION_RECENT_TURNS,
+        DEFAULT_SHARED_SESSION_MAX_TOKENS,
+    )
+    .await;
+}
+
+pub(super) async fn save_shared_session_with_limits(
+    store: &lokiro_store::Store,
+    scope_key: &str,
+    parent_task_id: &str,
+    session: &SharedConversationSession,
+    max_recent_turns: usize,
+    max_total_tokens: usize,
+) {
+    let compacted_turns = compact_shared_session_turns(&session.turns, max_recent_turns, max_total_tokens);
     let v2 = PersistedSharedSessionV2 {
         version: 2, frozen_system_prompt: session.frozen_system_prompt.clone(), prefix_sha256: session.prefix_sha256.clone(), seen_doc_versions: session.seen_doc_versions.clone(), seen_message_ids: session.seen_message_ids.clone(),
         seen_handoff_fingerprints: session.seen_handoff_fingerprints.clone(), seen_supplement_count: session.seen_supplement_count, seen_task_ids: session.seen_task_ids.clone(),
@@ -592,10 +615,27 @@ pub(super) async fn save_single_window_session(
     session: &SharedConversationSession,
 ) {
     let run_key = single_window_run_session_key(run_id);
-    save_workspace_shared_session(store, workspace_id, Some(run_id), &run_key, session).await;
+    let run_scope = workspace_shared_scope(workspace_id, Some(run_id));
+    save_shared_session_with_limits(
+        store,
+        &run_scope,
+        &run_key,
+        session,
+        SINGLE_WINDOW_SESSION_RECENT_TURNS,
+        MAX_SESSION_HISTORY_TOKENS,
+    )
+    .await;
     let ws_scope = workspace_shared_scope(workspace_id, None);
     let ws_key = single_window_workspace_session_key(workspace_id);
-    save_shared_session(store, &ws_scope, &ws_key, session).await;
+    save_shared_session_with_limits(
+        store,
+        &ws_scope,
+        &ws_key,
+        session,
+        SINGLE_WINDOW_SESSION_RECENT_TURNS,
+        MAX_SESSION_HISTORY_TOKENS,
+    )
+    .await;
 }
 
 pub(super) fn append_session_turn_bounded(turns: &mut Vec<ConversationTurn>, user_text: String, assistant_text: String) {

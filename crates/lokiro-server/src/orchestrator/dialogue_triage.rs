@@ -2170,7 +2170,7 @@ mod tests {
         );
         let task = mk_task("t-1", "Add execution mode", "Expose execution_mode on REST API.");
 
-        let d0 = evaluate_dialogue_triage_deterministic(&signals, &[doc.clone()], None, &task, None, 0);
+        let d0 = evaluate_dialogue_triage_deterministic(&signals, std::slice::from_ref(&doc), None, &task, None, 0);
         assert_eq!(d0.action, DialogueTriageAction::AnswerInSameWindow);
         assert!(
             d0.clarification_reply

@@ -280,23 +280,23 @@ async fn e2e_sequential_single_window_serial_order_priority_decompose_and_rest_w
                 return (r#"{"subtasks":[]}"#.to_string(), Duration::from_millis(20));
             }
 
-            let label = if input.contains("Priority Leaf P0") {
+            let label = if input.contains("Title: Priority Leaf P0") {
                 "P0"
-            } else if input.contains("Priority Leaf P1") {
+            } else if input.contains("Title: Priority Leaf P1") {
                 "P1"
-            } else if input.contains("Priority Leaf P2") {
+            } else if input.contains("Title: Priority Leaf P2") {
                 "P2"
-            } else if input.contains("Leaf From Slow Branch") {
+            } else if input.contains("Title: Leaf From Slow Branch") {
                 "SlowLeaf"
-            } else if input.contains("Leaf From Fast Branch") {
+            } else if input.contains("Title: Leaf From Fast Branch") {
                 "FastLeaf"
-            } else if input.contains("Priority Parent") {
+            } else if input.contains("Title: Priority Parent") {
                 "PriorityParent"
-            } else if input.contains("Slow Branch") {
+            } else if input.contains("Title: Slow Branch") {
                 "SlowBranch"
-            } else if input.contains("Fast Branch") {
+            } else if input.contains("Title: Fast Branch") {
                 "FastBranch"
-            } else if input.contains("Top Decompose Root") {
+            } else if input.contains("Title: Top Decompose Root") {
                 "DecomposeRoot"
             } else {
                 "Other"
@@ -419,6 +419,48 @@ async fn e2e_sequential_single_window_serial_order_priority_decompose_and_rest_w
     let run1_id = jid(&run1["run"]);
     assert_eq!(run1["run"]["execution_mode"], "sequential_single_window");
 
+    // All 3 leaves execute strictly serially (P0 -> P1 -> P2) then pause for human leaf confirmation.
+    let leaf_apprs = wait_approvals(addr, &ws_id, Duration::from_secs(20), "3 priority leaves", |arr| {
+        (arr.len() == 3).then(|| arr.to_vec())
+    })
+    .await;
+
+    // 1c. Test PATCH /api/v1/runs/{run_id}/execution-mode while run1 is active (`waiting_approval`)
+    //     + WebSocket `run.execution_mode_changed` stream, then switch back to sequential before completing.
+    let patch_par = api_patch(
+        addr,
+        &format!("/api/v1/runs/{run1_id}/execution-mode"),
+        json!({ "execution_mode": "parallel", "actor": "qa_director" }),
+        200,
+    )
+    .await;
+    assert_eq!(patch_par["execution_mode"], "parallel");
+    let ws_evts = collect_ws_event_types_until(
+        &mut ws_client,
+        &["run.execution_mode_changed"],
+        Duration::from_secs(5),
+    )
+    .await;
+    let mode_ev = ws_evts
+        .iter()
+        .find(|e| e["event_type"] == "run.execution_mode_changed")
+        .expect("run.execution_mode_changed must stream over /ws/events");
+    assert_eq!(mode_ev["payload"]["execution_mode"], "parallel");
+    assert_eq!(mode_ev["payload"]["previous_execution_mode"], "sequential_single_window");
+
+    let patch_seq = api_patch(
+        addr,
+        &format!("/api/v1/runs/{run1_id}/execution-mode"),
+        json!({ "execution_mode": "sequential_single_window", "actor": "qa_director" }),
+        200,
+    )
+    .await;
+    assert_eq!(patch_seq["execution_mode"], "sequential_single_window");
+
+    for a in &leaf_apprs {
+        resolve_approval(addr, a["id"].as_str().unwrap(), "approved", "verified").await;
+    }
+
     wait_run_status(addr, &run1_id, Duration::from_secs(20), "completed").await;
 
     assert_eq!(
@@ -432,27 +474,15 @@ async fn e2e_sequential_single_window_serial_order_priority_decompose_and_rest_w
         "must execute strictly by priority (P0 -> P1 -> P2) then Bottom-Up Parent"
     );
 
-    // 1c. Test PATCH /api/v1/runs/{run_id}/execution-mode + WebSocket `run.execution_mode_changed`.
-    let patch_resp = api_patch(
+    // Terminal Completed run rejects execution-mode mutation with 409 CONFLICT.
+    let err_resp = api_patch(
         addr,
         &format!("/api/v1/runs/{run1_id}/execution-mode"),
-        json!({ "execution_mode": "parallel", "actor": "qa_director" }),
-        200,
+        json!({ "execution_mode": "parallel" }),
+        409,
     )
     .await;
-    assert_eq!(patch_resp["execution_mode"], "parallel");
-    let ws_evts = collect_ws_event_types_until(
-        &mut ws_client,
-        &["run.execution_mode_changed"],
-        Duration::from_secs(5),
-    )
-    .await;
-    let mode_ev = ws_evts
-        .iter()
-        .find(|e| e["event_type"] == "run.execution_mode_changed")
-        .expect("run.execution_mode_changed must stream over /ws/events");
-    assert_eq!(mode_ev["payload"]["execution_mode"], "parallel");
-    assert_eq!(mode_ev["payload"]["previous_execution_mode"], "sequential_single_window");
+    assert_eq!(err_resp["code"], "CONFLICT");
 
     // 1d. Serial decomposition: Top Root -> Slow Branch + Fast Branch (both need Top-Down decompose).
     //     In sequential_single_window mode, peak_exec MUST stay 1 across decomposition + execution.
@@ -688,6 +718,7 @@ async fn e2e_single_window_shared_conversation_resume_no_fork_across_lifecycle()
         exec_reqs.len()
     );
     // Strict linear Resume chain: None -> resp-1 -> resp-2 -> resp-3 (NEVER Fork both from resp-1!)
+    assert_eq!(exec_reqs[0].resp_id, "resp-1");
     assert_eq!(exec_reqs[0].previous_response_id.as_deref(), None);
     assert_eq!(exec_reqs[1].previous_response_id.as_deref(), Some("resp-1"));
     assert_eq!(exec_reqs[2].previous_response_id.as_deref(), Some("resp-2"));
@@ -760,7 +791,7 @@ async fn e2e_dialogue_clarification_same_window_circuit_breaker_and_human_resume
                 // Force deterministic fallback to validate built-in Master Context grounding & circuit breaker.
                 return ("not-json".to_string(), Duration::ZERO);
             }
-            if input.contains("Followup Storage Task") && !input.contains("Primary Storage Task") {
+            if input.contains("Title: Followup Storage Task") {
                 return ("Completed followup storage verification cleanly.".to_string(), Duration::from_millis(20));
             }
             let turn = task1_turns_srv.fetch_add(1, Ordering::SeqCst) + 1;
@@ -955,7 +986,19 @@ async fn e2e_dialogue_clarification_same_window_circuit_breaker_and_human_resume
     )
     .await;
 
-    // Wait for the full run (Task 1 resumed -> Done, then Task 2 -> Done) to complete!
+    // Wait for both agent leaves (Task 1 resumed -> in_review, then Task 2 -> in_review), then approve!
+    let done_apprs = wait_approvals(addr, &ws_id, Duration::from_secs(20), "2 completion approvals", |arr| {
+        let non_esc: Vec<Value> = arr
+            .iter()
+            .filter(|a| a["payload"]["dialogue_escalation"] != true)
+            .cloned()
+            .collect();
+        (non_esc.len() == 2).then_some(non_esc)
+    })
+    .await;
+    for a in &done_apprs {
+        resolve_approval(addr, a["id"].as_str().unwrap(), "approved", "verified").await;
+    }
     wait_run_status(addr, &run_id, Duration::from_secs(20), "completed").await;
     assert_eq!(peak_exec.load(Ordering::SeqCst), 1);
 
@@ -1022,7 +1065,7 @@ async fn e2e_dialogue_incremental_context_appended_into_next_delta_prompt() {
             if is_triage {
                 return ("non-json-fallback".to_string(), Duration::ZERO);
             }
-            if input.contains("Task A Auth Header") {
+            if input.contains("Title: Task A Auth Header") {
                 return (
                     "Implemented auth middleware cleanly.\nConstraint: All downstream handlers must propagate header X-Lokiro-Trace-V2.".to_string(),
                     Duration::from_millis(20),
@@ -1115,6 +1158,13 @@ async fn e2e_dialogue_incremental_context_appended_into_next_delta_prompt() {
     .await;
     let run_id = jid(&run["run"]);
 
+    let apprs = wait_approvals(addr, &ws_id, Duration::from_secs(20), "2 leaf approvals", |arr| {
+        (arr.len() == 2).then(|| arr.to_vec())
+    })
+    .await;
+    for a in &apprs {
+        resolve_approval(addr, a["id"].as_str().unwrap(), "approved", "verified").await;
+    }
     wait_run_status(addr, &run_id, Duration::from_secs(20), "completed").await;
 
     let ws_evts = collect_ws_event_types_until(
@@ -1195,7 +1245,7 @@ async fn e2e_dialogue_adjusts_next_task_content_and_preserves_original_descripti
                     Duration::from_millis(10),
                 );
             }
-            if input.contains("Task 1 Protocol Audit") {
+            if input.contains("Title: Task 1 Protocol Audit") {
                 return (
                     "Completed protocol audit.\nNote for next task: update the next task to parse JSON v2 instead of XML.".to_string(),
                     Duration::from_millis(20),
@@ -1289,6 +1339,13 @@ async fn e2e_dialogue_adjusts_next_task_content_and_preserves_original_descripti
     .await;
     let run_id = jid(&run["run"]);
 
+    let apprs = wait_approvals(addr, &ws_id, Duration::from_secs(20), "2 leaf approvals", |arr| {
+        (arr.len() == 2).then(|| arr.to_vec())
+    })
+    .await;
+    for a in &apprs {
+        resolve_approval(addr, a["id"].as_str().unwrap(), "approved", "verified").await;
+    }
     wait_run_status(addr, &run_id, Duration::from_secs(20), "completed").await;
 
     // Verify WebSocket & audit stream emitted `dialogue.task_adjusted`.
@@ -1464,8 +1521,8 @@ async fn e2e_sequential_single_window_serializes_same_workspace_todos() {
         201,
     )
     .await;
-    let t1_id = jid(&todo1);
-    let t2_id = jid(&todo2);
+    let t1_id = jid(&todo1["item"]);
+    let t2_id = jid(&todo2["item"]);
 
     // Fire both To-Dos back-to-back concurrently.
     let _ = api_post(addr, &format!("/api/v1/todos/{t1_id}/run"), json!({}), 200).await;
@@ -1475,7 +1532,7 @@ async fn e2e_sequential_single_window_serializes_same_workspace_todos() {
     loop {
         let g1 = api_get(addr, &format!("/api/v1/todos/{t1_id}")).await;
         let g2 = api_get(addr, &format!("/api/v1/todos/{t2_id}")).await;
-        if g1["status"] == "completed" && g2["status"] == "completed" {
+        if g1["item"]["status"] == "completed" && g2["item"]["status"] == "completed" {
             break;
         }
         assert!(

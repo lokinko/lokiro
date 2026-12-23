@@ -7,13 +7,12 @@ pub(super) async fn dispatch_mock_run(state: &AppState, run_id: &str) -> LokiroR
     let exec_mode = resolve_run_execution_mode(state, &run.workspace_id, run_id).await;
     let is_sequential = exec_mode.is_sequential_single_window();
 
-    if is_sequential {
-        if is_run_decomposing(&state.store, run_id).await
+    if is_sequential
+        && (is_run_decomposing(&state.store, run_id).await
             || run_has_merge_or_conflict_blockers(state, &run.workspace_id, run_id).await
-            || run_has_pending_dialogue_escalation(state, &run.workspace_id, run_id).await
-        {
-            return Ok(());
-        }
+            || run_has_pending_dialogue_escalation(state, &run.workspace_id, run_id).await)
+    {
+        return Ok(());
     }
 
     let workspace = state.store.get_workspace(&run.workspace_id).await?;

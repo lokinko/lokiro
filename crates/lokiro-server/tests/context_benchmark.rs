@@ -441,7 +441,7 @@ async fn run_antigravity_shared_batch_benchmark() -> Value {
 
     *srv.state.antigravity_conversation_override.write().await = Some(AntigravityConversationAdapter::with_endpoint( format!("http://{ls_addr}"), "bench-csrf", None, ).with_poll_interval(Duration::from_millis(10)));
 
-    let run_res = http_request(addr, "POST", &format!("/api/v1/workspaces/{ws_id}/runs"), Some(json!({ "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true }))).await;
+    let run_res = http_request(addr, "POST", &format!("/api/v1/workspaces/{ws_id}/runs"), Some(json!({ "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true, "execution_mode": "parallel" }))).await;
     assert_eq!(run_res.status, 201);
     let run_id = run_res.json()["run"]["id"].as_str().unwrap().to_string();
 
