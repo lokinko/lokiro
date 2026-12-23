@@ -1,5 +1,6 @@
-import type { AuditEvent, ConversationRunState, RunStep, TaskLiveActivity, TaskNode, TaskStatus, WorkflowRun, WorktreeMergeConflict } from "../types";
+import type { AuditEvent, ConversationRunState, RunStep, TaskLiveActivity, TaskNode, TaskScheduleConfig, TaskStatus, WorkflowRun, WorktreeMergeConflict } from "../types";
 import { applyAuditEventToActivity, readStr } from "../utils/modelPresets";
+import { isScheduleConfigLike } from "../utils/taskSchedule";
 
 export interface DerivedTaskActivities { taskActivityById: Record<string, TaskLiveActivity>; runTaskActivityByKey: Record<string, TaskLiveActivity>; }
 
@@ -87,6 +88,56 @@ export function applyAuditEventToTasks(tasks: TaskNode[], ev: AuditEvent): TaskN
     }
     case "run.step_stalled": {
       return patchTask({ status: "ready", kanban_column: "ready", assigned_agent_id: null, updated_at: ev.created_at });
+    }
+    case "task.schedule_updated": {
+      if (payload.schedule === null) {
+        const nextMeta = { ...(cur.metadata ?? {}) };
+        delete nextMeta.schedule;
+        return patchTask({ metadata: nextMeta, updated_at: ev.created_at });
+      }
+      if (isScheduleConfigLike(payload.schedule)) {
+        return patchTask({
+          metadata: { ...(cur.metadata ?? {}), schedule: payload.schedule },
+          updated_at: ev.created_at,
+        });
+      }
+      return tasks;
+    }
+    case "task.schedule_triggered":
+    case "task.schedule_skipped":
+    case "task.schedule_failed": {
+      const existing = isScheduleConfigLike(cur.metadata?.schedule) ? cur.metadata.schedule : null;
+      const incoming = isScheduleConfigLike(payload.schedule) ? payload.schedule : null;
+      if (!existing && !incoming) return tasks;
+      const base: TaskScheduleConfig = incoming ?? existing!;
+      const nextSchedule: TaskScheduleConfig = {
+        ...base,
+        last_status:
+          ev.event_type === "task.schedule_triggered"
+            ? "triggered"
+            : ev.event_type === "task.schedule_skipped"
+              ? "skipped_busy"
+              : "failed",
+        last_run_at: readStr(payload.last_run_at) ?? (ev.event_type === "task.schedule_triggered" ? ev.created_at : base.last_run_at ?? null),
+        last_run_id: ev.run_id ?? readStr(payload.run_id) ?? base.last_run_id ?? null,
+        next_run_at: readStr(payload.next_run_at) ?? base.next_run_at ?? null,
+        last_error:
+          ev.event_type === "task.schedule_failed"
+            ? readStr(payload.error) ?? readStr(payload.reason) ?? base.last_error ?? null
+            : ev.event_type === "task.schedule_triggered"
+              ? null
+              : base.last_error ?? null,
+        run_count:
+          typeof payload.run_count === "number"
+            ? payload.run_count
+            : ev.event_type === "task.schedule_triggered" && !incoming
+              ? (base.run_count ?? 0) + 1
+              : base.run_count ?? 0,
+      };
+      return patchTask({
+        metadata: { ...(cur.metadata ?? {}), schedule: nextSchedule },
+        updated_at: ev.created_at,
+      });
     }
     default: return tasks;
   }

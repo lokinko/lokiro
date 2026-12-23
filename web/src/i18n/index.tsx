@@ -1,5 +1,8 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import type { ApprovalKind, ApprovalPolicy, DiscoveryMode, EdgeKind, IsolationMode, RunMode, RunStatus, TaskAuthorType, TaskStatus } from "../types";
+import type {
+  ApprovalKind, ApprovalPolicy, DiscoveryMode, EdgeKind, IsolationMode, PriorityLevel, RunMode, RunStatus,
+  ScheduleKind, ScheduleRunStatus, TaskAuthorType, TaskStatus,
+} from "../types";
 import { detectInitialLocale, getCurrentLocale, setActiveLocale, tFor, type Locale } from "./locale";
 
 export { getCurrentLocale, tFor, type Locale };
@@ -15,6 +18,9 @@ interface I18nContextValue {
   runStatusLabel: (status: RunStatus) => string;
   runModeLabel: (mode?: RunMode | null) => string;
   runModeDescription: (mode?: RunMode | null) => string;
+  priorityLabel: (level: PriorityLevel, includeCode?: boolean) => string;
+  scheduleKindLabel: (kind: ScheduleKind) => string;
+  scheduleStatusLabel: (status?: ScheduleRunStatus | null) => string;
   isolationLabel: (mode: IsolationMode) => string;
   edgeKindLabel: (kind: EdgeKind) => string;
   discoveryModeLabel: (mode: DiscoveryMode) => string;
@@ -79,6 +85,40 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       ? t("模型自动同意评审并整体合并", "AI auto-reviews, approves & merges branches")
       : t("用户自行评审确认", "Human review before merging");
 
+  const priorityLabel = (level: PriorityLevel, includeCode = false): string => {
+    const map: Record<PriorityLevel, [string, string]> = {
+      P0: ["紧急", "Urgent"],
+      P1: ["高", "High"],
+      P2: ["中", "Medium"],
+      P3: ["低", "Low"],
+    };
+    const pair = map[level] ?? map.P3;
+    const text = locale === "zh" ? pair[0] : pair[1];
+    return includeCode ? `${level} · ${text}` : text;
+  };
+
+  const scheduleKindLabel = (kind: ScheduleKind): string => {
+    const map: Record<ScheduleKind, [string, string]> = {
+      once: ["单次定时", "Once"],
+      interval: ["固定周期", "Interval"],
+      cron: ["Cron 表达式", "Cron"],
+    };
+    const pair = map[kind] ?? map.cron;
+    return locale === "zh" ? pair[0] : pair[1];
+  };
+
+  const scheduleStatusLabel = (status?: ScheduleRunStatus | null): string => {
+    const map: Record<ScheduleRunStatus, [string, string]> = {
+      idle: ["等待触发", "Idle"],
+      triggered: ["已触发", "Triggered"],
+      skipped_busy: ["忙碌跳过", "Skipped (Busy)"],
+      completed: ["已完成", "Completed"],
+      failed: ["触发失败", "Failed"],
+    };
+    const pair = (status ? map[status] : undefined) ?? map.idle;
+    return locale === "zh" ? pair[0] : pair[1];
+  };
+
   const isolationLabel = (mode: IsolationMode): string => { if (mode === "git_worktree") return t("Git 工作树", "GitWorktree"); if (mode === "read_only") return t("只读", "ReadOnly"); return t("共享文件锁", "SharedLock"); };
 
   const edgeKindLabel = (kind: EdgeKind): string => { if (kind === "artifact_handoff") return t("产物交接", "ArtifactHandoff"); if (kind === "soft_context") return t("软上下文", "SoftContext"); return t("硬依赖", "HardDep"); };
@@ -107,7 +147,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const wsStateLabel = (state: string): string => { if (state === "connected") return t("实时", "Live"); if (state === "connecting") return t("连接中...", "Connecting..."); if (state === "reconnecting") return t("重连中...", "Reconnecting..."); return t("已断开", "Disconnected"); };
 
-  return (<I18nContext.Provider value={{ locale, setLocale, toggleLocale, t, tr: t, taskStatusLabel, taskPhaseLabel, runStatusLabel, runModeLabel, runModeDescription, isolationLabel, edgeKindLabel, discoveryModeLabel, approvalPolicyLabel, approvalKindLabel, authorLabel, wsStateLabel, }} > {children} </I18nContext.Provider>);
+  return (<I18nContext.Provider value={{ locale, setLocale, toggleLocale, t, tr: t, taskStatusLabel, taskPhaseLabel, runStatusLabel, runModeLabel, runModeDescription, priorityLabel, scheduleKindLabel, scheduleStatusLabel, isolationLabel, edgeKindLabel, discoveryModeLabel, approvalPolicyLabel, approvalKindLabel, authorLabel, wsStateLabel, }} > {children} </I18nContext.Provider>);
 }
 
 export function useI18n(): I18nContextValue {

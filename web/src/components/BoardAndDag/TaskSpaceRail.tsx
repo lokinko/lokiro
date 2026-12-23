@@ -3,10 +3,14 @@ import { ChevronRight, GitBranch, ListTree, Loader2, PanelLeftClose, PanelLeftOp
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { getWorkspaceAccent } from "../../state/workspaceSync";
-import type { TaskNode, TaskStatus } from "../../types";
+import type { PriorityLevel, TaskNode, TaskStatus } from "../../types";
 import { buildTaskMap } from "../../utils/format";
+import { PRIORITY_LEVELS, compareTasksByPriority, matchesPriorityFilter, resolveTaskPriorityLevel } from "../../utils/taskPriority";
+import { extractTaskSchedule } from "../../utils/taskSchedule";
 import { resolveReadableTaskTitle } from "../../utils/taskTitle";
+import { PriorityBadge, PriorityFilterPills } from "../shared/PriorityBadge";
 import { TASK_STATUS_META } from "../shared/StatusBadges";
+import { ScheduleBadge } from "../shared/TaskScheduleEditor";
 import { matchesTaskSearch } from "./TaskTreeView";
 
 interface TaskSpaceRailProps {
@@ -16,6 +20,8 @@ interface TaskSpaceRailProps {
   onCreateTask: () => void;
   searchQuery?: string;
   onSearchChange?: (query: string) => void;
+  priorityFilter?: readonly PriorityLevel[];
+  onPriorityFilterChange?: (next: PriorityLevel[]) => void;
 }
 
 type TaskFilterBucket = "all" | "active" | "done";
@@ -50,7 +56,7 @@ function buildOrderedTaskItems(tasks: readonly TaskNode[]): OrderedTaskItem[] {
   }
 
   const sortByRank = (list: TaskNode[]) =>
-    list.sort((a, b) => (STATUS_SORT_RANK[a.status] ?? 99) - (STATUS_SORT_RANK[b.status] ?? 99) || b.priority - a.priority);
+    list.sort((a, b) => compareTasksByPriority(a, b) || (STATUS_SORT_RANK[a.status] ?? 99) - (STATUS_SORT_RANK[b.status] ?? 99));
 
   sortByRank(roots);
   childrenByParent.forEach(sortByRank);
@@ -71,10 +77,13 @@ function buildOrderedTaskItems(tasks: readonly TaskNode[]): OrderedTaskItem[] {
 }
 
 export function TaskSpaceRail({
-  store, collapsed, onToggleCollapse, onCreateTask, searchQuery = "", onSearchChange,
+  store, collapsed, onToggleCollapse, onCreateTask, searchQuery = "", onSearchChange, priorityFilter: controlledPriorityFilter, onPriorityFilterChange,
 }: TaskSpaceRailProps) {
   const { t, taskStatusLabel } = useI18n();
   const [statusBucket, setStatusBucket] = useState<TaskFilterBucket>("all");
+  const [localPriorityFilter, setLocalPriorityFilter] = useState<PriorityLevel[]>([]);
+  const priorityFilter = controlledPriorityFilter ?? localPriorityFilter;
+  const setPriorityFilter = onPriorityFilterChange ?? setLocalPriorityFilter;
   const activeAccent = getWorkspaceAccent(store.activeWorkspace?.id ?? store.activeWorkspaceId);
 
   const pendingApprovalsByTaskId = useMemo(() => {
@@ -87,14 +96,29 @@ export function TaskSpaceRail({
 
   const orderedTasks = useMemo(() => buildOrderedTaskItems(store.tasks), [store.tasks]);
 
+  const priorityCounts = useMemo(() => {
+    const counts: Record<PriorityLevel, number> = { P0: 0, P1: 0, P2: 0, P3: 0 };
+    for (const task of store.tasks) {
+      counts[resolveTaskPriorityLevel(task)] += 1;
+    }
+    return counts;
+  }, [store.tasks]);
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q && statusBucket === "all") return orderedTasks;
+    const hasPriority = priorityFilter.length > 0;
+    if (!q && statusBucket === "all" && !hasPriority) return orderedTasks;
     const matchingIds = new Set<string>();
     const parentById = new Map(store.tasks.map((item) => [item.id, item.parent_task_id ?? null]));
 
     for (const { task } of orderedTasks) {
-      if (!isTaskInBucket(task.status, statusBucket) || !matchesTaskSearch(task, q)) continue;
+      if (
+        !isTaskInBucket(task.status, statusBucket) ||
+        !matchesTaskSearch(task, q) ||
+        !matchesPriorityFilter(task, priorityFilter)
+      ) {
+        continue;
+      }
       matchingIds.add(task.id);
       const guard = new Set<string>();
       for (let cur = task.parent_task_id ?? null; cur && !guard.has(cur); cur = parentById.get(cur) ?? null) {
@@ -103,7 +127,7 @@ export function TaskSpaceRail({
       }
     }
     return orderedTasks.filter((item) => matchingIds.has(item.task.id));
-  }, [orderedTasks, store.tasks, statusBucket, searchQuery]);
+  }, [orderedTasks, store.tasks, statusBucket, searchQuery, priorityFilter]);
 
   const counts = useMemo(() => {
     const done = store.tasks.filter((task) => isDoneStatus(task.status)).length;
@@ -143,6 +167,7 @@ export function TaskSpaceRail({
                 }`}
               >
                 <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} />
+                <PriorityBadge task={task} compact />
                 <span className="max-w-[140px] truncate">{readable.displayTitle}</span>
                 {pendingCount > 0 && (
                   <span className="lk-badge bg-violet-500/15 px-1.5 font-mono font-semibold text-violet-700 dark:bg-violet-500/25 dark:text-violet-300">
@@ -239,7 +264,7 @@ export function TaskSpaceRail({
           </div>
 
           {store.tasks.length > 0 && (
-            <div className="border-b border-zinc-200/70 px-2 py-1.5 dark:border-zinc-800/70">
+            <div className="space-y-1.5 border-b border-zinc-200/70 px-2 py-1.5 dark:border-zinc-800/70">
               <div className="grid grid-cols-3 gap-0.5 rounded-lg bg-zinc-100/90 p-0.5 text-[10px] dark:bg-zinc-900">
                 {(
                   [
@@ -262,6 +287,14 @@ export function TaskSpaceRail({
                   </button>
                 ))}
               </div>
+              {PRIORITY_LEVELS.some((lvl) => priorityCounts[lvl] > 0) && (
+                <PriorityFilterPills
+                  selected={priorityFilter}
+                  onChange={setPriorityFilter}
+                  counts={priorityCounts}
+                  compact
+                />
+              )}
             </div>
           )}
 
@@ -278,8 +311,15 @@ export function TaskSpaceRail({
                   <button type="button" onClick={onCreateTask} className="lk-btn-primary mt-2.5 px-2.5 py-1 text-[11px]">
                     <Plus className="h-3 w-3" /> {t("新建任务", "New Task")}
                   </button>
-                ) : searchQuery.trim() && onSearchChange ? (
-                  <button type="button" onClick={() => onSearchChange("")} className="mt-2 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+                ) : (searchQuery.trim() && onSearchChange) || priorityFilter.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSearchChange?.("");
+                      setPriorityFilter([]);
+                    }}
+                    className="mt-2 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                  >
                     {t("清空筛选", "Clear filter")}
                   </button>
                 ) : null}
@@ -291,6 +331,7 @@ export function TaskSpaceRail({
                 const readable = resolveReadableTaskTitle(task);
                 const isLiveActive = Boolean(store.taskActivityById[task.id]?.active) || Boolean(store.decomposingTaskIds[task.id]);
                 const pendingCount = pendingApprovalsByTaskId[task.id] ?? 0;
+                const taskSchedule = extractTaskSchedule(task, store.schedulesByTaskId);
 
                 return (
                   <button
@@ -300,20 +341,21 @@ export function TaskSpaceRail({
                     title={`${readable.fullTitle}\n${taskStatusLabel(task.status, false)}`}
                     onClick={() => store.setSelectedTaskId(task.id)}
                     style={depth > 0 ? { paddingLeft: `${8 + depth * 12}px` } : undefined}
-                    className={`group relative flex w-full items-center justify-between gap-1.5 overflow-hidden rounded-lg border px-2 py-1.5 text-left transition ${
+                    className={`group relative flex w-full flex-col gap-1 overflow-hidden rounded-lg border px-2 py-1.5 text-left transition ${
                       isSelected ? `${activeAccent.activeCardClass} shadow-2xs` : "border-transparent hover:bg-zinc-100/80 dark:hover:bg-zinc-900/75"
                     }`}
                   >
                     <span className={`absolute bottom-1 left-0 top-1 w-0.5 rounded-r-full transition-opacity ${activeAccent.barClass} ${isSelected ? "opacity-100" : "opacity-0 group-hover:opacity-60"}`} />
-                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      {depth > 0 && <ChevronRight className="h-2.5 w-2.5 shrink-0 text-zinc-400" />}
-                      {isLiveActive ? <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin text-indigo-500" /> : <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} />}
-                      <span className={`line-clamp-1 truncate text-xs leading-snug ${isSelected ? "font-semibold text-zinc-900 dark:text-zinc-50" : "font-medium text-zinc-700 group-hover:text-zinc-900 dark:text-zinc-200 dark:group-hover:text-zinc-50"}`}>
-                        {readable.displayTitle}
-                      </span>
-                    </div>
-                    {(childCount > 0 || pendingCount > 0) && (
+                    <div className="flex w-full items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        {depth > 0 && <ChevronRight className="h-2.5 w-2.5 shrink-0 text-zinc-400" />}
+                        {isLiveActive ? <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin text-indigo-500" /> : <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} />}
+                        <span className={`line-clamp-1 truncate text-xs leading-snug ${isSelected ? "font-semibold text-zinc-900 dark:text-zinc-50" : "font-medium text-zinc-700 group-hover:text-zinc-900 dark:text-zinc-200 dark:group-hover:text-zinc-50"}`}>
+                          {readable.displayTitle}
+                        </span>
+                      </div>
                       <div className="flex shrink-0 items-center gap-1 text-[10px]">
+                        <PriorityBadge task={task} compact />
                         {childCount > 0 && (
                           <span className="inline-flex items-center gap-0.5 font-mono text-zinc-400 dark:text-zinc-500">
                             <GitBranch className="h-2.5 w-2.5" /> {childCount}
@@ -324,6 +366,11 @@ export function TaskSpaceRail({
                             <Shield className="h-2.5 w-2.5" /> {pendingCount}
                           </span>
                         )}
+                      </div>
+                    </div>
+                    {taskSchedule && (
+                      <div className="pl-3.5">
+                        <ScheduleBadge schedule={taskSchedule} compact />
                       </div>
                     )}
                   </button>
