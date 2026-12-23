@@ -165,6 +165,8 @@ pub struct AppState {
     pub active_runs: Arc<RwLock<HashMap<String, JoinHandle<()>>>>,
     pub antigravity_conversation_override: Arc<RwLock<Option<AntigravityConversationAdapter>>>,
     pub antigravity_session_override: Arc<RwLock<Option<AntigravitySessionOverride>>>,
+    pub antigravity_models_fingerprint: Arc<RwLock<Option<String>>>,
+    pub antigravity_models_poll_interval: Option<Duration>,
     pub parent_session_locks: ParentSessionLocks,
     pub in_flight_steps: Arc<Mutex<HashSet<(String, String)>>>,
     /// Secondary sibling task keys bundled inside an explicit `shared_batch` / `serial_resume`
@@ -240,7 +242,7 @@ impl AppState {
         let (orchestrator_tx, orchestrator_rx) = mpsc::channel(256);
         let state = Self {
             store, worktree_mgr: Arc::new(WorktreeManager::new()), lease_mgr: Arc::new(LeaseManager::new()), http_port, orchestrator_tx, active_runs: Arc::new(RwLock::new(HashMap::new())), antigravity_conversation_override: Arc::new(RwLock::new(None)),
-            antigravity_session_override: Arc::new(RwLock::new(None)), parent_session_locks: Arc::new(Mutex::new(HashMap::new())), in_flight_steps: Arc::new(Mutex::new(HashSet::new())), shared_batch_extra_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_step_handles: Arc::new(Mutex::new(HashMap::new())), deferred_redispatch_steps: Arc::new(Mutex::new(HashSet::new())),
+            antigravity_session_override: Arc::new(RwLock::new(None)), antigravity_models_fingerprint: Arc::new(RwLock::new(None)), antigravity_models_poll_interval: None, parent_session_locks: Arc::new(Mutex::new(HashMap::new())), in_flight_steps: Arc::new(Mutex::new(HashSet::new())), shared_batch_extra_steps: Arc::new(Mutex::new(HashSet::new())), in_flight_step_handles: Arc::new(Mutex::new(HashMap::new())), deferred_redispatch_steps: Arc::new(Mutex::new(HashSet::new())),
             throttled_dispatch_runs: Arc::new(Mutex::new(HashSet::new())),
             run_dispatch_coalesce: Arc::new(StdMutex::new(HashMap::new())),
             max_parallel_steps: Self::max_parallel_steps_from_env(),
@@ -263,6 +265,12 @@ impl AppState {
     /// Overrides the maximum concurrent live step limit (primarily for deterministic tests).
     pub fn with_max_parallel_steps(mut self, max_steps: usize) -> Self {
         self.max_parallel_steps = max_steps.max(1);
+        self
+    }
+
+    /// Overrides the Antigravity model catalog background poll interval (primarily for deterministic tests).
+    pub fn with_antigravity_models_poll_interval(mut self, interval: Duration) -> Self {
+        self.antigravity_models_poll_interval = Some(interval.max(Duration::from_millis(10)));
         self
     }
 

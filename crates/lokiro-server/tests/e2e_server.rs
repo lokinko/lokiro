@@ -5663,3 +5663,418 @@ async fn e2e_antigravity_explicit_shared_batch_mode_batches_siblings() {
 
     ls_server.abort();
 }
+
+#[tokio::test]
+async fn e2e_antigravity_dynamic_models_rest_and_refresh() {
+    use axum::routing::post;
+    use lokiro_server::state::AntigravitySessionOverride;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::RwLock;
+
+    let ls_payload: Arc<RwLock<Value>> = Arc::new(RwLock::new(json!({
+        "models": [
+            {
+                "id": "gemini-5-nova-high",
+                "displayName": "Gemini 5 Nova (High)",
+                "tier": "pro",
+                "defaultEffort": "high",
+                "isDefault": true,
+                "description": "Live Nova flagship model"
+            },
+            {
+                "id": "gemini-5-flash-medium",
+                "displayName": "Gemini 5 Flash (Medium)",
+                "tier": "flash",
+                "defaultEffort": "medium"
+            },
+            {
+                "id": "gemini-3-legacy",
+                "displayName": "Gemini 3 Legacy",
+                "deprecated": true
+            },
+            {
+                "id": "internal-hidden-model",
+                "displayName": "Hidden Internal",
+                "hidden": true
+            }
+        ]
+    })));
+    let ls_calls = Arc::new(AtomicUsize::new(0));
+    let ls_payload_srv = Arc::clone(&ls_payload);
+    let ls_calls_srv = Arc::clone(&ls_calls);
+
+    let (ls_listener, ls_addr) = bind_mock().await;
+    let ls_router = Router::new().route(
+        "/product.v1.ConversationService/ListModels",
+        post(move || {
+            let payload_ref = Arc::clone(&ls_payload_srv);
+            let calls_ref = Arc::clone(&ls_calls_srv);
+            async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                axum::Json(payload_ref.read().await.clone())
+            }
+        }),
+    );
+    let ls_handle = tokio::spawn(async move {
+        let _ = axum::serve(ls_listener, ls_router).await;
+    });
+
+    let store = Store::in_memory().await.unwrap();
+    let (listener, addr) = bind_mock().await;
+    let (state, _cmd_rx) = AppState::with_port(store, addr.port());
+    *state.antigravity_session_override.write().await = Some(AntigravitySessionOverride {
+        ls_base_url: Some(format!("http://{ls_addr}")),
+        csrf_token: Some("csrf-models-rest".to_string()),
+        host_project_id: None,
+        host_workspace_root: None,
+        local_discovery_paths: None,
+    });
+    let app = build_app(state.clone(), None, None);
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_id = create_ws_body(
+        addr,
+        json!({ "name": "models-rest-ws", "root_path": "/tmp/models-rest-ws" }),
+    )
+    .await;
+
+    // 1. GET /api/v1/antigravity/models returns live models from mock LS.
+    let m1 = api_get(addr, "/api/v1/antigravity/models").await;
+    assert_eq!(m1["available"], true);
+    assert_eq!(m1["source"], "antigravity_ls");
+    let refreshed_at_1 = m1["refreshed_at"].as_str().expect("refreshed_at RFC3339");
+    chrono::DateTime::parse_from_rfc3339(refreshed_at_1).expect("valid RFC3339 timestamp");
+    let fp1 = m1["fingerprint"].as_str().expect("fingerprint").to_string();
+    assert!(fp1.starts_with("sha256:"), "unexpected fingerprint: {fp1}");
+    assert_eq!(m1["default_model"], "gemini-5-nova-high");
+    assert_eq!(m1["default_effort"], "high");
+    assert_eq!(
+        m1["models"],
+        json!(["gemini-5-nova-high", "gemini-5-flash-medium", "gemini-3-legacy"])
+    );
+    let opts1 = m1["model_options"].as_array().unwrap();
+    assert_eq!(opts1.len(), 3);
+    assert_eq!(opts1[0]["id"], "gemini-5-nova-high");
+    assert_eq!(opts1[0]["label"], "Gemini 5 Nova (High)");
+    assert_eq!(opts1[0]["is_default"], true);
+    assert_eq!(opts1[0]["source"], "antigravity_ls");
+    assert_eq!(opts1[0]["description"], "Live Nova flagship model");
+    assert_eq!(opts1[2]["id"], "gemini-3-legacy");
+    assert_eq!(opts1[2]["deprecated"], true);
+    assert_eq!(m1["effort_tier_map"]["minimal"], "flash_lite");
+    assert_eq!(m1["preset"]["provider"], "antigravity");
+    assert_eq!(m1["preset"]["models_source"], "antigravity_ls");
+    assert_eq!(m1["preset"]["models_fingerprint"], fp1);
+    assert_eq!(m1["preset"]["models_refreshed_at"], refreshed_at_1);
+    assert_eq!(m1["preset"]["default_model"], "gemini-5-nova-high");
+    assert_eq!(ls_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Subsequent call without refresh hits TTL cache.
+    let m1_cached = api_get(addr, "/api/v1/antigravity/models").await;
+    assert_eq!(m1_cached["fingerprint"], fp1);
+    assert_eq!(ls_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Global & workspace connectors/status?refresh=true reflect live models.
+    let global_status = api_get(addr, "/api/v1/connectors/status?refresh=true").await;
+    let global_agy = global_status["provider_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "antigravity")
+        .expect("antigravity preset");
+    assert_eq!(global_agy["models"], m1["models"]);
+    assert_eq!(global_agy["default_model"], "gemini-5-nova-high");
+    assert_eq!(global_agy["models_source"], "antigravity_ls");
+    assert_eq!(global_agy["models_fingerprint"], fp1);
+    assert!(global_agy["models_refreshed_at"].as_str().is_some());
+    assert_eq!(ls_calls.load(Ordering::SeqCst), 2);
+
+    let ws_status = api_get(
+        addr,
+        &format!("/api/v1/workspaces/{ws_id}/connectors/status?refresh=true"),
+    )
+    .await;
+    let ws_agy = ws_status["provider_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "antigravity")
+        .expect("workspace antigravity preset");
+    assert_eq!(ws_agy["models"], m1["models"]);
+    assert_eq!(ws_agy["models_fingerprint"], fp1);
+    assert_eq!(ls_calls.load(Ordering::SeqCst), 3);
+
+    // 4. Mutate mock LS models: cached call stays on v1, ?refresh=true updates models, model_options, default_model & fingerprint.
+    *ls_payload.write().await = json!({
+        "defaultModel": "gemini-5.5-ultra-xhigh",
+        "models": [
+            {
+                "id": "gemini-5.5-ultra-xhigh",
+                "displayName": "Gemini 5.5 Ultra (XHigh)",
+                "tier": "pro",
+                "defaultEffort": "xhigh"
+            },
+            {
+                "id": "gemini-5-nova-high",
+                "displayName": "Gemini 5 Nova (High)",
+                "tier": "pro",
+                "defaultEffort": "high"
+            }
+        ]
+    });
+
+    let still_cached = api_get(addr, "/api/v1/antigravity/models").await;
+    assert_eq!(still_cached["fingerprint"], fp1);
+    assert_eq!(ls_calls.load(Ordering::SeqCst), 3);
+
+    let m2 = api_get(addr, "/api/v1/antigravity/models?refresh=true").await;
+    assert_eq!(ls_calls.load(Ordering::SeqCst), 4);
+    let fp2 = m2["fingerprint"].as_str().expect("fp2").to_string();
+    assert_ne!(fp2, fp1, "mutated model catalog must change fingerprint");
+    assert_eq!(
+        m2["models"],
+        json!(["gemini-5.5-ultra-xhigh", "gemini-5-nova-high"])
+    );
+    assert_eq!(m2["default_model"], "gemini-5.5-ultra-xhigh");
+    assert_eq!(m2["default_effort"], "xhigh");
+    let opts2 = m2["model_options"].as_array().unwrap();
+    assert_eq!(opts2.len(), 2);
+    assert_eq!(opts2[0]["id"], "gemini-5.5-ultra-xhigh");
+    assert_eq!(opts2[0]["is_default"], true);
+    assert!(opts2[1].get("is_default").is_none());
+    assert_eq!(m2["preset"]["models_fingerprint"], fp2);
+
+    let global_status_v2 = api_get(addr, "/api/v1/connectors/status?refresh=true").await;
+    let global_agy_v2 = global_status_v2["provider_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "antigravity")
+        .expect("antigravity preset v2");
+    assert_eq!(
+        global_agy_v2["models"],
+        json!(["gemini-5.5-ultra-xhigh", "gemini-5-nova-high"])
+    );
+    assert_eq!(global_agy_v2["default_model"], "gemini-5.5-ultra-xhigh");
+    assert_eq!(global_agy_v2["models_fingerprint"], fp2);
+
+    srv_handle.abort();
+    ls_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_antigravity_models_background_poll_ws_push_and_404_fallback() {
+    use axum::routing::post;
+    use lokiro_server::state::AntigravitySessionOverride;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    // Part A: Mock LS only implements GetUserStatus (earlier 5 endpoints return 404),
+    // and mutates its catalog while orchestrator background polling is running.
+    let user_status_payload: Arc<RwLock<Value>> = Arc::new(RwLock::new(json!({
+        "userStatus": {
+            "cascadeModelConfigData": {
+                "clientModelConfigs": [
+                    {
+                        "label": "Gemini 4 Neon (High)",
+                        "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M532" },
+                        "isRecommended": true
+                    }
+                ],
+                "defaultOverrideModelConfig": {
+                    "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M532" }
+                }
+            }
+        }
+    })));
+    let user_status_srv = Arc::clone(&user_status_payload);
+
+    let (ls_listener, ls_addr) = bind_mock().await;
+    let ls_router = Router::new().route(
+        "/product.v1.ConversationService/GetUserStatus",
+        post(move || {
+            let payload_ref = Arc::clone(&user_status_srv);
+            async move { axum::Json(payload_ref.read().await.clone()) }
+        }),
+    );
+    let ls_handle = tokio::spawn(async move {
+        let _ = axum::serve(ls_listener, ls_router).await;
+    });
+
+    let store = Store::in_memory().await.unwrap();
+    let (listener, addr) = bind_mock().await;
+    let (state, cmd_rx) = AppState::with_port(store, addr.port());
+    let state = state.with_antigravity_models_poll_interval(Duration::from_millis(60));
+    *state.antigravity_session_override.write().await = Some(AntigravitySessionOverride {
+        ls_base_url: Some(format!("http://{ls_addr}")),
+        csrf_token: Some("csrf-models-bg-poll".to_string()),
+        host_project_id: None,
+        host_workspace_root: None,
+        local_discovery_paths: None,
+    });
+    let orch_handle = spawn_orchestrator(state.clone(), cmd_rx);
+    let app = build_app(state.clone(), None, None);
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_id = create_ws_body(
+        addr,
+        json!({ "name": "models-ws-push", "root_path": "/tmp/models-ws-push" }),
+    )
+    .await;
+
+    // Seed baseline fingerprint with v1 live catalog.
+    let v1 = api_get(addr, "/api/v1/antigravity/models").await;
+    assert_eq!(v1["available"], true);
+    assert_eq!(v1["source"], "antigravity_ls");
+    assert_eq!(v1["default_model"], "gemini-4-neon-high");
+    let fp1 = v1["fingerprint"].as_str().unwrap().to_string();
+
+    let existing_audit = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/audit?limit=50")).await;
+    let last_seq = existing_audit
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|e| e["seq"].as_i64())
+        .unwrap_or(0);
+    let mut ws = TestWsClient::connect(
+        addr,
+        &format!("/ws/events?workspace_id={ws_id}&after_seq={last_seq}"),
+    )
+    .await;
+
+    // Mutate mock LS catalog without calling any REST refresh; orchestrator poller must push WS event.
+    *user_status_payload.write().await = json!({
+        "userStatus": {
+            "cascadeModelConfigData": {
+                "clientModelConfigs": [
+                    {
+                        "label": "Gemini 6 Aurora (XHigh)",
+                        "modelOrAlias": { "alias": "gemini-6-aurora-xhigh" },
+                        "isRecommended": true
+                    },
+                    {
+                        "label": "Gemini 4 Neon (High)",
+                        "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M532" }
+                    }
+                ],
+                "defaultOverrideModelConfig": {
+                    "modelOrAlias": { "alias": "gemini-6-aurora-xhigh" }
+                }
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pushed_event = loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for connectors.models_refreshed over /ws/events"
+        );
+        if let Some(frame) = ws.next_text_frame(Duration::from_millis(250)).await {
+            let ev: AuditEvent = serde_json::from_str(&frame).expect("valid AuditEvent frame");
+            if ev.event_type == "connectors.models_refreshed" {
+                break ev;
+            }
+        }
+    };
+
+    assert_eq!(pushed_event.actor, "system");
+    assert_eq!(pushed_event.workspace_id, ws_id);
+    assert_eq!(pushed_event.payload["provider"], "antigravity");
+    assert_eq!(pushed_event.payload["source"], "antigravity_ls");
+    assert_eq!(pushed_event.payload["default_model"], "gemini-6-aurora-xhigh");
+    assert_eq!(pushed_event.payload["model_count"], 2);
+    let pushed_fp = pushed_event.payload["fingerprint"]
+        .as_str()
+        .expect("pushed fingerprint")
+        .to_string();
+    assert_ne!(pushed_fp, fp1);
+    let pushed_refreshed_at = pushed_event.payload["refreshed_at"]
+        .as_str()
+        .expect("pushed refreshed_at");
+    chrono::DateTime::parse_from_rfc3339(pushed_refreshed_at).expect("valid pushed RFC3339");
+
+    // Subsequent REST read without ?refresh=true already reflects the refreshed v2 catalog.
+    let v2 = api_get(addr, "/api/v1/antigravity/models").await;
+    assert_eq!(v2["fingerprint"], pushed_fp);
+    assert_eq!(v2["default_model"], "gemini-6-aurora-xhigh");
+    assert_eq!(
+        v2["models"],
+        json!(["gemini-6-aurora-xhigh", "gemini-4-neon-high"])
+    );
+
+    // No further catalog mutation -> no duplicate connectors.models_refreshed event on subsequent ticks.
+    if let Some(extra_frame) = ws.next_text_frame(Duration::from_millis(220)).await {
+        let ev: AuditEvent = serde_json::from_str(&extra_frame).expect("valid extra frame");
+        assert_ne!(
+            ev.event_type, "connectors.models_refreshed",
+            "unexpected duplicate connectors.models_refreshed event: {ev:?}"
+        );
+    }
+
+    orch_handle.abort();
+    srv_handle.abort();
+    ls_handle.abort();
+
+    // Part B: Mock LS returning 404 on all model endpoints falls back identically to static presets.
+    let (ls404_listener, ls404_addr) = bind_mock().await;
+    let ls404_router = Router::new();
+    let ls404_handle = tokio::spawn(async move {
+        let _ = axum::serve(ls404_listener, ls404_router).await;
+    });
+
+    let store_404 = Store::in_memory().await.unwrap();
+    let (listener_404, addr_404) = bind_mock().await;
+    let (state_404, _cmd_rx_404) = AppState::with_port(store_404, addr_404.port());
+    *state_404.antigravity_session_override.write().await = Some(AntigravitySessionOverride {
+        ls_base_url: Some(format!("http://{ls404_addr}")),
+        csrf_token: Some("csrf-models-404".to_string()),
+        host_project_id: None,
+        host_workspace_root: None,
+        local_discovery_paths: None,
+    });
+    let app_404 = build_app(state_404.clone(), None, None);
+    let srv_404_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener_404, app_404).await;
+    });
+
+    let fallback_models = api_get(addr_404, "/api/v1/antigravity/models").await;
+    assert_eq!(fallback_models["available"], false);
+    assert_eq!(fallback_models["source"], "static_fallback");
+    assert_eq!(
+        fallback_models["default_model"],
+        lokiro_runtime::DEFAULT_ANTIGRAVITY_MODEL
+    );
+    let expected_ids: Vec<Value> = lokiro_runtime::antigravity_preset_model_ids()
+        .into_iter()
+        .map(Value::from)
+        .collect();
+    assert_eq!(fallback_models["models"].as_array().unwrap(), &expected_ids);
+    let runtime_presets = lokiro_runtime::antigravity_model_presets();
+    let fallback_opts = fallback_models["model_options"].as_array().unwrap();
+    assert_eq!(fallback_opts.len(), runtime_presets.len());
+    for (opt, rp) in fallback_opts.iter().zip(runtime_presets.iter()) {
+        assert_eq!(opt["id"], rp.id);
+        assert_eq!(opt["label"], rp.display_name);
+        assert_eq!(opt["mapped_tier"], rp.tier.as_str());
+        assert_eq!(opt["tier"], rp.tier.as_str());
+    }
+
+    let status_404 = api_get(addr_404, "/api/v1/connectors/status?refresh=true").await;
+    let agy_404 = status_404["provider_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "antigravity")
+        .expect("fallback antigravity preset");
+    assert_eq!(agy_404["models"].as_array().unwrap(), &expected_ids);
+    assert_eq!(agy_404["models_source"], "static_fallback");
+    assert!(agy_404["models_fingerprint"].as_str().is_some());
+
+    srv_404_handle.abort();
+    ls404_handle.abort();
+}

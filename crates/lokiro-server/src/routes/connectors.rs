@@ -49,20 +49,68 @@ pub(super) async fn release_lease(State(state): State<AppState>, AxumPath(lease_
 pub(super) struct RuntimeToolHealth { name: &'static str, available: bool, version: Option<String>, path: Option<String>, detail: Option<String> }
 
 /// Structured model preset option serialized on [`ProviderModelPreset::model_options`].
-#[derive(Debug, Serialize)]
-pub(super) struct ProviderModelOption {
-    id: String, label: String, mapped_tier: Option<&'static str>, description: String,
-    #[serde(skip_serializing_if = "Option::is_none")] tier: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")] kind: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")] maps_to: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")] default_effort: Option<ReasoningEffort>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderModelOption {
+    pub id: String,
+    pub label: String,
+    pub mapped_tier: Option<String>,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maps_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-pub(super) struct ProviderModelPreset {
-    provider: AgentProvider, label: &'static str, default_transport: AgentTransport, supported_transports: Vec<AgentTransport>, models: Vec<String>, model_options: Vec<ProviderModelOption>, efforts: Vec<ReasoningEffort>,
-    #[serde(skip_serializing_if = "Option::is_none")] effort_tier_map: Option<BTreeMap<&'static str, &'static str>>,
-    default_model: String, default_effort: Option<ReasoningEffort>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderModelPreset {
+    pub provider: AgentProvider,
+    pub label: String,
+    pub default_transport: AgentTransport,
+    pub supported_transports: Vec<AgentTransport>,
+    pub models: Vec<String>,
+    pub model_options: Vec<ProviderModelOption>,
+    pub efforts: Vec<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort_tier_map: Option<BTreeMap<String, String>>,
+    pub default_model: String,
+    pub default_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_refreshed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_fingerprint: Option<String>,
+}
+
+/// Response returned by `GET /api/v1/antigravity/models`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AntigravityModelsResponse {
+    pub available: bool,
+    pub source: String,
+    pub refreshed_at: DateTime<Utc>,
+    pub fingerprint: String,
+    pub default_model: String,
+    pub default_effort: Option<ReasoningEffort>,
+    pub models: Vec<String>,
+    pub model_options: Vec<ProviderModelOption>,
+    pub efforts: Vec<ReasoningEffort>,
+    pub effort_tier_map: BTreeMap<String, String>,
+    pub preset: ProviderModelPreset,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct RefreshQuery {
+    refresh: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -82,18 +130,33 @@ pub(super) struct WorkspaceConnectorsStatusQuery { refresh: Option<bool> }
 #[derive(Debug, Deserialize)]
 pub(super) struct ConnectorsStatusQuery { workspace_id: Option<String>, workspace_path: Option<String>, refresh: Option<bool> }
 
+pub(super) async fn get_antigravity_models(
+    State(state): State<AppState>,
+    Query(q): Query<RefreshQuery>,
+) -> ApiResult<Json<AntigravityModelsResponse>> {
+    let refresh = q.refresh.unwrap_or(false);
+    let session = resolve_antigravity_session_info(&state).await;
+    let catalog =
+        crate::antigravity_models::resolve_antigravity_model_catalog_for_session(&session, refresh)
+            .await;
+    crate::antigravity_models::observe_antigravity_models_catalog(&state, &catalog).await;
+    Ok(Json(build_antigravity_models_response(&catalog)))
+}
+
 pub(super) async fn get_workspace_connectors_status(
     State(state): State<AppState>, AxumPath(id): AxumPath<String>, Query(q): Query<WorkspaceConnectorsStatusQuery>,
 ) -> ApiResult<Json<ConnectorsStatusResponse>> {
     let refresh = q.refresh.unwrap_or(false);
     let session = resolve_antigravity_session_info(&state).await;
-    let (ws, profiles, (_ls_available, projects)) = tokio::try_join!(
+    let (ws, profiles, (_ls_available, projects), agy_catalog) = tokio::try_join!(
         async { state.store.get_workspace(&id).await.map_err(ApiError::from) },
         async { state.store.list_connector_profiles(&id).await.map_err(ApiError::from) },
         async { Ok::<_, ApiError>(discover_antigravity_projects_from_ls_with_options(&session, refresh).await) },
+        async { Ok::<_, ApiError>(crate::antigravity_models::resolve_antigravity_model_catalog_for_session(&session, refresh).await) },
     )?;
+    crate::antigravity_models::observe_antigravity_models_catalog(&state, &agy_catalog).await;
     let binding = evaluate_workspace_antigravity_binding(&ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
-    Ok(Json(build_connectors_status(Path::new(&binding.normalized_root_path), state.http_port, profiles, Some(&binding), &session, refresh).await))
+    Ok(Json(build_connectors_status(Path::new(&binding.normalized_root_path), state.http_port, profiles, Some(&binding), &session, &agy_catalog, refresh).await))
 }
 
 pub(super) async fn get_global_connectors_status(State(state): State<AppState>, Query(q): Query<ConnectorsStatusQuery>) -> ApiResult<Json<ConnectorsStatusResponse>> {
@@ -111,59 +174,144 @@ pub(super) async fn get_global_connectors_status(State(state): State<AppState>, 
         let profs = state.store.list_connector_profiles(&first.id).await?;
         (PathBuf::from(resolve_local_workspace_root_path(&first.root_path)), profs, Some(first))
     } else { (std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), Vec::new(), None) };
-    let binding = if let Some(ref ws) = ws_opt {
-        let (_ls_available, projects) = discover_antigravity_projects_from_ls_with_options(&session, refresh).await;
-        Some(evaluate_workspace_antigravity_binding(ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref()))
-    } else {
-        None
-    };
-    Ok(Json(build_connectors_status(&root, state.http_port, profiles, binding.as_ref(), &session, refresh).await))
+    let (binding, agy_catalog) = tokio::join!(
+        async {
+            if let Some(ref ws) = ws_opt {
+                let (_ls_available, projects) = discover_antigravity_projects_from_ls_with_options(&session, refresh).await;
+                Some(evaluate_workspace_antigravity_binding(ws, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref()))
+            } else {
+                None
+            }
+        },
+        crate::antigravity_models::resolve_antigravity_model_catalog_for_session(&session, refresh),
+    );
+    crate::antigravity_models::observe_antigravity_models_catalog(&state, &agy_catalog).await;
+    Ok(Json(build_connectors_status(&root, state.http_port, profiles, binding.as_ref(), &session, &agy_catalog, refresh).await))
 }
 
-/// Converts a unified `lokiro-runtime` [`AntigravityModelPreset`] into a [`ProviderModelOption`].
-pub(super) fn build_antigravity_model_option(preset: &AntigravityModelPreset, _all_presets: &[AntigravityModelPreset]) -> ProviderModelOption {
-    let tier_str = preset.tier.as_str();
-    let (kind, maps_to, description) = if preset.is_abstract_tier {
-        let target_text = match tier_str { "pro" => "gemini-4-hydrogen-tiered-xhigh (server pro tier)", "flash" => "gemini-4-hydrogen-tiered-high (server flash tier)", "flash_lite" => "gemini-3.5-flash-lite (Gemini 3.5 Flash Lite)", _ => tier_str };
-        ("tier", Some(target_text.to_string()), format!("{} (default effort: {}); server-managed '{}' tier routes to {target_text}", preset.display_name, preset.default_effort.as_str(), tier_str))
-    } else if preset.map_to_tier_on_create {
-        ("model", Some(format!("{tier_str} (Conversation) / {} (CLI)", preset.id)), format!("{} (default effort: {}); ConversationService maps to '{}' tier and CLI uses '{}'", preset.display_name, preset.default_effort.as_str(), tier_str, preset.id))
-    } else {
-        let fallback_chain = if tier_str == "pro" && preset.id != "gemini-4-neon-high" {
-            "gemini-4-neon-high -> pro".to_string()
-        } else { tier_str.to_string() };
-        (
-            "model", Some(format!("{} (fallback -> {fallback_chain})", preset.id)),
-            format!("{} (default effort: {}); sends concrete model ID '{}' directly and falls back to {fallback_chain} only if rejected", preset.display_name, preset.default_effort.as_str(), preset.id),
-        )
-    };
+fn antigravity_effort_tier_map() -> BTreeMap<String, String> {
+    ANTIGRAVITY_SUPPORTED_EFFORTS
+        .iter()
+        .map(|effort| {
+            (
+                effort.as_str().to_string(),
+                antigravity_tier_for_effort(Some(*effort)).as_str().to_string(),
+            )
+        })
+        .collect()
+}
 
-    ProviderModelOption { id: preset.id.to_string(), label: preset.display_name.to_string(), mapped_tier: Some(tier_str), description, tier: Some(tier_str), kind: Some(kind), maps_to, default_effort: Some(preset.default_effort) }
+/// Converts a discovered or static fallback [`crate::antigravity_models::DiscoveredAntigravityModel`]
+/// into a [`ProviderModelOption`].
+pub(super) fn build_antigravity_model_option(
+    model: &crate::antigravity_models::DiscoveredAntigravityModel,
+) -> ProviderModelOption {
+    let tier_str = model.tier.as_str().to_string();
+    let kind = if model.is_abstract_tier { "tier" } else { "model" }.to_string();
+    ProviderModelOption {
+        id: model.id.clone(),
+        label: model.label.clone(),
+        mapped_tier: Some(tier_str.clone()),
+        description: model.description.clone(),
+        tier: Some(tier_str),
+        kind: Some(kind),
+        maps_to: model.maps_to.clone(),
+        default_effort: Some(model.default_effort),
+        is_default: model.is_default,
+        deprecated: model.deprecated,
+        source: Some(model.source.clone()),
+    }
+}
+
+/// Builds a [`ProviderModelPreset`] for Antigravity from a resolved [`crate::antigravity_models::AntigravityModelCatalog`].
+pub(super) fn build_antigravity_preset_from_catalog(
+    catalog: &crate::antigravity_models::AntigravityModelCatalog,
+) -> ProviderModelPreset {
+    let model_options: Vec<ProviderModelOption> =
+        catalog.models.iter().map(build_antigravity_model_option).collect();
+    let models: Vec<String> = model_options.iter().map(|opt| opt.id.clone()).collect();
+    ProviderModelPreset {
+        provider: AgentProvider::Antigravity,
+        label: "Antigravity (Subscription / CLI)".to_string(),
+        default_transport: AgentTransport::AntigravityConversation,
+        supported_transports: vec![
+            AgentTransport::AntigravityConversation,
+            AgentTransport::McpStreamableHttp,
+            AgentTransport::McpStdio,
+            AgentTransport::AntigravityCli,
+        ],
+        models,
+        model_options,
+        efforts: ANTIGRAVITY_SUPPORTED_EFFORTS.to_vec(),
+        effort_tier_map: Some(antigravity_effort_tier_map()),
+        default_model: catalog.default_model.clone(),
+        default_effort: catalog.default_effort,
+        models_source: Some(catalog.source.clone()),
+        models_refreshed_at: Some(catalog.refreshed_at),
+        models_fingerprint: Some(catalog.fingerprint.clone()),
+    }
+}
+
+/// Builds the dedicated [`AntigravityModelsResponse`] JSON payload from a resolved catalog.
+pub(super) fn build_antigravity_models_response(
+    catalog: &crate::antigravity_models::AntigravityModelCatalog,
+) -> AntigravityModelsResponse {
+    let effort_tier_map = antigravity_effort_tier_map();
+    let preset = build_antigravity_preset_from_catalog(catalog);
+    AntigravityModelsResponse {
+        available: catalog.available,
+        source: catalog.source.clone(),
+        refreshed_at: catalog.refreshed_at,
+        fingerprint: catalog.fingerprint.clone(),
+        default_model: catalog.default_model.clone(),
+        default_effort: catalog.default_effort,
+        models: preset.models.clone(),
+        model_options: preset.model_options.clone(),
+        efforts: preset.efforts.clone(),
+        effort_tier_map,
+        preset,
+    }
 }
 
 /// Builds a [`ProviderModelOption`] for non-Antigravity provider presets.
 pub(super) fn static_model_option(
-    id: &'static str, label: &'static str, mapped_tier: Option<&'static str>, description: &str, default_effort: Option<ReasoningEffort>,
-) -> ProviderModelOption { ProviderModelOption { id: id.to_string(), label: label.to_string(), mapped_tier, description: description.to_string(), tier: mapped_tier, kind: Some("model"), maps_to: None, default_effort, } }
-
-impl ProviderModelPreset {
-    fn with_models_from_options(mut self) -> Self { self.models = self.model_options.iter().map(|opt| opt.id.clone()).collect(); self }
+    id: &str, label: &str, mapped_tier: Option<&str>, description: &str, default_effort: Option<ReasoningEffort>,
+) -> ProviderModelOption {
+    ProviderModelOption {
+        id: id.to_string(),
+        label: label.to_string(),
+        mapped_tier: mapped_tier.map(ToString::to_string),
+        description: description.to_string(),
+        tier: mapped_tier.map(ToString::to_string),
+        kind: Some("model".to_string()),
+        maps_to: None,
+        default_effort,
+        is_default: None,
+        deprecated: None,
+        source: None,
+    }
 }
 
-pub(super) fn default_provider_presets() -> Vec<ProviderModelPreset> {
-    let agy_presets = antigravity_model_presets();
-    let agy_options: Vec<ProviderModelOption> = agy_presets.iter().map(|preset| build_antigravity_model_option(preset, agy_presets)).collect();
-    let agy_effort_tier_map: BTreeMap<&'static str, &'static str> = ANTIGRAVITY_SUPPORTED_EFFORTS.iter().map(|effort| { (effort.as_str(), antigravity_tier_for_effort(Some(*effort)).as_str()) }).collect();
+impl ProviderModelPreset {
+    fn with_models_from_options(mut self) -> Self {
+        self.models = self.model_options.iter().map(|opt| opt.id.clone()).collect();
+        self
+    }
+}
 
+#[allow(dead_code)]
+pub(super) fn default_provider_presets() -> Vec<ProviderModelPreset> {
+    let static_catalog = crate::antigravity_models::static_antigravity_model_catalog();
+    provider_presets_with_antigravity_catalog(&static_catalog)
+}
+
+pub(super) fn provider_presets_with_antigravity_catalog(
+    agy_catalog: &crate::antigravity_models::AntigravityModelCatalog,
+) -> Vec<ProviderModelPreset> {
     vec![
+        build_antigravity_preset_from_catalog(agy_catalog),
         ProviderModelPreset {
-            provider: AgentProvider::Antigravity, label: "Antigravity (Subscription / CLI)", default_transport: AgentTransport::AntigravityConversation,
-            supported_transports: vec![AgentTransport::AntigravityConversation, AgentTransport::McpStreamableHttp, AgentTransport::McpStdio, AgentTransport::AntigravityCli],
-            models: antigravity_preset_model_ids().into_iter().map(ToString::to_string).collect(), model_options: agy_options, efforts: ANTIGRAVITY_SUPPORTED_EFFORTS.to_vec(), effort_tier_map: Some(agy_effort_tier_map),
-            default_model: DEFAULT_ANTIGRAVITY_MODEL.to_string(), default_effort: Some(DEFAULT_ANTIGRAVITY_EFFORT),
-        },
-        ProviderModelPreset {
-            provider: AgentProvider::Codex, label: "Codex (Subscription CLI / App-Server / API)", default_transport: AgentTransport::McpStreamableHttp,
+            provider: AgentProvider::Codex, label: "Codex (Subscription CLI / App-Server / API)".to_string(), default_transport: AgentTransport::McpStreamableHttp,
             supported_transports: vec![AgentTransport::McpStreamableHttp, AgentTransport::McpStdio, AgentTransport::CodexAppServer, AgentTransport::CodexExec, AgentTransport::CodexApi], models: Vec::new(),
             model_options: vec![
                 static_model_option("codex/gpt-6.2-sol", "Codex GPT-6.2 Sol", None, "Default Codex flagship coding model", Some(ReasoningEffort::High)),
@@ -173,28 +321,32 @@ pub(super) fn default_provider_presets() -> Vec<ProviderModelPreset> {
             ],
             efforts: vec![ReasoningEffort::Minimal, ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh, ReasoningEffort::Max],
             effort_tier_map: None, default_model: "codex/gpt-6.2-sol".to_string(), default_effort: Some(ReasoningEffort::High),
+            models_source: None, models_refreshed_at: None, models_fingerprint: None,
         }.with_models_from_options(),
         ProviderModelPreset {
-            provider: AgentProvider::Gemini, label: "Gemini API", default_transport: AgentTransport::GeminiApi, supported_transports: vec![AgentTransport::GeminiApi, AgentTransport::McpStreamableHttp], models: Vec::new(),
+            provider: AgentProvider::Gemini, label: "Gemini API".to_string(), default_transport: AgentTransport::GeminiApi, supported_transports: vec![AgentTransport::GeminiApi, AgentTransport::McpStreamableHttp], models: Vec::new(),
             model_options: vec![
                 static_model_option("gemini-2.5-pro", "Gemini 2.5 Pro", Some("pro"), "Flagship Gemini 2.5 Pro model for complex reasoning and coding", Some(ReasoningEffort::High)),
                 static_model_option(DEFAULT_GEMINI_MODEL, "Gemini 2.5 Flash", Some("flash"), "Fast balanced Gemini 2.5 Flash model (default Gemini API model)", Some(ReasoningEffort::Medium)),
                 static_model_option("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", Some("flash_lite"), "Lightweight ultra-fast Gemini 2.5 Flash-Lite model", Some(ReasoningEffort::Minimal)),
             ],
             efforts: vec![ReasoningEffort::Minimal, ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::Max], effort_tier_map: None, default_model: DEFAULT_GEMINI_MODEL.to_string(), default_effort: Some(ReasoningEffort::Medium),
+            models_source: None, models_refreshed_at: None, models_fingerprint: None,
         }.with_models_from_options(),
         ProviderModelPreset {
-            provider: AgentProvider::Claude, label: "Claude / External MCP", default_transport: AgentTransport::McpStreamableHttp, supported_transports: vec![AgentTransport::McpStreamableHttp, AgentTransport::McpStdio], models: Vec::new(),
+            provider: AgentProvider::Claude, label: "Claude / External MCP".to_string(), default_transport: AgentTransport::McpStreamableHttp, supported_transports: vec![AgentTransport::McpStreamableHttp, AgentTransport::McpStdio], models: Vec::new(),
             model_options: vec![
                 static_model_option("claude-sonnet-4", "Claude Sonnet 4", None, "Balanced Claude Sonnet 4 model (default)", Some(ReasoningEffort::High)),
                 static_model_option("claude-opus-4", "Claude Opus 4", None, "High-capability Claude Opus 4 model", Some(ReasoningEffort::High)),
             ],
             efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::Max], effort_tier_map: None, default_model: "claude-sonnet-4".to_string(), default_effort: Some(ReasoningEffort::High),
+            models_source: None, models_refreshed_at: None, models_fingerprint: None,
         }.with_models_from_options(),
         ProviderModelPreset {
-            provider: AgentProvider::Custom, label: "Custom MCP Client", default_transport: AgentTransport::McpStreamableHttp,
+            provider: AgentProvider::Custom, label: "Custom MCP Client".to_string(), default_transport: AgentTransport::McpStreamableHttp,
             supported_transports: vec![AgentTransport::McpStreamableHttp, AgentTransport::McpStdio, AgentTransport::InProcess], models: vec![], model_options: vec![],
             efforts: vec![ReasoningEffort::Minimal, ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh, ReasoningEffort::Max], effort_tier_map: None, default_model: String::new(), default_effort: None,
+            models_source: None, models_refreshed_at: None, models_fingerprint: None,
         },
     ]
 }
@@ -251,9 +403,12 @@ fn apply_codex_discovery_to_presets(
             mapped_tier: None,
             description,
             tier: None,
-            kind: Some("model"),
+            kind: Some("model".to_string()),
             maps_to: m.upgrade.as_ref().map(|u| format!("upgrade -> {u}")),
             default_effort: m.parsed_default_effort().or(Some(ReasoningEffort::High)),
+            is_default: m.is_default.then_some(true),
+            deprecated: None,
+            source: None,
         });
     }
 
@@ -279,7 +434,8 @@ fn apply_codex_discovery_to_presets(
 }
 
 pub(super) async fn build_connectors_status(
-    root_path: &Path, port: u16, profiles: Vec<ConnectorProfile>, binding: Option<&WorkspaceAntigravityBinding>, session: &AntigravitySessionInfo, refresh: bool,
+    root_path: &Path, port: u16, profiles: Vec<ConnectorProfile>, binding: Option<&WorkspaceAntigravityBinding>, session: &AntigravitySessionInfo,
+    agy_catalog: &crate::antigravity_models::AntigravityModelCatalog, refresh: bool,
 ) -> ConnectorsStatusResponse {
     let (health, codex_discovery) = tokio::join!(
         async {
@@ -306,7 +462,7 @@ pub(super) async fn build_connectors_status(
     } else {
         "Official Codex CLI / App-Server (not detected on PATH)".to_string()
     };
-    let mut provider_presets = default_provider_presets();
+    let mut provider_presets = provider_presets_with_antigravity_catalog(agy_catalog);
     apply_codex_discovery_to_presets(&mut provider_presets, health.codex.available, &codex_discovery);
 
     ConnectorsStatusResponse {
@@ -318,7 +474,8 @@ pub(super) async fn build_connectors_status(
             RuntimeToolHealth { name: "agy", available: health.agy.available, version: health.agy.version, path: health.agy.path.map(|p| p.to_string_lossy().into_owned()), detail: Some("Antigravity CLI (`agy`)".to_string()) },
             RuntimeToolHealth {
                 name: "antigravity-conversation", available: health.antigravity_conversation.available
-                    || (session.ls_base_url.is_some() && session.csrf_token.is_some()),
+                    || (session.ls_base_url.is_some() && session.csrf_token.is_some())
+                    || agy_catalog.available,
                 version: health.antigravity_conversation.version, path: None, detail: Some("Official Antigravity ConversationService (Active Session Env)".to_string()),
             },
         ],
