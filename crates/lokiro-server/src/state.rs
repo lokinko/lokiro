@@ -11,6 +11,68 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use lokiro_runtime::{ AntigravityConversationAdapter, ApprovalDecision, ConversationTurn, LeaseManager, WorktreeInfo, WorktreeManager };
 use lokiro_store::Store;
+use serde::{Deserialize, Serialize};
+
+/// Workflow & workspace execution concurrency and conversation window mode.
+///
+/// PARENT_ROLLUP_SWAP: Replace with `lokiro_core::ExecutionMode` once sibling task `8ae21052`
+/// merges into the parent branch.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// Strict single-slot sequential execution sharing one conversation window across all tasks.
+    #[default]
+    SequentialSingleWindow,
+    /// Legacy concurrent multi-window execution (`max_parallel_steps`, parallel decompose/fork/batch).
+    Parallel,
+}
+
+impl ExecutionMode {
+    /// Returns the canonical `snake_case` string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SequentialSingleWindow => "sequential_single_window",
+            Self::Parallel => "parallel",
+        }
+    }
+
+    /// Returns `true` when strict single-window sequential execution is active.
+    pub const fn is_sequential_single_window(self) -> bool {
+        matches!(self, Self::SequentialSingleWindow)
+    }
+}
+
+impl std::fmt::Display for ExecutionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ExecutionMode {
+    type Err = lokiro_core::LokiroError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sequential_single_window" => Ok(Self::SequentialSingleWindow),
+            "parallel" => Ok(Self::Parallel),
+            other => Err(lokiro_core::LokiroError::Validation(format!(
+                "invalid execution_mode '{other}'; expected 'sequential_single_window' or 'parallel'"
+            ))),
+        }
+    }
+}
+
+/// Incremental context note carried forward across turns in a shared single-window conversation.
+///
+/// PARENT_ROLLUP_SWAP: Align with `lokiro_core` dialogue DTOs once `8ae21052` merges.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IncrementalDialogueNote {
+    pub id: String,
+    pub source_task_id: String,
+    pub source_task_title: String,
+    pub note: String,
+    pub created_at: String,
+}
 
 /// Default maximum number of concurrent two-party merge conflict resolutions (`LOKIRO_MAX_CONCURRENT_CONFLICT_RESOLUTIONS`).
 pub const MAX_CONCURRENT_CONFLICT_RESOLUTIONS: usize = 4;
@@ -40,6 +102,8 @@ pub enum OrchestratorCommand {
     RetryConflictResolution { conflict_id: String, human_guidance: Option<String> },
     /// Synchronize in-memory Turbo mode state for `run_id` and sweep pending approvals when enabled.
     SetRunTurboMode { run_id: String, enabled: bool },
+    /// Synchronize in-memory execution mode for `run_id` and dispatch ready steps if unblocked.
+    SetRunExecutionMode { run_id: String, execution_mode: ExecutionMode },
     /// Sweep and auto-review all pending approvals for a Turbo-enabled `run_id`.
     TurboSweepRun { run_id: String },
     /// Automatically dispatch and execute a persisted To-Do item (`todo_items.id`).
@@ -74,6 +138,14 @@ pub struct SharedConversationSession {
     pub seen_handoff_fingerprints: BTreeMap<String, String>,
     pub seen_supplement_count: usize,
     pub seen_task_ids: Vec<String>,
+    /// Pending incremental context notes queued for injection into subsequent same-window turns.
+    pub pending_incremental_notes: Vec<IncrementalDialogueNote>,
+    /// IDs of incremental dialogue notes already injected into a previous same-window turn.
+    pub delivered_incremental_note_ids: Vec<String>,
+    /// Ordered sequence of task IDs executed inside this single conversation window.
+    pub window_task_sequence: Vec<String>,
+    /// Automatic same-window clarification round count per `task_id` (capped by `MAX_CLARIFICATION_ROUNDS`).
+    pub clarification_rounds_by_task: BTreeMap<String, u32>,
 }
 
 /// Optional explicit Antigravity Language Server session settings (used in isolated tests
@@ -196,6 +268,17 @@ pub struct AppState {
     pub in_flight_todos: Arc<Mutex<HashMap<String, AbortHandle>>>,
     pub git_repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     pub run_lifecycle_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Workspace-level default execution mode cache (`sequential_single_window` default | `parallel`).
+    /// PARENT_ROLLUP_SWAP: Back directly by `workspaces.default_execution_mode` once `8ae21052` merges.
+    pub workspace_execution_modes: Arc<RwLock<HashMap<String, ExecutionMode>>>,
+    /// Run-level execution mode cache (`sequential_single_window` default | `parallel`).
+    /// PARENT_ROLLUP_SWAP: Back directly by `workflow_runs.execution_mode` once `8ae21052` merges.
+    pub run_execution_modes: Arc<RwLock<HashMap<String, ExecutionMode>>>,
+    /// Per-workspace mutex serializing single-window To-Do / sequential executions in the same workspace.
+    pub workspace_window_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Maps active `run_id -> workspace_id` for tracked `in_flight_steps` so single-window dispatch
+    /// can check workspace-wide occupancy under `in_flight_steps` without extra DB lookups.
+    pub in_flight_run_workspaces: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl AppState {
@@ -263,6 +346,10 @@ impl AppState {
             escalated_turbo_approvals: Arc::new(Mutex::new(HashSet::new())),
             pending_runtime_approvals: Arc::new(Mutex::new(HashMap::new())), in_flight_todos: Arc::new(Mutex::new(HashMap::new())), git_repo_locks: Arc::new(Mutex::new(HashMap::new())),
             run_lifecycle_locks: Arc::new(Mutex::new(HashMap::new())),
+            workspace_execution_modes: Arc::new(RwLock::new(HashMap::new())),
+            run_execution_modes: Arc::new(RwLock::new(HashMap::new())),
+            workspace_window_locks: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_run_workspaces: Arc::new(Mutex::new(HashMap::new())),
         };
         (state, orchestrator_rx)
     }
@@ -400,6 +487,9 @@ impl AppState {
                 deferred.remove(&key);
                 if !aborted_tasks.contains(&key.1) { aborted_tasks.push(key.1); }
             }
+            if !aborted_tasks.is_empty() {
+                self.in_flight_run_workspaces.lock().await.remove(run_id);
+            }
             if !aborted_tasks.is_empty()
                 && Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps
             {
@@ -431,10 +521,23 @@ impl AppState {
             batch_extra.remove(&key);
             deferred.remove(&key);
             let removed = removed_handle.is_some() || removed_in_flight;
-            let wake: Vec<String> = if removed
-                && Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps
-            {
-                self.throttled_dispatch_runs.lock().await.drain().collect()
+            if removed && !in_flight.iter().any(|(rid, _)| rid == run_id) {
+                self.in_flight_run_workspaces.lock().await.remove(run_id);
+            }
+            let wake: Vec<String> = if removed {
+                let mut wake_list = Vec::new();
+                let mut throttled = self.throttled_dispatch_runs.lock().await;
+                if throttled.remove(run_id) {
+                    wake_list.push(run_id.to_string());
+                }
+                if Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps {
+                    for rid in throttled.drain() {
+                        if !wake_list.contains(&rid) {
+                            wake_list.push(rid);
+                        }
+                    }
+                }
+                wake_list
             } else {
                 Vec::new()
             };
@@ -511,11 +614,22 @@ impl AppState {
             if deferred.remove(&finished) && !runs.contains(&finished.0) {
                 runs.push(finished.0.clone());
             }
-            if Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps {
+            if !in_flight.iter().any(|(rid, _)| rid == &finished.0) {
+                self.in_flight_run_workspaces.lock().await.remove(&finished.0);
+            }
+            {
                 let mut throttled = self.throttled_dispatch_runs.lock().await;
-                for run_id in throttled.drain() {
-                    if !runs.contains(&run_id) {
-                        runs.push(run_id);
+                if !in_flight.iter().any(|(rid, _)| rid == &finished.0)
+                    && throttled.remove(&finished.0)
+                    && !runs.contains(&finished.0)
+                {
+                    runs.push(finished.0.clone());
+                }
+                if Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps {
+                    for run_id in throttled.drain() {
+                        if !runs.contains(&run_id) {
+                            runs.push(run_id);
+                        }
                     }
                 }
             }
@@ -535,17 +649,37 @@ impl AppState {
             let mut handles = self.in_flight_step_handles.lock().await;
             let mut deferred = self.deferred_redispatch_steps.lock().await;
             let mut runs = Vec::new();
+            let mut finished_runs: HashSet<String> = HashSet::new();
             for key in keys {
                 in_flight.remove(key);
                 batch_extra.remove(key);
                 handles.remove(key);
+                finished_runs.insert(key.0.clone());
                 if deferred.remove(key) && !runs.contains(&key.0) { runs.push(key.0.clone()); }
             }
-            if Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps {
+            {
+                let mut run_ws = self.in_flight_run_workspaces.lock().await;
+                for rid in &finished_runs {
+                    if !in_flight.iter().any(|(r, _)| r == rid) {
+                        run_ws.remove(rid);
+                    }
+                }
+            }
+            {
                 let mut throttled = self.throttled_dispatch_runs.lock().await;
-                for run_id in throttled.drain() {
-                    if !runs.contains(&run_id) {
-                        runs.push(run_id);
+                for rid in &finished_runs {
+                    if !in_flight.iter().any(|(r, _)| r == rid)
+                        && throttled.remove(rid)
+                        && !runs.contains(rid)
+                    {
+                        runs.push(rid.clone());
+                    }
+                }
+                if Self::effective_in_flight_slot_count_locked(&in_flight, &batch_extra) < self.max_parallel_steps {
+                    for run_id in throttled.drain() {
+                        if !runs.contains(&run_id) {
+                            runs.push(run_id);
+                        }
                     }
                 }
             }
@@ -671,6 +805,11 @@ impl AppState {
             if locks.capacity() > 64 && locks.capacity() > locks.len().saturating_mul(4) { locks.shrink_to_fit(); }
         }
         {
+            let mut locks = self.workspace_window_locks.lock().await;
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1 || lock.try_lock().is_err());
+            if locks.capacity() > 64 && locks.capacity() > locks.len().saturating_mul(4) { locks.shrink_to_fit(); }
+        }
+        {
             let mut coalesce = self.run_dispatch_coalesce.lock().unwrap_or_else(|e| e.into_inner());
             coalesce.retain(|_, entry| entry.in_progress || entry.pending_rerun);
             if coalesce.capacity() > 64 && coalesce.capacity() > coalesce.len().saturating_mul(4) { coalesce.shrink_to_fit(); }
@@ -742,6 +881,64 @@ impl AppState {
     pub async fn run_lifecycle_lock(&self, run_id: &str) -> Arc<Mutex<()>> {
         let mut guard = self.run_lifecycle_locks.lock().await;
         guard.entry(run_id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    /// Acquires or creates a per-`workspace_id` single-window mutex used to serialize To-Do and
+    /// single-window critical sections when the workspace runs in `sequential_single_window` mode.
+    pub async fn workspace_window_lock(&self, workspace_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.workspace_window_locks.lock().await;
+        guard.entry(workspace_id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    /// Caches the default [`ExecutionMode`] for `workspace_id` in memory.
+    pub async fn set_workspace_execution_mode(&self, workspace_id: &str, mode: ExecutionMode) {
+        self.workspace_execution_modes
+            .write()
+            .await
+            .insert(workspace_id.to_string(), mode);
+    }
+
+    /// Reads the cached default [`ExecutionMode`] for `workspace_id`, if populated.
+    pub async fn get_workspace_execution_mode_cached(&self, workspace_id: &str) -> Option<ExecutionMode> {
+        self.workspace_execution_modes.read().await.get(workspace_id).copied()
+    }
+
+    /// Caches the active [`ExecutionMode`] for `run_id` in memory.
+    pub async fn set_run_execution_mode(&self, run_id: &str, mode: ExecutionMode) {
+        self.run_execution_modes
+            .write()
+            .await
+            .insert(run_id.to_string(), mode);
+    }
+
+    /// Reads the cached [`ExecutionMode`] for `run_id`, if populated.
+    pub async fn get_run_execution_mode_cached(&self, run_id: &str) -> Option<ExecutionMode> {
+        self.run_execution_modes.read().await.get(run_id).copied()
+    }
+
+    /// Records the owning `workspace_id` for an active `run_id` with in-flight steps.
+    pub async fn register_in_flight_run_workspace(&self, run_id: &str, workspace_id: &str) {
+        self.in_flight_run_workspaces
+            .lock()
+            .await
+            .insert(run_id.to_string(), workspace_id.to_string());
+    }
+
+    /// Returns `true` if `in_flight` currently holds any active step for `run_id` or for any
+    /// other active run belonging to `workspace_id`.
+    pub(crate) async fn has_in_flight_step_for_run_or_workspace_locked(
+        &self,
+        in_flight: &HashSet<(String, String)>,
+        run_id: &str,
+        workspace_id: &str,
+    ) -> bool {
+        if in_flight.iter().any(|(rid, _)| rid == run_id) {
+            return true;
+        }
+        let run_ws = self.in_flight_run_workspaces.lock().await;
+        in_flight.iter().any(|(rid, _)| {
+            run_ws.get(rid).is_some_and(|ws| ws == workspace_id)
+        })
     }
 
     /// Formats a workspace-namespaced shared session scope key so multi-task sessions

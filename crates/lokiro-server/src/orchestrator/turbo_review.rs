@@ -291,7 +291,10 @@ pub(super) async fn review_and_settle_approval_turbo(state: &AppState, approval_
         return;
     };
 
-    if approval.status != ApprovalStatus::Pending || !is_turbo_reviewable_kind(approval.kind) {
+    if approval.status != ApprovalStatus::Pending
+        || !is_turbo_reviewable_kind(approval.kind)
+        || is_dialogue_escalation_approval(&approval)
+    {
         guard.release().await;
         return;
     }
@@ -533,7 +536,9 @@ pub(super) async fn sweep_turbo_pending_approvals_for_run(state: &AppState, run_
     let mut eligible: Vec<ApprovalRequest> = pending
         .into_iter()
         .filter(|a| {
-            a.run_id.as_deref() == Some(run_id) && is_turbo_reviewable_kind(a.kind)
+            a.run_id.as_deref() == Some(run_id)
+                && is_turbo_reviewable_kind(a.kind)
+                && !is_dialogue_escalation_approval(a)
         })
         .collect();
     eligible.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));

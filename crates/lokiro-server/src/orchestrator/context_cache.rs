@@ -4,6 +4,16 @@ use super::*;
 
 pub use lokiro_core::sanitize_context_summary;
 
+/// Canonical single-window session key for all tasks within a sequential workflow run.
+pub fn single_window_run_session_key(run_id: &str) -> String {
+    format!("window:run:{run_id}")
+}
+
+/// Canonical single-window continuity session key persisted at workspace level.
+pub fn single_window_workspace_session_key(workspace_id: &str) -> String {
+    format!("window:ws:{workspace_id}")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(super) struct PersistedSharedSessionV2 {
     #[serde(default = "default_session_schema_version")] pub(super) version: u32,
@@ -14,6 +24,10 @@ pub(super) struct PersistedSharedSessionV2 {
     #[serde(default)] pub(super) seen_handoff_fingerprints: BTreeMap<String, String>,
     #[serde(default)] pub(super) seen_supplement_count: usize,
     #[serde(default)] pub(super) seen_task_ids: Vec<String>,
+    #[serde(default)] pub(super) pending_incremental_notes: Vec<IncrementalDialogueNote>,
+    #[serde(default)] pub(super) delivered_incremental_note_ids: Vec<String>,
+    #[serde(default)] pub(super) window_task_sequence: Vec<String>,
+    #[serde(default)] pub(super) clarification_rounds_by_task: BTreeMap<String, u32>,
     #[serde(default)] pub(super) turns: Vec<ConversationTurn>,
 }
 
@@ -27,12 +41,15 @@ pub(super) async fn load_shared_session(store: &lokiro_store::Store, scope_key: 
             conversation_id: rec.conversation_id, provider: rec.provider, transport: rec.transport, model: rec.model, turns: v2.turns,
             frozen_system_prompt: v2.frozen_system_prompt, prefix_sha256: v2.prefix_sha256, seen_doc_versions: v2.seen_doc_versions, seen_message_ids: v2.seen_message_ids,
             seen_handoff_fingerprints: v2.seen_handoff_fingerprints, seen_supplement_count: v2.seen_supplement_count, seen_task_ids: v2.seen_task_ids,
+            pending_incremental_notes: v2.pending_incremental_notes, delivered_incremental_note_ids: v2.delivered_incremental_note_ids,
+            window_task_sequence: v2.window_task_sequence, clarification_rounds_by_task: v2.clarification_rounds_by_task,
         });
     }
     let turns = serde_json::from_value::<Vec<ConversationTurn>>(rec.turns_json).unwrap_or_default();
     Some(SharedConversationSession {
         conversation_id: rec.conversation_id, provider: rec.provider, transport: rec.transport, model: rec.model, turns, frozen_system_prompt: None, prefix_sha256: None,
         seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(), seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: Vec::new(),
+        pending_incremental_notes: Vec::new(), delivered_incremental_note_ids: Vec::new(), window_task_sequence: Vec::new(), clarification_rounds_by_task: BTreeMap::new(),
     })
 }
 
@@ -538,13 +555,47 @@ pub(super) async fn save_shared_session(store: &lokiro_store::Store, scope_key: 
     let compacted_turns = compact_shared_session_turns(&session.turns, DEFAULT_SHARED_SESSION_RECENT_TURNS, DEFAULT_SHARED_SESSION_MAX_TOKENS);
     let v2 = PersistedSharedSessionV2 {
         version: 2, frozen_system_prompt: session.frozen_system_prompt.clone(), prefix_sha256: session.prefix_sha256.clone(), seen_doc_versions: session.seen_doc_versions.clone(), seen_message_ids: session.seen_message_ids.clone(),
-        seen_handoff_fingerprints: session.seen_handoff_fingerprints.clone(), seen_supplement_count: session.seen_supplement_count, seen_task_ids: session.seen_task_ids.clone(), turns: compacted_turns,
+        seen_handoff_fingerprints: session.seen_handoff_fingerprints.clone(), seen_supplement_count: session.seen_supplement_count, seen_task_ids: session.seen_task_ids.clone(),
+        pending_incremental_notes: session.pending_incremental_notes.clone(), delivered_incremental_note_ids: session.delivered_incremental_note_ids.clone(),
+        window_task_sequence: session.window_task_sequence.clone(), clarification_rounds_by_task: session.clarification_rounds_by_task.clone(),
+        turns: compacted_turns,
     };
     let turns_json = serde_json::to_value(&v2).unwrap_or_else(|_| json!({ "version": 2, "turns": [] }));
     let _ = store.upsert_shared_session(SharedSessionRecord {
             scope_key: scope_key.to_string(), parent_task_id: parent_task_id.to_string(), conversation_id: session.conversation_id.clone(), provider: session.provider,
             transport: session.transport, model: session.model.clone(), turns_json, updated_at: Utc::now(),
         }).await;
+}
+
+/// Loads the single-window shared session for `run_id`, falling back to the workspace continuity
+/// session key (`window:ws:{workspace_id}`) when no run-scoped single-window session exists yet.
+pub(super) async fn load_single_window_session(
+    store: &lokiro_store::Store,
+    workspace_id: &str,
+    run_id: &str,
+) -> Option<SharedConversationSession> {
+    let run_key = single_window_run_session_key(run_id);
+    if let Some(sess) = load_workspace_shared_session(store, workspace_id, Some(run_id), &run_key).await {
+        return Some(sess);
+    }
+    let ws_scope = workspace_shared_scope(workspace_id, None);
+    let ws_key = single_window_workspace_session_key(workspace_id);
+    load_shared_session(store, &ws_scope, &ws_key).await
+}
+
+/// Persists a single-window shared session under both `window:run:{run_id}` and the workspace
+/// continuity key `window:ws:{workspace_id}`.
+pub(super) async fn save_single_window_session(
+    store: &lokiro_store::Store,
+    workspace_id: &str,
+    run_id: &str,
+    session: &SharedConversationSession,
+) {
+    let run_key = single_window_run_session_key(run_id);
+    save_workspace_shared_session(store, workspace_id, Some(run_id), &run_key, session).await;
+    let ws_scope = workspace_shared_scope(workspace_id, None);
+    let ws_key = single_window_workspace_session_key(workspace_id);
+    save_shared_session(store, &ws_scope, &ws_key, session).await;
 }
 
 pub(super) fn append_session_turn_bounded(turns: &mut Vec<ConversationTurn>, user_text: String, assistant_text: String) {

@@ -225,6 +225,7 @@ pub(super) struct LiveTaskPromptBundle {
     pub(super) delivered_doc_versions: BTreeMap<String, i64>,
     pub(super) delivered_message_ids: Vec<String>,
     pub(super) delivered_handoff_fingerprints: BTreeMap<String, String>,
+    pub(super) delivered_incremental_note_ids: Vec<String>,
     pub(super) total_supplement_count: usize,
 }
 
@@ -537,6 +538,119 @@ pub(super) async fn build_live_task_prompt_parts(
         state, workspace_id, workspace_root, run_id, task, working_dir, step_map.get(task.id.as_str()).copied(),
     ).await;
 
+    // Collect undelivered incremental context notes from prior turns in the shared window + task metadata.
+    let mut delivered_incremental_note_ids = prior_session
+        .map(|s| s.delivered_incremental_note_ids.clone())
+        .unwrap_or_default();
+    let prior_delivered_note_set: HashSet<&str> = prior_session
+        .map(|s| s.delivered_incremental_note_ids.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut incremental_note_lines: Vec<String> = Vec::new();
+    let mut seen_note_texts: HashSet<String> = HashSet::new();
+
+    if let Some(prior) = prior_session {
+        for note in &prior.pending_incremental_notes {
+            if prior_delivered_note_set.contains(note.id.as_str()) {
+                continue;
+            }
+            let text_clean = note.note.trim();
+            if text_clean.is_empty() {
+                continue;
+            }
+            let norm = text_clean.to_ascii_lowercase();
+            if seen_note_texts.insert(norm) {
+                incremental_note_lines.push(format!(
+                    "- [From '{}' (`{}`)]: {}",
+                    note.source_task_title,
+                    short_id(&note.source_task_id),
+                    truncate_text_bounded(text_clean, MAX_CHANNEL_MSG_CHARS)
+                ));
+            }
+            if !delivered_incremental_note_ids.iter().any(|id| id == &note.id) {
+                delivered_incremental_note_ids.push(note.id.clone());
+            }
+        }
+    }
+    if let Some(arr) = task.metadata.get("incremental_dialogue_notes").and_then(Value::as_array) {
+        for item in arr {
+            let (note_id_opt, source_label, text_opt) = match item {
+                Value::String(s) => (None, "previous turn".to_string(), Some(s.as_str())),
+                Value::Object(obj) => {
+                    let nid = obj.get("id").and_then(Value::as_str).map(ToString::to_string);
+                    let src = obj
+                        .get("source_task_title")
+                        .or_else(|| obj.get("source_task_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("previous turn")
+                        .to_string();
+                    let txt = obj.get("note").and_then(Value::as_str);
+                    (nid, src, txt)
+                }
+                _ => (None, String::new(), None),
+            };
+            if let Some(ref nid) = note_id_opt
+                && prior_delivered_note_set.contains(nid.as_str())
+            {
+                continue;
+            }
+            if let Some(text_raw) = text_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                let norm = text_raw.to_ascii_lowercase();
+                if seen_note_texts.insert(norm) {
+                    incremental_note_lines.push(format!(
+                        "- [From '{source_label}']: {}",
+                        truncate_text_bounded(text_raw, MAX_CHANNEL_MSG_CHARS)
+                    ));
+                }
+                if let Some(nid) = note_id_opt
+                    && !delivered_incremental_note_ids.iter().any(|id| id == &nid)
+                {
+                    delivered_incremental_note_ids.push(nid);
+                }
+            }
+        }
+    }
+    let incremental_context_section = if incremental_note_lines.is_empty() {
+        String::new()
+    } else {
+        let capped: Vec<String> = incremental_note_lines.into_iter().take(12).collect();
+        format!(
+            "\n\n## Incremental Context From Previous Turns\n{}",
+            capped.join("\n")
+        )
+    };
+
+    // Collect structured adjustment notes when earlier turns revised this task's description/scope.
+    let mut adjusted_task_lines: Vec<String> = Vec::new();
+    if let Some(arr) = task.metadata.get("dialogue_adjustments").and_then(Value::as_array) {
+        for item in arr {
+            let src = item
+                .get("source_task_title")
+                .or_else(|| item.get("source_task_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("previous turn");
+            let rationale = item
+                .get("rationale")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(r) = rationale {
+                adjusted_task_lines.push(format!(
+                    "- [From '{src}']: {}",
+                    truncate_text_bounded(r, MAX_CHANNEL_MSG_CHARS)
+                ));
+            }
+        }
+    }
+    let adjusted_task_notes_section = if adjusted_task_lines.is_empty() {
+        String::new()
+    } else {
+        let capped: Vec<String> = adjusted_task_lines.into_iter().take(8).collect();
+        format!(
+            "\n\n## Adjusted Task Content Notes\nThis task description was updated based on earlier findings in the shared conversation window (original description preserved in metadata):\n{}",
+            capped.join("\n")
+        )
+    };
+
     let hints_root = if working_dir.is_dir() { working_dir } else { workspace_root };
     let scoped_hints_raw = build_scoped_file_hints(hints_root, &task.write_scope, &task.read_scope, SCOPED_FILE_HINTS_MAX_TOKENS);
     let scoped_file_hints_section = if scoped_hints_raw.is_empty() { String::new() } else { format!("\n\n{scoped_hints_raw}") };
@@ -552,12 +666,14 @@ pub(super) async fn build_live_task_prompt_parts(
          Write Scope: {write_scope}\n\
          Visible Peers: {peers}\n\
          Visible Channels: {chans}{scoped_file_hints_section}{scoped_docs_section}\n\
-         {upstream_section}{parent_rollup_section}{recent_messages_section}{resume_checkpoint_section}{revision_section}{subagent_guidance_section}\n\n\
+         {upstream_section}{parent_rollup_section}{recent_messages_section}{resume_checkpoint_section}{incremental_context_section}{adjusted_task_notes_section}{revision_section}{subagent_guidance_section}\n\n\
          {instructions_section}",
         task_id = task.id, workdir = working_dir.display(), title = task.title, desc = task.description,
         write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") }, peers = if visible_peers.is_empty() { "none".to_string() } else { visible_peers.join(", ") },
         chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") }, scoped_file_hints_section = scoped_file_hints_section, scoped_docs_section = scoped_docs_full_section,
-        upstream_section = handoff_full_section, parent_rollup_section = parent_rollup_section, recent_messages_section = recent_messages_full_section, resume_checkpoint_section = resume_checkpoint_section, revision_section = full_revision_section, subagent_guidance_section = subagent_guidance_section, instructions_section = instructions_section,
+        upstream_section = handoff_full_section, parent_rollup_section = parent_rollup_section, recent_messages_section = recent_messages_full_section, resume_checkpoint_section = resume_checkpoint_section,
+        incremental_context_section = incremental_context_section, adjusted_task_notes_section = adjusted_task_notes_section,
+        revision_section = full_revision_section, subagent_guidance_section = subagent_guidance_section, instructions_section = instructions_section,
     );
 
     let delta_prompt = if is_compact_revision {
@@ -567,7 +683,7 @@ pub(super) async fn build_live_task_prompt_parts(
         format!(
             "Continue Lokiro workflow task `{task_id}` (Run `{run_id}`, Agent `{agent_id}`, Workspace `{workspace_id}`).\n\
              Working directory: `{workdir}`\
-             {updated_pinned_section}{scoped_docs_delta_section}{handoff_delta_section}{recent_messages_delta_section}{resume_checkpoint_section}{compact_revision_section}\n\n\
+             {updated_pinned_section}{scoped_docs_delta_section}{handoff_delta_section}{recent_messages_delta_section}{resume_checkpoint_section}{incremental_context_section}{adjusted_task_notes_section}{compact_revision_section}\n\n\
              ## Instructions\n\
              1. Update your changes inside `{workdir}` addressing the feedback above and verify them.\n\
              2. Call `task_submit_handoff(workspace_id=\"{workspace_id}\", run_id=\"{run_id}\", task_id=\"{task_id}\", agent_id=\"{agent_id}\", handoff_summary=...)` when finished.{confirm_note}",
@@ -583,7 +699,7 @@ pub(super) async fn build_live_task_prompt_parts(
              Write Scope: {write_scope}\n\
              Visible Peers: {peers}\n\
              Visible Channels: {chans}{scoped_file_hints_section}{updated_pinned_section}{scoped_docs_delta_section}\n\
-             {handoff_delta_section}{parent_rollup_section}{recent_messages_delta_section}{resume_checkpoint_section}{full_revision_section}{subagent_guidance_section}\n\n\
+             {handoff_delta_section}{parent_rollup_section}{recent_messages_delta_section}{resume_checkpoint_section}{incremental_context_section}{adjusted_task_notes_section}{full_revision_section}{subagent_guidance_section}\n\n\
              {instructions_section}",
             task_id = task.id, workdir = working_dir.display(), title = task.title, desc = task.description, write_scope = if task.write_scope.is_empty() { "unrestricted".to_string() } else { task.write_scope.join(", ") },
             peers = if visible_peers.is_empty() { "none".to_string() } else { visible_peers.join(", ") }, chans = if visible_channels.is_empty() { "none".to_string() } else { visible_channels.join(", ") },
@@ -595,7 +711,7 @@ pub(super) async fn build_live_task_prompt_parts(
 
     LiveTaskPromptBundle {
         effective_system_prefix, prefix_sha256: effective_prefix_sha256, full_prompt, delta_prompt, fallback_full_prompt,
-        delivered_doc_versions, delivered_message_ids, delivered_handoff_fingerprints, total_supplement_count,
+        delivered_doc_versions, delivered_message_ids, delivered_handoff_fingerprints, delivered_incremental_note_ids, total_supplement_count,
     }
 }
 
@@ -971,5 +1087,93 @@ mod tests {
         assert_eq!(b_default.effective_system_prefix, b_custom.effective_system_prefix);
         assert_eq!(b_default.prefix_sha256, b_disabled.prefix_sha256);
         assert_eq!(b_default.prefix_sha256, b_custom.prefix_sha256);
+    }
+
+    #[tokio::test]
+    async fn incremental_dialogue_notes_and_adjusted_task_notes_inject_into_delta_without_mutating_prefix() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, _rx) = AppState::new(store);
+        let now = Utc::now();
+        state.store.create_workspace(Workspace {
+            id: "ws-prompt".into(),
+            name: "Prompt WS".into(),
+            root_path: "/tmp/ws-prompt".into(),
+            description: None,
+            default_isolation: IsolationMode::GitWorktree,
+            default_run_mode: lokiro_core::RunMode::Default,
+            antigravity_project_id: None,
+            created_at: now,
+            updated_at: now,
+        }).await.unwrap();
+
+        let t1 = state.store.create_task(make_prompt_task("t-inc-1", json!({}))).await.unwrap();
+        let t2 = state.store.create_task(make_prompt_task("t-inc-2", json!({
+            "original_description": "Original step 2",
+            "dialogue_adjustments": [{
+                "source_task_id": "t-inc-1",
+                "source_task_title": "Task t-inc-1",
+                "rationale": "Updated endpoint path to /execution-mode"
+            }],
+            "incremental_dialogue_notes": [{
+                "id": "note-meta-1",
+                "source_task_id": "t-inc-1",
+                "source_task_title": "Task t-inc-1",
+                "note": "Keep snake_case JSON across routes",
+                "created_at": "2026-12-23T00:00:00Z"
+            }]
+        }))).await.unwrap();
+
+        let all = vec![t1.clone(), t2.clone()];
+        let ids: Vec<String> = all.iter().map(|t| t.id.clone()).collect();
+        let plan = compile_workflow(&all, &[], &ids, &CompileOptions {
+            entry_task_ids: ids.clone(),
+            include_pinned_context: true,
+        }).unwrap();
+        let (run, _, _) = state.store.start_run("ws-prompt", plan.clone(), "human_director").await.unwrap();
+
+        let b1 = build_live_task_prompt_parts(
+            &state, "ws-prompt", Path::new("/tmp/ws-prompt"), &run.id, "ag-1", &t1, &plan, Path::new("/tmp/wt-1"), None,
+        ).await;
+
+        let prior_sess = SharedConversationSession {
+            conversation_id: "conv-win-1".into(),
+            provider: AgentProvider::Codex,
+            transport: AgentTransport::CodexApi,
+            model: Some("gpt-4.1".into()),
+            turns: Vec::new(),
+            frozen_system_prompt: Some(b1.effective_system_prefix.clone()),
+            prefix_sha256: Some(b1.prefix_sha256.clone()),
+            seen_doc_versions: b1.delivered_doc_versions.clone(),
+            seen_message_ids: Vec::new(),
+            seen_handoff_fingerprints: BTreeMap::new(),
+            seen_supplement_count: 0,
+            seen_task_ids: vec![t1.id.clone()],
+            pending_incremental_notes: vec![IncrementalDialogueNote {
+                id: "note-sess-1".into(),
+                source_task_id: t1.id.clone(),
+                source_task_title: t1.title.clone(),
+                note: "Session-level invariant from step 1".into(),
+                created_at: "2026-12-23T00:00:00Z".into(),
+            }],
+            delivered_incremental_note_ids: Vec::new(),
+            window_task_sequence: vec![t1.id.clone()],
+            clarification_rounds_by_task: BTreeMap::new(),
+        };
+
+        let b2 = build_live_task_prompt_parts(
+            &state, "ws-prompt", Path::new("/tmp/ws-prompt"), &run.id, "ag-2", &t2, &plan, Path::new("/tmp/wt-2"), Some(&prior_sess),
+        ).await;
+
+        assert!(b2.delta_prompt.contains("## Incremental Context From Previous Turns"));
+        assert!(b2.delta_prompt.contains("Session-level invariant from step 1"));
+        assert!(b2.delta_prompt.contains("Keep snake_case JSON across routes"));
+        assert!(b2.delta_prompt.contains("## Adjusted Task Content Notes"));
+        assert!(b2.delta_prompt.contains("Updated endpoint path to /execution-mode"));
+        assert!(b2.delivered_incremental_note_ids.contains(&"note-sess-1".to_string()));
+        assert!(b2.delivered_incremental_note_ids.contains(&"note-meta-1".to_string()));
+
+        // Static prefix remains byte-identical across turns!
+        assert_eq!(b1.effective_system_prefix, b2.effective_system_prefix);
+        assert_eq!(b1.prefix_sha256, b2.prefix_sha256);
     }
 }

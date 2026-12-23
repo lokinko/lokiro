@@ -366,8 +366,11 @@ pub async fn recover_run_with_options(state: &AppState, run_id: &str, force: boo
         let run_id_c = run.id.clone();
         let override_c = run_override.clone();
         let ag_bg = ag_adapter.clone();
+        let is_sequential_bg = resolve_run_execution_mode(state, &run.workspace_id, &run.id)
+            .await
+            .is_sequential_single_window();
         let handle = tokio::spawn(async move {
-            let sem = Arc::new(Semaphore::new(MAX_PARALLEL_DECOMPOSES));
+            let sem = Arc::new(Semaphore::new(if is_sequential_bg { 1 } else { MAX_PARALLEL_DECOMPOSES }));
             let mut join_set: JoinSet<(String, usize)> = JoinSet::new();
 
             if let Some(ag) = ag_bg {
@@ -442,7 +445,9 @@ pub async fn recover_run_with_options(state: &AppState, run_id: &str, force: boo
                         && !matches!(latest.status, lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval)
                     { join_set.abort_all(); break; }
                     let _ = recompile_and_replan_run(&state_c, &run_id_c, &still_decomposing).await;
-                    if use_mock { let _ = dispatch_mock_run(&state_c, &run_id_c).await; } else { let _ = dispatch_live_run(&state_c, &run_id_c).await; }
+                    if !is_sequential_bg {
+                        if use_mock { let _ = dispatch_mock_run(&state_c, &run_id_c).await; } else { let _ = dispatch_live_run(&state_c, &run_id_c).await; }
+                    }
                 }
             }
 
@@ -817,6 +822,7 @@ pub(super) async fn run_watchdog_tick(state: &AppState) {
                 };
                 if !any_in_flight
                     && !run_has_merge_or_conflict_blockers(state, &run.workspace_id, &run.id).await
+                    && !run_has_pending_dialogue_escalation(state, &run.workspace_id, &run.id).await
                 {
                     let has_pending_run_approval = state.store.list_approvals(&run.workspace_id, Some(ApprovalStatus::Pending)).await.unwrap_or_default().iter().any(|a| {
                             a.run_id.as_deref() == Some(run.id.as_str())
@@ -1004,6 +1010,7 @@ pub(super) async fn advance_run_for_in_review_task(state: &AppState, workspace_i
     if let Ok(latest) = state.store.get_task(task_id).await
         && latest.status == TaskStatus::InReview
         && !run_has_merge_or_conflict_blockers(state, workspace_id, run_id).await
+        && !run_has_pending_dialogue_escalation(state, workspace_id, run_id).await
     {
         let _ = state.store.advance_run(run_id).await;
     }
@@ -1047,7 +1054,15 @@ pub(super) async fn coalesced_advance_and_dispatch(
 
         if advance {
             let has_in_flight_merges = run_has_in_flight_merges(state, run_id).await;
-            if !is_run_decomposing(&state.store, run_id).await {
+            let resolved_ws_id = match workspace_id.as_deref() {
+                Some(ws) => Some(ws.to_string()),
+                None => state.store.get_run(run_id).await.ok().map(|r| r.workspace_id),
+            };
+            let has_dialogue_escalation = match resolved_ws_id.as_deref() {
+                Some(ws) => run_has_pending_dialogue_escalation(state, ws, run_id).await,
+                None => false,
+            };
+            if !is_run_decomposing(&state.store, run_id).await && !has_dialogue_escalation {
                 if !has_in_flight_merges
                     && let Err(err) = state.store.advance_run(run_id).await
                 {
@@ -1167,6 +1182,17 @@ pub(super) async fn handle_audit_event(state: &AppState, ev: AuditEvent) {
                 }
             }
         }
+        "run.execution_mode_changed" => {
+            if let Some(ref rid) = ev.run_id
+                && let Some(mode_str) = ev.payload.get("execution_mode").and_then(Value::as_str)
+                && let Ok(mode) = mode_str.parse::<ExecutionMode>()
+            {
+                state.set_run_execution_mode(rid, mode).await;
+                if !mode.is_sequential_single_window() {
+                    coalesced_advance_and_dispatch(state, rid, false, Some(ev.workspace_id.clone()), "run.execution_mode_changed").await;
+                }
+            }
+        }
         "approval.requested" => {
             if let Some(ref rid) = ev.run_id
                 && let Some(approval_id) = ev.payload.get("approval_id").and_then(Value::as_str)
@@ -1221,6 +1247,9 @@ pub(super) async fn handle_approval_resolved(state: &AppState, approval_id: &str
         && let (Some(rid), Some(tid)) = (&approval.run_id, &approval.task_id)
     {
         if continue_with_supplement {
+            if is_dialogue_escalation_approval(&approval) {
+                reset_task_clarification_rounds(state, &approval.workspace_id, rid, tid).await;
+            }
             // Ensure run transitions out of waiting_approval if needed before re-dispatching.
             let _ = state.store.advance_run(rid).await;
             let mut mode = run_dispatch_mode(&state.store, rid).await;

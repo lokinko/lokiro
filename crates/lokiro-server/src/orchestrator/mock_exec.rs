@@ -4,8 +4,26 @@ pub(super) async fn dispatch_mock_run(state: &AppState, run_id: &str) -> LokiroR
     let run = state.store.get_run(run_id).await?;
     if run.status != lokiro_core::RunStatus::Running { return Ok(()); }
 
+    let exec_mode = resolve_run_execution_mode(state, &run.workspace_id, run_id).await;
+    let is_sequential = exec_mode.is_sequential_single_window();
+
+    if is_sequential {
+        if is_run_decomposing(&state.store, run_id).await
+            || run_has_merge_or_conflict_blockers(state, &run.workspace_id, run_id).await
+            || run_has_pending_dialogue_escalation(state, &run.workspace_id, run_id).await
+        {
+            return Ok(());
+        }
+    }
+
     let workspace = state.store.get_workspace(&run.workspace_id).await?;
     let steps = state.store.list_run_steps(run_id).await?;
+    if is_sequential
+        && steps.iter().any(|s| matches!(s.status, TaskStatus::Claimed | TaskStatus::Running))
+    {
+        state.mark_run_throttled(run_id).await;
+        return Ok(());
+    }
     let channels = state.store.list_channels(&run.workspace_id, Some(run_id)).await?;
 
     let decomposing_tasks_for_run = state.store.get_active_decomposing_task_ids(run_id).await.unwrap_or_default();
@@ -40,20 +58,35 @@ pub(super) async fn dispatch_mock_run(state: &AppState, run_id: &str) -> LokiroR
     }
 
     candidates.sort_by(|(_, a), (_, b)| compare_tasks_by_priority(a, b));
+    let total_candidates = candidates.len();
 
-    let max_parallel = state.max_parallel_steps.max(1);
+    let max_parallel = if is_sequential { 1 } else { state.max_parallel_steps.max(1) };
 
     for (step, _task) in candidates {
         let key = (run_id.to_string(), step.task_id.clone());
         {
             let mut in_flight = state.in_flight_steps.lock().await;
-            let batch_extra = state.shared_batch_extra_steps.lock().await;
-            let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
-            if occupied >= max_parallel {
-                state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
-                break;
+            if is_sequential {
+                if state
+                    .has_in_flight_step_for_run_or_workspace_locked(&in_flight, run_id, &run.workspace_id)
+                    .await
+                {
+                    state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
+                    break;
+                }
+            } else {
+                let batch_extra = state.shared_batch_extra_steps.lock().await;
+                let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
+                if occupied >= max_parallel {
+                    state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
+                    break;
+                }
             }
             if !in_flight.insert(key.clone()) { continue; }
+        }
+        state.register_in_flight_run_workspace(run_id, &run.workspace_id).await;
+        if is_sequential && total_candidates > 1 {
+            state.mark_run_throttled(run_id).await;
         }
 
         let state_cloned = state.clone();
@@ -79,6 +112,9 @@ pub(super) async fn dispatch_mock_run(state: &AppState, run_id: &str) -> LokiroR
             }
         });
         state.register_in_flight_step_handle(run_id, &task_id_for_register, handle.abort_handle()).await;
+        if is_sequential {
+            break;
+        }
     }
 
     Ok(())

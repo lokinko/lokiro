@@ -485,6 +485,7 @@ pub(super) async fn run_live_joint_conflict_resolution(
                             conversation_id: cid.clone(), provider: cp_ctx.binding.provider, transport: cp_ctx.binding.transport,
                             model: cp_ctx.binding.telemetry.effective_model.clone(), turns: Vec::new(), frozen_system_prompt: Some(cp_sys_prompt.clone()),
                             prefix_sha256: Some(short_sha256(&cp_sys_prompt)), seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(), seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: vec![cp_task.id.clone()],
+                            pending_incremental_notes: Vec::new(), delivered_incremental_note_ids: Vec::new(), window_task_sequence: Vec::new(), clarification_rounds_by_task: BTreeMap::new(),
                         });
                         sess.conversation_id = cid;
                         sess.turns = turns;
@@ -566,6 +567,7 @@ pub(super) async fn run_live_joint_conflict_resolution(
         let mut sess = in_prior.unwrap_or(SharedConversationSession {
             conversation_id: cid.clone(), provider: in_party.binding.provider, transport: in_party.binding.transport, model: in_party.binding.telemetry.effective_model.clone(), turns: Vec::new(), frozen_system_prompt: Some(in_sys_prompt.clone()),
             prefix_sha256: Some(short_sha256(&in_sys_prompt)), seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(), seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: vec![incoming_task.id.clone()],
+            pending_incremental_notes: Vec::new(), delivered_incremental_note_ids: Vec::new(), window_task_sequence: Vec::new(), clarification_rounds_by_task: BTreeMap::new(),
         });
         sess.conversation_id = cid;
         sess.turns = turns;
@@ -623,6 +625,7 @@ pub(super) async fn run_live_joint_conflict_resolution(
                 conversation_id: cid.clone(), provider: cp_ctx.binding.provider, transport: cp_ctx.binding.transport, model: cp_ctx.binding.telemetry.effective_model.clone(),
                 turns: Vec::new(), frozen_system_prompt: Some(cp_sys_prompt.clone()), prefix_sha256: Some(short_sha256(&cp_sys_prompt)), seen_doc_versions: BTreeMap::new(),
                 seen_message_ids: Vec::new(), seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: vec![cp_task.id.clone()],
+                pending_incremental_notes: Vec::new(), delivered_incremental_note_ids: Vec::new(), window_task_sequence: Vec::new(), clarification_rounds_by_task: BTreeMap::new(),
             });
             sess.conversation_id = cid;
             sess.turns = turns;

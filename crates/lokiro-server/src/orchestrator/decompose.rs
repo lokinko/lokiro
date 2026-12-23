@@ -84,7 +84,17 @@ pub(super) async fn run_top_down_decompose_phase_inner(
     state: &AppState, run: &lokiro_core::WorkflowRun, ws_id: &str, use_mock: bool, run_override: Option<OrchestratorModelOverride>,
 ) -> LokiroResult<usize> {
     let run_id = run.id.as_str();
-    let _ = state.store.append_audit_event(ws_id, Some(run_id), None, None, "run.decomposing_started", "system", json!({ "entry_task_ids": run.compiled_plan.entry_task_ids, "mode": if use_mock { "mock" } else { "live" }, "parallel": true })).await;
+    let exec_mode = resolve_run_execution_mode(state, ws_id, run_id).await;
+    let is_sequential = exec_mode.is_sequential_single_window();
+    let _ = state.store.append_audit_event(
+        ws_id, Some(run_id), None, None, "run.decomposing_started", "system",
+        json!({
+            "entry_task_ids": run.compiled_plan.entry_task_ids,
+            "mode": if use_mock { "mock" } else { "live" },
+            "parallel": !is_sequential,
+            "execution_mode": exec_mode,
+        }),
+    ).await;
 
     let all_tasks = state.store.list_tasks(ws_id, None).await?;
     let all_edges = state.store.list_edges(ws_id).await?;
@@ -165,53 +175,86 @@ pub(super) async fn run_top_down_decompose_phase_inner(
         queued_targets.push((target, job.id));
     }
 
-    // Immediately block decomposing nodes (and their ancestors) while dispatching any already-ready leaves at t=0.
+    // Immediately block decomposing nodes (and their ancestors).
+    // In parallel mode, also pipeline-dispatch any already-ready leaves at t=0;
+    // in sequential_single_window mode, strictly defer leaf dispatch until all decomposition completes
+    // so decomposition and execution share one conversation window without concurrent windows.
     let _ = state.store.replan_run_preserving_progress(run_id, run.compiled_plan.clone(), &still_decomposing).await;
-    if use_mock { let _ = dispatch_mock_run(state, run_id).await; } else { let _ = dispatch_live_run(state, run_id).await; }
-
-    let sem = Arc::new(Semaphore::new(max_parallel_decomposes_from_env()));
-    let mut join_set: JoinSet<(String, LokiroResult<DecomposeTaskOutcome>)> = JoinSet::new();
-
-    for (target, job_id) in queued_targets {
-        let sem_c = Arc::clone(&sem);
-        let state_c = state.clone();
-        let ws_id_c = ws_id.to_string();
-        let run_id_c = run_id.to_string();
-        let override_c = run_override.clone();
-
-        join_set.spawn(async move {
-            let _permit = sem_c.acquire_owned().await;
-            let res = decompose_task_top_down_in_run(&state_c, &ws_id_c, Some(&run_id_c), &target.task_id, target.requested, target.hint.as_deref(), use_mock, override_c.as_ref(), Some(job_id)).await;
-            (target.task_id, res)
-        });
+    if !is_sequential {
+        if use_mock { let _ = dispatch_mock_run(state, run_id).await; } else { let _ = dispatch_live_run(state, run_id).await; }
     }
 
     let mut total_created = 0usize;
-    while let Some(join_res) = join_set.join_next().await {
-        match join_res {
-            Ok((tid, dec_res)) => {
-                still_decomposing.remove(&tid);
-                match dec_res {
-                    Ok(outcome) => { total_created += outcome.created_tasks.len(); }
-                    Err(err) => { tracing::warn!(run_id = %run_id, task_id = %tid, error = %err, "parallel top-down decompose skipped"); }
-                }
-
-                // Stop replanning/dispatching if the run was cancelled or terminated mid-decompose.
-                if let Ok(latest_run) = state.store.get_run(run_id).await
-                    && !matches!(latest_run.status, lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval)
-                { join_set.abort_all(); break; }
-
-                // Incrementally recompile and dispatch newly ready subtasks without waiting for slower branches.
-                let tasks = state.store.list_tasks(ws_id, None).await?;
-                let edges = state.store.list_edges(ws_id).await?;
-                let docs = state.store.list_context_docs(ws_id).await?;
-                let new_plan = compile_workflow_with_docs(
-                    &tasks, &edges, &docs, &run.compiled_plan.entry_task_ids, &CompileOptions { entry_task_ids: run.compiled_plan.entry_task_ids.clone(), include_pinned_context: true },
-                )?;
-                let _ = state.store.replan_run_preserving_progress(run_id, new_plan, &still_decomposing).await;
-                if use_mock { let _ = dispatch_mock_run(state, run_id).await; } else { let _ = dispatch_live_run(state, run_id).await; }
+    if is_sequential {
+        let sem = Arc::new(Semaphore::new(1));
+        for (target, job_id) in queued_targets {
+            let _permit = sem.acquire().await;
+            if let Ok(latest_run) = state.store.get_run(run_id).await
+                && !matches!(latest_run.status, lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval)
+            {
+                let _ = state.store.finish_runtime_job(&job_id, RuntimeJobStatus::Cancelled, Some("run terminated during sequential decompose")).await;
+                break;
             }
-            Err(join_err) => { tracing::warn!(run_id = %run_id, error = %join_err, "decompose task join error"); }
+            let dec_res = decompose_task_top_down_in_run(
+                state, ws_id, Some(run_id), &target.task_id, target.requested, target.hint.as_deref(), use_mock, run_override.as_ref(), Some(job_id),
+            ).await;
+            still_decomposing.remove(&target.task_id);
+            match dec_res {
+                Ok(outcome) => { total_created += outcome.created_tasks.len(); }
+                Err(err) => { tracing::warn!(run_id = %run_id, task_id = %target.task_id, error = %err, "sequential top-down decompose skipped"); }
+            }
+            let tasks = state.store.list_tasks(ws_id, None).await?;
+            let edges = state.store.list_edges(ws_id).await?;
+            let docs = state.store.list_context_docs(ws_id).await?;
+            let new_plan = compile_workflow_with_docs(
+                &tasks, &edges, &docs, &run.compiled_plan.entry_task_ids, &CompileOptions { entry_task_ids: run.compiled_plan.entry_task_ids.clone(), include_pinned_context: true },
+            )?;
+            let _ = state.store.replan_run_preserving_progress(run_id, new_plan, &still_decomposing).await;
+        }
+    } else {
+        let sem = Arc::new(Semaphore::new(max_parallel_decomposes_from_env()));
+        let mut join_set: JoinSet<(String, LokiroResult<DecomposeTaskOutcome>)> = JoinSet::new();
+
+        for (target, job_id) in queued_targets {
+            let sem_c = Arc::clone(&sem);
+            let state_c = state.clone();
+            let ws_id_c = ws_id.to_string();
+            let run_id_c = run_id.to_string();
+            let override_c = run_override.clone();
+
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire_owned().await;
+                let res = decompose_task_top_down_in_run(&state_c, &ws_id_c, Some(&run_id_c), &target.task_id, target.requested, target.hint.as_deref(), use_mock, override_c.as_ref(), Some(job_id)).await;
+                (target.task_id, res)
+            });
+        }
+
+        while let Some(join_res) = join_set.join_next().await {
+            match join_res {
+                Ok((tid, dec_res)) => {
+                    still_decomposing.remove(&tid);
+                    match dec_res {
+                        Ok(outcome) => { total_created += outcome.created_tasks.len(); }
+                        Err(err) => { tracing::warn!(run_id = %run_id, task_id = %tid, error = %err, "parallel top-down decompose skipped"); }
+                    }
+
+                    // Stop replanning/dispatching if the run was cancelled or terminated mid-decompose.
+                    if let Ok(latest_run) = state.store.get_run(run_id).await
+                        && !matches!(latest_run.status, lokiro_core::RunStatus::Running | lokiro_core::RunStatus::WaitingApproval)
+                    { join_set.abort_all(); break; }
+
+                    // Incrementally recompile and dispatch newly ready subtasks without waiting for slower branches.
+                    let tasks = state.store.list_tasks(ws_id, None).await?;
+                    let edges = state.store.list_edges(ws_id).await?;
+                    let docs = state.store.list_context_docs(ws_id).await?;
+                    let new_plan = compile_workflow_with_docs(
+                        &tasks, &edges, &docs, &run.compiled_plan.entry_task_ids, &CompileOptions { entry_task_ids: run.compiled_plan.entry_task_ids.clone(), include_pinned_context: true },
+                    )?;
+                    let _ = state.store.replan_run_preserving_progress(run_id, new_plan, &still_decomposing).await;
+                    if use_mock { let _ = dispatch_mock_run(state, run_id).await; } else { let _ = dispatch_live_run(state, run_id).await; }
+                }
+                Err(join_err) => { tracing::warn!(run_id = %run_id, error = %join_err, "decompose task join error"); }
+            }
         }
     }
 
@@ -459,16 +502,60 @@ pub(super) async fn decompose_task_top_down_inner(
         title = parent.title, desc = parent.description, hint_line = hint.map(|h| format!("Director Hint: {h}\n")).unwrap_or_default(), scoped_docs_section = scoped_docs_section, antigravity_mcp_note = antigravity_mcp_note,
     );
 
-    let full_prompt = format!("{system_prefix}\n\n{delta_prompt}");
+    let exec_mode = match run_id {
+        Some(rid) => resolve_run_execution_mode(state, workspace_id, rid).await,
+        None => resolve_workspace_execution_mode(state, workspace_id).await,
+    };
+    let is_sequential = exec_mode.is_sequential_single_window();
+
+    let prior_single_window = if is_sequential {
+        if let Some(rid) = run_id {
+            load_single_window_session(&state.store, workspace_id, rid)
+                .await
+                .filter(|s| s.provider == binding.provider && s.transport == binding.transport)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (effective_system_prefix, effective_prefix_sha256) = match prior_single_window
+        .as_ref()
+        .and_then(|s| s.frozen_system_prompt.as_ref().map(|p| (p.clone(), s.prefix_sha256.clone())))
+    {
+        Some((frozen, sha)) => {
+            let hash = sha.unwrap_or_else(|| short_sha256(&frozen));
+            (frozen, hash)
+        }
+        None => (system_prefix.clone(), prefix_bundle.prefix_sha256.clone()),
+    };
+    let decompose_session_continuation = prior_single_window
+        .as_ref()
+        .map(|s| SessionContinuation::Resume { session_id: s.conversation_id.clone() });
+    let decompose_history = match binding.transport {
+        AgentTransport::CodexApi | AgentTransport::GeminiApi | AgentTransport::AntigravityConversation => {
+            prior_single_window.as_ref().map(|s| s.turns.clone()).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+
+    let full_prompt = format!("{effective_system_prefix}\n\n{delta_prompt}");
     let (effective_prompt, effective_sys_prompt) = match binding.transport {
         AgentTransport::CodexApi
         | AgentTransport::GeminiApi
-        | AgentTransport::AntigravityConversation => { (delta_prompt.clone(), Some(system_prefix.clone())) }
-        AgentTransport::CodexExec | AgentTransport::CodexAppServer => { (full_prompt.clone(), Some(system_prefix.clone())) }
-        _ => (full_prompt.clone(), Some(system_prefix.clone())),
+        | AgentTransport::AntigravityConversation => { (delta_prompt.clone(), Some(effective_system_prefix.clone())) }
+        AgentTransport::CodexExec | AgentTransport::CodexAppServer => {
+            if decompose_session_continuation.is_some() {
+                (delta_prompt.clone(), Some(effective_system_prefix.clone()))
+            } else {
+                (full_prompt.clone(), Some(effective_system_prefix.clone()))
+            }
+        }
+        _ => (full_prompt.clone(), Some(effective_system_prefix.clone())),
     };
 
-    let mut live_dispatch_payload = json!({ "provider": binding.provider, "transport": binding.transport });
+    let mut live_dispatch_payload = json!({ "provider": binding.provider, "transport": binding.transport, "execution_mode": exec_mode });
     if let Some(obj) = live_dispatch_payload.as_object_mut() { binding.telemetry.write_to_json_object(obj, None); }
     let _ = state.store.append_audit_event(workspace_id, run_id, Some(parent_task_id), Some(&agent_id), "task.decompose_dispatched", "system", live_dispatch_payload).await;
 
@@ -478,15 +565,21 @@ pub(super) async fn decompose_task_top_down_inner(
         state.store.clone(), workspace_id.to_string(), run_id.map(ToString::to_string), parent_task_id.to_string(), agent_id.clone(), "decomposing",
         TelemetryRelayContext { transport: binding.transport, shared: runtime_telemetry.clone(), sync_agent_metadata: false, job_ids: vec![job_id.to_string()] }, false, events_rx,
     );
-    let prompt_for_usage = full_prompt;
+    let prompt_for_usage = full_prompt.clone();
     let step_id_for_usage = format!("decompose-{}", short_id(parent_task_id));
     let mut decompose_meta = parent.metadata.clone();
     let resolved_ws_root =
         enrich_workspace_exec_metadata(state, &mut decompose_meta, workspace_id, workspace_root).await;
+    if let Some(obj) = decompose_meta.as_object_mut() {
+        obj.insert("fallback_full_prompt".to_string(), json!(full_prompt));
+        if is_sequential && binding.transport == AgentTransport::AntigravityConversation {
+            obj.insert("capture_waiting_for_user".to_string(), json!(true));
+        }
+    }
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(), run_id: run_id.map(ToString::to_string), step_id: step_id_for_usage.clone(), agent_id: agent_id.clone(), task: parent.clone(),
-        workspace_root: resolved_ws_root.clone(), working_dir: resolved_ws_root, mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)), prompt: effective_prompt.clone(), system_prompt: effective_sys_prompt, session_continuation: None,
-        cache_key: Some(lokiro_core::derive_prompt_cache_key(workspace_id, &prefix_bundle.prefix_sha256)), conversation_history: Vec::new(),
+        workspace_root: resolved_ws_root.clone(), working_dir: resolved_ws_root, mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)), prompt: effective_prompt.clone(), system_prompt: effective_sys_prompt, session_continuation: decompose_session_continuation,
+        cache_key: Some(lokiro_core::derive_prompt_cache_key(workspace_id, &effective_prefix_sha256)), conversation_history: decompose_history,
         model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: None, metadata: decompose_meta,
     };
 
@@ -517,8 +610,8 @@ pub(super) async fn decompose_task_top_down_inner(
 
     finalize_decompose_outcome(FinalizeDecomposeParams {
         state, workspace_id, run_id, parent: &parent, agent_id: &agent_id, provider: binding.provider, transport: binding.transport, telemetry: &final_telemetry,
-        conversation_id: conv_id, generated_title, summary: outcome.summary, prompt_text: Some(effective_prompt), system_prefix: Some(system_prefix),
-        prefix_sha256: Some(prefix_bundle.prefix_sha256), seen_doc_versions: decompose_seen_doc_versions, existing_children_ids, target_count, recovered: false,
+        conversation_id: conv_id, generated_title, summary: outcome.summary, prompt_text: Some(effective_prompt), system_prefix: Some(effective_system_prefix),
+        prefix_sha256: Some(effective_prefix_sha256), seen_doc_versions: decompose_seen_doc_versions, existing_children_ids, target_count, recovered: false,
     }).await
 }
 
@@ -620,6 +713,12 @@ pub(super) async fn finalize_decompose_outcome(params: FinalizeDecomposeParams<'
         }
     }
 
+    let exec_mode = match run_id {
+        Some(rid) => resolve_run_execution_mode(state, workspace_id, rid).await,
+        None => resolve_workspace_execution_mode(state, workspace_id).await,
+    };
+    let is_sequential = exec_mode.is_sequential_single_window();
+
     // Persist sanitized decomposition understanding & conversation ID onto parent and all newly created subtasks.
     let clean_summary = sanitize_decomposition_summary(&summary, &parent.title, &created_tasks);
     let mut parent_patch = Vec::new();
@@ -629,6 +728,9 @@ pub(super) async fn finalize_decompose_outcome(params: FinalizeDecomposeParams<'
         parent_patch.push(("shared_conversation_id", json!(cid)));
         parent_patch.push(("shared_conversation_provider", json!(provider.as_str())));
         parent_patch.push(("shared_conversation_transport", json!(transport.as_str())));
+        if is_sequential {
+            parent_patch.push(("single_window_conversation_id", json!(cid)));
+        }
     }
     if !parent_patch.is_empty() { merge_task_metadata(state, parent_task_id, &parent_patch).await; }
     if let Some(ref candidate) = generated_title {
@@ -649,21 +751,55 @@ pub(super) async fn finalize_decompose_outcome(params: FinalizeDecomposeParams<'
             child_patch.push(("shared_conversation_id", json!(cid)));
             child_patch.push(("shared_conversation_provider", json!(provider.as_str())));
             child_patch.push(("shared_conversation_transport", json!(transport.as_str())));
+            if is_sequential {
+                child_patch.push(("single_window_conversation_id", json!(cid)));
+            }
         }
         merge_task_metadata(state, &ct.id, &child_patch).await;
         if let Ok(refreshed) = state.store.get_task(&ct.id).await { *ct = refreshed; }
     }
 
     if let Some(ref cid) = conversation_id {
-        let mut turns = Vec::new();
+        let prior_window = if is_sequential && let Some(rid) = run_id {
+            load_single_window_session(&state.store, workspace_id, rid).await
+        } else {
+            None
+        };
+        let mut turns = prior_window.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
         if let Some(pt) = prompt_text {
             append_session_turn_bounded(&mut turns, pt, if clean_summary.is_empty() { summary.clone() } else { clean_summary.clone() });
         }
+        let mut merged_doc_versions = prior_window.as_ref().map(|s| s.seen_doc_versions.clone()).unwrap_or_default();
+        for (k, v) in seen_doc_versions { merged_doc_versions.insert(k, v); }
+        let mut seen_task_ids = prior_window.as_ref().map(|s| s.seen_task_ids.clone()).unwrap_or_default();
+        if !seen_task_ids.iter().any(|id| id == parent_task_id) { seen_task_ids.push(parent_task_id.to_string()); }
+        let mut window_task_sequence = prior_window.as_ref().map(|s| s.window_task_sequence.clone()).unwrap_or_default();
+        let seq_tag = format!("decompose:{parent_task_id}");
+        if !window_task_sequence.iter().any(|s| s == &seq_tag) { window_task_sequence.push(seq_tag); }
+
         let session = SharedConversationSession {
-            conversation_id: cid.clone(), provider, transport, model: effective_model.clone(), turns, frozen_system_prompt: system_prefix, prefix_sha256, seen_doc_versions,
-            seen_message_ids: Vec::new(), seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: vec![parent_task_id.to_string()],
+            conversation_id: cid.clone(), provider, transport, model: effective_model.clone(), turns,
+            frozen_system_prompt: prior_window.as_ref().and_then(|s| s.frozen_system_prompt.clone()).or(system_prefix),
+            prefix_sha256: prior_window.as_ref().and_then(|s| s.prefix_sha256.clone()).or(prefix_sha256),
+            seen_doc_versions: merged_doc_versions,
+            seen_message_ids: prior_window.as_ref().map(|s| s.seen_message_ids.clone()).unwrap_or_default(),
+            seen_handoff_fingerprints: prior_window.as_ref().map(|s| s.seen_handoff_fingerprints.clone()).unwrap_or_default(),
+            seen_supplement_count: prior_window.as_ref().map(|s| s.seen_supplement_count).unwrap_or(0),
+            seen_task_ids,
+            pending_incremental_notes: prior_window.as_ref().map(|s| s.pending_incremental_notes.clone()).unwrap_or_default(),
+            delivered_incremental_note_ids: prior_window.as_ref().map(|s| s.delivered_incremental_note_ids.clone()).unwrap_or_default(),
+            window_task_sequence,
+            clarification_rounds_by_task: prior_window.as_ref().map(|s| s.clarification_rounds_by_task.clone()).unwrap_or_default(),
         };
         save_workspace_shared_session(&state.store, workspace_id, run_id, parent_task_id, &session).await;
+        if is_sequential {
+            if let Some(rid) = run_id {
+                save_single_window_session(&state.store, workspace_id, rid, &session).await;
+            } else {
+                let ws_scope = workspace_shared_scope(workspace_id, None);
+                save_shared_session(&state.store, &ws_scope, &single_window_workspace_session_key(workspace_id), &session).await;
+            }
+        }
     }
 
     let final_count = state.store.count_task_children(workspace_id, parent_task_id).await?;

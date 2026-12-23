@@ -83,9 +83,27 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
     let run = state.store.get_run(run_id).await?;
     if run.status != lokiro_core::RunStatus::Running { return Ok(()); }
 
+    let exec_mode = resolve_run_execution_mode(state, &run.workspace_id, run_id).await;
+    let is_sequential = exec_mode.is_sequential_single_window();
+
+    if is_sequential {
+        if is_run_decomposing(&state.store, run_id).await
+            || run_has_merge_or_conflict_blockers(state, &run.workspace_id, run_id).await
+            || run_has_pending_dialogue_escalation(state, &run.workspace_id, run_id).await
+        {
+            return Ok(());
+        }
+    }
+
     let workspace = state.store.get_workspace(&run.workspace_id).await?;
     let workspace_root = Path::new(&workspace.root_path);
     let steps = state.store.list_run_steps(run_id).await?;
+    if is_sequential
+        && steps.iter().any(|s| matches!(s.status, TaskStatus::Claimed | TaskStatus::Running))
+    {
+        state.mark_run_throttled(run_id).await;
+        return Ok(());
+    }
     let decomposing_tasks_for_run = state.store.get_active_decomposing_task_ids(run_id).await.unwrap_or_default();
 
     let ready_steps: Vec<_> = steps.into_iter().filter(|s| { s.status == TaskStatus::Ready && !decomposing_tasks_for_run.contains(&s.task_id) }).collect();
@@ -159,23 +177,29 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
     let mut resumable_groups: HashMap<SiblingGroupKey, Vec<Candidate>> = HashMap::new();
     let mut individuals: Vec<Candidate> = Vec::new();
 
-    for c in candidates {
-        if c.binding.adapter.is_some()
-            && c.task.created_by_type == TaskAuthorType::Agent
-            && shared_conversation_enabled(&c.task)
-            && let Some(ref pid) = c.task.parent_task_id
-        {
-            let gkey = SiblingGroupKey { parent_id: pid.clone(), provider: c.binding.provider, transport: c.binding.transport, model: c.binding.model.clone(), effort: c.binding.effort };
-            if is_single_prompt_batch_transport(c.binding.transport)
-                && explicit_shared_batch_enabled(&c.task)
+    if is_sequential {
+        // Strict sequential single-window mode: never bundle into SharedBatch or concurrent
+        // ResumableChain; rank all ready tasks by priority and dispatch strictly ONE at a time.
+        individuals = candidates;
+    } else {
+        for c in candidates {
+            if c.binding.adapter.is_some()
+                && c.task.created_by_type == TaskAuthorType::Agent
+                && shared_conversation_enabled(&c.task)
+                && let Some(ref pid) = c.task.parent_task_id
             {
-                batch_groups.entry(gkey).or_default().push(c);
-                continue;
+                let gkey = SiblingGroupKey { parent_id: pid.clone(), provider: c.binding.provider, transport: c.binding.transport, model: c.binding.model.clone(), effort: c.binding.effort };
+                if is_single_prompt_batch_transport(c.binding.transport)
+                    && explicit_shared_batch_enabled(&c.task)
+                {
+                    batch_groups.entry(gkey).or_default().push(c);
+                    continue;
+                }
+                let serial_resume = c.task.metadata.get("shared_conversation_mode").and_then(Value::as_str).is_some_and(|m| m == "serial_resume");
+                if is_resumable_transport(c.binding.transport) && serial_resume { resumable_groups.entry(gkey).or_default().push(c); continue; }
             }
-            let serial_resume = c.task.metadata.get("shared_conversation_mode").and_then(Value::as_str).is_some_and(|m| m == "serial_resume");
-            if is_resumable_transport(c.binding.transport) && serial_resume { resumable_groups.entry(gkey).or_default().push(c); continue; }
+            individuals.push(c);
         }
-        individuals.push(c);
     }
 
     // Move singleton single-prompt groups to individuals; keep >=2 explicit `shared_batch` siblings together.
@@ -247,7 +271,8 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         (task_id_for_register, handle.abort_handle())
     };
 
-    let max_parallel = state.max_parallel_steps.max(1);
+    let max_parallel = if is_sequential { 1 } else { state.max_parallel_steps.max(1) };
+    let total_units = dispatch_units.len();
 
     for unit in dispatch_units {
         match unit {
@@ -376,16 +401,33 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                 let key = (run_id.to_string(), item.step.task_id.clone());
                 {
                     let mut in_flight = state.in_flight_steps.lock().await;
-                    let batch_extra = state.shared_batch_extra_steps.lock().await;
-                    let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
-                    if occupied >= max_parallel {
-                        state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
-                        break;
+                    if is_sequential {
+                        if state
+                            .has_in_flight_step_for_run_or_workspace_locked(&in_flight, run_id, &run.workspace_id)
+                            .await
+                        {
+                            state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
+                            break;
+                        }
+                    } else {
+                        let batch_extra = state.shared_batch_extra_steps.lock().await;
+                        let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
+                        if occupied >= max_parallel {
+                            state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
+                            break;
+                        }
                     }
                     if !in_flight.insert(key.clone()) { continue; }
                 }
+                state.register_in_flight_run_workspace(run_id, &run.workspace_id).await;
+                if is_sequential && total_units > 1 {
+                    state.mark_run_throttled(run_id).await;
+                }
                 let (tid, abort_h) = spawn_individual(item, key);
                 state.register_in_flight_step_handle(run_id, &tid, abort_h).await;
+                if is_sequential {
+                    break;
+                }
             }
         }
     }
@@ -586,6 +628,7 @@ async fn persist_live_conversation_checkpoint(
                 conversation_id: cid.to_string(), provider: runtime.provider, transport: runtime.transport, model: runtime.model.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
                 turns: Vec::new(), frozen_system_prompt: None, prefix_sha256: None, seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(),
                 seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: vec![tid.to_string()],
+                pending_incremental_notes: Vec::new(), delivered_incremental_note_ids: Vec::new(), window_task_sequence: Vec::new(), clarification_rounds_by_task: BTreeMap::new(),
             },
         };
         save_workspace_shared_session(store, workspace_id, run_id, &task_session_key, &session).await;
@@ -1235,6 +1278,271 @@ pub(super) async fn execute_live_step_with_session(
     ).await
 }
 
+pub(super) struct ResolvedStepSession {
+    pub(super) compatible_session: Option<SharedConversationSession>,
+    pub(super) session_continuation: Option<SessionContinuation>,
+    pub(super) session_strategy: &'static str,
+    pub(super) lock_key: Option<String>,
+    pub(super) session_key: Option<String>,
+}
+
+/// Resolves the conversation session and continuation strategy for a live step.
+///
+/// - In [`ExecutionMode::SequentialSingleWindow`], every phase (decompose -> leaf #1 -> leaf #2 ->
+///   parent roll-up -> clarification turns) shares the unified single-window key `window:run:{run_id}`
+///   (with workspace continuity fallback `window:ws:{workspace_id}`) and ALWAYS uses
+///   [`SessionContinuation::Resume`] (never `Fork`).
+/// - In [`ExecutionMode::Parallel`], preserves the legacy 4-tier task/serial/fork/rollup resolution.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_step_session(
+    state: &AppState,
+    workspace_id: &str,
+    run_id: &str,
+    task: &TaskNode,
+    binding: &ResolvedLiveBinding,
+    session_parent_override: Option<&str>,
+    exec_mode: ExecutionMode,
+) -> ResolvedStepSession {
+    let task_session_key = format!("task:{}", task.id);
+    let is_compatible_resumable = |s: &SharedConversationSession| -> bool {
+        s.provider == binding.provider
+            && is_resumable_transport(s.transport)
+            && (s.transport == binding.transport
+                || matches!(
+                    (s.transport, binding.transport),
+                    (AgentTransport::CodexExec, AgentTransport::CodexExec)
+                        | (AgentTransport::CodexAppServer, AgentTransport::CodexAppServer)
+                        | (AgentTransport::CodexApi, AgentTransport::CodexApi)
+                        | (AgentTransport::GeminiApi, AgentTransport::GeminiApi)
+                ))
+    };
+    let is_compatible_single_window = |s: &SharedConversationSession| -> bool {
+        if binding.transport == AgentTransport::AntigravityConversation {
+            s.provider == AgentProvider::Antigravity
+                && s.transport == AgentTransport::AntigravityConversation
+        } else {
+            is_compatible_resumable(s)
+        }
+    };
+
+    let load_compatible_meta_session = || -> Option<SharedConversationSession> {
+        let meta_conv_id = task
+            .metadata
+            .get("single_window_conversation_id")
+            .or_else(|| task.metadata.get("shared_conversation_id"))
+            .or_else(|| task.metadata.get("parent_conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let meta_provider_ok = task
+            .metadata
+            .get("shared_conversation_provider")
+            .and_then(Value::as_str)
+            .is_none_or(|p| p == binding.provider.as_str());
+        let meta_transport_ok = task
+            .metadata
+            .get("shared_conversation_transport")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t == binding.transport.as_str());
+        if !(meta_provider_ok && meta_transport_ok) {
+            return None;
+        }
+        Some(SharedConversationSession {
+            conversation_id: meta_conv_id.to_string(),
+            provider: binding.provider,
+            transport: binding.transport,
+            model: binding.model.clone(),
+            turns: Vec::new(),
+            frozen_system_prompt: None,
+            prefix_sha256: None,
+            seen_doc_versions: BTreeMap::new(),
+            seen_message_ids: Vec::new(),
+            seen_handoff_fingerprints: BTreeMap::new(),
+            seen_supplement_count: 0,
+            seen_task_ids: Vec::new(),
+            pending_incremental_notes: Vec::new(),
+            delivered_incremental_note_ids: Vec::new(),
+            window_task_sequence: Vec::new(),
+            clarification_rounds_by_task: BTreeMap::new(),
+        })
+    };
+
+    let load_latest_job_session = || async {
+        let job = state
+            .store
+            .find_latest_runtime_job_for_task(workspace_id, &task.id, Some(RuntimeJobKind::Step))
+            .await
+            .ok()
+            .flatten()?;
+        let cid = job
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let provider_ok = job.provider.is_none_or(|p| p == binding.provider);
+        let transport_ok = job.transport.is_none_or(|t| t == binding.transport);
+        if !(provider_ok && transport_ok) {
+            return None;
+        }
+        Some(SharedConversationSession {
+            conversation_id: cid.to_string(),
+            provider: binding.provider,
+            transport: binding.transport,
+            model: job.model.or_else(|| binding.model.clone()),
+            turns: Vec::new(),
+            frozen_system_prompt: None,
+            prefix_sha256: None,
+            seen_doc_versions: BTreeMap::new(),
+            seen_message_ids: Vec::new(),
+            seen_handoff_fingerprints: BTreeMap::new(),
+            seen_supplement_count: 0,
+            seen_task_ids: vec![task.id.clone()],
+            pending_incremental_notes: Vec::new(),
+            delivered_incremental_note_ids: Vec::new(),
+            window_task_sequence: Vec::new(),
+            clarification_rounds_by_task: BTreeMap::new(),
+        })
+    };
+
+    if exec_mode.is_sequential_single_window() {
+        let window_run_key = single_window_run_session_key(run_id);
+        let window_ws_lock_key = single_window_workspace_session_key(workspace_id);
+        let supports_window_resume = is_resumable_transport(binding.transport)
+            || binding.transport == AgentTransport::AntigravityConversation;
+
+        if supports_window_resume {
+            let loaded = load_single_window_session(&state.store, workspace_id, run_id)
+                .await
+                .filter(is_compatible_single_window);
+            let loaded = match loaded {
+                Some(s) => Some(s),
+                None => load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key)
+                    .await
+                    .filter(is_compatible_single_window),
+            };
+            let loaded = match loaded {
+                Some(s) => Some(s),
+                None => load_compatible_meta_session().filter(is_compatible_single_window),
+            };
+            let loaded = match loaded {
+                Some(s) => Some(s),
+                None => load_latest_job_session().await.filter(is_compatible_single_window),
+            };
+
+            if let Some(sess) = loaded {
+                return ResolvedStepSession {
+                    session_continuation: Some(SessionContinuation::Resume {
+                        session_id: sess.conversation_id.clone(),
+                    }),
+                    compatible_session: Some(sess),
+                    session_strategy: "single_window_resume",
+                    lock_key: Some(window_ws_lock_key),
+                    session_key: Some(window_run_key),
+                };
+            }
+        }
+
+        return ResolvedStepSession {
+            compatible_session: None,
+            session_continuation: None,
+            session_strategy: "single_window_init",
+            lock_key: Some(window_ws_lock_key),
+            session_key: Some(window_run_key),
+        };
+    }
+
+    let mut compatible_session: Option<SharedConversationSession> = None;
+    let mut session_continuation: Option<SessionContinuation> = None;
+    let mut session_strategy = "fresh_shared_prefix";
+    let mut lock_key: Option<String> = None;
+    let mut session_key: Option<String> = None;
+
+    if binding.transport == AgentTransport::AntigravityConversation && shared_conversation_enabled(task) {
+        let prior_ag_session =
+            load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key)
+                .await
+                .filter(|s| {
+                    s.provider == AgentProvider::Antigravity
+                        && s.transport == AgentTransport::AntigravityConversation
+                });
+        let prior_ag_session = match prior_ag_session {
+            Some(s) => Some(s),
+            None => load_latest_job_session().await,
+        };
+        if let Some(s) = prior_ag_session {
+            session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
+            compatible_session = Some(s);
+            session_strategy = "task_resume";
+            session_key = Some(task_session_key.clone());
+        }
+    } else if is_resumable_transport(binding.transport) && shared_conversation_enabled(task) {
+        // Priority 1: Own task revision/checkpoint resume (task:<task_id>).
+        let own_sess =
+            load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key)
+                .await
+                .filter(is_compatible_resumable);
+        let own_sess = match own_sess {
+            Some(s) => Some(s),
+            None => load_latest_job_session().await.filter(is_compatible_resumable),
+        };
+        if let Some(own_sess) = own_sess {
+            session_continuation = Some(SessionContinuation::Resume { session_id: own_sess.conversation_id.clone() });
+            compatible_session = Some(own_sess);
+            session_strategy = "task_resume";
+            lock_key = Some(task_session_key.clone());
+            session_key = Some(task_session_key.clone());
+        } else if let Some(pid) = session_parent_override {
+            // Priority 2: Explicit serial sibling resume (when shared_conversation_mode == "serial_resume").
+            let loaded = load_workspace_shared_session(&state.store, workspace_id, Some(run_id), pid)
+                .await
+                .or_else(load_compatible_meta_session)
+                .filter(is_compatible_resumable);
+            if let Some(s) = loaded {
+                session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
+                compatible_session = Some(s);
+                session_strategy = "serial_sibling_resume";
+                session_key = Some(pid.to_string());
+            }
+        } else if task.created_by_type == TaskAuthorType::Agent {
+            // Priority 3: Parallel Fork from immutable parent decompose anchor (no parent lock!).
+            if let Some(ref pid) = task.parent_task_id {
+                let loaded = load_workspace_shared_session(&state.store, workspace_id, Some(run_id), pid)
+                    .await
+                    .or_else(load_compatible_meta_session)
+                    .filter(is_compatible_resumable);
+                if let Some(s) = loaded {
+                    session_continuation = Some(SessionContinuation::Fork { session_id: s.conversation_id.clone() });
+                    compatible_session = Some(s);
+                    session_strategy = "parent_fork";
+                    session_key = Some(pid.clone());
+                }
+            }
+        } else {
+            // Priority 4: Human parent roll-up resuming its own decompose anchor session.
+            let loaded =
+                load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task.id)
+                    .await
+                    .or_else(load_compatible_meta_session)
+                    .filter(is_compatible_resumable);
+            if let Some(s) = loaded {
+                session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
+                compatible_session = Some(s);
+                session_strategy = "parent_rollup_resume";
+                lock_key = Some(task.id.clone());
+                session_key = Some(task.id.clone());
+            }
+        }
+    }
+
+    ResolvedStepSession {
+        compatible_session,
+        session_continuation,
+        session_strategy,
+        lock_key,
+        session_key,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_live_step_with_session_and_binding(
     state: &AppState, workspace_id: &str, workspace_root: &Path, run_id: &str, compiled_plan: &CompiledPlan, step_id: &str, task_id: &str, session_parent_override: Option<&str>,
@@ -1250,7 +1558,7 @@ async fn execute_live_step_with_session_and_binding(
         }
     };
 
-    let Some(adapter) = binding.adapter else {
+    let Some(adapter) = binding.adapter.as_ref() else {
         let _ = state.store.append_audit_event(
                 workspace_id, Some(run_id), Some(task_id), None, "orchestrator.awaiting_mcp_agent", "system",
                 json!({ "provider": binding.provider, "transport": binding.transport, "reason": binding.fallback_reason, "mcp_url": format!("http://127.0.0.1:{}/mcp", state.http_port) }),
@@ -1258,118 +1566,37 @@ async fn execute_live_step_with_session_and_binding(
         return Ok(());
     };
 
+    let exec_mode = resolve_run_execution_mode(state, workspace_id, run_id).await;
+    let is_sequential = exec_mode.is_sequential_single_window();
     let task_session_key = format!("task:{}", task.id);
-    let is_compatible_session = |s: &SharedConversationSession| -> bool {
-        s.provider == binding.provider
-            && is_resumable_transport(s.transport)
-            && (s.transport == binding.transport
-                || matches!(
-                    (s.transport, binding.transport),
-                    (AgentTransport::CodexExec, AgentTransport::CodexExec)
-                        | (AgentTransport::CodexAppServer, AgentTransport::CodexAppServer)
-                        | (AgentTransport::CodexApi, AgentTransport::CodexApi)
-                        | (AgentTransport::GeminiApi, AgentTransport::GeminiApi)
-                ))
-    };
 
-    let load_compatible_meta_session = || -> Option<SharedConversationSession> {
-        let meta_conv_id = task.metadata.get("shared_conversation_id").or_else(|| task.metadata.get("parent_conversation_id")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
-        let meta_provider_ok = task.metadata.get("shared_conversation_provider").and_then(Value::as_str).is_none_or(|p| p == binding.provider.as_str());
-        let meta_transport_ok = task.metadata.get("shared_conversation_transport").and_then(Value::as_str).is_none_or(|t| t == binding.transport.as_str());
-        if !(meta_provider_ok && meta_transport_ok) { return None; }
-        Some(SharedConversationSession {
-            conversation_id: meta_conv_id.to_string(), provider: binding.provider, transport: binding.transport, model: binding.model.clone(), turns: Vec::new(),
-            frozen_system_prompt: None, prefix_sha256: None, seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(), seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: Vec::new(),
-        })
-    };
+    let resolved_session = resolve_step_session(
+        state,
+        workspace_id,
+        run_id,
+        &task,
+        &binding,
+        session_parent_override,
+        exec_mode,
+    )
+    .await;
+    let ResolvedStepSession {
+        mut compatible_session,
+        mut session_continuation,
+        session_strategy,
+        lock_key,
+        session_key,
+    } = resolved_session;
 
-    let load_latest_job_session = || async {
-        let job = state.store.find_latest_runtime_job_for_task(workspace_id, &task.id, Some(RuntimeJobKind::Step)).await.ok().flatten()?;
-        let cid = job.conversation_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-        let provider_ok = job.provider.is_none_or(|p| p == binding.provider);
-        let transport_ok = job.transport.is_none_or(|t| t == binding.transport);
-        if !(provider_ok && transport_ok) { return None; }
-        Some(SharedConversationSession {
-            conversation_id: cid.to_string(), provider: binding.provider, transport: binding.transport, model: job.model.or_else(|| binding.model.clone()), turns: Vec::new(),
-            frozen_system_prompt: None, prefix_sha256: None, seen_doc_versions: BTreeMap::new(), seen_message_ids: Vec::new(), seen_handoff_fingerprints: BTreeMap::new(), seen_supplement_count: 0, seen_task_ids: vec![task.id.clone()],
-        })
-    };
-
-    let mut compatible_session: Option<SharedConversationSession> = None;
-    let mut session_continuation: Option<SessionContinuation> = None;
-    let mut session_strategy = "fresh_shared_prefix";
-    let mut lock_key: Option<String> = None;
-    let mut session_key: Option<String> = None;
-
-    if binding.transport == AgentTransport::AntigravityConversation && shared_conversation_enabled(&task) {
-        let prior_ag_session = load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key)
-            .await
-            .filter(|s| s.provider == AgentProvider::Antigravity && s.transport == AgentTransport::AntigravityConversation);
-        let prior_ag_session = match prior_ag_session {
-            Some(s) => Some(s),
-            None => load_latest_job_session().await,
-        };
-        if let Some(s) = prior_ag_session {
-            session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
-            compatible_session = Some(s);
-            session_strategy = "task_resume";
-            session_key = Some(task_session_key.clone());
-        }
-    } else if is_resumable_transport(binding.transport) && shared_conversation_enabled(&task) {
-        // Priority 1: Own task revision/checkpoint resume (task:<task_id>).
-        let own_sess = load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key)
-            .await
-            .filter(is_compatible_session);
-        let own_sess = match own_sess {
-            Some(s) => Some(s),
-            None => load_latest_job_session().await.filter(is_compatible_session),
-        };
-        if let Some(own_sess) = own_sess {
-            session_continuation = Some(SessionContinuation::Resume { session_id: own_sess.conversation_id.clone() });
-            compatible_session = Some(own_sess);
-            session_strategy = "task_resume";
-            lock_key = Some(task_session_key.clone());
-            session_key = Some(task_session_key.clone());
-        } else if let Some(pid) = session_parent_override {
-            // Priority 2: Explicit serial sibling resume (when shared_conversation_mode == "serial_resume").
-            let loaded =
-                load_workspace_shared_session(&state.store, workspace_id, Some(run_id), pid).await.or_else(load_compatible_meta_session).filter(is_compatible_session);
-            if let Some(s) = loaded {
-                session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
-                compatible_session = Some(s);
-                session_strategy = "serial_sibling_resume";
-                session_key = Some(pid.to_string());
-            }
-        } else if task.created_by_type == TaskAuthorType::Agent {
-            // Priority 3: Parallel Fork from immutable parent decompose anchor (no parent lock!).
-            if let Some(ref pid) = task.parent_task_id {
-                let loaded =
-                    load_workspace_shared_session(&state.store, workspace_id, Some(run_id), pid).await.or_else(load_compatible_meta_session).filter(is_compatible_session);
-                if let Some(s) = loaded {
-                    session_continuation = Some(SessionContinuation::Fork { session_id: s.conversation_id.clone() });
-                    compatible_session = Some(s);
-                    session_strategy = "parent_fork";
-                    session_key = Some(pid.clone());
-                }
-            }
-        } else {
-            // Priority 4: Human parent roll-up resuming its own decompose anchor session.
-            let loaded =
-                load_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task.id).await.or_else(load_compatible_meta_session).filter(is_compatible_session);
-            if let Some(s) = loaded {
-                session_continuation = Some(SessionContinuation::Resume { session_id: s.conversation_id.clone() });
-                compatible_session = Some(s);
-                session_strategy = "parent_rollup_resume";
-                lock_key = Some(task.id.clone());
-                session_key = Some(task.id.clone());
-            }
-        }
-    }
-
-    // Acquire per-workspace session lock only when resuming a mutable session (not for parallel parent_fork).
+    // Acquire per-workspace session lock when resuming a mutable session or executing in single-window mode.
     let _session_guard = if session_parent_override.is_none()
         && let Some(ref lk) = lock_key
-    { let lock = state.workspace_parent_session_lock(workspace_id, Some(run_id), lk).await; Some(lock.lock_owned().await) } else { None };
+    {
+        let lock = state.workspace_parent_session_lock(workspace_id, Some(run_id), lk).await;
+        Some(lock.lock_owned().await)
+    } else {
+        None
+    };
 
     let inherited_from_parent = session_continuation.is_some();
 
@@ -1401,7 +1628,7 @@ async fn execute_live_step_with_session_and_binding(
             id: String::new(), workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), task_id: task_id.to_string(), job_kind: RuntimeJobKind::Step,
             status: RuntimeJobStatus::Running, provider: Some(binding.provider), transport: Some(binding.transport), agent_id: Some(agent_id.clone()), conversation_id: None,
             model: binding.telemetry.effective_model.clone(), effort: binding.effort, attempt_count: 1, last_error: None,
-            payload_json: json!({ "step_id": step_id, "session_key": session_key, "phase": step_phase, "step_role": step_role, "child_task_ids": child_task_ids, "session_strategy": session_strategy }),
+            payload_json: json!({ "step_id": step_id, "session_key": session_key, "phase": step_phase, "step_role": step_role, "child_task_ids": child_task_ids, "session_strategy": session_strategy, "execution_mode": exec_mode }),
             started_at: Utc::now(), updated_at: Utc::now(), finished_at: None,
         }).await?;
 
@@ -1418,7 +1645,7 @@ async fn execute_live_step_with_session_and_binding(
 
     let mut dispatch_payload = json!({
         "provider": binding.provider, "transport": binding.transport, "agent_id": agent_id, "phase": step_phase, "step_role": step_role, "child_task_ids": child_task_ids,
-        "inherited_from_parent": inherited_from_parent, "session_strategy": session_strategy, "prefix_sha256": prompt_bundle.prefix_sha256,
+        "inherited_from_parent": inherited_from_parent, "session_strategy": session_strategy, "execution_mode": exec_mode, "prefix_sha256": prompt_bundle.prefix_sha256,
         "parent_session_id": session_continuation.as_ref().map(|c| match c { SessionContinuation::Resume { session_id } | SessionContinuation::Fork { session_id } => session_id.as_str() }),
     });
     if let Some(obj) = dispatch_payload.as_object_mut() {
@@ -1430,103 +1657,345 @@ async fn execute_live_step_with_session_and_binding(
     let start_msg = if is_parent_rollup { "Parent rollup optimization started" } else { "Worker started execution" };
     let _ = state.store.report_task_progress(workspace_id, Some(run_id), task_id, &agent_id, Some(5), start_msg).await;
 
-    let (effective_prompt, effective_sys_prompt, conversation_history) = match binding.transport {
-        AgentTransport::CodexApi | AgentTransport::GeminiApi => (prompt_bundle.delta_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), compatible_session.as_ref().map(|s| s.turns.clone()).unwrap_or_default()),
-        AgentTransport::AntigravityConversation => (prompt_bundle.delta_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), Vec::new()),
-        AgentTransport::CodexExec | AgentTransport::CodexAppServer => {
-            if session_continuation.is_some() {
-                (prompt_bundle.delta_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), Vec::new())
-            } else { (prompt_bundle.full_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), Vec::new()) }
-        }
-        _ => (prompt_bundle.full_prompt.clone(), None, Vec::new()),
-    };
-
-    let mut exec_metadata = task.metadata.clone();
-    let resolved_ws_root =
-        enrich_workspace_exec_metadata(state, &mut exec_metadata, workspace_id, workspace_root).await;
-    if let Some(obj) = exec_metadata.as_object_mut() { obj.insert("fallback_full_prompt".to_string(), json!(prompt_bundle.fallback_full_prompt)); }
-
+    let step_mcp_server_url = resolve_step_mcp_server_url(state, workspace_id, &task, binding.provider).await;
     let cache_key = Some(lokiro_core::derive_prompt_cache_key(workspace_id, &prompt_bundle.prefix_sha256));
 
-    let approval_callback = if binding.transport == AgentTransport::CodexAppServer {
-        Some(spawn_approval_bridge_relay( state.clone(), workspace_id.to_string(), Some(run_id.to_string()), Some(task_id.to_string()), Some(agent_id.clone()), ).into_callback())
-    } else { None };
+    let session_rounds = compatible_session
+        .as_ref()
+        .and_then(|s| s.clarification_rounds_by_task.get(&task.id).copied())
+        .unwrap_or(0) as usize;
+    let meta_rounds = task
+        .metadata
+        .get("dialogue_clarification_rounds")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let mut clarification_round = session_rounds.max(meta_rounds);
+    let mut pending_clarification_reply: Option<String> = None;
+    let mut is_first_turn = true;
+    let final_outcome: lokiro_runtime::ExecutionOutcome;
 
-    let (events_tx, events_rx) = mpsc::channel(64);
-    let runtime_telemetry = Arc::new(tokio::sync::Mutex::new(RuntimeTelemetryState::new(binding.telemetry.clone())));
-    let events_handle = spawn_adapter_event_relay_with_state(
-        Some(state.clone()), state.store.clone(), workspace_id.to_string(), Some(run_id.to_string()), task_id.to_string(), agent_id.clone(), step_phase,
-        TelemetryRelayContext { transport: binding.transport, shared: runtime_telemetry.clone(), sync_agent_metadata: true, job_ids: vec![step_job.id.clone()] }, inherited_from_parent, events_rx,
-    );
-
-    let reattach_ag_conv = if binding.transport == AgentTransport::AntigravityConversation
-        && let Some(SessionContinuation::Resume { ref session_id }) = session_continuation
-        && let Some(ag) = resolve_antigravity_adapter_for_recovery(state).await
-        && let Ok(conv) = ag.get_conversation(session_id).await
-        && extract_conversation_state_and_summary(&conv).0 == "RUN_STATE_RUNNING"
-    {
-        Some((ag, session_id.clone()))
-    } else {
-        None
-    };
-
-    let step_mcp_server_url = resolve_step_mcp_server_url(state, workspace_id, &task, binding.provider).await;
-    let ctx = ExecutionContext {
-        workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), step_id: step_id.to_string(), agent_id: agent_id.clone(), task: task.clone(),
-        workspace_root: resolved_ws_root, working_dir: working_dir.clone(), mcp_server_url: Some(step_mcp_server_url),
-        prompt: effective_prompt.clone(), system_prompt: effective_sys_prompt, session_continuation, cache_key, conversation_history,
-        model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: approval_callback, metadata: exec_metadata,
-    };
-
-    let exec_result = if let Some((ag, prior_cid)) = reattach_ag_conv {
-        let _ = state.store.report_task_progress(workspace_id, Some(run_id), task_id, &agent_id, Some(20), &format!("Re-attaching to running Antigravity conversation {prior_cid}")).await;
-        ag.attach_and_wait(step_id.to_string(), task_id.to_string(), prior_cid, binding.telemetry.effective_model.clone(), events_tx).await
-    } else {
-        adapter.execute(ctx, events_tx).await
-    };
-
-    let outcome = match exec_result {
-        Ok(outcome) => { let _ = events_handle.await; outcome }
-        Err(err) => {
-            let _ = events_handle.await;
-            let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Failed, Some(&err.to_string())).await;
-            if let Some((wt_info, target_branch)) = worktree_pair {
-                let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
-                let _ = checkpoint_or_cleanup_worktree(state, &pending, &task.title, "step_failed").await;
+    loop {
+        let (effective_prompt, effective_sys_prompt, conversation_history) = if let Some(ref reply) = pending_clarification_reply {
+            let clarify_delta = format!(
+                "## Clarification Reply (Same Window — Round {clarification_round}/{MAX_CLARIFICATION_ROUNDS})\n\
+                 Task `{task_id}` ('{title}')\n\
+                 {reply}\n\n\
+                 Continue executing task `{task_id}` inside `{workdir}` autonomously and call `task_submit_handoff` once verified.",
+                title = task.title,
+                workdir = working_dir.display(),
+            );
+            let hist = match binding.transport {
+                AgentTransport::CodexApi | AgentTransport::GeminiApi | AgentTransport::AntigravityConversation => {
+                    compatible_session.as_ref().map(|s| s.turns.clone()).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            (clarify_delta, Some(prompt_bundle.effective_system_prefix.clone()), hist)
+        } else {
+            match binding.transport {
+                AgentTransport::CodexApi | AgentTransport::GeminiApi => (
+                    prompt_bundle.delta_prompt.clone(),
+                    Some(prompt_bundle.effective_system_prefix.clone()),
+                    compatible_session.as_ref().map(|s| s.turns.clone()).unwrap_or_default(),
+                ),
+                AgentTransport::AntigravityConversation => (
+                    prompt_bundle.delta_prompt.clone(),
+                    Some(prompt_bundle.effective_system_prefix.clone()),
+                    if is_sequential {
+                        compatible_session.as_ref().map(|s| s.turns.clone()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                ),
+                AgentTransport::CodexExec | AgentTransport::CodexAppServer => {
+                    if session_continuation.is_some() {
+                        (prompt_bundle.delta_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), Vec::new())
+                    } else {
+                        (prompt_bundle.full_prompt.clone(), Some(prompt_bundle.effective_system_prefix.clone()), Vec::new())
+                    }
+                }
+                _ => (prompt_bundle.full_prompt.clone(), None, Vec::new()),
             }
-            return Err(err);
-        }
-    };
-
-    let (final_telemetry, conv_id) = finalize_live_execution_telemetry(state, workspace_id, run_id, task_id, step_id, &[&agent_id], &agent_id, binding.provider, binding.transport, step_phase, &effective_prompt, &runtime_telemetry, &outcome).await;
-
-    if let Some(ref cid) = conv_id {
-        let mut next_turns = compatible_session.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
-        append_session_turn_bounded(&mut next_turns, effective_prompt, outcome.summary.clone());
-
-        let mut seen_task_ids = compatible_session.as_ref().map(|s| s.seen_task_ids.clone()).unwrap_or_default();
-        if !seen_task_ids.iter().any(|id| id == &task.id) { seen_task_ids.push(task.id.clone()); }
-
-        let session = SharedConversationSession {
-            conversation_id: cid.clone(), provider: binding.provider, transport: binding.transport, model: final_telemetry.effective_model.clone(), turns: next_turns,
-            frozen_system_prompt: Some(prompt_bundle.effective_system_prefix), prefix_sha256: Some(prompt_bundle.prefix_sha256), seen_doc_versions: prompt_bundle.delivered_doc_versions, seen_message_ids: prompt_bundle.delivered_message_ids,
-            seen_handoff_fingerprints: prompt_bundle.delivered_handoff_fingerprints, seen_supplement_count: prompt_bundle.total_supplement_count, seen_task_ids,
         };
-        // Always persist under task's own session key (`task:<id>`) for revision retries & conflict forks.
-        save_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key, &session).await;
-        // Only update the shared/parent key for explicit serial resume or parent roll-up;
-        // NEVER overwrite the immutable parent decompose anchor on `parent_fork`.
-        if matches!(session_strategy, "serial_sibling_resume" | "parent_rollup_resume")
-            && let Some(ref sk) = session_key
-        { save_workspace_shared_session(&state.store, workspace_id, Some(run_id), sk, &session).await; }
-        sync_shared_conv_meta(state, task_id, cid, binding.provider, binding.transport, Some(workspace_id)).await;
+
+        let mut exec_metadata = task.metadata.clone();
+        let resolved_ws_root =
+            enrich_workspace_exec_metadata(state, &mut exec_metadata, workspace_id, workspace_root).await;
+        if let Some(obj) = exec_metadata.as_object_mut() {
+            obj.insert("fallback_full_prompt".to_string(), json!(prompt_bundle.fallback_full_prompt));
+            if is_sequential && binding.transport == AgentTransport::AntigravityConversation {
+                obj.insert("capture_waiting_for_user".to_string(), json!(true));
+            }
+            if let Some(ref sess) = compatible_session {
+                obj.insert("single_window_conversation_id".to_string(), json!(sess.conversation_id));
+            }
+        }
+
+        let approval_callback = if binding.transport == AgentTransport::CodexAppServer {
+            Some(spawn_approval_bridge_relay(
+                state.clone(), workspace_id.to_string(), Some(run_id.to_string()), Some(task_id.to_string()), Some(agent_id.clone()),
+            ).into_callback())
+        } else { None };
+
+        let (events_tx, events_rx) = mpsc::channel(64);
+        let runtime_telemetry = Arc::new(tokio::sync::Mutex::new(RuntimeTelemetryState::new(binding.telemetry.clone())));
+        let events_handle = spawn_adapter_event_relay_with_state(
+            Some(state.clone()), state.store.clone(), workspace_id.to_string(), Some(run_id.to_string()), task_id.to_string(), agent_id.clone(), step_phase,
+            TelemetryRelayContext { transport: binding.transport, shared: runtime_telemetry.clone(), sync_agent_metadata: true, job_ids: vec![step_job.id.clone()] }, inherited_from_parent, events_rx,
+        );
+
+        let reattach_ag_conv = if is_first_turn
+            && binding.transport == AgentTransport::AntigravityConversation
+            && let Some(SessionContinuation::Resume { ref session_id }) = session_continuation
+            && let Some(ag) = resolve_antigravity_adapter_for_recovery(state).await
+            && let Ok(conv) = ag.get_conversation(session_id).await
+            && extract_conversation_state_and_summary(&conv).0 == "RUN_STATE_RUNNING"
+        {
+            Some((ag, session_id.clone()))
+        } else {
+            None
+        };
+        is_first_turn = false;
+
+        let turn_step_id = if pending_clarification_reply.is_some() {
+            format!("{step_id}-clarify-{clarification_round}")
+        } else {
+            step_id.to_string()
+        };
+        let ctx = ExecutionContext {
+            workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), step_id: turn_step_id.clone(), agent_id: agent_id.clone(), task: task.clone(),
+            workspace_root: resolved_ws_root, working_dir: working_dir.clone(), mcp_server_url: Some(step_mcp_server_url.clone()),
+            prompt: effective_prompt.clone(), system_prompt: effective_sys_prompt, session_continuation: session_continuation.clone(),
+            cache_key: cache_key.clone(), conversation_history,
+            model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: approval_callback, metadata: exec_metadata,
+        };
+
+        let exec_result = if let Some((ag, prior_cid)) = reattach_ag_conv {
+            let _ = state.store.report_task_progress(workspace_id, Some(run_id), task_id, &agent_id, Some(20), &format!("Re-attaching to running Antigravity conversation {prior_cid}")).await;
+            ag.attach_and_wait(turn_step_id.clone(), task_id.to_string(), prior_cid, binding.telemetry.effective_model.clone(), events_tx).await
+        } else {
+            adapter.execute(ctx, events_tx).await
+        };
+
+        let outcome = match exec_result {
+            Ok(outcome) => { let _ = events_handle.await; outcome }
+            Err(err) => {
+                let _ = events_handle.await;
+                let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Failed, Some(&err.to_string())).await;
+                if let Some((wt_info, target_branch)) = worktree_pair {
+                    let pending = PendingWorktreeMerge { worktree: wt_info, target_branch, run_id: run_id.to_string(), task_id: task_id.to_string() };
+                    let _ = checkpoint_or_cleanup_worktree(state, &pending, &task.title, "step_failed").await;
+                }
+                return Err(err);
+            }
+        };
+
+        let (final_telemetry, conv_id) = finalize_live_execution_telemetry(
+            state, workspace_id, run_id, task_id, &turn_step_id, &[&agent_id], &agent_id, binding.provider, binding.transport, step_phase, &effective_prompt, &runtime_telemetry, &outcome,
+        ).await;
+
+        if let Some(ref cid) = conv_id {
+            let mut next_turns = compatible_session.as_ref().map(|s| s.turns.clone()).unwrap_or_default();
+            append_session_turn_bounded(&mut next_turns, effective_prompt, outcome.summary.clone());
+
+            let mut seen_task_ids = compatible_session.as_ref().map(|s| s.seen_task_ids.clone()).unwrap_or_default();
+            if !seen_task_ids.iter().any(|id| id == &task.id) { seen_task_ids.push(task.id.clone()); }
+
+            let mut window_task_sequence = compatible_session.as_ref().map(|s| s.window_task_sequence.clone()).unwrap_or_default();
+            if !window_task_sequence.iter().any(|id| id == &task.id) { window_task_sequence.push(task.id.clone()); }
+
+            let mut delivered_note_ids = compatible_session
+                .as_ref()
+                .map(|s| s.delivered_incremental_note_ids.clone())
+                .unwrap_or_default();
+            for nid in &prompt_bundle.delivered_incremental_note_ids {
+                if !delivered_note_ids.iter().any(|existing| existing == nid) {
+                    delivered_note_ids.push(nid.clone());
+                }
+            }
+            if delivered_note_ids.len() > 64 {
+                let drain = delivered_note_ids.len() - 64;
+                delivered_note_ids.drain(0..drain);
+            }
+            let delivered_set: HashSet<&str> = delivered_note_ids.iter().map(String::as_str).collect();
+            let remaining_pending_notes: Vec<IncrementalDialogueNote> = compatible_session
+                .as_ref()
+                .map(|s| {
+                    s.pending_incremental_notes
+                        .iter()
+                        .filter(|n| !delivered_set.contains(n.id.as_str()))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut clarification_rounds_by_task = compatible_session
+                .as_ref()
+                .map(|s| s.clarification_rounds_by_task.clone())
+                .unwrap_or_default();
+            if clarification_round > 0 {
+                clarification_rounds_by_task.insert(task.id.clone(), clarification_round as u32);
+            }
+
+            let session = SharedConversationSession {
+                conversation_id: cid.clone(), provider: binding.provider, transport: binding.transport, model: final_telemetry.effective_model.clone(), turns: next_turns,
+                frozen_system_prompt: Some(prompt_bundle.effective_system_prefix.clone()), prefix_sha256: Some(prompt_bundle.prefix_sha256.clone()),
+                seen_doc_versions: prompt_bundle.delivered_doc_versions.clone(), seen_message_ids: prompt_bundle.delivered_message_ids.clone(),
+                seen_handoff_fingerprints: prompt_bundle.delivered_handoff_fingerprints.clone(), seen_supplement_count: prompt_bundle.total_supplement_count, seen_task_ids,
+                pending_incremental_notes: remaining_pending_notes, delivered_incremental_note_ids: delivered_note_ids, window_task_sequence, clarification_rounds_by_task,
+            };
+            // Always persist under task's own session key (`task:<id>`) for revision retries & conflict forks.
+            save_workspace_shared_session(&state.store, workspace_id, Some(run_id), &task_session_key, &session).await;
+            if is_sequential {
+                save_single_window_session(&state.store, workspace_id, run_id, &session).await;
+                sync_shared_conv_meta(state, task_id, cid, binding.provider, binding.transport, Some(workspace_id), true).await;
+            } else {
+                // Only update the shared/parent key for explicit serial resume or parent roll-up;
+                // NEVER overwrite the immutable parent decompose anchor on `parent_fork`.
+                if matches!(session_strategy, "serial_sibling_resume" | "parent_rollup_resume")
+                    && let Some(ref sk) = session_key
+                {
+                    save_workspace_shared_session(&state.store, workspace_id, Some(run_id), sk, &session).await;
+                }
+                sync_shared_conv_meta(state, task_id, cid, binding.provider, binding.transport, Some(workspace_id), false).await;
+            }
+            compatible_session = Some(session);
+        }
+
+        if let Some(candidate) = extract_generated_title_from_outcome(&outcome) {
+            maybe_sync_generated_task_title(&state.store, task_id, &candidate, "execution_outcome").await;
+        }
+
+        // Post-turn dialogue triage (before `reconcile_task_outcome`): detect model questions & supplemental findings.
+        let current_status = state.store.get_task(task_id).await.map(|t| t.status).unwrap_or(task.status);
+        let outcome_diff = outcome
+            .raw_output
+            .as_ref()
+            .and_then(|v| read_nonempty_json_str(v, "diff_summary"));
+        let (decision, next_task) = evaluate_step_dialogue_triage(
+            state,
+            workspace_id,
+            workspace_root,
+            run_id,
+            compiled_plan,
+            &task,
+            &outcome,
+            outcome_diff.as_deref(),
+            &binding,
+            clarification_round,
+        )
+        .await;
+
+        match decision.action {
+            DialogueTriageAction::ProceedAsIs => {
+                final_outcome = outcome;
+                break;
+            }
+            DialogueTriageAction::AnswerInSameWindow => {
+                let can_continue_same_window = clarification_round < MAX_CLARIFICATION_ROUNDS
+                    && matches!(current_status, TaskStatus::Claimed | TaskStatus::Running)
+                    && decision.clarification_reply.as_deref().is_some_and(|r| !r.trim().is_empty());
+                if can_continue_same_window {
+                    let reply_text = decision.clarification_reply.clone().unwrap_or_default();
+                    clarification_round += 1;
+                    record_clarification_reply(
+                        state,
+                        workspace_id,
+                        run_id,
+                        task_id,
+                        &agent_id,
+                        clarification_round,
+                        conv_id.as_deref(),
+                        &decision,
+                        &reply_text,
+                        &mut compatible_session,
+                        exec_mode,
+                    )
+                    .await;
+                    if let Some(ref cid) = conv_id {
+                        session_continuation = Some(SessionContinuation::Resume { session_id: cid.clone() });
+                    }
+                    pending_clarification_reply = Some(reply_text);
+                    continue;
+                }
+                if matches!(current_status, TaskStatus::Claimed | TaskStatus::Running) {
+                    let _ = escalate_step_dialogue_to_human(
+                        state,
+                        workspace_id,
+                        run_id,
+                        &task,
+                        &agent_id,
+                        conv_id.as_deref(),
+                        clarification_round,
+                        &outcome.summary,
+                        &decision,
+                        worktree_pair,
+                    )
+                    .await?;
+                    let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Completed, None).await;
+                    return Ok(());
+                }
+                final_outcome = outcome;
+                break;
+            }
+            DialogueTriageAction::AppendIncrementalContext => {
+                apply_incremental_context_notes(
+                    state,
+                    workspace_id,
+                    run_id,
+                    &task,
+                    next_task.as_ref(),
+                    &agent_id,
+                    conv_id.as_deref(),
+                    &decision,
+                    &mut compatible_session,
+                    exec_mode,
+                )
+                .await;
+                final_outcome = outcome;
+                break;
+            }
+            DialogueTriageAction::AdjustNextTaskContent => {
+                apply_next_task_content_adjustment(
+                    state,
+                    workspace_id,
+                    run_id,
+                    &task,
+                    next_task.as_ref(),
+                    &agent_id,
+                    conv_id.as_deref(),
+                    &decision,
+                    &mut compatible_session,
+                    exec_mode,
+                )
+                .await;
+                final_outcome = outcome;
+                break;
+            }
+            DialogueTriageAction::EscalateToHuman => {
+                if matches!(current_status, TaskStatus::Claimed | TaskStatus::Running) {
+                    let _ = escalate_step_dialogue_to_human(
+                        state,
+                        workspace_id,
+                        run_id,
+                        &task,
+                        &agent_id,
+                        conv_id.as_deref(),
+                        clarification_round,
+                        &outcome.summary,
+                        &decision,
+                        worktree_pair,
+                    )
+                    .await?;
+                    let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Completed, None).await;
+                    return Ok(());
+                }
+                final_outcome = outcome;
+                break;
+            }
+        }
     }
 
-    if let Some(candidate) = extract_generated_title_from_outcome(&outcome) {
-        maybe_sync_generated_task_title(&state.store, task_id, &candidate, "execution_outcome").await;
-    }
-
-    if let Err(err) = reconcile_task_outcome(state, workspace_id, run_id, compiled_plan, &task, &agent_id, &outcome.summary, worktree_pair).await
+    if let Err(err) = reconcile_task_outcome(state, workspace_id, run_id, compiled_plan, &task, &agent_id, &final_outcome.summary, worktree_pair).await
     { let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Failed, Some(&err.to_string())).await; return Err(err); }
 
     let _ = state.store.finish_runtime_job(&step_job.id, RuntimeJobStatus::Completed, None).await;
@@ -1555,8 +2024,23 @@ async fn finalize_live_execution_telemetry(
     (final_telemetry, conv_id)
 }
 
-async fn sync_shared_conv_meta(state: &AppState, task_id: &str, cid: &str, provider: AgentProvider, transport: AgentTransport, workspace_id: Option<&str>) {
-    let mut kvs = vec![("shared_conversation_id", json!(cid)), ("shared_conversation_provider", json!(provider.as_str())), ("shared_conversation_transport", json!(transport.as_str()))];
+async fn sync_shared_conv_meta(
+    state: &AppState,
+    task_id: &str,
+    cid: &str,
+    provider: AgentProvider,
+    transport: AgentTransport,
+    workspace_id: Option<&str>,
+    is_single_window: bool,
+) {
+    let mut kvs = vec![
+        ("shared_conversation_id", json!(cid)),
+        ("shared_conversation_provider", json!(provider.as_str())),
+        ("shared_conversation_transport", json!(transport.as_str())),
+    ];
+    if is_single_window {
+        kvs.push(("single_window_conversation_id", json!(cid)));
+    }
     if let Some(ws_id) = workspace_id { kvs.push(("workspace_id", json!(ws_id))); }
     merge_task_metadata(state, task_id, &kvs).await;
 }
@@ -1726,6 +2210,7 @@ pub(super) async fn execute_live_shared_group(
             conversation_id: cid.clone(), provider: binding.provider, transport: binding.transport, model: final_telemetry.effective_model.clone(), turns: Vec::new(),
             frozen_system_prompt: Some(static_system_prefix), prefix_sha256: Some(group_prefix_sha256), seen_doc_versions: group_delivered_docs, seen_message_ids: group_delivered_messages,
             seen_handoff_fingerprints: group_delivered_handoffs, seen_supplement_count: 0, seen_task_ids: prepared.iter().map(|p| p.task.id.clone()).collect(),
+            pending_incremental_notes: Vec::new(), delivered_incremental_note_ids: Vec::new(), window_task_sequence: Vec::new(), clarification_rounds_by_task: BTreeMap::new(),
         };
         save_workspace_shared_session(&state.store, workspace_id, Some(run_id), parent_task_id, &session).await;
         merge_task_metadata(state, parent_task_id, &[("shared_conversation_id", json!(cid)), ("workspace_id", json!(workspace_id))]).await;
@@ -1751,7 +2236,7 @@ pub(super) async fn execute_live_shared_group(
             let transport = binding.transport;
             commit_set.spawn(async move {
                 if let Some(ref cid) = cid_opt {
-                    sync_shared_conv_meta(&state_c, &task_id, cid, provider, transport, None).await;
+                    sync_shared_conv_meta(&state_c, &task_id, cid, provider, transport, None, false).await;
                 }
                 let commit_res = if let Some((ref wt_info, ref target_branch)) = wt_opt {
                     Some(commit_worktree_and_check_ahead(&state_c, wt_info, target_branch, &task_id, &task_title).await)

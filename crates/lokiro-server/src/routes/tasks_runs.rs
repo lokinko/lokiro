@@ -57,7 +57,11 @@ pub(super) async fn create_task_by_path(State(state): State<AppState>, Json(req)
     if req.task.title.trim().is_empty() { return Err(LokiroError::Validation("task title must not be empty".into()).into()); }
     let (workspace, workspace_created, normalized_root_path) =
         resolve_or_create_workspace_in_store(&state.store, &req.working_path, req.workspace_name.as_deref(), req.workspace_description.as_deref(), req.default_isolation, req.default_run_mode, req.antigravity_project_id.as_deref()).await?;
+    if let Some(mode) = req.default_execution_mode {
+        orchestrator::persist_workspace_execution_mode(&state, &workspace.id, mode, Some("human_director")).await;
+    }
     let task = create_task_in_workspace(&state, &workspace, req.task).await?;
+    let workspace = attach_workspace_execution_mode(&state, workspace).await;
     Ok((StatusCode::CREATED, Json(CreateTaskByPathResponse { workspace, workspace_created, normalized_root_path, task })))
 }
 
@@ -281,6 +285,21 @@ pub(super) async fn compile_workspace(State(state): State<AppState>, AxumPath(id
     Ok(Json(plan))
 }
 
+// PARENT_ROLLUP_SWAP: Once `WorkflowRun.execution_mode` lands in `lokiro-core`/`lokiro-store`,
+// remove `WorkflowRunWithExecutionMode` and serialize `WorkflowRun` directly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct WorkflowRunWithExecutionMode {
+    #[serde(flatten)]
+    pub(super) run: WorkflowRun,
+    #[serde(default)]
+    pub(super) execution_mode: ExecutionMode,
+}
+
+async fn attach_run_execution_mode(state: &AppState, run: WorkflowRun) -> WorkflowRunWithExecutionMode {
+    let execution_mode = orchestrator::resolve_run_execution_mode(state, &run.workspace_id, &run.id).await;
+    WorkflowRunWithExecutionMode { run, execution_mode }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct StartRunRequest {
     entry_task_ids: Vec<String>,
@@ -299,10 +318,11 @@ pub(super) struct StartRunRequest {
     #[serde(default)] default_model: Option<String>,
     #[serde(default)] default_effort: Option<ReasoningEffort>,
     #[serde(default)] run_mode: Option<RunMode>,
+    #[serde(default)] execution_mode: Option<ExecutionMode>,
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct WorkflowRunDetail { run: WorkflowRun, steps: Vec<RunStep> }
+pub(super) struct WorkflowRunDetail { run: WorkflowRunWithExecutionMode, steps: Vec<RunStep> }
 
 pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumPath<String>, Json(req): Json<StartRunRequest>) -> ApiResult<(StatusCode, Json<WorkflowRunDetail>)> {
     let ws = state.store.get_workspace(&id).await?;
@@ -337,6 +357,10 @@ pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumP
 
     let triggered_by = req.triggered_by.as_deref().unwrap_or("human_director");
     let run_mode = req.run_mode.unwrap_or(ws.default_run_mode);
+    let execution_mode = match req.execution_mode {
+        Some(m) => m,
+        None => orchestrator::resolve_workspace_execution_mode(&state, &id).await,
+    };
     let started = state.store.start_run_with_options(
         &id,
         plan,
@@ -348,6 +372,7 @@ pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumP
 
     let is_turbo = run.run_mode == RunMode::Turbo;
     state.set_run_turbo_mode(&run.id, is_turbo).await;
+    orchestrator::initialize_run_execution_mode(&state, &id, &run.id, execution_mode).await;
 
     for old_run_id in &started.superseded_run_ids {
         orchestrator::abort_and_checkpoint_superseded_run(&state, old_run_id, resume_from_checkpoint).await;
@@ -373,17 +398,23 @@ pub(super) async fn start_run(State(state): State<AppState>, AxumPath(id): AxumP
         let _ = state.orchestrator_tx.send(OrchestratorCommand::DispatchMock { run_id: run.id.clone(), }).await;
     } else if req.dispatch_live_agents { let _ = state.orchestrator_tx.send(OrchestratorCommand::DispatchLive { run_id: run.id.clone(), }).await; }
 
-    Ok((StatusCode::CREATED, Json(WorkflowRunDetail { run, steps })))
+    Ok((StatusCode::CREATED, Json(WorkflowRunDetail { run: WorkflowRunWithExecutionMode { run, execution_mode }, steps })))
 }
 
-pub(super) async fn list_runs(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<Vec<WorkflowRun>>> {
+pub(super) async fn list_runs(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<Vec<WorkflowRunWithExecutionMode>>> {
     let _ = state.store.get_workspace(&id).await?;
-    Ok(Json(state.store.list_runs(&id).await?))
+    let runs = state.store.list_runs(&id).await?;
+    let mut out = Vec::with_capacity(runs.len());
+    for run in runs {
+        out.push(attach_run_execution_mode(&state, run).await);
+    }
+    Ok(Json(out))
 }
 
 pub(super) async fn get_run_detail(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRunDetail>> {
     let run = state.store.get_run(&run_id).await?;
     let steps = state.store.list_run_steps(&run_id).await?;
+    let run = attach_run_execution_mode(&state, run).await;
     Ok(Json(WorkflowRunDetail { run, steps }))
 }
 
@@ -397,7 +428,7 @@ pub(super) async fn update_run_mode(
     State(state): State<AppState>,
     AxumPath(run_id): AxumPath<String>,
     Json(req): Json<UpdateRunModeRequest>,
-) -> ApiResult<Json<WorkflowRun>> {
+) -> ApiResult<Json<WorkflowRunWithExecutionMode>> {
     let actor = req
         .actor
         .as_deref()
@@ -411,33 +442,62 @@ pub(super) async fn update_run_mode(
         .orchestrator_tx
         .send(OrchestratorCommand::SetRunTurboMode { run_id: run.id.clone(), enabled: is_turbo })
         .await;
-    Ok(Json(run))
+    Ok(Json(attach_run_execution_mode(&state, run).await))
 }
 
-pub(super) async fn pause_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRun>> {
+#[derive(Debug, Deserialize)]
+pub(super) struct UpdateRunExecutionModeRequest {
+    execution_mode: ExecutionMode,
+    actor: Option<String>,
+}
+
+pub(super) async fn update_run_execution_mode(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(req): Json<UpdateRunExecutionModeRequest>,
+) -> ApiResult<Json<WorkflowRunWithExecutionMode>> {
+    let actor = req
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("human_director");
+    let (run, _prev) = orchestrator::update_run_execution_mode_persisted(&state, &run_id, req.execution_mode, actor).await?;
+    let _ = state
+        .orchestrator_tx
+        .send(OrchestratorCommand::SetRunExecutionMode {
+            run_id: run.id.clone(),
+            execution_mode: req.execution_mode,
+        })
+        .await;
+    Ok(Json(WorkflowRunWithExecutionMode { run, execution_mode: req.execution_mode }))
+}
+
+pub(super) async fn pause_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRunWithExecutionMode>> {
     let run = state.store.update_run_status(&run_id, RunStatus::Paused, "human_director").await?;
-    Ok(Json(run))
+    Ok(Json(attach_run_execution_mode(&state, run).await))
 }
 
-pub(super) async fn resume_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRun>> {
+pub(super) async fn resume_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRunWithExecutionMode>> {
     let run = state.store.reopen_run_for_resume(&run_id, "human_director").await?;
     state.reconcile_workspace_leases(&run.workspace_id).await;
     let _ = state.orchestrator_tx.send(OrchestratorCommand::RunResumed { run_id: run.id.clone(), }).await;
-    Ok(Json(run))
+    Ok(Json(attach_run_execution_mode(&state, run).await))
 }
 
-pub(super) async fn cancel_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRun>> {
+pub(super) async fn cancel_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRunWithExecutionMode>> {
     let run = state.store.update_run_status(&run_id, RunStatus::Cancelled, "human_director").await?;
     let _ = state.lease_mgr.release_for_run(&run_id);
     state.reconcile_workspace_leases(&run.workspace_id).await;
     let _ = state.orchestrator_tx.send(OrchestratorCommand::RunCancelled { run_id: run.id.clone(), }).await;
-    Ok(Json(run))
+    Ok(Json(attach_run_execution_mode(&state, run).await))
 }
 
 pub(super) async fn dispatch_mock_run(State(state): State<AppState>, AxumPath(run_id): AxumPath<String>) -> ApiResult<Json<WorkflowRunDetail>> {
     orchestrator::dispatch_mock_workers(&state, &run_id).await?;
     let run = state.store.get_run(&run_id).await?;
     let steps = state.store.list_run_steps(&run_id).await?;
+    let run = attach_run_execution_mode(&state, run).await;
     Ok(Json(WorkflowRunDetail { run, steps }))
 }
 
@@ -445,6 +505,7 @@ pub(super) async fn dispatch_live_run(State(state): State<AppState>, AxumPath(ru
     orchestrator::dispatch_live_workers(&state, &run_id).await?;
     let run = state.store.get_run(&run_id).await?;
     let steps = state.store.list_run_steps(&run_id).await?;
+    let run = attach_run_execution_mode(&state, run).await;
     Ok(Json(WorkflowRunDetail { run, steps }))
 }
 

@@ -97,6 +97,7 @@ impl RecoveryReport {
 
 mod context_cache;
 mod decompose;
+mod dialogue_triage;
 mod live_exec;
 mod merge_conflict;
 mod mock_exec;
@@ -111,6 +112,8 @@ mod worktree_gc;
 
 pub use context_cache::*;
 pub use decompose::*;
+pub use dialogue_triage::*;
+pub use crate::state::{ExecutionMode, IncrementalDialogueNote};
 pub use prompts::build_cacheable_context_prefix;
 pub use recovery::{recover_orchestrator_state, recover_run, recover_run_with_options};
 pub use scheduler::*;
@@ -352,6 +355,7 @@ fn audit_event_requires_orchestrator_action(ev: &AuditEvent) -> bool {
         | "run.step_completed"
         | "run.started"
         | "run.mode_changed"
+        | "run.execution_mode_changed"
         | "run.resumed"
         | "approval.requested"
         | "approval.resolved"
@@ -484,6 +488,15 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                                 state_c.set_run_turbo_mode(&run_id, enabled).await;
                                 if enabled {
                                     sweep_turbo_pending_approvals_for_run(&state_c, &run_id).await;
+                                }
+                            });
+                        }
+                        Some(OrchestratorCommand::SetRunExecutionMode { run_id, execution_mode }) => {
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                state_c.set_run_execution_mode(&run_id, execution_mode).await;
+                                if !execution_mode.is_sequential_single_window() {
+                                    coalesced_advance_and_dispatch(&state_c, &run_id, false, None, "command.execution_mode_changed").await;
                                 }
                             });
                         }
@@ -821,6 +834,24 @@ pub async fn dispatch_todo(state: &AppState, todo_id: &str) {
                 return;
             }
 
+            // Serialize same-workspace To-Dos when the workspace uses sequential_single_window mode.
+            let _ws_window_guard = if let Some(ref ws_id) = initial.workspace_id
+                && resolve_workspace_execution_mode(&state_c, ws_id).await.is_sequential_single_window()
+            {
+                let lock = state_c.workspace_window_lock(ws_id).await;
+                Some(lock.lock_owned().await)
+            } else {
+                None
+            };
+
+            // Re-check cancellation after potentially waiting on the workspace single-window lock.
+            if let Ok(latest) = state_c.store.get_todo(&tid).await
+                && latest.status == lokiro_core::todo::TodoStatus::Cancelled
+            {
+                state_c.finish_in_flight_todo(&tid).await;
+                return;
+            }
+
             let meta_model = read_nonempty_json_str(&initial.metadata, "model");
             let meta_effort = read_nonempty_json_str(&initial.metadata, "effort")
                 .and_then(|raw| raw.parse::<ReasoningEffort>().ok());
@@ -845,6 +876,7 @@ pub async fn dispatch_todo(state: &AppState, todo_id: &str) {
                     workspace_target_override: None,
                     model_override,
                     use_mock,
+                    skip_window_lock: _ws_window_guard.is_some(),
                 },
             )
             .await

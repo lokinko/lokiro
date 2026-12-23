@@ -934,6 +934,7 @@ fn earlier() -> Result<(), ()> {
             model: Some("codex/gpt-6.2-sol".to_string()), turns: vec![], frozen_system_prompt: Some(group.system_prefix.clone()), prefix_sha256: Some(group.prefix_sha256.clone()),
             seen_doc_versions: group.delivered_doc_versions.clone(), seen_message_ids: group.delivered_message_ids.clone(),
             seen_handoff_fingerprints: group.delivered_handoff_fingerprints.clone(), seen_supplement_count: 0, seen_task_ids: vec![s1.id.clone(), s2.id.clone()],
+            pending_incremental_notes: Vec::new(), delivered_incremental_note_ids: Vec::new(), window_task_sequence: Vec::new(), clarification_rounds_by_task: BTreeMap::new(),
         };
         save_workspace_shared_session(&state.store, ws_id, Some(&run.id), &parent.id, &saved_codex_session).await;
 
@@ -964,6 +965,7 @@ fn earlier() -> Result<(), ()> {
             model: Some("pro".to_string()), turns: vec![], frozen_system_prompt: Some(group.system_prefix.clone()), prefix_sha256: Some(group.prefix_sha256.clone()),
             seen_doc_versions: group.delivered_doc_versions.clone(), seen_message_ids: group.delivered_message_ids.clone(),
             seen_handoff_fingerprints: group.delivered_handoff_fingerprints.clone(), seen_supplement_count: 0, seen_task_ids: vec![s1.id.clone()],
+            pending_incremental_notes: Vec::new(), delivered_incremental_note_ids: Vec::new(), window_task_sequence: Vec::new(), clarification_rounds_by_task: BTreeMap::new(),
         };
         save_workspace_shared_session(&state.store, ws_id, Some(&run.id), &format!("task:{}", s1.id), &saved_ag_session).await;
         let reloaded_ag = load_workspace_shared_session(&state.store, ws_id, Some(&run.id), &format!("task:{}", s1.id)).await.expect("reloaded Antigravity session");
@@ -1054,7 +1056,17 @@ fn earlier() -> Result<(), ()> {
         mark_approval_merge_pending(&run.id, &t_a.id).await;
         assert!(run_has_in_flight_merges(&state, &run.id).await);
 
-        // Trigger coalesced_advance_and_dispatch while branch A is merging -> branch B must dispatch immediately!
+        // In default SequentialSingleWindow mode, branch A's in-flight merge holds branch B strictly serial.
+        coalesced_advance_and_dispatch(&state, &run.id, true, Some("ws-par".into()), "test_seq_merge_blocks").await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            state.store.get_task(&t_b.id).await.unwrap().status,
+            TaskStatus::Ready,
+            "sequential_single_window mode must hold branch B while branch A has an in-flight merge"
+        );
+
+        // Switch explicitly to Parallel mode -> branch B must dispatch immediately while branch A merges!
+        state.set_run_execution_mode(&run.id, ExecutionMode::Parallel).await;
         coalesced_advance_and_dispatch(&state, &run.id, true, Some("ws-par".into()), "test_merge_nonblocking").await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1221,4 +1233,175 @@ fn earlier() -> Result<(), ()> {
         let sched = read_task_schedule(&updated).unwrap();
         assert_eq!(sched.last_status, ScheduleLastStatus::SkippedBusy);
         assert_eq!(sched.next_run_at, Some(tick_time + chrono::Duration::seconds(60)));
+    }
+
+    #[tokio::test]
+    async fn single_window_session_persists_v2_fields_and_resolves_resume_never_fork() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, _cmd_rx) = AppState::new(store);
+        let now = Utc::now();
+        let ws_id = "ws-sw-unit";
+        let run_id = "run-sw-unit";
+
+        state.store.create_workspace(Workspace {
+            id: ws_id.into(), name: "Single Window Unit".into(), root_path: "/tmp/sw-unit".into(),
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default,
+            antigravity_project_id: None, created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        let mut parent = sample_task_node("p-sw", ws_id, "Parent SW");
+        parent.preferred_provider = Some(AgentProvider::Codex);
+        let parent = state.store.create_task(parent).await.unwrap();
+
+        let mut leaf = sample_task_node("l-sw", ws_id, "Leaf SW");
+        leaf.parent_task_id = Some(parent.id.clone());
+        leaf.created_by_type = TaskAuthorType::Agent;
+        leaf.preferred_provider = Some(AgentProvider::Codex);
+        let leaf = state.store.create_task(leaf).await.unwrap();
+
+        let note = IncrementalDialogueNote {
+            id: "note-1".into(),
+            source_task_id: parent.id.clone(),
+            source_task_title: parent.title.clone(),
+            note: "Preserve exact wire format v2".into(),
+            created_at: now.to_rfc3339(),
+        };
+        let mut rounds = BTreeMap::new();
+        rounds.insert(leaf.id.clone(), 1);
+        let session = SharedConversationSession {
+            conversation_id: "conv-win-1".into(),
+            provider: AgentProvider::Codex,
+            transport: AgentTransport::CodexApi,
+            model: Some("gpt-4.1".into()),
+            turns: vec![],
+            frozen_system_prompt: Some("STATIC PREFIX".into()),
+            prefix_sha256: Some("abc123".into()),
+            seen_doc_versions: BTreeMap::new(),
+            seen_message_ids: vec![],
+            seen_handoff_fingerprints: BTreeMap::new(),
+            seen_supplement_count: 0,
+            seen_task_ids: vec![parent.id.clone()],
+            pending_incremental_notes: vec![note.clone()],
+            delivered_incremental_note_ids: vec!["old-note".into()],
+            window_task_sequence: vec![parent.id.clone()],
+            clarification_rounds_by_task: rounds,
+        };
+        save_single_window_session(&state.store, ws_id, run_id, &session).await;
+
+        let reloaded = load_single_window_session(&state.store, ws_id, run_id)
+            .await
+            .expect("single-window session must persist and reload");
+        assert_eq!(reloaded.conversation_id, "conv-win-1");
+        assert_eq!(reloaded.pending_incremental_notes.len(), 1);
+        assert_eq!(reloaded.pending_incremental_notes[0].note, note.note);
+        assert_eq!(reloaded.delivered_incremental_note_ids, vec!["old-note"]);
+        assert_eq!(reloaded.window_task_sequence, vec![parent.id.clone()]);
+        assert_eq!(reloaded.clarification_rounds_by_task.get(&leaf.id).copied(), Some(1));
+
+        let codex_binding = ResolvedLiveBinding {
+            provider: AgentProvider::Codex,
+            transport: AgentTransport::CodexApi,
+            model: Some("gpt-4.1".into()),
+            effort: None,
+            adapter: None,
+            telemetry: resolve_model_telemetry(AgentProvider::Codex, AgentTransport::CodexApi, Some("gpt-4.1".into()), None),
+            fallback_reason: None,
+        };
+
+        // SequentialSingleWindow MUST resolve `SessionContinuation::Resume` (never Fork)!
+        let seq_res = resolve_step_session(
+            &state, ws_id, run_id, &leaf, &codex_binding, None, ExecutionMode::SequentialSingleWindow,
+        ).await;
+        assert_eq!(seq_res.session_strategy, "single_window_resume");
+        assert!(matches!(
+            seq_res.session_continuation,
+            Some(SessionContinuation::Resume { ref session_id }) if session_id == "conv-win-1"
+        ));
+
+        // Parallel mode with parent session saved under parent_id resolves `parent_fork`.
+        save_workspace_shared_session(&state.store, ws_id, Some(run_id), &parent.id, &session).await;
+        let par_res = resolve_step_session(
+            &state, ws_id, run_id, &leaf, &codex_binding, None, ExecutionMode::Parallel,
+        ).await;
+        assert_eq!(par_res.session_strategy, "parent_fork");
+        assert!(matches!(
+            par_res.session_continuation,
+            Some(SessionContinuation::Fork { ref session_id }) if session_id == "conv-win-1"
+        ));
+
+        // AntigravityConversation also connects to the unified single-window session in sequential mode.
+        let ag_session = SharedConversationSession {
+            conversation_id: "conv-ag-win".into(),
+            provider: AgentProvider::Antigravity,
+            transport: AgentTransport::AntigravityConversation,
+            model: Some("pro".into()),
+            ..session
+        };
+        save_single_window_session(&state.store, ws_id, "run-ag-win", &ag_session).await;
+        let ag_binding = ResolvedLiveBinding {
+            provider: AgentProvider::Antigravity,
+            transport: AgentTransport::AntigravityConversation,
+            model: Some("pro".into()),
+            effort: None,
+            adapter: None,
+            telemetry: resolve_model_telemetry(AgentProvider::Antigravity, AgentTransport::AntigravityConversation, Some("pro".into()), None),
+            fallback_reason: None,
+        };
+        let ag_res = resolve_step_session(
+            &state, ws_id, "run-ag-win", &leaf, &ag_binding, None, ExecutionMode::SequentialSingleWindow,
+        ).await;
+        assert_eq!(ag_res.session_strategy, "single_window_resume");
+        assert!(matches!(
+            ag_res.session_continuation,
+            Some(SessionContinuation::Resume { ref session_id }) if session_id == "conv-ag-win"
+        ));
+    }
+
+    #[tokio::test]
+    async fn sequential_single_window_mock_and_live_dispatch_strictly_one_task_at_a_time() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, _cmd_rx) = AppState::new(store);
+        let now = Utc::now();
+        let ws_id = "ws-single-slot";
+
+        state.store.create_workspace(Workspace {
+            id: ws_id.into(), name: "Single Slot WS".into(), root_path: "/tmp/single-slot".into(),
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default,
+            antigravity_project_id: None, created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        let mut t1 = sample_task_node("slot-p2", ws_id, "Slot P2");
+        t1.priority = 40;
+        t1.preferred_provider = Some(AgentProvider::Mock);
+        t1.write_scope = vec!["src/a.rs".into()];
+        let t1 = state.store.create_task(t1).await.unwrap();
+
+        let mut t2 = sample_task_node("slot-p0", ws_id, "Slot P0");
+        t2.priority = 100;
+        t2.preferred_provider = Some(AgentProvider::Mock);
+        t2.write_scope = vec!["src/b.rs".into()];
+        let t2 = state.store.create_task(t2).await.unwrap();
+
+        let plan = compile_workflow(
+            &[t1.clone(), t2.clone()], &[], &[t1.id.clone(), t2.id.clone()],
+            &CompileOptions { entry_task_ids: vec![t1.id.clone(), t2.id.clone()], include_pinned_context: false },
+        ).unwrap();
+        let (run, _, _) = state.store.start_run(ws_id, plan, "human_director").await.unwrap();
+        ensure_run_runtime_state(&state.store, &run.id, ws_id, RunDispatchMode::Mock).await.unwrap();
+
+        // Default mode is SequentialSingleWindow: calling dispatch_mock_run dispatches ONLY the P0 task!
+        assert_eq!(resolve_run_execution_mode(&state, ws_id, &run.id).await, ExecutionMode::SequentialSingleWindow);
+        dispatch_mock_run(&state, &run.id).await.unwrap();
+        assert_eq!(
+            state.in_flight_steps.lock().await.len(),
+            1,
+            "sequential_single_window must never dispatch more than 1 task simultaneously"
+        );
+        assert!(
+            state.in_flight_steps.lock().await.contains(&(run.id.clone(), t2.id.clone())),
+            "highest-priority P0 task must claim the single slot first"
+        );
+        // Calling dispatch_mock_run again while P0 is in-flight must NOT dispatch P2!
+        dispatch_mock_run(&state, &run.id).await.unwrap();
+        assert_eq!(state.in_flight_steps.lock().await.len(), 1);
     }
