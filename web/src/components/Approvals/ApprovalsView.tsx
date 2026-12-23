@@ -4,6 +4,7 @@ import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider, ApprovalAiSummary, ApprovalKind, ApprovalRequest, RunMode } from "../../types";
 import { formatRelativeTime } from "../../utils/diff";
+import { getAntigravityDefaultModel, mergeProviderPresets, normalizeModelOptions } from "../../utils/modelPresets";
 import { isTurboReviewer, normalizeRunMode, parseTurboReviewerLabel } from "../../utils/runMode";
 import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { DiffViewer } from "../shared/DiffViewer";
@@ -52,31 +53,61 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
   const [confirmBatchApprove, setConfirmBatchApprove] = useState(false);
   const [batchApproving, setBatchApproving] = useState(false);
   const [switchingMode, setSwitchingMode] = useState(false);
-  const [summaryModelKey, setSummaryModelKey] = useState<string>("antigravity:gemini-pro-orchestrator-neon");
+  const presets = useMemo(
+    () => mergeProviderPresets(store.connectors?.provider_presets),
+    [store.connectors?.provider_presets]
+  );
+  const defaultSummaryModelKey = useMemo(() => {
+    const defModel = getAntigravityDefaultModel(presets);
+    return defModel ? `antigravity:${defModel}` : "auto";
+  }, [presets]);
+  const [summaryModelKey, setSummaryModelKey] = useState<string>(() => {
+    const defModel = getAntigravityDefaultModel(store.connectors?.provider_presets);
+    return defModel ? `antigravity:${defModel}` : "auto";
+  });
+  const [summaryModelTouched, setSummaryModelTouched] = useState(false);
   const inputRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
+
+  useEffect(() => {
+    if (store.backendMode !== "live") return;
+    void store.refreshAntigravityModels({ silent: true });
+  }, [store.backendMode, store.refreshAntigravityModels]);
+
+  useEffect(() => {
+    if (!summaryModelTouched && summaryModelKey !== defaultSummaryModelKey) {
+      setSummaryModelKey(defaultSummaryModelKey);
+    }
+  }, [defaultSummaryModelKey, summaryModelKey, summaryModelTouched]);
 
   const modelChoices = useMemo(() => {
     const out: Array<{ key: string; label: string; provider?: AgentProvider; model?: string }> = [
-      { key: "auto", label: t("默认模型", "Workspace Default") }, { key: "antigravity:gemini-pro-orchestrator-neon", label: "Antigravity · Orchestrator (Neon) — gemini-pro-orchestrator-neon", provider: "antigravity", model: "gemini-pro-orchestrator-neon" },
-      { key: "antigravity:gemini-4-neon-high", label: "Antigravity · Gemini 4 Neon (High) — gemini-4-neon-high", provider: "antigravity", model: "gemini-4-neon-high" }, { key: "antigravity:flash", label: "Antigravity · flash (Hydrogen High)", provider: "antigravity", model: "flash" },
-      { key: "antigravity:pro", label: "Antigravity · pro (Hydrogen XHigh)", provider: "antigravity", model: "pro" },
+      { key: "auto", label: t("默认模型", "Workspace Default") },
     ];
-    for (const preset of store.connectors?.provider_presets ?? []) {
-      const optionMap = new Map((preset.model_options ?? []).map((o) => [o.id, o.label]));
-      for (const modelId of preset.models) {
-        const key = `${preset.provider}:${modelId}`;
-        if (!out.some((o) => o.key === key)) {
-          const optLabel = optionMap.get(modelId);
-          out.push({
-            key,
-            label: `${preset.label} · ${optLabel || modelId}`,
-            provider: preset.provider, model: modelId,
-          });
-        }
+    const seen = new Set<string>(["auto"]);
+    const orderedPresets = [...presets].sort((a, b) => {
+      if (a.provider === "antigravity" && b.provider !== "antigravity") return -1;
+      if (b.provider === "antigravity" && a.provider !== "antigravity") return 1;
+      return 0;
+    });
+
+    for (const preset of orderedPresets) {
+      const prefix = preset.provider === "antigravity" ? "Antigravity" : preset.label;
+      for (const opt of normalizeModelOptions(preset)) {
+        const key = `${preset.provider}:${opt.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const optDisplay =
+          opt.label && opt.label !== opt.id ? `${opt.label} — ${opt.id}` : opt.id;
+        out.push({
+          key,
+          label: `${prefix} · ${optDisplay}`,
+          provider: preset.provider,
+          model: opt.id,
+        });
       }
     }
     return out;
-  }, [store.connectors?.provider_presets, t]);
+  }, [presets, t]);
 
   const activeModelChoice = useMemo(
     () => modelChoices.find((c) => c.key === summaryModelKey) ?? modelChoices[0],
@@ -217,8 +248,16 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
           {store.pendingApprovalsCount > 0 && (
             <div className="flex items-center gap-1.5">
               <select
-                value={summaryModelKey}
-                onChange={(e) => setSummaryModelKey(e.target.value)}
+                value={activeModelChoice?.key ?? "auto"}
+                onFocus={() => {
+                  if (store.backendMode === "live") {
+                    void store.refreshAntigravityModels({ silent: true });
+                  }
+                }}
+                onChange={(e) => {
+                  setSummaryModelTouched(true);
+                  setSummaryModelKey(e.target.value);
+                }}
                 title={t("选择总结模型", "Select model for AI summary")}
                 className="max-w-[180px] rounded-lg border border-zinc-200 bg-white px-2 py-1 text-[11px] text-zinc-700 outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
               >
@@ -226,6 +265,16 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                   <option key={opt.key} value={opt.key}>{opt.label}</option>
                 ))}
               </select>
+              <button
+                type="button"
+                disabled={store.antigravityModelsRefreshing}
+                onClick={() => void store.refreshAntigravityModels({ force: true })}
+                title={t("刷新 Antigravity 可用模型列表", "Refresh live Antigravity models")}
+                aria-label={t("刷新 Antigravity 可用模型列表", "Refresh live Antigravity models")}
+                className="rounded-lg border border-zinc-200 bg-white p-1 text-zinc-500 transition hover:bg-zinc-50 hover:text-zinc-800 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+              >
+                <RefreshCw className={`h-3 w-3 ${store.antigravityModelsRefreshing ? "animate-spin" : ""}`} />
+              </button>
               <button type="button" disabled={store.summarizingAllApprovals} onClick={() => void handleSummarizeAll()} className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-violet-500 disabled:opacity-60">
                 {store.summarizingAllApprovals ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
