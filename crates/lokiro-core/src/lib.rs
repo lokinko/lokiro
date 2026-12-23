@@ -4,6 +4,8 @@ pub mod compiler;
 pub mod context;
 pub mod model;
 pub mod policy;
+pub mod priority;
+pub mod schedule;
 pub mod telemetry;
 pub mod todo;
 pub mod utils;
@@ -16,6 +18,8 @@ pub use context::{
 };
 pub use model::*;
 pub use policy::{ allowed_channels, allowed_peers, can_access_channel, can_direct_message, can_discover, can_post_message, remaining_budget, visibility_entry };
+pub use priority::*;
+pub use schedule::*;
 pub use telemetry::*;
 pub use todo::*;
 pub use utils::{ read_first_nonempty_json_str, read_nonempty_json_str, sha256_hex, short_id, truncate_chars, truncate_utf8_bytes };

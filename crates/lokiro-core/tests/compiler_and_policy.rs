@@ -939,3 +939,95 @@ fn subagent_assist_policy_defaults_enabled_clamps_bounds_and_is_volatile_for_rel
     assert_eq!(score_doc_relevance(&billing_doc, &task_a), 0);
     assert_eq!(score_doc_relevance(&billing_doc, &task_b), 0);
 }
+
+#[test]
+fn compiler_orders_tasks_deterministically_by_p0_p1_p2_p3_priority_tiers() {
+    use lokiro_core::PriorityLevel;
+
+    // Create 4 leaf tasks under two parents (each parent <= 3 children):
+    // Deliberately create lower-priority tasks EARLIER so priority MUST override created_at.
+    let mut root = make_task("root", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/root/**"]);
+    root.apply_priority_level(PriorityLevel::P2);
+    root.created_at = ts(1);
+
+    let mut branch_low = make_task("branch-low", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/bl/**"]);
+    branch_low.apply_priority_level(PriorityLevel::P3);
+    branch_low.created_at = ts(2);
+
+    let mut branch_high = make_task("branch-high", TaskStatus::Backlog, IsolationMode::SharedLock, &["crates/bh/**"]);
+    branch_high.apply_priority_level(PriorityLevel::P0);
+    branch_high.created_at = ts(3);
+
+    let mut leaf_p3 = make_task("leaf-p3", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/l3/**"]);
+    leaf_p3.apply_priority_level(PriorityLevel::P3);
+    leaf_p3.created_at = ts(10);
+
+    let mut leaf_p2 = make_task("leaf-p2", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/l2/**"]);
+    leaf_p2.apply_priority_level(PriorityLevel::P2);
+    leaf_p2.created_at = ts(20);
+
+    let mut leaf_p1 = make_task("leaf-p1", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/l1/**"]);
+    leaf_p1.apply_priority_level(PriorityLevel::P1);
+    leaf_p1.created_at = ts(30);
+
+    let mut leaf_p0 = make_task("leaf-p0", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/l0/**"]);
+    leaf_p0.apply_priority_level(PriorityLevel::P0);
+    leaf_p0.created_at = ts(40);
+
+    // Extra P0 leaf with lower fine-grained numeric priority (92 < 100) created earlier than leaf-p0:
+    // weight 100 must still sort ahead of weight 92.
+    let mut leaf_p0_fine = make_task("leaf-p0-fine", TaskStatus::Ready, IsolationMode::GitWorktree, &["crates/l0f/**"]);
+    leaf_p0_fine.priority = 92;
+    leaf_p0_fine.created_at = ts(5);
+
+    let tasks = vec![
+        leaf_p3.clone(),
+        leaf_p2.clone(),
+        branch_low.clone(),
+        root.clone(),
+        leaf_p1.clone(),
+        branch_high.clone(),
+        leaf_p0_fine.clone(),
+        leaf_p0.clone(),
+    ];
+    let edges = vec![
+        make_edge("root", "branch-low", EdgeKind::HardDependency),
+        make_edge("root", "branch-high", EdgeKind::HardDependency),
+        make_edge("branch-low", "leaf-p3", EdgeKind::HardDependency),
+        make_edge("branch-low", "leaf-p2", EdgeKind::HardDependency),
+        make_edge("branch-high", "leaf-p1", EdgeKind::HardDependency),
+        make_edge("branch-high", "leaf-p0", EdgeKind::HardDependency),
+        make_edge("branch-high", "leaf-p0-fine", EdgeKind::HardDependency),
+    ];
+
+    let opts = CompileOptions { entry_task_ids: vec!["root".to_string()], include_pinned_context: false };
+    let plan1 = compile_workflow_with_docs(&tasks, &edges, &[], &["root".to_string()], &opts).unwrap();
+    assert!(!plan1.has_errors);
+
+    let ordered_ids: Vec<&str> = plan1.tasks.iter().map(|t| t.task_id.as_str()).collect();
+    assert_eq!(
+        ordered_ids,
+        vec![
+            // Depth 0 leaves ordered strictly P0(100) > P0(92) > P1(70) > P2(40) > P3(10)
+            "leaf-p0",
+            "leaf-p0-fine",
+            "leaf-p1",
+            "leaf-p2",
+            "leaf-p3",
+            // Depth 1 branches ordered P0 > P3
+            "branch-high",
+            "branch-low",
+            // Depth 2 root
+            "root",
+        ]
+    );
+
+    // Input order permutation must produce the exact same task order and plan_hash.
+    let mut rev_tasks = tasks;
+    rev_tasks.reverse();
+    let mut rev_edges = edges;
+    rev_edges.reverse();
+    let plan2 = compile_workflow_with_docs(&rev_tasks, &rev_edges, &[], &["root".to_string()], &opts).unwrap();
+    assert_eq!(plan1.tasks, plan2.tasks);
+    assert_eq!(plan1.plan_hash, plan2.plan_hash);
+}
