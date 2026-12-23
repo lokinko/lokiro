@@ -641,17 +641,30 @@ fn render_pinned_master_context_summary(
     RenderedPinnedContext { rendered, doc_ids, doc_slugs }
 }
 
-fn build_todo_prompts(
+struct TodoPromptInput<'a> {
     port: u16,
-    todo_id: &str,
-    title: &str,
-    description: &str,
-    source: &str,
-    ws_ctx: &TodoWorkspaceExecContext,
-    working_dir: &Path,
-    pinned_ctx: Option<&RenderedPinnedContext>,
-    user_metadata: &Value,
-) -> (String, String) {
+    todo_id: &'a str,
+    title: &'a str,
+    description: &'a str,
+    source: &'a str,
+    ws_ctx: &'a TodoWorkspaceExecContext,
+    working_dir: &'a Path,
+    pinned_ctx: Option<&'a RenderedPinnedContext>,
+    user_metadata: &'a Value,
+}
+
+fn build_todo_prompts(input: &TodoPromptInput<'_>) -> (String, String) {
+    let TodoPromptInput {
+        port,
+        todo_id,
+        title,
+        description,
+        source,
+        ws_ctx,
+        working_dir,
+        pinned_ctx,
+        user_metadata,
+    } = *input;
     let system_prompt = if let Some(ref ws) = ws_ctx.workspace {
         let root_display = ws_ctx
             .normalized_root_path
@@ -931,10 +944,17 @@ pub async fn execute_todo_in_workspace(
     .await;
 
     // Fallback: if Antigravity live execution was requested and only `antigravity_session_override`
-    // was configured (without `antigravity_conversation_override`), synthesize an adapter directly.
+    // was configured (without `antigravity_conversation_override`), synthesize an adapter directly
+    // so isolated session overrides never fall through to process-global env vars.
+    let has_conv_override = state
+        .antigravity_conversation_override
+        .read()
+        .await
+        .is_some();
     if !req.use_mock
         && binding.provider == AgentProvider::Antigravity
-        && binding.adapter.is_none()
+        && !has_conv_override
+        && (binding.transport != AgentTransport::AntigravityCli || binding.adapter.is_none())
         && let Some(ov) = state.antigravity_session_override.read().await.clone()
         && let (Some(base_url), Some(csrf)) = (
             ov.ls_base_url.as_deref().and_then(normalize_ls_base_url),
@@ -1066,17 +1086,17 @@ pub async fn execute_todo_in_workspace(
         });
     };
 
-    let (system_prompt, user_prompt) = build_todo_prompts(
-        state.http_port,
-        &todo_id,
-        &title,
-        &req.description,
-        &source,
-        &ws_ctx,
-        &working_dir,
-        pinned_ctx.as_ref(),
-        &req.metadata,
-    );
+    let (system_prompt, user_prompt) = build_todo_prompts(&TodoPromptInput {
+        port: state.http_port,
+        todo_id: &todo_id,
+        title: &title,
+        description: &req.description,
+        source: &source,
+        ws_ctx: &ws_ctx,
+        working_dir: &working_dir,
+        pinned_ctx: pinned_ctx.as_ref(),
+        user_metadata: &req.metadata,
+    });
     let prompt_for_usage = format!("{system_prompt}\n\n{user_prompt}");
     let cache_key = ws_id_opt
         .as_deref()
@@ -1100,17 +1120,18 @@ pub async fn execute_todo_in_workspace(
                         model = Some(clean_m);
                     }
                 }
-                AdapterEvent::Completed { raw_output, .. } => {
-                    if let Some(ref raw) = raw_output {
-                        if let Some(cid) = read_nonempty_json_str(raw, "conversation_id") {
-                            conv_id = Some(cid);
-                        }
-                        if let Some(m) = lokiro_core::read_first_nonempty_json_str(
-                            raw,
-                            &["effective_model", "resolved_model", "model"],
-                        ) {
-                            model = Some(m);
-                        }
+                AdapterEvent::Completed {
+                    raw_output: Some(ref raw),
+                    ..
+                } => {
+                    if let Some(cid) = read_nonempty_json_str(raw, "conversation_id") {
+                        conv_id = Some(cid);
+                    }
+                    if let Some(m) = lokiro_core::read_first_nonempty_json_str(
+                        raw,
+                        &["effective_model", "resolved_model", "model"],
+                    ) {
+                        model = Some(m);
                     }
                 }
                 _ => {}
