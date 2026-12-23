@@ -3,11 +3,18 @@ import type {
   AntigravityModelsResponse,
   AuditEvent,
   ConversationRunState,
+  DialogueAdjustmentRecord,
+  IncrementalDialogueNote,
   ProviderModelOption,
   ProviderModelPreset,
   ReasoningEffort,
   TaskLiveActivity,
 } from "../types";
+import {
+  mergeDialogueAdjustments,
+  mergeIncrementalDialogueNotes,
+  parseDialogueEventSummary,
+} from "./runMode";
 
 export interface NormalizedModelOption {
   id: string;
@@ -478,7 +485,7 @@ export function extractModelTelemetryFromEvent(ev: AuditEvent): ExtractedModelTe
 
   let provider = readStr(payload.provider);
   let transport = readStr(payload.transport);
-  let conversationId = readStr(payload.conversation_id);
+  let conversationId = readStr(payload.conversation_id) ?? readStr(payload.single_window_conversation_id);
   let requestedModel = readStr(payload.configured_model) ?? readStr(payload.requested_model) ?? readStr(payload.dispatched_model);
   let effectiveModel = readStr(payload.effective_model);
   let actualModel = readStr(payload.actual_model) ?? readStr(payload.resolved_model);
@@ -563,10 +570,37 @@ export function applyAuditEventToActivity(prev: TaskLiveActivity | undefined, ev
   const tel = extractModelTelemetryFromEvent(ev);
   const runId = readStr(ev.run_id) ?? prev?.runId;
   const isParentTask = Boolean(options?.isParentTask);
-  const carryShared = (base?: TaskLiveActivity) => ({
-    sharedConversation: typeof payload.shared_conversation === "boolean" ? payload.shared_conversation : base?.sharedConversation, sharedParentTaskId: readStr(payload.shared_parent_task_id) ?? base?.sharedParentTaskId,
-    sharedSiblingCount: typeof payload.shared_sibling_count === "number" ? payload.shared_sibling_count : base?.sharedSiblingCount, inheritedFromParent: typeof payload.inherited_from_parent === "boolean" ? payload.inherited_from_parent : base?.inheritedFromParent,
-  });
+  const carryShared = (base?: TaskLiveActivity) => {
+    const singleWinConvId =
+      readStr(payload.single_window_conversation_id) ??
+      base?.singleWindowConversationId;
+    const singleWinMode =
+      payload.execution_mode === "sequential_single_window"
+        ? true
+        : payload.execution_mode === "parallel"
+        ? false
+        : Boolean(singleWinConvId) || base?.singleWindowMode;
+    return {
+      sharedConversation:
+        typeof payload.shared_conversation === "boolean"
+          ? payload.shared_conversation
+          : singleWinMode
+          ? true
+          : base?.sharedConversation,
+      sharedParentTaskId: readStr(payload.shared_parent_task_id) ?? base?.sharedParentTaskId,
+      sharedSiblingCount: typeof payload.shared_sibling_count === "number" ? payload.shared_sibling_count : base?.sharedSiblingCount,
+      inheritedFromParent: typeof payload.inherited_from_parent === "boolean" ? payload.inherited_from_parent : base?.inheritedFromParent,
+      singleWindowMode: singleWinMode || undefined,
+      singleWindowConversationId: singleWinConvId,
+      dialogueClarificationRounds: base?.dialogueClarificationRounds,
+      dialogueIncrementalNotes: base?.dialogueIncrementalNotes,
+      dialogueAdjustments: base?.dialogueAdjustments,
+      pendingClarificationQuestions: base?.pendingClarificationQuestions,
+      pendingClarificationSummary: base?.pendingClarificationSummary,
+      pendingClarificationApprovalId: base?.pendingClarificationApprovalId,
+      lastDialogueEvent: base?.lastDialogueEvent,
+    };
+  };
   const carryMergeMeta = (base?: TaskLiveActivity) => ({ stepRole: base?.stepRole, mergeStatus: base?.mergeStatus, mergedChildCount: base?.mergedChildCount, totalChildCount: base?.totalChildCount, activeMergeTaskIds: base?.activeMergeTaskIds, conflictedFiles: base?.conflictedFiles });
   const baseWith = (
     phase: TaskLiveActivity["phase"], active: boolean,
@@ -595,10 +629,23 @@ export function applyAuditEventToActivity(prev: TaskLiveActivity | undefined, ev
       const stepRole: TaskLiveActivity["stepRole"] = er ?? (ep === "optimizing" || isParentTask ? "parent_rollup" : "leaf");
       const phase: TaskLiveActivity["phase"] = ep ?? (stepRole === "parent_rollup" ? "optimizing" : "executing");
       const same = prev?.phase === phase && (!ev.run_id || prev.runId === ev.run_id);
+      const singleWinConvId =
+        readStr(payload.single_window_conversation_id) ??
+        (payload.execution_mode === "sequential_single_window" ? tel.conversationId ?? prev?.singleWindowConversationId : undefined);
+      const sharedMeta = carryShared(same ? prev : {
+        ...(prev ?? { taskId, phase, active: true }),
+        sharedConversation: undefined,
+        sharedParentTaskId: undefined,
+        sharedSiblingCount: undefined,
+        inheritedFromParent: undefined,
+      });
       return {
         taskId, runId, phase, active: true, stepRole, mergeStatus: prev?.mergeStatus === "merged" ? "merged" : undefined, mergedChildCount: prev?.mergedChildCount,
-        totalChildCount: prev?.totalChildCount ?? (Array.isArray(payload.child_task_ids) && payload.child_task_ids.length > 0 ? payload.child_task_ids.length : options?.fallbackTotalChildCount), ...dispatchBase(), conversationId: same ? prev?.conversationId : undefined, conversationState: "starting",
-        summary: same ? prev?.summary : undefined, createdSubtasks: prev?.createdSubtasks, ...carryShared(same ? prev : undefined),
+        totalChildCount: prev?.totalChildCount ?? (Array.isArray(payload.child_task_ids) && payload.child_task_ids.length > 0 ? payload.child_task_ids.length : options?.fallbackTotalChildCount), ...dispatchBase(),
+        conversationId: tel.conversationId ?? singleWinConvId ?? (same ? prev?.conversationId : undefined),
+        conversationState: "starting",
+        summary: same ? prev?.summary : undefined, createdSubtasks: prev?.createdSubtasks,
+        ...sharedMeta,
       };
     }
     case "orchestrator.awaiting_mcp_agent": return baseWith(prev?.phase ?? (isParentTask ? "optimizing" : "executing"), false, { message: tel.fallbackReason ?? prev?.message });
@@ -670,10 +717,144 @@ export function applyAuditEventToActivity(prev: TaskLiveActivity | undefined, ev
     case "approval.resolved": {
       if (!prev) return prev;
       const decision = readStr(payload.status), isSup = payload.action === "continue_with_supplement";
+      const clearPending =
+        prev.pendingClarificationApprovalId &&
+        readStr(payload.approval_id) &&
+        prev.pendingClarificationApprovalId !== readStr(payload.approval_id)
+          ? {}
+          : {
+              pendingClarificationQuestions: undefined,
+              pendingClarificationSummary: undefined,
+              pendingClarificationApprovalId: undefined,
+            };
       if (((prev.phase === "executing" || prev.phase === "optimizing") && prev.active) || ((decision === "approved" || isSup) && (prev.conversationState === "failed" || Boolean(prev.error)))) {
-        return { ...prev, active: false, conversationState: "RUN_STATE_IDLE", error: undefined, updatedAt: ev.created_at };
+        return { ...prev, ...clearPending, active: false, conversationState: "RUN_STATE_IDLE", error: undefined, updatedAt: ev.created_at };
+      }
+      if (prev.pendingClarificationQuestions?.length || prev.pendingClarificationSummary) {
+        return { ...prev, ...clearPending, updatedAt: ev.created_at };
       }
       return prev;
+    }
+    case "dialogue.triage_evaluated": {
+      const dlg = parseDialogueEventSummary(ev);
+      if (!dlg) return prev;
+      const convId = dlg.conversation_id ?? prev?.singleWindowConversationId ?? prev?.conversationId;
+      const msg = dlg.reason ?? dlg.summary ?? (dlg.action ? `Dialogue triage: ${dlg.action}` : "Dialogue triage evaluated");
+      return baseWith(prev?.phase ?? (isParentTask ? "optimizing" : "executing"), prev?.active ?? false, {
+        conversationId: convId,
+        singleWindowMode: true,
+        singleWindowConversationId: convId,
+        sharedConversation: true,
+        message: msg,
+        lastDialogueEvent: dlg,
+      });
+    }
+    case "dialogue.clarification_replied": {
+      const dlg = parseDialogueEventSummary(ev);
+      if (!dlg) return prev;
+      const convId = dlg.conversation_id ?? prev?.singleWindowConversationId ?? prev?.conversationId;
+      const nextRounds =
+        typeof dlg.clarification_round === "number"
+          ? Math.max(dlg.clarification_round, prev?.dialogueClarificationRounds ?? 0)
+          : (prev?.dialogueClarificationRounds ?? 0) + 1;
+      const msg = dlg.reply ?? dlg.summary ?? dlg.reason ?? "Clarification replied in shared window";
+      return baseWith(prev?.phase ?? (isParentTask ? "optimizing" : "executing"), prev?.active ?? false, {
+        conversationId: convId,
+        singleWindowMode: true,
+        singleWindowConversationId: convId,
+        sharedConversation: true,
+        dialogueClarificationRounds: nextRounds,
+        pendingClarificationQuestions: undefined,
+        pendingClarificationSummary: undefined,
+        pendingClarificationApprovalId: undefined,
+        message: msg,
+        lastDialogueEvent: dlg,
+      });
+    }
+    case "dialogue.context_appended": {
+      const dlg = parseDialogueEventSummary(ev);
+      if (!dlg) return prev;
+      const convId = dlg.conversation_id ?? prev?.singleWindowConversationId ?? prev?.conversationId;
+      const content = dlg.note ?? dlg.summary ?? dlg.reason ?? "";
+      const incomingNote: IncrementalDialogueNote[] = content
+        ? [
+            {
+              id: ev.id,
+              source_task_id: dlg.source_task_id,
+              source_task_title: readStr(payload.source_task_title) ?? null,
+              target_task_id: dlg.target_task_id,
+              conversation_id: convId ?? null,
+              content,
+              reason: dlg.reason,
+              summary: dlg.summary,
+              questions: dlg.questions,
+              created_at: ev.created_at,
+              actor: ev.actor,
+            },
+          ]
+        : [];
+      const mergedNotes = mergeIncrementalDialogueNotes(prev?.dialogueIncrementalNotes, incomingNote);
+      return baseWith(prev?.phase ?? (isParentTask ? "optimizing" : "executing"), prev?.active ?? false, {
+        conversationId: convId,
+        singleWindowMode: true,
+        singleWindowConversationId: convId,
+        sharedConversation: true,
+        dialogueIncrementalNotes: mergedNotes.length > 0 ? mergedNotes : prev?.dialogueIncrementalNotes,
+        message: content || dlg.reason || prev?.message,
+        lastDialogueEvent: dlg,
+      });
+    }
+    case "dialogue.task_adjusted": {
+      const dlg = parseDialogueEventSummary(ev);
+      if (!dlg) return prev;
+      const convId = dlg.conversation_id ?? prev?.singleWindowConversationId ?? prev?.conversationId;
+      const rec: DialogueAdjustmentRecord = {
+        id: ev.id,
+        source_task_id: dlg.source_task_id,
+        source_task_title: readStr(payload.source_task_title) ?? null,
+        target_task_id: dlg.target_task_id,
+        conversation_id: convId ?? null,
+        previous_title: readStr(payload.previous_title) ?? readStr(payload.original_title) ?? null,
+        adjusted_title: readStr(payload.adjusted_title) ?? readStr(payload.new_title) ?? null,
+        previous_description: dlg.previous_description,
+        adjusted_description: dlg.adjusted_description,
+        original_description: dlg.previous_description,
+        new_description: dlg.adjusted_description,
+        reason: dlg.reason,
+        rationale: dlg.reason,
+        summary: dlg.summary,
+        adjusted_fields: readStrArray(payload.adjusted_fields),
+        created_at: ev.created_at,
+        actor: ev.actor,
+      };
+      const mergedAdj = mergeDialogueAdjustments(prev?.dialogueAdjustments, [rec]);
+      return baseWith(prev?.phase ?? (isParentTask ? "optimizing" : "executing"), prev?.active ?? false, {
+        conversationId: convId,
+        singleWindowMode: true,
+        singleWindowConversationId: convId,
+        sharedConversation: true,
+        dialogueAdjustments: mergedAdj,
+        message: dlg.reason ?? dlg.summary ?? "Task content adjusted from upstream dialogue",
+        lastDialogueEvent: dlg,
+      });
+    }
+    case "dialogue.escalated": {
+      const dlg = parseDialogueEventSummary(ev);
+      if (!dlg) return prev;
+      const convId = dlg.conversation_id ?? prev?.singleWindowConversationId ?? prev?.conversationId;
+      const summary = dlg.summary ?? dlg.reason ?? "Escalated for human clarification";
+      return baseWith(prev?.phase ?? (isParentTask ? "optimizing" : "executing"), false, {
+        conversationId: convId,
+        singleWindowMode: true,
+        singleWindowConversationId: convId,
+        sharedConversation: true,
+        conversationState: "RUN_STATE_IDLE",
+        pendingClarificationQuestions: dlg.questions && dlg.questions.length > 0 ? dlg.questions : prev?.pendingClarificationQuestions,
+        pendingClarificationSummary: summary,
+        pendingClarificationApprovalId: dlg.approval_id ?? prev?.pendingClarificationApprovalId,
+        message: summary,
+        lastDialogueEvent: dlg,
+      });
     }
     case "task.handoff": case "task.completed": case "run.step_completed": case "run.step_recovered": case "run.step_stalled":
     case "task.released": {

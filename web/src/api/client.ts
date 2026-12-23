@@ -13,7 +13,7 @@ import type {
   SummarizeApprovalResponse, SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse,
   TaskContextPacketPreview, TaskEdge, TaskNode, TaskScheduleConfig, TaskScheduleView, TodoExecResult,
   TodoItemWithWorkspace, TodoScheduleKind, TodoWorkspaceBinding, TriggerScheduleResponse, UpdateConnectorProfileRequest,
-  UpdateContextDocRequest, UpdateRunModeRequest, UpdateTaskRequest, UpdateTodoRequest, UpdateWorkspaceRequest,
+  UpdateContextDocRequest, UpdateRunExecutionModeRequest, UpdateRunModeRequest, UpdateTaskRequest, UpdateTodoRequest, UpdateWorkspaceRequest,
   ValidateScheduleRequest, ValidateScheduleResponse, WorkflowRun, WorkflowRunDetail, Workspace,
   WorkspaceArchMapPreview, WorkspaceContextResponse, WorktreeMergeConflict,
 } from "../types";
@@ -152,6 +152,7 @@ function normalizeTodoWorkspaceBinding(
     normalized_root_path: normalizedRootPath,
     default_isolation: (b.default_isolation as TodoWorkspaceBinding["default_isolation"]) ?? workspace?.default_isolation,
     default_run_mode: (b.default_run_mode as TodoWorkspaceBinding["default_run_mode"]) ?? workspace?.default_run_mode,
+    default_execution_mode: (b.default_execution_mode as TodoWorkspaceBinding["default_execution_mode"]) ?? workspace?.default_execution_mode,
     antigravity_project_id:
       b.antigravity_project_id !== undefined
         ? (b.antigravity_project_id as string | null)
@@ -493,6 +494,8 @@ export const lokiroApi = {
   },
   pauseRun: (runId: string) => post<WorkflowRun>(`/api/v1/runs/${enc(runId)}/pause`),
   updateRunMode: (runId: string, payload: UpdateRunModeRequest) => patch<WorkflowRun>(`/api/v1/runs/${enc(runId)}/mode`, payload),
+  updateRunExecutionMode: (runId: string, payload: UpdateRunExecutionModeRequest) =>
+    patch<WorkflowRun>(`/api/v1/runs/${enc(runId)}/execution-mode`, payload),
   resumeRun: (runId: string) => post<WorkflowRun>(`/api/v1/runs/${enc(runId)}/resume`),
   cancelRun: (runId: string) => post<WorkflowRun>(`/api/v1/runs/${enc(runId)}/cancel`),
   recoverRun: (runId: string, options?: { force?: boolean }) =>

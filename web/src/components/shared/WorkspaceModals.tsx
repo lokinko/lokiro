@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle, ChevronDown, FolderKanban, Link2, Loader2, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, X, Zap,
+  AlertTriangle, ChevronDown, FolderKanban, GitFork, Link2, ListOrdered, Loader2, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, X, Zap,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import type { AntigravityProjectInfo, IsolationMode, RunMode, Workspace } from "../../types";
-import { normalizeRunMode } from "../../utils/runMode";
+import type { AntigravityProjectInfo, ExecutionMode, IsolationMode, RunMode, Workspace } from "../../types";
+import { normalizeExecutionMode, normalizeRunMode } from "../../utils/runMode";
 import {
   ANTIGRAVITY_STANDALONE_PROJECT_ID,
   antigravityProjectPathMatches,
@@ -217,6 +217,7 @@ export function WorkspaceCreateModal({ open, onClose, store }: WorkspaceCreateMo
   const [wsDesc, setWsDesc] = useState("");
   const [wsIso, setWsIso] = useState<IsolationMode>("git_worktree");
   const [wsRunMode, setWsRunMode] = useState<RunMode>("default");
+  const [wsExecutionMode, setWsExecutionMode] = useState<ExecutionMode>("sequential_single_window");
   const [wsProjectId, setWsProjectId] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -289,6 +290,7 @@ export function WorkspaceCreateModal({ open, onClose, store }: WorkspaceCreateMo
         description: wsDesc.trim() || undefined,
         default_isolation: wsIso,
         default_run_mode: wsRunMode,
+        default_execution_mode: wsExecutionMode,
         antigravity_project_id: wsProjectId.trim() || null,
       });
       setWsName("");
@@ -297,6 +299,7 @@ export function WorkspaceCreateModal({ open, onClose, store }: WorkspaceCreateMo
       setWsDesc("");
       setWsIso("git_worktree");
       setWsRunMode("default");
+      setWsExecutionMode("sequential_single_window");
       setWsProjectId("");
       setShowAdvanced(false);
       onClose();
@@ -428,6 +431,48 @@ export function WorkspaceCreateModal({ open, onClose, store }: WorkspaceCreateMo
 
         <div>
           <label className="mb-1.5 block font-medium text-zinc-700 dark:text-zinc-300">
+            {t("默认执行策略", "Default Execution Strategy")}
+          </label>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setWsExecutionMode("sequential_single_window")}
+              className={`rounded-xl border p-2.5 text-left transition ${
+                wsExecutionMode === "sequential_single_window"
+                  ? "border-indigo-500 bg-indigo-500/8 text-zinc-900 dark:border-indigo-400 dark:bg-indigo-500/15 dark:text-zinc-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <ListOrdered className="h-3.5 w-3.5 text-indigo-500" />
+                <span>{t("顺序单窗（默认）", "Sequential Single-Window")}</span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug opacity-80">
+                {t("所有任务同窗串行沟通，自动研判反问并增量调整下步。", "All tasks share one window sequentially with auto follow-up triage.")}
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWsExecutionMode("parallel")}
+              className={`rounded-xl border p-2.5 text-left transition ${
+                wsExecutionMode === "parallel"
+                  ? "border-teal-500 bg-teal-500/10 text-zinc-900 dark:border-teal-400 dark:bg-teal-500/15 dark:text-zinc-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <GitFork className="h-3.5 w-3.5 text-teal-500" />
+                <span>{t("并行多窗", "Parallel Multi-Window")}</span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug opacity-80">
+                {t("无依赖叶子任务按隔离策略并发执行。", "Independent leaf tasks execute concurrently across sessions.")}
+              </p>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1.5 block font-medium text-zinc-700 dark:text-zinc-300">
             {t("默认运行模式", "Default Run Mode")}
           </label>
           <div className="grid grid-cols-2 gap-2">
@@ -513,6 +558,7 @@ export function WorkspaceSettingsModal({ workspace, onClose, store }: WorkspaceS
   const [editDesc, setEditDesc] = useState("");
   const [editIso, setEditIso] = useState<IsolationMode>("git_worktree");
   const [editRunMode, setEditRunMode] = useState<RunMode>("default");
+  const [editExecutionMode, setEditExecutionMode] = useState<ExecutionMode>("sequential_single_window");
   const [editProjectId, setEditProjectId] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
   const [syncingEdit, setSyncingEdit] = useState(false);
@@ -524,6 +570,7 @@ export function WorkspaceSettingsModal({ workspace, onClose, store }: WorkspaceS
     setEditDesc(workspace.description ?? "");
     setEditIso(workspace.default_isolation);
     setEditRunMode(normalizeRunMode(workspace.default_run_mode));
+    setEditExecutionMode(normalizeExecutionMode(workspace.default_execution_mode));
     setEditProjectId(workspace.antigravity_project_id ?? "");
     void store.refreshAntigravityProjects({ silent: true });
 
@@ -565,6 +612,7 @@ export function WorkspaceSettingsModal({ workspace, onClose, store }: WorkspaceS
         description: editDesc.trim() || null,
         default_isolation: editIso,
         default_run_mode: editRunMode,
+        default_execution_mode: editExecutionMode,
         antigravity_project_id: editProjectId.trim() || null,
       });
       onClose();
@@ -627,6 +675,48 @@ export function WorkspaceSettingsModal({ workspace, onClose, store }: WorkspaceS
               <option value="shared_lock">{t("共享文件锁", "Shared Lock")}</option>
               <option value="read_only">{t("只读", "Read Only")}</option>
             </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1.5 block font-medium text-zinc-700 dark:text-zinc-300">
+            {t("默认执行策略", "Default Execution Strategy")}
+          </label>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setEditExecutionMode("sequential_single_window")}
+              className={`rounded-xl border p-2.5 text-left transition ${
+                editExecutionMode === "sequential_single_window"
+                  ? "border-indigo-500 bg-indigo-500/8 text-zinc-900 dark:border-indigo-400 dark:bg-indigo-500/15 dark:text-zinc-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <ListOrdered className="h-3.5 w-3.5 text-indigo-500" />
+                <span>{t("顺序单窗（默认）", "Sequential Single-Window")}</span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug opacity-80">
+                {t("所有任务同窗串行沟通，自动研判反问并增量调整下步。", "All tasks share one window sequentially with auto follow-up triage.")}
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditExecutionMode("parallel")}
+              className={`rounded-xl border p-2.5 text-left transition ${
+                editExecutionMode === "parallel"
+                  ? "border-teal-500 bg-teal-500/10 text-zinc-900 dark:border-teal-400 dark:bg-teal-500/15 dark:text-zinc-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <GitFork className="h-3.5 w-3.5 text-teal-500" />
+                <span>{t("并行多窗", "Parallel Multi-Window")}</span>
+              </div>
+              <p className="mt-1 text-[10px] leading-snug opacity-80">
+                {t("无依赖叶子任务按隔离策略并发执行。", "Independent leaf tasks execute concurrently across sessions.")}
+              </p>
+            </button>
           </div>
         </div>
 

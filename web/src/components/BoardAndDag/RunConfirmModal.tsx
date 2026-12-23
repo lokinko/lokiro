@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertOctagon,
   AlertTriangle,
+  ArrowRight,
   ArrowUpRight,
   Bot,
   CheckCircle2,
@@ -13,6 +14,7 @@ import {
   GitFork,
   Info,
   Layers,
+  ListOrdered,
   MessageSquare,
   Play,
   RotateCcw,
@@ -26,8 +28,8 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import type { AgentProvider, CompiledPlan, ReasoningEffort, RunMode } from "../../types";
-import { normalizeRunMode } from "../../utils/runMode";
+import type { AgentProvider, CompiledPlan, ExecutionMode, ReasoningEffort, RunMode } from "../../types";
+import { normalizeExecutionMode, normalizeRunMode } from "../../utils/runMode";
 import {
   buildCompiledPlanPreview,
   formatTaskRefPreview,
@@ -74,6 +76,9 @@ export function RunConfirmModal({
   const [defaultEffort, setDefaultEffort] = useState<ReasoningEffort | "">("");
   const [runMode, setRunMode] = useState<RunMode>(() =>
     normalizeRunMode(store.activeWorkspace?.default_run_mode)
+  );
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>(() =>
+    normalizeExecutionMode(store.activeWorkspace?.default_execution_mode)
   );
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
@@ -192,6 +197,7 @@ export function RunConfirmModal({
         effort: defaultEffort,
       },
       runMode,
+      executionMode,
       locale,
     });
   }, [
@@ -208,6 +214,7 @@ export function RunConfirmModal({
     defaultModel,
     defaultEffort,
     runMode,
+    executionMode,
     locale,
   ]);
 
@@ -285,6 +292,7 @@ export function RunConfirmModal({
         resume_from_checkpoint: !resetDoneTasks,
         supersede_active_runs: true,
         run_mode: runMode,
+        execution_mode: executionMode,
         ...(mode === "live"
           ? {
               default_provider: defaultProvider || null,
@@ -486,8 +494,14 @@ export function RunConfirmModal({
                 title={showTechDetails ? `${fullTitle} (${item.taskId})` : fullTitle}
                 className="flex items-center gap-1.5 text-xs font-medium leading-snug text-zinc-900 dark:text-zinc-100"
               >
-                <span className="shrink-0 font-mono text-[10px] text-zinc-400">
-                  #{item.orderIndex + 1}
+                <span
+                  className={`shrink-0 font-mono text-[10px] ${
+                    preview?.executionMode.isSequentialSingleWindow && item.sequentialPosition !== null
+                      ? "rounded bg-indigo-500/15 px-1.5 py-0.25 font-semibold text-indigo-700 dark:bg-indigo-500/25 dark:text-indigo-200"
+                      : "text-zinc-400"
+                  }`}
+                >
+                  #{preview?.executionMode.isSequentialSingleWindow && item.sequentialPosition !== null ? item.sequentialPosition : item.orderIndex + 1}
                 </span>
                 <PriorityBadge level={item.priorityLevel} compact />
                 <span className="truncate">{item.title}</span>
@@ -853,6 +867,94 @@ export function RunConfirmModal({
                 </div>
               )}
 
+              {/* Execution Strategy Selector (Sequential Single-Window Default vs Parallel) */}
+              <div
+                className={`space-y-2.5 rounded-xl border px-3 py-2.5 text-xs ${
+                  preview.executionMode.isSequentialSingleWindow
+                    ? "border-indigo-400/50 bg-indigo-500/8 text-indigo-950 dark:border-indigo-500/35 dark:bg-indigo-500/12 dark:text-indigo-100"
+                    : "border-zinc-200/80 bg-zinc-50/80 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-300"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      {preview.executionMode.isSequentialSingleWindow ? (
+                        <ListOrdered className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                      ) : (
+                        <GitFork className="h-3.5 w-3.5 shrink-0 text-teal-500" />
+                      )}
+                      <span>{preview.executionMode.badgeLabel}</span>
+                    </div>
+                    <p className="text-[11px] leading-snug opacity-85">
+                      {preview.executionMode.summaryHint}
+                    </p>
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label={t("本次执行策略", "Execution strategy for this run")}
+                    className="inline-flex shrink-0 rounded-lg border border-zinc-200/80 bg-white/85 p-0.5 text-[11px] dark:border-zinc-800 dark:bg-zinc-900/90"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={executionMode === "sequential_single_window"}
+                      onClick={() => setExecutionMode("sequential_single_window")}
+                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                        executionMode === "sequential_single_window"
+                          ? "bg-indigo-600 text-white shadow-2xs dark:bg-indigo-500 dark:text-white"
+                          : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                      }`}
+                    >
+                      <ListOrdered className="h-3 w-3" />
+                      {t("顺序单窗（默认）", "Sequential (Default)")}
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={executionMode === "parallel"}
+                      onClick={() => setExecutionMode("parallel")}
+                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                        executionMode === "parallel"
+                          ? "bg-zinc-900 text-white shadow-2xs dark:bg-zinc-100 dark:text-zinc-950"
+                          : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                      }`}
+                    >
+                      <GitFork className="h-3 w-3" />
+                      {t("并行", "Parallel")}
+                    </button>
+                  </div>
+                </div>
+
+                {preview.executionMode.isSequentialSingleWindow &&
+                  preview.executionMode.queueOrder.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 border-t border-indigo-300/35 pt-2 text-[11px] dark:border-indigo-500/25">
+                      <span className="inline-flex shrink-0 items-center gap-1 font-medium opacity-80">
+                        <MessageSquare className="h-3 w-3" />
+                        {t("顺序队列：", "Queue:")}
+                      </span>
+                      {preview.executionMode.queueOrder.map((ref, idx) => (
+                        <span key={`seq-${ref.id}`} className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => focusTask(ref.id)}
+                            title={t(`点击定位任务 #${idx + 1}: ${ref.title}`, `Locate task #${idx + 1}: ${ref.title}`)}
+                            className={`inline-flex max-w-[180px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                              highlightedTaskId === ref.id
+                                ? "border-indigo-600 bg-indigo-600 text-white"
+                                : "border-indigo-300/60 bg-white/80 text-indigo-900 hover:bg-white dark:border-indigo-500/40 dark:bg-zinc-900/70 dark:text-indigo-200 dark:hover:bg-zinc-900"
+                            }`}
+                          >
+                            <span className="font-mono font-semibold">#{idx + 1}</span>
+                            <span className="truncate">{ref.title}</span>
+                          </button>
+                          {idx < preview.executionMode.queueOrder.length - 1 && (
+                            <ArrowRight className="h-3 w-3 shrink-0 opacity-60" />
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+              </div>
+
               {/* Run Mode Selector (Default Human Review vs Turbo Auto Review & Merge) */}
               <div
                 className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 text-xs ${
@@ -996,13 +1098,20 @@ export function RunConfirmModal({
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                      {t("执行任务清单 (Bottom-Up DAG)", "Execution Plan (Bottom-Up DAG)")}
+                      {preview.executionMode.isSequentialSingleWindow
+                        ? t("执行任务清单（顺序单窗 · Bottom-Up）", "Execution Plan (Sequential Single-Window)")
+                        : t("执行任务清单 (Bottom-Up DAG)", "Execution Plan (Bottom-Up DAG)")}
                     </h3>
                     <span className="text-[11px] text-zinc-400">
-                      {t(
-                        "叶子任务优先并行 · 前置完成后自动解锁上层父任务",
-                        "Leaves run in parallel first · Parents unlock automatically as prerequisites complete"
-                      )}
+                      {preview.executionMode.isSequentialSingleWindow
+                        ? t(
+                            "按 #1 → #2 → #3 在同一对话窗口串行沟通 · 自动研判反问并增量调整下步内容",
+                            "Tasks run #1 → #2 → #3 sequentially in one shared window · auto-triages questions & adjusts next steps"
+                          )
+                        : t(
+                            "叶子任务优先并行 · 前置完成后自动解锁上层父任务",
+                            "Leaves run in parallel first · Parents unlock automatically as prerequisites complete"
+                          )}
                     </span>
                     {highlightedTaskId && (
                       <button
@@ -1044,10 +1153,15 @@ export function RunConfirmModal({
                               {t(`叶子任务 (${leafTasks.length})`, `Leaf Tasks (${leafTasks.length})`)}
                             </span>
                             <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                              {t(
-                                "优先并行执行 · 完成后按策略验收",
-                                "Executed first in parallel"
-                              )}
+                              {preview.executionMode.isSequentialSingleWindow
+                                ? t(
+                                    "同一对话窗口按序串行执行 · 完成后按策略验收",
+                                    "Executed sequentially in one shared conversation window"
+                                  )
+                                : t(
+                                    "优先并行执行 · 完成后按策略验收",
+                                    "Executed first in parallel"
+                                  )}
                             </span>
                           </div>
                         </div>

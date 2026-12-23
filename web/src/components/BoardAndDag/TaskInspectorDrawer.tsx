@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowRight, ChevronDown, Clock, Layers, Loader2, Lock, Play, Plus, RefreshCw, RotateCcw, Save, Sparkles, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowRight, ChevronDown, Clock, Copy, FileDiff, HelpCircle, Layers, Link2, Loader2, Lock, MessageSquare, Play, Plus, RefreshCw, RotateCcw, Save, Sparkles, Trash2, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import {
   MAX_CHILDREN_PER_PARENT, type AgentProvider, type ApprovalPolicy, type DiscoveryMode, type IsolationMode, type PriorityLevel, type ReasoningEffort, type TaskContextPacketPreview, type TaskNode, type TaskStatus,
 } from "../../types";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
+import {
+  mergeDialogueAdjustments,
+  mergeIncrementalDialogueNotes,
+  parseTaskDialogueAdjustments,
+  parseTaskIncrementalDialogueNotes,
+} from "../../utils/runMode";
 import { countCascadeDescendants } from "../../utils/taskHierarchy";
 import {
   MAX_SUBAGENT_MAX_PARALLEL, MIN_SUBAGENT_MAX_PARALLEL, clampSubagentMaxParallel, isTaskFormDirty,
@@ -14,6 +20,7 @@ import {
 import { priorityLevelToWeight, resolveTaskPriorityLevel } from "../../utils/taskPriority";
 import { extractTaskSchedule } from "../../utils/taskSchedule";
 import { isOverlyLongTaskTitle, resolveReadableTaskTitle } from "../../utils/taskTitle";
+import { DiffViewer } from "../shared/DiffViewer";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
 import { PriorityBadge, PrioritySelector } from "../shared/PriorityBadge";
 import { AuthorBadge, TaskPhasePill, TaskStatusPill, type TaskPhasePillKind } from "../shared/StatusBadges";
@@ -306,6 +313,61 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const isHumanCreated = (task.created_by_type ?? "human") === "human";
   const parentTask = task.parent_task_id ? taskMap.get(task.parent_task_id) : undefined;
 
+  const singleWindowConvId = useMemo(() => {
+    if (activity?.singleWindowConversationId) return activity.singleWindowConversationId;
+    if (typeof task.metadata?.single_window_conversation_id === "string" && task.metadata.single_window_conversation_id.trim()) {
+      return task.metadata.single_window_conversation_id.trim();
+    }
+    return null;
+  }, [activity?.singleWindowConversationId, task.metadata?.single_window_conversation_id]);
+
+  const dialogueClarificationRounds = useMemo(() => {
+    const metaRounds =
+      typeof task.metadata?.dialogue_clarification_rounds === "number"
+        ? task.metadata.dialogue_clarification_rounds
+        : 0;
+    return Math.max(metaRounds, activity?.dialogueClarificationRounds ?? 0);
+  }, [activity?.dialogueClarificationRounds, task.metadata?.dialogue_clarification_rounds]);
+
+  const incrementalDialogueNotes = useMemo(
+    () =>
+      mergeIncrementalDialogueNotes(
+        parseTaskIncrementalDialogueNotes(task.metadata),
+        activity?.dialogueIncrementalNotes
+      ),
+    [activity?.dialogueIncrementalNotes, task.metadata]
+  );
+
+  const dialogueAdjustments = useMemo(
+    () =>
+      mergeDialogueAdjustments(
+        parseTaskDialogueAdjustments(task.metadata),
+        activity?.dialogueAdjustments
+      ),
+    [activity?.dialogueAdjustments, task.metadata]
+  );
+
+  const originalDescriptionText = useMemo(() => {
+    if (typeof task.metadata?.original_description === "string" && task.metadata.original_description.trim()) {
+      return task.metadata.original_description.trim();
+    }
+    const first = dialogueAdjustments[0];
+    return (first?.original_description ?? first?.previous_description ?? "").trim() || null;
+  }, [dialogueAdjustments, task.metadata?.original_description]);
+
+  const hasAutoDescriptionAdjustment = Boolean(
+    dialogueAdjustments.length > 0 ||
+      (originalDescriptionText && originalDescriptionText !== task.description.trim())
+  );
+  const pendingClarificationQuestions = activity?.pendingClarificationQuestions ?? [];
+  const hasSingleWindowDialogueSection = Boolean(
+    singleWindowConvId ||
+      dialogueClarificationRounds > 0 ||
+      incrementalDialogueNotes.length > 0 ||
+      hasAutoDescriptionAdjustment ||
+      pendingClarificationQuestions.length > 0
+  );
+
   const addGlob = (
     val: string, list: string[], setter: (next: string[]) => void, clearInput: () => void
   ) => { const trimmed = val.trim(); if (!trimmed || list.includes(trimmed)) return; setter([...list, trimmed]); clearInput(); };
@@ -562,6 +624,200 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2"><label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("实时阶段与关联对话", "Live Phase & Linked Conversation")}</label> {parentPhaseKind && ( <TaskPhasePill kind={parentPhaseKind} progress={drawerMergeProgress} compact /> )}</div>
                   {activity && ( <TaskConversationBadge activity={activity} taskStatus={task.status} variant="detailed" onCopied={(convId) => store.notify( "info", t(`已复制对话 ID ${convId.slice(0, 8)}`, `Copied conversation ID ${convId.slice(0, 8)}`) ) } /> )}
+                </div>
+              )}
+
+              {/* Single-Window Shared Session, Incremental Dialogue Notes & Automatic Content Adjustments */}
+              {hasSingleWindowDialogueSection && (
+                <div className="space-y-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3 dark:border-indigo-500/30 dark:bg-indigo-950/20">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-indigo-900 dark:text-indigo-200">
+                      <Link2 className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                      <span>{t("顺序单窗对话与动态调整", "Single-Window Dialogue & Adjustments")}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                      {dialogueClarificationRounds > 0 && (
+                        <span className="rounded-md bg-sky-500/12 px-1.5 py-0.5 font-medium text-sky-700 dark:text-sky-300">
+                          {t(`已澄清 ${dialogueClarificationRounds} 轮`, `${dialogueClarificationRounds} clarified`)}
+                        </span>
+                      )}
+                      {singleWindowConvId && (
+                        <button
+                          type="button"
+                          title={t(`复制共享单窗会话 ID: ${singleWindowConvId}`, `Copy shared window ID: ${singleWindowConvId}`)}
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard?.writeText(singleWindowConvId);
+                              store.notify("info", t(`已复制单窗会话 ID ${singleWindowConvId.slice(0, 8)}`, `Copied single-window ID ${singleWindowConvId.slice(0, 8)}`));
+                            } catch { /* ignore */ }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-indigo-300/60 bg-white/80 px-1.5 py-0.5 font-mono text-indigo-700 transition hover:bg-white dark:border-indigo-500/40 dark:bg-zinc-900/70 dark:text-indigo-200"
+                        >
+                          <Copy className="h-2.5 w-2.5" />
+                          <span>#{singleWindowConvId.slice(0, 8)}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {pendingClarificationQuestions.length > 0 && (
+                    <div className="space-y-1.5 rounded-lg border border-amber-400/60 bg-amber-50/90 p-2.5 text-[11px] text-amber-950 dark:border-amber-500/40 dark:bg-amber-950/35 dark:text-amber-100">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1 font-semibold">
+                          <HelpCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                          {t("模型反问待人工澄清", "Model Questions Awaiting Reply")}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => store.setActiveTab("approvals")}
+                          className="rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-amber-500"
+                        >
+                          {t("前往审批答复", "Reply in Approvals")}
+                        </button>
+                      </div>
+                      <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed">
+                        {pendingClarificationQuestions.map((q, idx) => (
+                          <li key={idx}>{q}</li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+
+                  {incrementalDialogueNotes.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1 text-[11px] font-medium text-teal-800 dark:text-teal-300">
+                        <MessageSquare className="h-3 w-3 shrink-0" />
+                        <span>
+                          {t(
+                            `接收到的上游增量对话补充 (${incrementalDialogueNotes.length})`,
+                            `Upstream Incremental Dialogue Notes (${incrementalDialogueNotes.length})`
+                          )}
+                        </span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {incrementalDialogueNotes.map((note, idx) => {
+                          const srcTask = note.source_task_id ? taskMap.get(note.source_task_id) : undefined;
+                          const srcLabel =
+                            note.source_task_title ??
+                            (srcTask ? resolveReadableTaskTitle(srcTask).displayTitle : note.source_task_id);
+                          return (
+                            <div
+                              key={note.id ?? `note-${idx}`}
+                              className="rounded-lg border border-teal-200/80 bg-white/85 p-2.5 text-[11px] dark:border-teal-500/30 dark:bg-zinc-900/75"
+                            >
+                              {srcLabel && (
+                                <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-teal-700 dark:text-teal-300">
+                                  <span className="truncate font-medium">
+                                    {t("来自上游：", "From: ")}
+                                    {srcLabel}
+                                  </span>
+                                  {note.conversation_id && (
+                                    <span className="shrink-0 font-mono opacity-75">
+                                      #{note.conversation_id.slice(0, 8)}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              <p className="whitespace-pre-wrap break-words leading-relaxed text-zinc-800 dark:text-zinc-100">
+                                {note.content}
+                              </p>
+                              {note.reason && (
+                                <p className="mt-1 text-[10px] text-zinc-500 dark:text-zinc-400">
+                                  <span className="font-medium">{t("补充理由：", "Reason: ")}</span>
+                                  {note.reason}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {hasAutoDescriptionAdjustment && (
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1 text-[11px] font-medium text-violet-800 dark:text-violet-300">
+                        <FileDiff className="h-3 w-3 shrink-0" />
+                        <span>
+                          {t(
+                            `任务内容自动调整对比（原文 vs 调整后）`,
+                            `Auto-Adjusted Task Content (Original vs Adjusted)`
+                          )}
+                        </span>
+                      </div>
+
+                      {dialogueAdjustments.length > 0 ? (
+                        <div className="space-y-2">
+                          {dialogueAdjustments.map((adj, idx) => {
+                            const srcTask = adj.source_task_id ? taskMap.get(adj.source_task_id) : undefined;
+                            const srcLabel =
+                              adj.source_task_title ??
+                              (srcTask ? resolveReadableTaskTitle(srcTask).displayTitle : adj.source_task_id);
+                            const beforeText = (adj.previous_description ?? adj.original_description ?? originalDescriptionText ?? "").trim();
+                            const afterText = (adj.adjusted_description ?? adj.new_description ?? task.description ?? "").trim();
+                            const rationale = adj.reason ?? adj.rationale ?? adj.summary;
+                            return (
+                              <div
+                                key={adj.id ?? `adj-${idx}`}
+                                className="space-y-2 rounded-lg border border-violet-200/80 bg-white/85 p-2.5 text-[11px] dark:border-violet-500/30 dark:bg-zinc-900/75"
+                              >
+                                {(srcLabel || rationale) && (
+                                  <div className="space-y-0.5">
+                                    {srcLabel && (
+                                      <div className="text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                                        {t("触发来源：", "Triggered by: ")}
+                                        {srcLabel}
+                                      </div>
+                                    )}
+                                    {rationale && (
+                                      <p className="text-[11px] leading-snug text-zinc-700 dark:text-zinc-200">
+                                        <span className="font-semibold text-violet-700 dark:text-violet-300">
+                                          {t("调整理由：", "Rationale: ")}
+                                        </span>
+                                        {rationale}
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
+                                {beforeText && afterText && beforeText !== afterText ? (
+                                  <DiffViewer
+                                    before={beforeText}
+                                    after={afterText}
+                                    beforeLabel={t("原文", "Original")}
+                                    afterLabel={t("调整后内容", "Adjusted")}
+                                  />
+                                ) : (
+                                  <div className="grid gap-1.5 text-[10px]">
+                                    {beforeText && (
+                                      <div className="rounded-md bg-rose-500/8 p-2 text-rose-900 dark:text-rose-200">
+                                        <div className="mb-0.5 font-semibold opacity-80">{t("原文", "Original")}</div>
+                                        <p className="whitespace-pre-wrap break-words">{beforeText}</p>
+                                      </div>
+                                    )}
+                                    {afterText && (
+                                      <div className="rounded-md bg-emerald-500/8 p-2 text-emerald-900 dark:text-emerald-200">
+                                        <div className="mb-0.5 font-semibold opacity-80">{t("调整后内容", "Adjusted")}</div>
+                                        <p className="whitespace-pre-wrap break-words">{afterText}</p>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        originalDescriptionText && (
+                          <DiffViewer
+                            before={originalDescriptionText}
+                            after={task.description}
+                            beforeLabel={t("原文", "Original")}
+                            afterLabel={t("当前调整后内容", "Adjusted")}
+                          />
+                        )
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
