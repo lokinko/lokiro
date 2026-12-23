@@ -408,7 +408,7 @@ pub(crate) fn compute_catalog_fingerprint(
         "available": available,
         "source": source,
         "default_model": default_model,
-        "default_effort": default_effort.map(ReasoningEffort::as_str),
+        "default_effort": default_effort.as_ref().map(ReasoningEffort::as_str),
         "models": items,
     })
     .to_string();
