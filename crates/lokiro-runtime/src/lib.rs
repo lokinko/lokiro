@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod antigravity;
+pub mod antigravity_models;
 pub mod api_clients;
 pub mod codex_cli;
 pub mod leases;
@@ -26,8 +27,14 @@ pub use antigravity::{
     CliProjectEnvAction, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
     FALLBACK_ANTIGRAVITY_NEON_MODEL, antigravity_default_effort_for_model,
     antigravity_model_presets, antigravity_preset_model_ids, antigravity_project_path_matches,
-    antigravity_tier_for_effort, find_antigravity_model_preset, is_codex_project_id,
-    is_standalone_antigravity_project_id, normalize_antigravity_project_path,
+    antigravity_tier_for_effort, find_antigravity_model_preset, infer_antigravity_tier_hint,
+    is_codex_project_id, is_standalone_antigravity_project_id, normalize_antigravity_project_path,
+};
+pub use antigravity_models::{
+    AntigravityDiscoveredModel, AntigravityModelCatalog, DEFAULT_ANTIGRAVITY_MODELS_CACHE_TTL,
+    antigravity_models_cache_ttl, compute_antigravity_models_fingerprint,
+    discover_antigravity_models, invalidate_antigravity_models_cache, parse_agy_cli_models_output,
+    parse_antigravity_models_response,
 };
 pub use api_clients::{
     CodexApiAdapter, DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_BASE_URL,
