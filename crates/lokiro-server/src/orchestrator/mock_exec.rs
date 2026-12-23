@@ -42,7 +42,6 @@ pub(super) async fn dispatch_mock_run(state: &AppState, run_id: &str) -> LokiroR
     candidates.sort_by(|(_, a), (_, b)| compare_tasks_by_priority(a, b));
 
     let max_parallel = state.max_parallel_steps.max(1);
-    let mut capacity_throttled = false;
 
     for (step, _task) in candidates {
         let key = (run_id.to_string(), step.task_id.clone());
@@ -51,7 +50,7 @@ pub(super) async fn dispatch_mock_run(state: &AppState, run_id: &str) -> LokiroR
             let batch_extra = state.shared_batch_extra_steps.lock().await;
             let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
             if occupied >= max_parallel {
-                capacity_throttled = true;
+                state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
                 break;
             }
             if !in_flight.insert(key.clone()) { continue; }
@@ -80,10 +79,6 @@ pub(super) async fn dispatch_mock_run(state: &AppState, run_id: &str) -> LokiroR
             }
         });
         state.register_in_flight_step_handle(run_id, &task_id_for_register, handle.abort_handle()).await;
-    }
-
-    if capacity_throttled {
-        state.mark_run_throttled(run_id).await;
     }
 
     Ok(())

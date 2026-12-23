@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 
 use lokiro_core::{AuditEvent, TaskStatus};
 use lokiro_mcp::build_streamable_http_service_with_managers;
+use lokiro_runtime::AntigravityConversationAdapter;
 use lokiro_server::app::build_app;
 use lokiro_server::orchestrator::{
     PriorityLevel, ScheduleLastStatus, run_due_schedules_tick, spawn_orchestrator,
@@ -23,7 +24,8 @@ use lokiro_store::{Store, TaskUpdatePatch};
 mod common;
 use common::{
     TempDirGuard, TestServer, api_del, api_get, api_patch, api_post, api_put, api_req,
-    create_task, create_task_id, create_ws, http_request, jid, wait_run_status, wait_until,
+    approve_all_pending, create_edge, create_task, create_task_id, create_ws, http_request, jid,
+    resolve_approval, spawn_agy_mock, wait_approvals, wait_run, wait_run_status, wait_until,
 };
 
 async fn spawn_test_server_with_max_parallel(db_path: &Path, max_parallel_steps: usize) -> TestServer {
@@ -219,6 +221,9 @@ async fn e2e_priority_levels_crud_and_strict_dispatch_order_under_concurrency_ca
     .await;
     let run_id = jid(&start_res["run"]);
 
+    // All 4 leaf tasks execute sequentially under max_parallel_steps=1 into in_review -> waiting_approval.
+    wait_run_status(addr, &run_id, Duration::from_secs(20), "waiting_approval").await;
+    approve_all_pending(addr, &ws_id, 4, "Approve priority-ordered leaf tasks").await;
     wait_run_status(addr, &run_id, Duration::from_secs(20), "completed").await;
 
     let timeline = get_timeline(addr, &format!("/api/v1/runs/{run_id}/timeline?limit=500")).await;
@@ -333,6 +338,27 @@ async fn e2e_schedule_crud_and_validation_preview() {
     .await;
     assert_eq!(bad_cron["valid"], false);
     assert!(bad_cron["error"].as_str().is_some());
+
+    // Malformed RFC3339 date and overflow interval_seconds return 200 { valid: false, error } without panicking
+    let bad_date = api_post(
+        addr,
+        "/api/v1/schedules/validate",
+        json!({ "kind": "once", "run_at": "not-a-timestamp" }),
+        200,
+    )
+    .await;
+    assert_eq!(bad_date["valid"], false);
+    assert!(bad_date["error"].as_str().unwrap().contains("RFC3339"));
+
+    let huge_interval = api_post(
+        addr,
+        "/api/v1/schedules/validate",
+        json!({ "kind": "interval", "interval_seconds": u64::MAX }),
+        200,
+    )
+    .await;
+    assert_eq!(huge_interval["valid"], false);
+    assert!(huge_interval["error"].as_str().is_some());
 
     // 2. Schedule CRUD on tasks & sorted GET /api/v1/workspaces/{id}/schedules
     let t_low = create_task_id(
@@ -615,15 +641,55 @@ async fn e2e_due_schedules_tick_priority_recurrence_busy_guard_and_manual_trigge
     assert_eq!(report.skipped_task_ids, vec![t_busy.clone()]);
     assert_eq!(report.failed_task_ids, vec![t_cancelled.clone()]);
 
-    // Wait for all 4 triggered mock runs to finish
+    // Wait for triggered runs to progress:
+    // - P0 Once uses `run_mode: "turbo"` so it auto-approves or completes cleanly.
+    // - P1/P2/P3 use default `run_mode: "default"` so their single leaf enters `in_review` / `waiting_approval`.
+    let p0_run_id = &report.triggered_run_ids[0];
+    let p1_run_id = &report.triggered_run_ids[1];
+    let p2_run_id = &report.triggered_run_ids[2];
+    let p3_run_id = &report.triggered_run_ids[3];
+
+    let p0_run = wait_run(addr, p0_run_id, Duration::from_secs(15), "p0 turbo run completed", |d| {
+        let st = d["run"]["status"].as_str()?;
+        (st == "completed").then(|| d.clone())
+    })
+    .await;
+    assert_eq!(p0_run["run"]["run_mode"], "turbo");
+
+    for default_run_id in [p1_run_id, p2_run_id, p3_run_id] {
+        wait_run_status(addr, default_run_id, Duration::from_secs(15), "waiting_approval").await;
+    }
+
+    // While P2 Max2 is still in WaitingApproval (InReview), manual trigger must also be guarded with 409 Conflict!
+    let p2_busy_manual = api_req(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{t_p2_max2}/schedule/trigger"),
+        None,
+        409,
+    )
+    .await;
+    assert_eq!(p2_busy_manual["code"], "CONFLICT");
+
+    // Approve pending leaf approvals for P1, P2, P3
+    let default_run_ids = [p1_run_id.as_str(), p2_run_id.as_str(), p3_run_id.as_str()];
+    let pending = wait_approvals(addr, &ws_id, Duration::from_secs(10), "pending leaf approvals", |arr| {
+        let matching: Vec<Value> = arr
+            .iter()
+            .filter(|a| a["run_id"].as_str().is_some_and(|rid| default_run_ids.contains(&rid)))
+            .cloned()
+            .collect();
+        (matching.len() == 3).then_some(matching)
+    })
+    .await;
+    for appr in pending {
+        resolve_approval(addr, appr["id"].as_str().unwrap(), "approved", "Confirm scheduled leaf").await;
+    }
     for run_id in &report.triggered_run_ids {
         wait_run_status(addr, run_id, Duration::from_secs(15), "completed").await;
     }
 
-    // Verify P0 Once run honored explicit `run_mode: "turbo"` and auto-disabled with `completed`
-    let p0_run = api_get(addr, &format!("/api/v1/runs/{}", report.triggered_run_ids[0])).await;
-    assert_eq!(p0_run["run"]["run_mode"], "turbo");
-
+    // Verify P0 Once auto-disabled with `completed`
     let p0_sched = api_get(addr, &format!("/api/v1/tasks/{t_p0_once}/schedule")).await;
     assert_eq!(p0_sched["schedule"]["enabled"], false);
     assert_eq!(p0_sched["schedule"]["last_status"], "completed");
@@ -694,6 +760,8 @@ async fn e2e_due_schedules_tick_priority_recurrence_busy_guard_and_manual_trigge
     assert_eq!(manual_json["schedule"]["enabled"], false);
     assert_eq!(manual_json["schedule"]["last_status"], "completed");
     assert_eq!(manual_json["schedule"]["last_run_id"], manual_run_id);
+    wait_run_status(addr, &manual_run_id, Duration::from_secs(15), "waiting_approval").await;
+    approve_all_pending(addr, &ws_id, 1, "Approve manual trigger leaf").await;
     wait_run_status(addr, &manual_run_id, Duration::from_secs(15), "completed").await;
 
     // Verify OrchestratorCommand::SweepDueSchedules works end-to-end through spawn_orchestrator
@@ -726,9 +794,131 @@ async fn e2e_due_schedules_tick_priority_recurrence_busy_guard_and_manual_trigge
         }
     })
     .await;
+    wait_run_status(addr, &sweep_run_id, Duration::from_secs(15), "waiting_approval").await;
+    approve_all_pending(addr, &ws_id, 1, "Approve sweep leaf").await;
     wait_run_status(addr, &sweep_run_id, Duration::from_secs(15), "completed").await;
 
     // Sanity check exported types compile & match
     assert_eq!(PriorityLevel::from_priority(100), PriorityLevel::P0);
     assert_eq!(ScheduleLastStatus::Completed, ScheduleLastStatus::Completed);
+}
+
+// =============================================================================
+// (d) Live Exec Cross-Unit Priority Preemption (P0 Individual vs P3 SharedBatch)
+// =============================================================================
+
+#[tokio::test]
+async fn e2e_live_exec_priority_preempts_shared_batch_under_concurrency_cap() {
+    let tmp = TempDirGuard::new("lokiro-e2e-live-prio");
+    let ws_dir = tmp.path.join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let srv = spawn_test_server_with_max_parallel(&tmp.path.join("lokiro.db"), 1).await;
+    let addr = srv.addr;
+
+    let (ls_addr, _ls_handle) = spawn_agy_mock("prio-live", |cid, _prompt, _body| {
+        format!("Completed live conversation {cid}")
+    })
+    .await;
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "csrf-prio-live",
+            None,
+        )
+        .with_poll_interval(Duration::from_millis(10)),
+    );
+
+    let ws_id = create_ws(addr, "live-prio-ws", &ws_dir, "shared_lock").await;
+
+    // P3 parent with 2 explicit `shared_batch` Antigravity agent siblings
+    let parent_low = create_task_id(
+        addr,
+        &ws_id,
+        json!({
+            "title": "Low Priority Batch Parent",
+            "priority_level": "P3",
+            "isolation_mode": "shared_lock"
+        }),
+    )
+    .await;
+    let sb1 = create_task_id(
+        addr,
+        &ws_id,
+        json!({
+            "title": "Low Shared Batch Sibling 1",
+            "status": "ready",
+            "priority_level": "P3",
+            "created_by_type": "agent",
+            "parent_task_id": &parent_low,
+            "preferred_provider": "antigravity",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none",
+            "write_scope": ["src/sb1.rs"],
+            "metadata": { "shared_conversation_mode": "shared_batch" }
+        }),
+    )
+    .await;
+    let sb2 = create_task_id(
+        addr,
+        &ws_id,
+        json!({
+            "title": "Low Shared Batch Sibling 2",
+            "status": "ready",
+            "priority_level": "P3",
+            "created_by_type": "agent",
+            "parent_task_id": &parent_low,
+            "preferred_provider": "antigravity",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none",
+            "write_scope": ["src/sb2.rs"],
+            "metadata": { "shared_conversation_mode": "shared_batch" }
+        }),
+    )
+    .await;
+    create_edge(addr, &ws_id, &parent_low, &sb1, "hard_dependency").await;
+    create_edge(addr, &ws_id, &parent_low, &sb2, "hard_dependency").await;
+
+    // P0 individual Antigravity agent task (must strictly preempt the P3 shared_batch under max_parallel_steps=1!)
+    let p0_ind = create_task_id(
+        addr,
+        &ws_id,
+        json!({
+            "title": "Urgent P0 Live Task",
+            "status": "ready",
+            "priority_level": "P0",
+            "created_by_type": "agent",
+            "preferred_provider": "antigravity",
+            "isolation_mode": "shared_lock",
+            "approval_policy": "none",
+            "write_scope": ["src/urgent.rs"]
+        }),
+    )
+    .await;
+
+    let start_res = api_post(
+        addr,
+        &format!("/api/v1/workspaces/{ws_id}/runs"),
+        json!({
+            "entry_task_ids": [&sb1, &sb2, &p0_ind],
+            "include_pinned_context": false,
+            "dispatch_live_agents": true
+        }),
+        201,
+    )
+    .await;
+    let run_id = jid(&start_res["run"]);
+
+    wait_run_status(addr, &run_id, Duration::from_secs(20), "waiting_approval").await;
+
+    let timeline = get_timeline(addr, &format!("/api/v1/runs/{run_id}/timeline?limit=500")).await;
+    let dispatched: Vec<String> = timeline
+        .iter()
+        .filter(|e| e.event_type == "orchestrator.step_dispatched")
+        .filter_map(|e| e.task_id.clone())
+        .collect();
+    assert_eq!(dispatched.len(), 3, "expected all 3 live tasks dispatched: {dispatched:?}");
+    assert_eq!(
+        dispatched[0], p0_ind,
+        "P0 individual must be dispatched strictly BEFORE P3 shared_batch group under max_parallel_steps=1: {dispatched:?}"
+    );
 }

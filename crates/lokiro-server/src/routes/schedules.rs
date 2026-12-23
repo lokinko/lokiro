@@ -133,30 +133,68 @@ pub(super) struct ValidateScheduleRequest {
     kind: orchestrator::ScheduleKind,
     cron_expr: Option<String>,
     interval_seconds: Option<u64>,
-    #[serde(default, deserialize_with = "orchestrator::deserialize_optional_datetime")]
-    run_at: Option<DateTime<Utc>>,
+    run_at: Option<String>,
     timezone: Option<String>,
     max_runs: Option<u64>,
-    #[serde(default, deserialize_with = "orchestrator::deserialize_optional_datetime")]
-    from: Option<DateTime<Utc>>,
+    from: Option<String>,
     count: Option<usize>,
+}
+
+fn parse_optional_rfc3339(raw: Option<&str>, field_name: &str) -> Result<Option<DateTime<Utc>>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| Some(dt.with_timezone(&Utc)))
+        .map_err(|err| format!("invalid RFC3339 UTC timestamp in '{field_name}': {err}"))
 }
 
 pub(super) async fn validate_schedule_handler(
     Json(req): Json<ValidateScheduleRequest>,
 ) -> ApiResult<Json<orchestrator::ScheduleValidationResult>> {
-    let reference = req.from.unwrap_or_else(Utc::now);
+    let fallback_tz = req
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("UTC")
+        .to_string();
+
+    let run_at = match parse_optional_rfc3339(req.run_at.as_deref(), "run_at") {
+        Ok(dt) => dt,
+        Err(err) => {
+            return Ok(Json(orchestrator::ScheduleValidationResult {
+                valid: false,
+                timezone: fallback_tz,
+                next_runs: Vec::new(),
+                error: Some(err),
+            }));
+        }
+    };
+    let from = match parse_optional_rfc3339(req.from.as_deref(), "from") {
+        Ok(dt) => dt,
+        Err(err) => {
+            return Ok(Json(orchestrator::ScheduleValidationResult {
+                valid: false,
+                timezone: fallback_tz,
+                next_runs: Vec::new(),
+                error: Some(err),
+            }));
+        }
+    };
+
+    let reference = from.unwrap_or_else(Utc::now);
     let count = req.count.unwrap_or(orchestrator::DEFAULT_VALIDATE_PREVIEW_COUNT);
-    match orchestrator::validate_schedule_spec(
-        req.kind,
-        req.cron_expr.as_deref(),
-        req.interval_seconds,
-        req.run_at,
-        req.timezone.as_deref(),
-        req.max_runs,
+    match orchestrator::validate_schedule_spec(&orchestrator::ScheduleValidationInput {
+        kind: req.kind,
+        cron_expr: req.cron_expr.as_deref(),
+        interval_seconds: req.interval_seconds,
+        run_at,
+        timezone: req.timezone.as_deref(),
+        max_runs: req.max_runs,
         reference,
-        count,
-    ) {
+        preview_count: count,
+    }) {
         Ok((timezone, next_runs)) => Ok(Json(orchestrator::ScheduleValidationResult {
             valid: true,
             timezone,
@@ -165,13 +203,7 @@ pub(super) async fn validate_schedule_handler(
         })),
         Err(err) => Ok(Json(orchestrator::ScheduleValidationResult {
             valid: false,
-            timezone: req
-                .timezone
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("UTC")
-                .to_string(),
+            timezone: fallback_tz,
             next_runs: Vec::new(),
             error: Some(err.to_string()),
         })),

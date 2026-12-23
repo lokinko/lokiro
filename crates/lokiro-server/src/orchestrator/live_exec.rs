@@ -119,7 +119,7 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
     enum LiveDispatchUnit {
         SharedBatch { gkey: SiblingGroupKey, items: Vec<Candidate> },
         ResumableChain { gkey: SiblingGroupKey, items: Vec<Candidate> },
-        Individual(Candidate),
+        Individual(Box<Candidate>),
     }
 
     impl LiveDispatchUnit {
@@ -202,7 +202,7 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         dispatch_units.push(LiveDispatchUnit::ResumableChain { gkey, items });
     }
     for item in individuals {
-        dispatch_units.push(LiveDispatchUnit::Individual(item));
+        dispatch_units.push(LiveDispatchUnit::Individual(Box::new(item)));
     }
     dispatch_units.sort_by(|a, b| {
         compare_tasks_by_priority(a.lead_task(), b.lead_task())
@@ -248,7 +248,6 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
     };
 
     let max_parallel = state.max_parallel_steps.max(1);
-    let mut capacity_throttled = false;
 
     for unit in dispatch_units {
         match unit {
@@ -259,7 +258,7 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                     let mut batch_extra = state.shared_batch_extra_steps.lock().await;
                     let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
                     if occupied >= max_parallel {
-                        capacity_throttled = true;
+                        state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
                         break;
                     }
                     for item in items {
@@ -322,7 +321,7 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                     let mut batch_extra = state.shared_batch_extra_steps.lock().await;
                     let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
                     if occupied >= max_parallel {
-                        capacity_throttled = true;
+                        state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
                         break;
                     }
                     for item in items {
@@ -349,12 +348,13 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                     let lock = state_c.workspace_parent_session_lock(&workspace_c.id, Some(&run_id_c), &parent_id_c).await;
                     let _guard = lock.lock().await;
 
-                    for (step, _) in &step_items {
+                    for (idx, (step, _)) in step_items.iter().enumerate() {
                         state_c.promote_batch_slot(&run_id_c, &step.task_id).await;
                         let res = execute_live_step_with_session(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &step.id, &step.task_id, Some(&parent_id_c)).await;
 
                         let key = (run_id_c.clone(), step.task_id.clone());
-                        state_c.finish_in_flight_steps(std::slice::from_ref(&key)).await;
+                        let next_key = step_items.get(idx + 1).map(|(next_s, _)| (run_id_c.clone(), next_s.task_id.clone()));
+                        state_c.finish_in_flight_step_and_promote_next(key, next_key).await;
 
                         if let Err(err) = res {
                             if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
@@ -372,13 +372,14 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                 }
             }
             LiveDispatchUnit::Individual(item) => {
+                let item = *item;
                 let key = (run_id.to_string(), item.step.task_id.clone());
                 {
                     let mut in_flight = state.in_flight_steps.lock().await;
                     let batch_extra = state.shared_batch_extra_steps.lock().await;
                     let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
                     if occupied >= max_parallel {
-                        capacity_throttled = true;
+                        state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
                         break;
                     }
                     if !in_flight.insert(key.clone()) { continue; }
@@ -387,10 +388,6 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
                 state.register_in_flight_step_handle(run_id, &tid, abort_h).await;
             }
         }
-    }
-
-    if capacity_throttled {
-        state.mark_run_throttled(run_id).await;
     }
 
     Ok(())

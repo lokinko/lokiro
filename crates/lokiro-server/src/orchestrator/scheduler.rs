@@ -152,15 +152,15 @@ pub fn resolve_create_task_priority(
         }
     };
 
-    let target_level = explicit_level.or(meta_level);
-    let (priority, sync_level) = match (req_priority, target_level) {
-        (Some(p), Some(lvl)) => {
+    let (priority, sync_level) = match (req_priority, explicit_level, meta_level) {
+        (Some(p), Some(lvl), _) => {
             let effective = if PriorityLevel::from_priority(p) == lvl { p } else { lvl.weight() };
             (effective, Some(lvl))
         }
-        (None, Some(lvl)) => (lvl.weight(), Some(lvl)),
-        (Some(p), None) => (p, Some(PriorityLevel::from_priority(p))),
-        (None, None) => (0, None),
+        (None, Some(lvl), _) => (lvl.weight(), Some(lvl)),
+        (Some(p), None, _) => (p, Some(PriorityLevel::from_priority(p))),
+        (None, None, Some(lvl)) => (lvl.weight(), Some(lvl)),
+        (None, None, None) => (0, None),
     };
 
     if let Some(lvl) = sync_level {
@@ -191,26 +191,30 @@ pub fn resolve_create_subtask_priority(
         }
     };
 
-    let target_level = explicit_level.or(meta_level);
-    match (req_priority, target_level) {
-        (Some(p), Some(lvl)) => {
+    match (req_priority, explicit_level, meta_level) {
+        (Some(p), Some(lvl), _) => {
             let effective = if PriorityLevel::from_priority(p) == lvl { p } else { lvl.weight() };
             let mut meta = req_metadata.unwrap_or_else(|| json!({}));
             set_metadata_priority_level(&mut meta, lvl);
             Ok((Some(effective), Some(meta)))
         }
-        (None, Some(lvl)) => {
+        (None, Some(lvl), _) => {
             let mut meta = req_metadata.unwrap_or_else(|| json!({}));
             set_metadata_priority_level(&mut meta, lvl);
             Ok((Some(lvl.weight()), Some(meta)))
         }
-        (Some(p), None) => {
+        (Some(p), None, _) => {
             let lvl = PriorityLevel::from_priority(p);
             let mut meta = req_metadata.unwrap_or_else(|| json!({}));
             set_metadata_priority_level(&mut meta, lvl);
             Ok((Some(p), Some(meta)))
         }
-        (None, None) => {
+        (None, None, Some(lvl)) => {
+            let mut meta = req_metadata.unwrap_or_else(|| json!({}));
+            set_metadata_priority_level(&mut meta, lvl);
+            Ok((Some(lvl.weight()), Some(meta)))
+        }
+        (None, None, None) => {
             // Inherit parent's priority_level if parent explicitly carries one.
             if let Some(parent_lvl) = parent
                 .metadata
@@ -249,9 +253,8 @@ pub fn resolve_update_task_priority(
         }
     };
 
-    let target_level = explicit_level.or(meta_level);
-    match (req_priority, target_level) {
-        (Some(p), Some(lvl)) => {
+    match (req_priority, explicit_level, meta_level) {
+        (Some(p), Some(lvl), _) => {
             let effective = if PriorityLevel::from_priority(p) == lvl { p } else { lvl.weight() };
             let mut meta = req_metadata.unwrap_or_else(|| {
                 existing.map(|t| t.metadata.clone()).unwrap_or_else(|| json!({}))
@@ -259,21 +262,14 @@ pub fn resolve_update_task_priority(
             set_metadata_priority_level(&mut meta, lvl);
             Ok((Some(effective), Some(meta)))
         }
-        (None, Some(lvl)) => {
+        (None, Some(lvl), _) => {
             let mut meta = req_metadata.unwrap_or_else(|| {
                 existing.map(|t| t.metadata.clone()).unwrap_or_else(|| json!({}))
             });
             set_metadata_priority_level(&mut meta, lvl);
-            let next_priority = if explicit_level.is_some() {
-                Some(lvl.weight())
-            } else if let Some(t) = existing {
-                (PriorityLevel::from_priority(t.priority) != lvl).then_some(lvl.weight())
-            } else {
-                Some(lvl.weight())
-            };
-            Ok((next_priority, Some(meta)))
+            Ok((Some(lvl.weight()), Some(meta)))
         }
-        (Some(p), None) => {
+        (Some(p), None, _) => {
             let lvl = PriorityLevel::from_priority(p);
             let mut meta = req_metadata.unwrap_or_else(|| {
                 existing.map(|t| t.metadata.clone()).unwrap_or_else(|| json!({}))
@@ -281,7 +277,19 @@ pub fn resolve_update_task_priority(
             set_metadata_priority_level(&mut meta, lvl);
             Ok((Some(p), Some(meta)))
         }
-        (None, None) => Ok((None, req_metadata)),
+        (None, None, Some(lvl)) => {
+            let mut meta = req_metadata.unwrap_or_else(|| {
+                existing.map(|t| t.metadata.clone()).unwrap_or_else(|| json!({}))
+            });
+            set_metadata_priority_level(&mut meta, lvl);
+            let next_priority = if let Some(t) = existing {
+                (PriorityLevel::from_priority(t.priority) != lvl).then_some(lvl.weight())
+            } else {
+                Some(lvl.weight())
+            };
+            Ok((next_priority, Some(meta)))
+        }
+        (None, None, None) => Ok((None, req_metadata)),
     }
 }
 
@@ -301,8 +309,24 @@ fn set_metadata_priority_level(meta: &mut Value, level: PriorityLevel) {
 /// Minimum interval (in seconds) permitted for `interval` schedules.
 pub const MIN_SCHEDULE_INTERVAL_SECONDS: u64 = 30;
 
+/// Maximum interval (in seconds) permitted for `interval` schedules (10 years).
+pub const MAX_SCHEDULE_INTERVAL_SECONDS: u64 = 365 * 24 * 60 * 60 * 10;
+
 /// Default number of preview fire timestamps returned by `/api/v1/schedules/validate`.
 pub const DEFAULT_VALIDATE_PREVIEW_COUNT: usize = 5;
+
+/// Input parameters for [`validate_schedule_spec`].
+#[derive(Debug, Clone)]
+pub struct ScheduleValidationInput<'a> {
+    pub kind: ScheduleKind,
+    pub cron_expr: Option<&'a str>,
+    pub interval_seconds: Option<u64>,
+    pub run_at: Option<DateTime<Utc>>,
+    pub timezone: Option<&'a str>,
+    pub max_runs: Option<u64>,
+    pub reference: DateTime<Utc>,
+    pub preview_count: usize,
+}
 
 fn default_true() -> bool { true }
 fn default_utc_timezone() -> String { "UTC".to_string() }
@@ -473,14 +497,23 @@ fn parse_cron_field(raw: &str, min: u32, max: u32, is_dow: bool, field_name: &st
             )));
         }
 
+        let parse_strict_u32 = |tok: &str, label: &str| -> LokiroResult<u32> {
+            if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(LokiroError::Validation(format!(
+                    "invalid cron {label} '{tok}' in {field_name} field"
+                )));
+            }
+            tok.parse::<u32>().map_err(|_| {
+                LokiroError::Validation(format!(
+                    "invalid cron {label} '{tok}' in {field_name} field"
+                ))
+            })
+        };
+
         let step: u32 = match step_opt {
             None => 1,
             Some(s) => {
-                let parsed = s.parse::<u32>().map_err(|_| {
-                    LokiroError::Validation(format!(
-                        "invalid cron step '{s}' in {field_name} field"
-                    ))
-                })?;
+                let parsed = parse_strict_u32(s, "step")?;
                 if parsed == 0 {
                     return Err(LokiroError::Validation(format!(
                         "cron step must be >= 1 in {field_name} field"
@@ -491,11 +524,7 @@ fn parse_cron_field(raw: &str, min: u32, max: u32, is_dow: bool, field_name: &st
         };
 
         let parse_val = |tok: &str| -> LokiroResult<u32> {
-            let v = tok.parse::<u32>().map_err(|_| {
-                LokiroError::Validation(format!(
-                    "invalid cron value '{tok}' in {field_name} field"
-                ))
-            })?;
+            let v = parse_strict_u32(tok, "value")?;
             if v < min || v > max {
                 return Err(LokiroError::Validation(format!(
                     "cron value {v} out of range {min}..={max} in {field_name} field"
@@ -589,11 +618,17 @@ pub fn parse_cron_expr(expr: &str) -> LokiroResult<ParsedCron> {
     })
 }
 
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
 fn days_in_month(year: i32, month: u32) -> u32 {
-    let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
-    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid year/month");
-    let next = NaiveDate::from_ymd_opt(next_year, next_month, 1).expect("valid next year/month");
-    (next - first).num_days() as u32
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        _ => 30,
+    }
 }
 
 impl ParsedCron {
@@ -617,7 +652,10 @@ pub fn next_cron_after(cron: &ParsedCron, after: DateTime<Utc>) -> LokiroResult<
     // Truncate to minute precision and advance by 1 minute so the candidate is strictly > after.
     let base_secs = after.timestamp();
     let truncated_secs = base_secs - base_secs.rem_euclid(60);
-    let start = DateTime::<Utc>::from_timestamp(truncated_secs + 60, 0)
+    let start_secs = truncated_secs
+        .checked_add(60)
+        .ok_or_else(|| LokiroError::Validation("reference timestamp out of range".to_string()))?;
+    let start = DateTime::<Utc>::from_timestamp(start_secs, 0)
         .ok_or_else(|| LokiroError::Validation("reference timestamp out of range".to_string()))?;
 
     let mut year = start.year();
@@ -626,7 +664,7 @@ pub fn next_cron_after(cron: &ParsedCron, after: DateTime<Utc>) -> LokiroResult<
     let mut hour = start.hour();
     let mut minute = start.minute();
 
-    let max_year = year + 8;
+    let max_year = year.saturating_add(8);
 
     loop {
         if year > max_year {
@@ -717,64 +755,75 @@ pub fn next_cron_after(cron: &ParsedCron, after: DateTime<Utc>) -> LokiroResult<
     }
 }
 
+fn validate_and_step_interval(secs: u64, base: DateTime<Utc>) -> LokiroResult<(ChronoDuration, DateTime<Utc>)> {
+    if secs < MIN_SCHEDULE_INTERVAL_SECONDS {
+        return Err(LokiroError::Validation(format!(
+            "interval_seconds must be >= {MIN_SCHEDULE_INTERVAL_SECONDS}, got {secs}"
+        )));
+    }
+    if secs > MAX_SCHEDULE_INTERVAL_SECONDS {
+        return Err(LokiroError::Validation(format!(
+            "interval_seconds must be <= {MAX_SCHEDULE_INTERVAL_SECONDS}, got {secs}"
+        )));
+    }
+    let secs_i64 = i64::try_from(secs)
+        .map_err(|_| LokiroError::Validation(format!("interval_seconds out of range: {secs}")))?;
+    let step = ChronoDuration::try_seconds(secs_i64)
+        .ok_or_else(|| LokiroError::Validation(format!("interval_seconds out of range: {secs}")))?;
+    let first = base
+        .checked_add_signed(step)
+        .ok_or_else(|| LokiroError::Validation("computed interval timestamp overflows valid UTC range".to_string()))?;
+    Ok((step, first))
+}
+
 /// Validates a schedule specification and previews up to `preview_count` next UTC fire timestamps.
-pub fn validate_schedule_spec(
-    kind: ScheduleKind,
-    cron_expr: Option<&str>,
-    interval_seconds: Option<u64>,
-    run_at: Option<DateTime<Utc>>,
-    timezone: Option<&str>,
-    max_runs: Option<u64>,
-    reference: DateTime<Utc>,
-    preview_count: usize,
-) -> LokiroResult<(String, Vec<DateTime<Utc>>)> {
-    let tz = normalize_timezone(timezone)?;
-    if let Some(m) = max_runs
+pub fn validate_schedule_spec(input: &ScheduleValidationInput<'_>) -> LokiroResult<(String, Vec<DateTime<Utc>>)> {
+    let tz = normalize_timezone(input.timezone)?;
+    if let Some(m) = input.max_runs
         && m == 0
     {
         return Err(LokiroError::Validation("max_runs must be >= 1".to_string()));
     }
 
-    let capped_count = preview_count.clamp(1, 20);
-    let target_count = match max_runs {
-        Some(m) => capped_count.min(m as usize).max(1),
+    let capped_count = input.preview_count.clamp(1, 20);
+    let target_count = match input.max_runs {
+        Some(m) => capped_count.min(m.min(usize::MAX as u64) as usize).max(1),
         None => capped_count,
     };
 
-    match kind {
+    match input.kind {
         ScheduleKind::Once => {
-            let dt = run_at.ok_or_else(|| {
+            let dt = input.run_at.ok_or_else(|| {
                 LokiroError::Validation("schedule kind 'once' requires 'run_at' (RFC3339 UTC)".to_string())
             })?;
             Ok((tz, vec![dt]))
         }
         ScheduleKind::Interval => {
-            let secs = interval_seconds.ok_or_else(|| {
+            let secs = input.interval_seconds.ok_or_else(|| {
                 LokiroError::Validation("schedule kind 'interval' requires 'interval_seconds'".to_string())
             })?;
-            if secs < MIN_SCHEDULE_INTERVAL_SECONDS {
-                return Err(LokiroError::Validation(format!(
-                    "interval_seconds must be >= {MIN_SCHEDULE_INTERVAL_SECONDS}, got {secs}"
-                )));
-            }
-            let step = ChronoDuration::seconds(secs.min(i64::MAX as u64) as i64);
-            let mut cursor = reference;
+            let (step, first) = validate_and_step_interval(secs, input.reference)?;
+            let mut cursor = first;
             let mut runs = Vec::with_capacity(target_count);
-            for _ in 0..target_count {
-                cursor += step;
+            runs.push(cursor);
+            for _ in 1..target_count {
+                cursor = cursor.checked_add_signed(step).ok_or_else(|| {
+                    LokiroError::Validation("computed interval timestamp overflows valid UTC range".to_string())
+                })?;
                 runs.push(cursor);
             }
             Ok((tz, runs))
         }
         ScheduleKind::Cron => {
-            let expr = cron_expr
+            let expr = input
+                .cron_expr
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     LokiroError::Validation("schedule kind 'cron' requires non-empty 'cron_expr'".to_string())
                 })?;
             let parsed = parse_cron_expr(expr)?;
-            let mut cursor = reference;
+            let mut cursor = input.reference;
             let mut runs = Vec::with_capacity(target_count);
             for _ in 0..target_count {
                 let next_dt = next_cron_after(&parsed, cursor)?;
@@ -801,12 +850,8 @@ pub fn compute_next_run_at(schedule: &TaskSchedule, reference: DateTime<Utc>) ->
             let secs = schedule.interval_seconds.ok_or_else(|| {
                 LokiroError::Validation("interval schedule missing interval_seconds".to_string())
             })?;
-            if secs < MIN_SCHEDULE_INTERVAL_SECONDS {
-                return Err(LokiroError::Validation(format!(
-                    "interval_seconds must be >= {MIN_SCHEDULE_INTERVAL_SECONDS}"
-                )));
-            }
-            Ok(Some(reference + ChronoDuration::seconds(secs.min(i64::MAX as u64) as i64)))
+            let (_, next_dt) = validate_and_step_interval(secs, reference)?;
+            Ok(Some(next_dt))
         }
         ScheduleKind::Cron => {
             let expr = schedule
@@ -987,30 +1032,33 @@ pub async fn upsert_task_schedule(
         ScheduleKind::Cron => (clean_cron, None, None),
     };
 
-    let (timezone, preview_runs) = validate_schedule_spec(
-        input.kind,
-        cron_expr.as_deref(),
+    let (timezone, preview_runs) = validate_schedule_spec(&ScheduleValidationInput {
+        kind: input.kind,
+        cron_expr: cron_expr.as_deref(),
         interval_seconds,
         run_at,
-        input.timezone.as_deref(),
-        input.max_runs,
-        now,
-        1,
-    )?;
+        timezone: input.timezone.as_deref(),
+        max_runs: input.max_runs,
+        reference: now,
+        preview_count: 1,
+    })?;
 
     let existing_completed = existing
         .as_ref()
         .is_some_and(|s| s.last_status == ScheduleLastStatus::Completed && !s.enabled);
+    let existing_failed = existing
+        .as_ref()
+        .is_some_and(|s| s.last_status == ScheduleLastStatus::Failed);
     let reset_stats = input.reset_stats || (input.enabled && existing_completed);
 
-    let (last_run_at, last_run_id, last_status, last_error, run_count) = if reset_stats {
+    let (last_run_at, last_run_id, mut last_status, mut last_error, run_count) = if reset_stats {
         (None, None, ScheduleLastStatus::Idle, None, 0)
     } else if let Some(ref prev) = existing {
         (
             prev.last_run_at,
             prev.last_run_id.clone(),
-            prev.last_status,
-            prev.last_error.clone(),
+            if input.enabled && existing_failed { ScheduleLastStatus::Idle } else { prev.last_status },
+            None,
             prev.run_count,
         )
     } else {
@@ -1029,6 +1077,10 @@ pub async fn upsert_task_schedule(
         .unwrap_or(ScheduleDispatchMode::Live);
 
     let max_reached = input.max_runs.is_some_and(|m| run_count >= m);
+    if max_reached {
+        last_status = ScheduleLastStatus::Completed;
+        last_error = None;
+    }
     let next_run_at = if input.enabled && !max_reached {
         preview_runs.first().copied()
     } else {
@@ -1143,48 +1195,54 @@ struct ScheduledTaskGuard {
 
 impl Drop for ScheduledTaskGuard {
     fn drop(&mut self) {
-        let state = self.state.clone();
-        let task_id = self.task_id.clone();
-        if let Ok(mut guard) = state.in_flight_scheduled_tasks.try_lock() {
-            guard.remove(&task_id);
-        } else {
-            tokio::spawn(async move {
-                state.end_scheduled_task(&task_id).await;
-            });
-        }
+        self.state.end_scheduled_task(&self.task_id);
     }
 }
 
-async fn find_busy_reason(state: &AppState, task: &TaskNode) -> Option<(String, Option<String>)> {
-    if matches!(task.status, TaskStatus::Claimed | TaskStatus::Running | TaskStatus::InReview) {
-        return Some((format!("task status is '{}'", task.status.as_str()), None));
+async fn find_busy_reason_for_subgraph(
+    state: &AppState,
+    workspace_id: &str,
+    target_task_ids: &[String],
+    tasks_by_id: &HashMap<String, TaskNode>,
+) -> Option<(String, Option<String>)> {
+    let target_set: HashSet<&str> = target_task_ids.iter().map(String::as_str).collect();
+
+    for tid in target_task_ids {
+        if let Some(t) = tasks_by_id.get(tid)
+            && matches!(t.status, TaskStatus::Claimed | TaskStatus::Running | TaskStatus::InReview)
+        {
+            return Some((format!("task '{}' status is '{}'", t.id, t.status.as_str()), None));
+        }
     }
 
     {
         let in_flight = state.in_flight_steps.lock().await;
-        if let Some((rid, _)) = in_flight.iter().find(|(_, tid)| tid == &task.id) {
-            return Some((format!("task has in-flight step in run '{rid}'"), Some(rid.clone())));
+        if let Some((rid, tid)) = in_flight.iter().find(|(_, tid)| target_set.contains(tid.as_str())) {
+            return Some((
+                format!("task '{tid}' has in-flight step in run '{rid}'"),
+                Some(rid.clone()),
+            ));
         }
     }
 
-    if let Ok(runs) = state.store.list_runs(&task.workspace_id).await {
+    if let Ok(runs) = state.store.list_runs(workspace_id).await {
         for run in runs {
             if !matches!(run.status, RunStatus::Running | RunStatus::WaitingApproval) {
                 continue;
             }
-            let in_plan = run.compiled_plan.entry_task_ids.iter().any(|id| id == &task.id)
-                || run.compiled_plan.included_task_ids.iter().any(|id| id == &task.id);
+            let in_plan = run.compiled_plan.entry_task_ids.iter().any(|id| target_set.contains(id.as_str()))
+                || run.compiled_plan.included_task_ids.iter().any(|id| target_set.contains(id.as_str()));
             if in_plan {
                 return Some((
-                    format!("task belongs to active run '{}' ({})", run.id, run.status.as_str()),
+                    format!("subgraph overlaps active run '{}' ({})", run.id, run.status.as_str()),
                     Some(run.id),
                 ));
             }
             if let Ok(steps) = state.store.list_run_steps(&run.id).await
-                && steps.iter().any(|s| s.task_id == task.id)
+                && steps.iter().any(|s| target_set.contains(s.task_id.as_str()))
             {
                 return Some((
-                    format!("task has step in active run '{}' ({})", run.id, run.status.as_str()),
+                    format!("subgraph has step in active run '{}' ({})", run.id, run.status.as_str()),
                     Some(run.id),
                 ));
             }
@@ -1211,17 +1269,41 @@ fn advance_recurring_next_run(schedule: &mut TaskSchedule, now: DateTime<Utc>) {
     }
 }
 
-async fn launch_scheduled_workflow_run(
+struct PreparedScheduleSubgraph {
+    workspace: lokiro_core::Workspace,
+    plan: CompiledPlan,
+    tasks: Vec<TaskNode>,
+    edges: Vec<lokiro_core::TaskEdge>,
+    docs: Vec<lokiro_core::MasterContextDoc>,
+}
+
+enum SubgraphCheckOutcome {
+    Ready(Box<PreparedScheduleSubgraph>),
+    Busy { reason: String, active_run_id: Option<String> },
+}
+
+async fn compile_and_check_busy_for_schedule(
     state: &AppState,
     task: &TaskNode,
-    schedule: &TaskSchedule,
-    actor: &str,
-) -> LokiroResult<(lokiro_core::WorkflowRun, RunMode, RunDispatchMode)> {
+) -> LokiroResult<SubgraphCheckOutcome> {
     let ws = state.store.get_workspace(&task.workspace_id).await?;
     let tasks = state.store.list_tasks(&task.workspace_id, None).await?;
+    let tasks_by_id: HashMap<String, TaskNode> = tasks.iter().cloned().map(|t| (t.id.clone(), t)).collect();
+
+    // Check entry task first so busy active tasks always report skipped_busy before compiling.
+    if let Some((reason, active_run_id)) = find_busy_reason_for_subgraph(
+        state,
+        &task.workspace_id,
+        std::slice::from_ref(&task.id),
+        &tasks_by_id,
+    )
+    .await
+    {
+        return Ok(SubgraphCheckOutcome::Busy { reason, active_run_id });
+    }
+
     let edges = state.store.list_edges(&task.workspace_id).await?;
     let docs = state.store.list_context_docs(&task.workspace_id).await?;
-
     let options = CompileOptions {
         entry_task_ids: vec![task.id.clone()],
         include_pinned_context: true,
@@ -1241,12 +1323,88 @@ async fn launch_scheduled_workflow_run(
         )));
     }
 
-    let run_mode = schedule.run_mode.unwrap_or(ws.default_run_mode);
+    // Check entire compiled subgraph (including downstream child subtasks) so a scheduled parent
+    // never collides with an active child run.
+    if plan.included_task_ids.len() > 1
+        && let Some((reason, active_run_id)) = find_busy_reason_for_subgraph(
+            state,
+            &task.workspace_id,
+            &plan.included_task_ids,
+            &tasks_by_id,
+        )
+        .await
+    {
+        return Ok(SubgraphCheckOutcome::Busy { reason, active_run_id });
+    }
+
+    Ok(SubgraphCheckOutcome::Ready(Box::new(PreparedScheduleSubgraph {
+        workspace: ws,
+        plan,
+        tasks,
+        edges,
+        docs,
+    })))
+}
+
+async fn start_scheduled_workflow_run(
+    state: &AppState,
+    task: &TaskNode,
+    mut prepared: PreparedScheduleSubgraph,
+    schedule: &TaskSchedule,
+    actor: &str,
+) -> LokiroResult<(lokiro_core::WorkflowRun, RunMode, RunDispatchMode)> {
+    // On recurring re-runs of composite parent tasks, reset Done non-entry subtasks in the subgraph
+    // so downstream child tasks re-execute fresh rather than being skipped as already satisfied.
+    if schedule.run_count > 0 && prepared.plan.included_task_ids.len() > 1 {
+        let mut reset_any = false;
+        let non_entry_ids: Vec<String> = prepared
+            .plan
+            .included_task_ids
+            .iter()
+            .filter(|tid| *tid != &task.id)
+            .cloned()
+            .collect();
+        for tid in &non_entry_ids {
+            if let Some(sub) = prepared.tasks.iter().find(|t| &t.id == tid)
+                && matches!(sub.status, TaskStatus::Done | TaskStatus::Failed | TaskStatus::Blocked)
+            {
+                let _ = state
+                    .store
+                    .update_task(
+                        tid,
+                        TaskUpdatePatch {
+                            status: Some(TaskStatus::Ready),
+                            assigned_agent_id: Some(None),
+                            kanban_column: Some("ready".to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                reset_any = true;
+            }
+        }
+        if reset_any {
+            let fresh_tasks = state.store.list_tasks(&task.workspace_id, None).await?;
+            let options = CompileOptions {
+                entry_task_ids: vec![task.id.clone()],
+                include_pinned_context: true,
+            };
+            prepared.plan = compile_workflow_with_docs(
+                &fresh_tasks,
+                &prepared.edges,
+                &prepared.docs,
+                &options.entry_task_ids,
+                &options,
+            )?;
+        }
+    }
+
+    let run_mode = schedule.run_mode.unwrap_or(prepared.workspace.default_run_mode);
     let started = state
         .store
         .start_run_with_options(
             &task.workspace_id,
-            plan,
+            prepared.plan,
             actor,
             StartRunOptions {
                 resume_from_checkpoint: false,
@@ -1261,16 +1419,15 @@ async fn launch_scheduled_workflow_run(
     state.set_run_turbo_mode(&run.id, is_turbo).await;
     state.reconcile_workspace_leases(&task.workspace_id).await;
 
-    let dispatch_mode = match schedule.dispatch_mode {
-        ScheduleDispatchMode::Mock => RunDispatchMode::Mock,
-        ScheduleDispatchMode::Live => RunDispatchMode::Live,
-    };
+    // Persist RunRuntimeState with `RunDispatchMode::None` initially so `task.updated` audit events
+    // emitted by `start_run_with_options` cannot prematurely dispatch workers before `save_task_schedule`
+    // and Stage 1 top-down decomposition finish.
     state
         .store
         .upsert_run_runtime_state(RunRuntimeState {
             run_id: run.id.clone(),
             workspace_id: task.workspace_id.clone(),
-            dispatch_mode,
+            dispatch_mode: RunDispatchMode::None,
             decomposing: false,
             override_provider: None,
             override_model: None,
@@ -1281,10 +1438,36 @@ async fn launch_scheduled_workflow_run(
         })
         .await?;
 
-    Ok((run, run_mode, dispatch_mode))
+    let target_dispatch_mode = match schedule.dispatch_mode {
+        ScheduleDispatchMode::Mock => RunDispatchMode::Mock,
+        ScheduleDispatchMode::Live => RunDispatchMode::Live,
+    };
+
+    Ok((run, run_mode, target_dispatch_mode))
 }
 
-async fn emit_dispatch_commands(state: &AppState, run_id: &str, run_mode: RunMode, dispatch_mode: RunDispatchMode) {
+async fn emit_dispatch_commands(
+    state: &AppState,
+    workspace_id: &str,
+    run_id: &str,
+    run_mode: RunMode,
+    dispatch_mode: RunDispatchMode,
+) {
+    let _ = state
+        .store
+        .upsert_run_runtime_state(RunRuntimeState {
+            run_id: run_id.to_string(),
+            workspace_id: workspace_id.to_string(),
+            dispatch_mode,
+            decomposing: false,
+            override_provider: None,
+            override_model: None,
+            override_effort: None,
+            recovery_attempts: 0,
+            last_error: None,
+            updated_at: Utc::now(),
+        })
+        .await;
     if run_mode == RunMode::Turbo {
         let _ = state
             .orchestrator_tx
@@ -1316,21 +1499,67 @@ async fn emit_dispatch_commands(state: &AppState, run_id: &str, run_mode: RunMod
 }
 
 enum ExecuteSingleOutcome {
-    Triggered(TriggerScheduleOutcome),
+    Triggered(Box<TriggerScheduleOutcome>),
     SkippedBusy { reason: String },
+    NotDue,
     Failed { error: String },
+}
+
+struct ScheduleExecMeta<'a> {
+    actor: &'a str,
+    now: DateTime<Utc>,
+    trigger_source: &'static str,
+    advance_recurring: bool,
+}
+
+async fn record_schedule_failure(
+    state: &AppState,
+    task: &TaskNode,
+    schedule: &mut TaskSchedule,
+    exec: &ScheduleExecMeta<'_>,
+    err_msg: &str,
+) {
+    let eff_priority = effective_task_priority(task);
+    let prio_level = task_priority_level(task);
+    schedule.last_run_at = Some(exec.now);
+    schedule.last_status = ScheduleLastStatus::Failed;
+    schedule.last_error = Some(err_msg.to_string());
+    if schedule.kind == ScheduleKind::Once {
+        schedule.enabled = false;
+        schedule.next_run_at = None;
+    } else if exec.advance_recurring {
+        advance_recurring_next_run(schedule, exec.now);
+    }
+    let _ = save_task_schedule(&state.store, &task.id, Some(schedule)).await;
+    let _ = state
+        .store
+        .append_audit_event(
+            &task.workspace_id,
+            None,
+            Some(&task.id),
+            None,
+            "task.schedule_failed",
+            exec.actor,
+            json!({
+                "error": err_msg,
+                "trigger_source": exec.trigger_source,
+                "priority": eff_priority,
+                "priority_level": prio_level,
+                "last_status": schedule.last_status,
+                "next_run_at": schedule.next_run_at,
+                "enabled": schedule.enabled,
+            }),
+        )
+        .await;
 }
 
 async fn execute_scheduled_task_inner(
     state: &AppState,
     task_id: &str,
-    actor: &str,
-    now: DateTime<Utc>,
-    trigger_source: &'static str,
-    advance_on_busy: bool,
+    exec: &ScheduleExecMeta<'_>,
     require_enabled: bool,
 ) -> LokiroResult<ExecuteSingleOutcome> {
-    if !state.try_begin_scheduled_task(task_id).await {
+    if !state.try_begin_scheduled_task(task_id) {
         return Ok(ExecuteSingleOutcome::SkippedBusy {
             reason: "scheduled trigger already in flight for task".to_string(),
         });
@@ -1344,78 +1573,90 @@ async fn execute_scheduled_task_inner(
     let mut schedule = read_task_schedule(&task)
         .ok_or_else(|| LokiroError::NotFound(format!("task '{task_id}' has no configured schedule")))?;
 
-    if require_enabled {
-        if !schedule.enabled {
-            return Ok(ExecuteSingleOutcome::SkippedBusy {
-                reason: "schedule was disabled before execution".to_string(),
-            });
-        }
-        if schedule.next_run_at.is_none_or(|next_at| next_at > now) {
-            return Ok(ExecuteSingleOutcome::SkippedBusy {
-                reason: "schedule is no longer due".to_string(),
-            });
-        }
+    if require_enabled
+        && (!schedule.enabled || schedule.next_run_at.is_none_or(|next_at| next_at > exec.now))
+    {
+        return Ok(ExecuteSingleOutcome::NotDue);
     }
 
     let eff_priority = effective_task_priority(&task);
     let prio_level = task_priority_level(&task);
 
-    // Overlap / busy guard
-    if let Some((reason, active_run_id)) = find_busy_reason(state, &task).await {
-        schedule.last_status = ScheduleLastStatus::SkippedBusy;
-        if advance_on_busy {
-            advance_recurring_next_run(&mut schedule, now);
+    // Check busy state across entry task and compiled subgraph.
+    let prepared = match compile_and_check_busy_for_schedule(state, &task).await {
+        Ok(SubgraphCheckOutcome::Ready(prepared)) => *prepared,
+        Ok(SubgraphCheckOutcome::Busy { reason, active_run_id }) => {
+            let already_skipped_once = exec.advance_recurring
+                && schedule.kind == ScheduleKind::Once
+                && schedule.last_status == ScheduleLastStatus::SkippedBusy;
+            if !already_skipped_once {
+                schedule.last_status = ScheduleLastStatus::SkippedBusy;
+                if exec.advance_recurring {
+                    advance_recurring_next_run(&mut schedule, exec.now);
+                }
+                let _ = save_task_schedule(&state.store, task_id, Some(&schedule)).await;
+                let _ = state
+                    .store
+                    .append_audit_event(
+                        &task.workspace_id,
+                        active_run_id.as_deref(),
+                        Some(&task.id),
+                        None,
+                        "task.schedule_skipped",
+                        exec.actor,
+                        json!({
+                            "reason": &reason,
+                            "trigger_source": exec.trigger_source,
+                            "task_status": task.status,
+                            "active_run_id": active_run_id,
+                            "priority": eff_priority,
+                            "priority_level": prio_level,
+                            "last_status": schedule.last_status,
+                            "next_run_at": schedule.next_run_at,
+                        }),
+                    )
+                    .await;
+            }
+            return Ok(ExecuteSingleOutcome::SkippedBusy { reason });
         }
-        let _ = save_task_schedule(&state.store, task_id, Some(&schedule)).await;
-        let _ = state
-            .store
-            .append_audit_event(
-                &task.workspace_id,
-                active_run_id.as_deref(),
-                Some(&task.id),
-                None,
-                "task.schedule_skipped",
-                actor,
-                json!({
-                    "reason": &reason,
-                    "trigger_source": trigger_source,
-                    "task_status": task.status,
-                    "active_run_id": active_run_id,
-                    "priority": eff_priority,
-                    "priority_level": prio_level,
-                    "last_status": schedule.last_status,
-                    "next_run_at": schedule.next_run_at,
-                }),
-            )
-            .await;
-        return Ok(ExecuteSingleOutcome::SkippedBusy { reason });
-    }
+        Err(err) => {
+            let err_msg = err.to_string();
+            record_schedule_failure(state, &task, &mut schedule, exec, &err_msg).await;
+            return Ok(ExecuteSingleOutcome::Failed { error: err_msg });
+        }
+    };
 
-    match launch_scheduled_workflow_run(state, &task, &schedule, actor).await {
+    match start_scheduled_workflow_run(state, &task, prepared, &schedule, exec.actor).await {
         Ok((run, run_mode, dispatch_mode)) => {
-            schedule.run_count = schedule.run_count.saturating_add(1);
-            schedule.last_run_at = Some(now);
-            schedule.last_run_id = Some(run.id.clone());
-            schedule.last_error = None;
+            let mut next_schedule = schedule.clone();
+            next_schedule.run_count = next_schedule.run_count.saturating_add(1);
+            next_schedule.last_run_at = Some(exec.now);
+            next_schedule.last_run_id = Some(run.id.clone());
+            next_schedule.last_error = None;
 
-            let reached_limit = schedule.kind == ScheduleKind::Once
-                || schedule.max_runs.is_some_and(|m| schedule.run_count >= m);
+            let reached_limit = next_schedule.kind == ScheduleKind::Once
+                || next_schedule.max_runs.is_some_and(|m| next_schedule.run_count >= m);
 
             if reached_limit {
-                schedule.enabled = false;
-                schedule.next_run_at = None;
-                schedule.last_status = ScheduleLastStatus::Completed;
+                next_schedule.enabled = false;
+                next_schedule.next_run_at = None;
+                next_schedule.last_status = ScheduleLastStatus::Completed;
             } else {
-                schedule.last_status = ScheduleLastStatus::Triggered;
-                if schedule.enabled {
-                    schedule.next_run_at = compute_next_run_at(&schedule, now).ok().flatten();
+                next_schedule.last_status = ScheduleLastStatus::Triggered;
+                if next_schedule.enabled {
+                    next_schedule.next_run_at = compute_next_run_at(&next_schedule, exec.now).ok().flatten();
                 } else {
-                    schedule.next_run_at = None;
+                    next_schedule.next_run_at = None;
                 }
             }
 
-            // Persist schedule metadata BEFORE dispatching workers so workers never race on task.version.
-            save_task_schedule(&state.store, task_id, Some(&schedule)).await?;
+            // Persist schedule metadata BEFORE activating dispatch_mode/workers so workers never race on task.version.
+            if let Err(err) = save_task_schedule(&state.store, task_id, Some(&next_schedule)).await {
+                let _ = state.store.update_run_status(&run.id, RunStatus::Cancelled, exec.actor).await;
+                let err_msg = err.to_string();
+                record_schedule_failure(state, &task, &mut schedule, exec, &err_msg).await;
+                return Ok(ExecuteSingleOutcome::Failed { error: err_msg });
+            }
 
             let _ = state
                 .store
@@ -1425,64 +1666,35 @@ async fn execute_scheduled_task_inner(
                     Some(&task.id),
                     None,
                     "task.schedule_triggered",
-                    actor,
+                    exec.actor,
                     json!({
                         "run_id": &run.id,
-                        "trigger_source": trigger_source,
+                        "trigger_source": exec.trigger_source,
                         "priority": eff_priority,
                         "priority_level": prio_level,
-                        "kind": schedule.kind,
+                        "kind": next_schedule.kind,
                         "run_mode": run_mode,
-                        "dispatch_mode": schedule.dispatch_mode,
-                        "run_count": schedule.run_count,
-                        "last_status": schedule.last_status,
-                        "next_run_at": schedule.next_run_at,
-                        "enabled": schedule.enabled,
+                        "dispatch_mode": next_schedule.dispatch_mode,
+                        "run_count": next_schedule.run_count,
+                        "last_status": next_schedule.last_status,
+                        "next_run_at": next_schedule.next_run_at,
+                        "enabled": next_schedule.enabled,
                     }),
                 )
                 .await;
 
-            emit_dispatch_commands(state, &run.id, run_mode, dispatch_mode).await;
+            emit_dispatch_commands(state, &task.workspace_id, &run.id, run_mode, dispatch_mode).await;
 
-            Ok(ExecuteSingleOutcome::Triggered(TriggerScheduleOutcome {
+            Ok(ExecuteSingleOutcome::Triggered(Box::new(TriggerScheduleOutcome {
                 task_id: task.id,
                 workspace_id: task.workspace_id,
                 run_id: run.id,
-                schedule,
-            }))
+                schedule: next_schedule,
+            })))
         }
         Err(err) => {
             let err_msg = err.to_string();
-            schedule.last_run_at = Some(now);
-            schedule.last_status = ScheduleLastStatus::Failed;
-            schedule.last_error = Some(err_msg.clone());
-            if schedule.kind == ScheduleKind::Once {
-                schedule.enabled = false;
-                schedule.next_run_at = None;
-            } else if advance_on_busy {
-                advance_recurring_next_run(&mut schedule, now);
-            }
-            let _ = save_task_schedule(&state.store, task_id, Some(&schedule)).await;
-            let _ = state
-                .store
-                .append_audit_event(
-                    &task.workspace_id,
-                    None,
-                    Some(&task.id),
-                    None,
-                    "task.schedule_failed",
-                    actor,
-                    json!({
-                        "error": &err_msg,
-                        "trigger_source": trigger_source,
-                        "priority": eff_priority,
-                        "priority_level": prio_level,
-                        "last_status": schedule.last_status,
-                        "next_run_at": schedule.next_run_at,
-                        "enabled": schedule.enabled,
-                    }),
-                )
-                .await;
+            record_schedule_failure(state, &task, &mut schedule, exec, &err_msg).await;
             Ok(ExecuteSingleOutcome::Failed { error: err_msg })
         }
     }
@@ -1505,20 +1717,16 @@ pub async fn run_due_schedules_tick(state: &AppState, now: DateTime<Utc>) -> Sch
     };
 
     report.due_count = due_tasks.len();
+    let exec = ScheduleExecMeta {
+        actor: "system:scheduler",
+        now,
+        trigger_source: "scheduled_tick",
+        advance_recurring: true,
+    };
 
     for (task, _sched) in due_tasks {
         let tid = task.id.clone();
-        match execute_scheduled_task_inner(
-            state,
-            &tid,
-            "system:scheduler",
-            now,
-            "scheduled_tick",
-            true,
-            true,
-        )
-        .await
-        {
+        match execute_scheduled_task_inner(state, &tid, &exec, true).await {
             Ok(ExecuteSingleOutcome::Triggered(outcome)) => {
                 report.triggered += 1;
                 report.triggered_task_ids.push(outcome.task_id);
@@ -1527,6 +1735,9 @@ pub async fn run_due_schedules_tick(state: &AppState, now: DateTime<Utc>) -> Sch
             Ok(ExecuteSingleOutcome::SkippedBusy { .. }) => {
                 report.skipped_busy += 1;
                 report.skipped_task_ids.push(tid);
+            }
+            Ok(ExecuteSingleOutcome::NotDue) => {
+                report.due_count = report.due_count.saturating_sub(1);
             }
             Ok(ExecuteSingleOutcome::Failed { .. }) => {
                 report.failed += 1;
@@ -1554,20 +1765,19 @@ pub async fn trigger_scheduled_task_now(
     now: DateTime<Utc>,
 ) -> LokiroResult<TriggerScheduleOutcome> {
     let clean_actor = if actor.trim().is_empty() { "human_director" } else { actor.trim() };
-    match execute_scheduled_task_inner(
-        state,
-        task_id,
-        clean_actor,
+    let exec = ScheduleExecMeta {
+        actor: clean_actor,
         now,
-        "manual",
-        false,
-        false,
-    )
-    .await?
-    {
-        ExecuteSingleOutcome::Triggered(outcome) => Ok(outcome),
+        trigger_source: "manual",
+        advance_recurring: false,
+    };
+    match execute_scheduled_task_inner(state, task_id, &exec, false).await? {
+        ExecuteSingleOutcome::Triggered(outcome) => Ok(*outcome),
         ExecuteSingleOutcome::SkippedBusy { reason } => {
             Err(LokiroError::Conflict(format!("scheduled task '{task_id}' skipped (busy): {reason}")))
+        }
+        ExecuteSingleOutcome::NotDue => {
+            Err(LokiroError::Conflict(format!("scheduled task '{task_id}' is not triggerable")))
         }
         ExecuteSingleOutcome::Failed { error } => Err(LokiroError::Validation(error)),
     }
@@ -1651,18 +1861,72 @@ mod unit_tests {
         assert!(parse_cron_expr("10-5 * * * *").is_err());
         assert!(parse_cron_expr("1,,2 * * * *").is_err());
 
-        // Impossible calendar date Feb 31 rejected by next_cron_after / validate_schedule_spec
-        assert!(validate_schedule_spec(ScheduleKind::Cron, Some("0 0 31 2 *"), None, None, Some("UTC"), None, base, 5).is_err());
+        // Reject leading `+` signs and impossible calendar dates
+        assert!(parse_cron_expr("+5 * * * *").is_err());
+        assert!(parse_cron_expr("*/+2 * * * *").is_err());
+        assert!(validate_schedule_spec(&ScheduleValidationInput {
+            kind: ScheduleKind::Cron,
+            cron_expr: Some("0 0 31 2 *"),
+            interval_seconds: None,
+            run_at: None,
+            timezone: Some("UTC"),
+            max_runs: None,
+            reference: base,
+            preview_count: 5,
+        }).is_err());
     }
 
     #[test]
-    fn interval_validation_enforces_minimum_30_seconds() {
+    fn interval_validation_enforces_minimum_30_seconds_and_rejects_overflow() {
         let base = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        assert!(validate_schedule_spec(ScheduleKind::Interval, None, Some(29), None, Some("UTC"), None, base, 5).is_err());
-        let (tz, runs) = validate_schedule_spec(ScheduleKind::Interval, None, Some(30), None, None, None, base, 5).unwrap();
+        assert!(validate_schedule_spec(&ScheduleValidationInput {
+            kind: ScheduleKind::Interval,
+            cron_expr: None,
+            interval_seconds: Some(29),
+            run_at: None,
+            timezone: Some("UTC"),
+            max_runs: None,
+            reference: base,
+            preview_count: 5,
+        }).is_err());
+        assert!(validate_schedule_spec(&ScheduleValidationInput {
+            kind: ScheduleKind::Interval,
+            cron_expr: None,
+            interval_seconds: Some(u64::MAX),
+            run_at: None,
+            timezone: Some("UTC"),
+            max_runs: None,
+            reference: base,
+            preview_count: 5,
+        }).is_err());
+        let (tz, runs) = validate_schedule_spec(&ScheduleValidationInput {
+            kind: ScheduleKind::Interval,
+            cron_expr: None,
+            interval_seconds: Some(30),
+            run_at: None,
+            timezone: None,
+            max_runs: None,
+            reference: base,
+            preview_count: 5,
+        }).unwrap();
         assert_eq!(tz, "UTC");
         assert_eq!(runs.len(), 5);
         assert_eq!(runs[0], Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 30).unwrap());
         assert_eq!(runs[4], Utc.with_ymd_and_hms(2026, 1, 1, 0, 2, 30).unwrap());
+    }
+
+    #[test]
+    fn explicit_numeric_priority_overrides_stale_metadata_priority_level() {
+        let (prio, meta) = resolve_update_task_priority(
+            None,
+            Some(100),
+            None,
+            Some(json!({ "priority_level": "P3", "tag": "b" })),
+        )
+        .unwrap();
+        assert_eq!(prio, Some(100));
+        let meta = meta.unwrap();
+        assert_eq!(meta["priority_level"], "P0");
+        assert_eq!(meta["tag"], "b");
     }
 }
