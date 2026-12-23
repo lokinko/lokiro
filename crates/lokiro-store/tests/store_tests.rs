@@ -2647,7 +2647,7 @@ async fn run_mode_migration_workspace_persistence_and_run_mode_transitions() {
 
 #[tokio::test]
 async fn todo_items_crud_lifecycle_filtering_audit_and_workspace_fk_set_null() {
-    use lokiro_core::{TodoItem, TodoPriority, TodoScheduleKind, TodoStatus};
+    use lokiro_core::todo::{TodoItem, TodoPriority, TodoStatus};
     use lokiro_store::{TodoListFilter, TodoUpdatePatch};
 
     let store = Store::in_memory().await.unwrap();
@@ -2655,35 +2655,28 @@ async fn todo_items_crud_lifecycle_filtering_audit_and_workspace_fk_set_null() {
 
     // 1. Global todo (workspace_id = None) works cleanly even with zero workspaces in DB.
     let global_todo = store
-        .create_todo(
-            TodoItem {
-                id: "todo-global-1".to_string(),
-                workspace_id: None,
-                title: "Check nightly backups".to_string(),
-                description: "Verify S3 snapshots".to_string(),
-                source: "event".to_string(),
-                event_payload: json!({ "bucket": "prod-backups" }),
-                status: TodoStatus::Pending,
-                priority: TodoPriority::P1,
-                auto_run: false,
-                preferred_provider: Some(AgentProvider::Mock),
-                model: None,
-                effort: None,
-                schedule_kind: Some(TodoScheduleKind::Once),
-                cron_expr: None,
-                next_run_at: None,
-                last_scheduled_at: None,
-                result_summary: None,
-                result_payload: json!({}),
-                error_message: None,
-                conversation_id: None,
-                started_at: None,
-                finished_at: None,
-                created_at: now,
-                updated_at: now,
-            },
-            "human_director",
-        )
+        .create_todo(TodoItem {
+            id: "todo-global-1".to_string(),
+            workspace_id: None,
+            title: "Check nightly backups".to_string(),
+            description: "Verify S3 snapshots".to_string(),
+            source: "event".to_string(),
+            status: TodoStatus::Pending,
+            priority: TodoPriority::P1,
+            scheduled_at: None,
+            cron_expr: None,
+            preferred_provider: Some(AgentProvider::Mock),
+            result_summary: None,
+            result_payload: json!({}),
+            last_error: None,
+            linked_task_id: None,
+            linked_run_id: None,
+            metadata: json!({ "event_payload": { "bucket": "prod-backups" }, "auto_run": false }),
+            created_at: now,
+            updated_at: now,
+            executed_at: None,
+            completed_at: None,
+        })
         .await
         .unwrap();
     assert_eq!(global_todo.workspace_id, None);
@@ -2695,35 +2688,33 @@ async fn todo_items_crud_lifecycle_filtering_audit_and_workspace_fk_set_null() {
     let mut audit_rx = store.subscribe_audit();
 
     let bound_todo = store
-        .create_todo(
-            TodoItem {
-                id: "todo-ws-1".to_string(),
-                workspace_id: Some("ws-todo".to_string()),
-                title: "Investigate webhook 500".to_string(),
-                description: "Stripe webhook returned 500".to_string(),
-                source: "webhook".to_string(),
-                event_payload: json!({ "endpoint": "/hooks/stripe", "status": 500 }),
-                status: TodoStatus::Pending,
-                priority: TodoPriority::P0,
-                auto_run: true,
-                preferred_provider: Some(AgentProvider::Mock),
-                model: Some("mock-fast".to_string()),
-                effort: Some(ReasoningEffort::Low),
-                schedule_kind: Some(TodoScheduleKind::Cron),
-                cron_expr: Some("*/15 * * * *".to_string()),
-                next_run_at: Some(now),
-                last_scheduled_at: None,
-                result_summary: None,
-                result_payload: json!({}),
-                error_message: None,
-                conversation_id: None,
-                started_at: None,
-                finished_at: None,
-                created_at: now,
-                updated_at: now,
-            },
-            "webhook_ingestor",
-        )
+        .create_todo(TodoItem {
+            id: "todo-ws-1".to_string(),
+            workspace_id: Some("ws-todo".to_string()),
+            title: "Investigate webhook 500".to_string(),
+            description: "Stripe webhook returned 500".to_string(),
+            source: "webhook".to_string(),
+            status: TodoStatus::Pending,
+            priority: TodoPriority::P0,
+            scheduled_at: Some(now),
+            cron_expr: Some("*/15 * * * *".to_string()),
+            preferred_provider: Some(AgentProvider::Mock),
+            result_summary: None,
+            result_payload: json!({}),
+            last_error: None,
+            linked_task_id: None,
+            linked_run_id: None,
+            metadata: json!({
+                "event_payload": { "endpoint": "/hooks/stripe", "status": 500 },
+                "auto_run": true,
+                "model": "mock-fast",
+                "effort": "low"
+            }),
+            created_at: now,
+            updated_at: now,
+            executed_at: None,
+            completed_at: None,
+        })
         .await
         .unwrap();
     assert_eq!(bound_todo.workspace_id.as_deref(), Some("ws-todo"));
@@ -2752,52 +2743,65 @@ async fn todo_items_crud_lifecycle_filtering_audit_and_workspace_fk_set_null() {
 
     // 4. Lifecycle transitions: queued -> running -> completed, plus failed & cancelled.
     let queued = store
-        .mark_todo_queued("todo-ws-1", None, None, None, "system")
+        .mark_todo_queued("todo-ws-1", None, None, None)
         .await
         .unwrap();
     assert_eq!(queued.status, TodoStatus::Queued);
 
     let running = store
-        .mark_todo_running("todo-ws-1", "todo-runner", Some("conv-todo-ws-1"))
-        .await
-        .unwrap();
-    assert_eq!(running.status, TodoStatus::Running);
-    assert!(running.started_at.is_some());
-    assert_eq!(running.conversation_id.as_deref(), Some("conv-todo-ws-1"));
-
-    let completed = store
-        .complete_todo(
+        .update_todo(
             "todo-ws-1",
-            "Replayed webhook successfully; schema mismatch fixed.",
-            json!({ "status": "ok", "replayed": true }),
-            None,
-            "todo-runner",
+            TodoUpdatePatch {
+                status: Some(TodoStatus::Running),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
-    assert_eq!(completed.status, TodoStatus::Succeeded);
+    assert_eq!(running.status, TodoStatus::Running);
+    assert!(running.executed_at.is_some());
+
+    let completed = store
+        .update_todo(
+            "todo-ws-1",
+            TodoUpdatePatch {
+                status: Some(TodoStatus::Completed),
+                result_summary: Some(Some("Replayed webhook successfully; schema mismatch fixed.".to_string())),
+                result_payload: Some(json!({ "status": "ok", "replayed": true, "conversation_id": "conv-todo-ws-1" })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed.status, TodoStatus::Completed);
     assert_eq!(
         completed.result_summary.as_deref(),
         Some("Replayed webhook successfully; schema mismatch fixed.")
     );
     assert_eq!(completed.result_payload["replayed"], true);
-    assert_eq!(completed.conversation_id.as_deref(), Some("conv-todo-ws-1"));
-    assert!(completed.finished_at.is_some());
+    assert!(completed.completed_at.is_some());
 
-    // Succeeding todos cannot be cancelled.
-    let cancel_err = store.cancel_todo("todo-ws-1", Some("too late"), "human_director").await;
+    // Completed todos cannot be cancelled.
+    let cancel_err = store.cancel_todo("todo-ws-1", Some("too late")).await;
     assert!(matches!(cancel_err, Err(LokiroError::Conflict(_))));
 
     // Fail and then cancel global_todo.
     let failed = store
-        .fail_todo("todo-global-1", "timeout connecting to backup bucket", None, "todo-runner")
+        .update_todo(
+            "todo-global-1",
+            TodoUpdatePatch {
+                status: Some(TodoStatus::Failed),
+                last_error: Some(Some("timeout connecting to backup bucket".to_string())),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(failed.status, TodoStatus::Failed);
-    assert_eq!(failed.error_message.as_deref(), Some("timeout connecting to backup bucket"));
+    assert_eq!(failed.last_error.as_deref(), Some("timeout connecting to backup bucket"));
 
     let cancelled = store
-        .cancel_todo("todo-global-1", Some("no longer needed"), "human_director")
+        .cancel_todo("todo-global-1", Some("no longer needed"))
         .await
         .unwrap();
     assert_eq!(cancelled.status, TodoStatus::Cancelled);
@@ -2811,14 +2815,13 @@ async fn todo_items_crud_lifecycle_filtering_audit_and_workspace_fk_set_null() {
                 priority: Some(TodoPriority::P3),
                 ..Default::default()
             },
-            "human_director",
         )
         .await
         .unwrap();
     assert_eq!(updated.title, "Check nightly backups (archived)");
     assert_eq!(updated.priority, TodoPriority::P3);
 
-    store.delete_todo("todo-global-1", "human_director").await.unwrap();
+    store.delete_todo("todo-global-1").await.unwrap();
     assert!(matches!(store.get_todo("todo-global-1").await, Err(LokiroError::NotFound(_))));
 
     // 5. Deleting workspace sets todo_items.workspace_id to NULL (ON DELETE SET NULL).
@@ -2838,4 +2841,363 @@ async fn todo_items_crud_lifecycle_filtering_audit_and_workspace_fk_set_null() {
         .execute(store.pool())
         .await;
     assert!(bad_prio.is_err());
+}
+
+#[tokio::test]
+async fn priority_tiers_ordering_in_list_ready_and_claim_next_ready_task() {
+    use lokiro_core::PriorityLevel;
+
+    let store = seed_ws("ws-prio", "/tmp/ws-prio", &[]).await;
+    for aid in ["ag-p0", "ag-p1", "ag-p2", "ag-p3"] {
+        reg_agent(&store, aid, "ws-prio").await;
+    }
+
+    let base = Utc::now() - chrono::Duration::minutes(10);
+    // Deliberately create lower-priority tasks EARLIER than higher-priority tasks.
+    let tiers = [
+        ("t-p3", PriorityLevel::P3, 0),
+        ("t-p2", PriorityLevel::P2, 1),
+        ("t-p1", PriorityLevel::P1, 2),
+        ("t-p0", PriorityLevel::P0, 3),
+    ];
+    for (tid, level, offset_min) in tiers {
+        let mut t = make_task(tid, "ws-prio", TaskStatus::Ready, IsolationMode::GitWorktree, &[&format!("src/{tid}.rs")]);
+        t.apply_priority_level(level);
+        t.created_at = base + chrono::Duration::minutes(offset_min);
+        t.updated_at = t.created_at;
+        store.create_task(t).await.unwrap();
+    }
+
+    // Verify migration 0013 priority index is used without TEMP B-TREE for ready queue lookup.
+    let plan_rows = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT * FROM tasks WHERE workspace_id = 'ws-prio' AND status = 'ready' ORDER BY priority DESC, created_at ASC",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    let plan_text = plan_rows.iter().map(|r| r.get::<String, _>("detail")).collect::<Vec<_>>().join(" | ");
+    assert!(plan_text.contains("idx_tasks_ws_priority"), "expected idx_tasks_ws_priority: {plan_text}");
+    assert!(!plan_text.contains("TEMP B-TREE"), "unexpected TEMP B-TREE: {plan_text}");
+
+    // list_ready_tasks returns strictly P0 > P1 > P2 > P3.
+    let ready = store.list_ready_tasks("ws-prio", None, None, None).await.unwrap();
+    let ready_ids: Vec<&str> = ready.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ready_ids, vec!["t-p0", "t-p1", "t-p2", "t-p3"]);
+
+    // claim_next_ready_task claims P0, then P1, then P2, then P3.
+    let c0 = store.claim_next_ready_task("ws-prio", None, "ag-p0", None, Some(120)).await.unwrap().unwrap();
+    let c1 = store.claim_next_ready_task("ws-prio", None, "ag-p1", None, Some(120)).await.unwrap().unwrap();
+    let c2 = store.claim_next_ready_task("ws-prio", None, "ag-p2", None, Some(120)).await.unwrap().unwrap();
+    let c3 = store.claim_next_ready_task("ws-prio", None, "ag-p3", None, Some(120)).await.unwrap().unwrap();
+    assert_eq!(c0.task.id, "t-p0");
+    assert_eq!(c0.task.priority_level(), PriorityLevel::P0);
+    assert_eq!(c1.task.id, "t-p1");
+    assert_eq!(c1.task.priority_level(), PriorityLevel::P1);
+    assert_eq!(c2.task.id, "t-p2");
+    assert_eq!(c2.task.priority_level(), PriorityLevel::P2);
+    assert_eq!(c3.task.id, "t-p3");
+    assert_eq!(c3.task.priority_level(), PriorityLevel::P3);
+    assert!(store.claim_next_ready_task("ws-prio", None, "ag-p0", None, Some(120)).await.unwrap().is_none());
+
+    // Patching numeric priority synchronizes metadata["priority_level"] if present.
+    let patched = store
+        .update_task("t-p3", TaskUpdatePatch { priority: Some(PriorityLevel::P0.weight()), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(patched.priority, 100);
+    assert_eq!(patched.metadata["priority_level"], json!("P0"));
+}
+
+#[tokio::test]
+async fn task_schedules_crud_metadata_sync_cascade_delete_and_atomic_claiming() {
+    use lokiro_core::{
+        PriorityLevel, ScheduleDispatchMode, ScheduleKind, ScheduleRunStatus, TaskScheduleRecord,
+        TaskScheduleSpec,
+    };
+
+    let store = seed_ws("ws-sched", "/tmp/ws-sched", &[]).await;
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z").unwrap().with_timezone(&Utc);
+
+    // Seed tasks with distinct priorities + a parent/child pair for cascade delete verification.
+    let mut t_low = make_task("ts-low", "ws-sched", TaskStatus::Ready, IsolationMode::SharedLock, &[]);
+    t_low.apply_priority_level(PriorityLevel::P3); // 10
+    store.create_task(t_low).await.unwrap();
+
+    let mut t_mid = make_task("ts-mid", "ws-sched", TaskStatus::Ready, IsolationMode::SharedLock, &[]);
+    t_mid.apply_priority_level(PriorityLevel::P2); // 40
+    store.create_task(t_mid).await.unwrap();
+
+    let mut t_high = make_task("ts-high", "ws-sched", TaskStatus::Ready, IsolationMode::SharedLock, &[]);
+    t_high.apply_priority_level(PriorityLevel::P1); // 70
+    store.create_task(t_high).await.unwrap();
+
+    let mut t_parent = make_task("ts-parent", "ws-sched", TaskStatus::Backlog, IsolationMode::SharedLock, &[]);
+    t_parent.apply_priority_level(PriorityLevel::P2);
+    store.create_task(t_parent).await.unwrap();
+    let child_res = store
+        .create_subtask(CreateSubtaskInput {
+            workspace_id: "ws-sched".to_string(),
+            parent_task_id: "ts-parent".to_string(),
+            title: "Scheduled Child".to_string(),
+            description: "Will cascade delete".to_string(),
+            created_by_type: TaskAuthorType::Human,
+            created_by_id: "human_director".to_string(),
+            priority: None,
+            isolation_mode: None,
+            approval_policy: None,
+            write_scope: vec![],
+            read_scope: vec![],
+            preferred_provider: None,
+            edge_kind: None,
+            metadata: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Upsert Cron schedule on ts-low WITH priority_override = 100 (P0) -> must outrank ts-high (70)!
+    let s_low = store
+        .upsert_task_schedule_at(
+            "ts-low",
+            TaskScheduleSpec {
+                enabled: true,
+                kind: ScheduleKind::Cron,
+                cron_expr: Some("*/5 * * * *".to_string()),
+                interval_seconds: None,
+                run_at: None,
+                timezone: "UTC".to_string(),
+                priority_override: Some(100),
+                run_mode: RunMode::Turbo,
+                dispatch_mode: ScheduleDispatchMode::Live,
+                max_runs: Some(2),
+                metadata: json!({ "label": "urgent-cron" }),
+            },
+            "human_director",
+            t0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(s_low.next_run_at, Some(t0 + chrono::Duration::minutes(5)));
+    assert_eq!(s_low.last_status, ScheduleRunStatus::Idle);
+    assert_eq!(s_low.run_count, 0);
+
+    // Task metadata["schedule"] must be synchronized on upsert.
+    let t_low_reloaded = store.get_task("ts-low").await.unwrap();
+    assert_eq!(TaskScheduleRecord::from_task_metadata(&t_low_reloaded.metadata), Some(s_low.clone()));
+
+    // 2. Upsert Interval schedule (60s) on ts-high (priority 70) and Once schedule (at t0+60s) on ts-mid (priority 40).
+    let s_high = store
+        .upsert_task_schedule_at(
+            "ts-high",
+            TaskScheduleSpec {
+                enabled: true,
+                kind: ScheduleKind::Interval,
+                cron_expr: None,
+                interval_seconds: Some(60),
+                run_at: None,
+                timezone: "UTC".to_string(),
+                priority_override: None,
+                run_mode: RunMode::Default,
+                dispatch_mode: ScheduleDispatchMode::Mock,
+                max_runs: None,
+                metadata: json!({}),
+            },
+            "human_director",
+            t0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(s_high.next_run_at, Some(t0 + chrono::Duration::seconds(60)));
+
+    let s_mid = store
+        .upsert_task_schedule_at(
+            "ts-mid",
+            TaskScheduleSpec {
+                enabled: true,
+                kind: ScheduleKind::Once,
+                cron_expr: None,
+                interval_seconds: None,
+                run_at: Some(t0 + chrono::Duration::seconds(60)),
+                timezone: "UTC".to_string(),
+                priority_override: None,
+                run_mode: RunMode::Default,
+                dispatch_mode: ScheduleDispatchMode::Live,
+                max_runs: None,
+                metadata: json!({}),
+            },
+            "human_director",
+            t0,
+        )
+        .await
+        .unwrap();
+
+    // Also schedule the child task to verify cascade deletion.
+    let s_child = store
+        .upsert_task_schedule_at(
+            &child_res.task.id,
+            TaskScheduleSpec {
+                enabled: true,
+                kind: ScheduleKind::Interval,
+                cron_expr: None,
+                interval_seconds: Some(120),
+                run_at: None,
+                timezone: "UTC".to_string(),
+                priority_override: None,
+                run_mode: RunMode::Default,
+                dispatch_mode: ScheduleDispatchMode::Live,
+                max_runs: None,
+                metadata: json!({}),
+            },
+            "human_director",
+            t0,
+        )
+        .await
+        .unwrap();
+
+    // 3. list_workspace_schedules orders by COALESCE(priority_override, t.priority) DESC:
+    // ts-low (override 100) > ts-high (70) > ts-mid (40, next +60s) > child (40, next +120s).
+    let ws_scheds = store.list_workspace_schedules("ws-sched").await.unwrap();
+    let ws_task_ids: Vec<&str> = ws_scheds.iter().map(|s| s.task_id.as_str()).collect();
+    assert_eq!(ws_task_ids, vec!["ts-low", "ts-high", "ts-mid", child_res.task.id.as_str()]);
+
+    // 4. Verify idx_task_schedules_due index is used for due schedule lookup.
+    let due_plan = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT s.* FROM task_schedules s INNER JOIN tasks t ON t.id = s.task_id WHERE s.enabled = 1 AND s.next_run_at IS NOT NULL AND s.next_run_at <= '2026-06-01T10:10:00.000000000Z' ORDER BY COALESCE(s.priority_override, t.priority) DESC, s.next_run_at ASC LIMIT 10",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    let due_plan_text = due_plan.iter().map(|r| r.get::<String, _>("detail")).collect::<Vec<_>>().join(" | ");
+    assert!(due_plan_text.contains("idx_task_schedules_due"), "expected idx_task_schedules_due: {due_plan_text}");
+
+    // 5. At t0 + 5m, all 4 schedules are due; list_due_schedules_prioritized respects priority_override + limit.
+    let t_due = t0 + chrono::Duration::minutes(5);
+    let due_top3 = store.list_due_schedules_prioritized(t_due, 3).await.unwrap();
+    let due_ids: Vec<&str> = due_top3.iter().map(|s| s.task_id.as_str()).collect();
+    assert_eq!(due_ids, vec!["ts-low", "ts-high", "ts-mid"]);
+
+    // 6. Atomic due-schedule claiming prevents double-firing and advances next_run_at.
+    let expected_low_next = s_low.next_run_at.unwrap();
+    let claimed_low = store
+        .claim_due_schedule_atomic(&s_low.id, expected_low_next, t_due)
+        .await
+        .unwrap()
+        .expect("first claim must succeed");
+    assert_eq!(claimed_low.run_count, 1);
+    assert!(claimed_low.enabled);
+    assert_eq!(claimed_low.last_status, ScheduleRunStatus::Triggered);
+    assert_eq!(claimed_low.next_run_at, Some(t_due + chrono::Duration::minutes(5)));
+
+    // Immediate second claim with the stale expected_next_run_at must return None!
+    let duplicate_claim = store
+        .claim_due_schedule_atomic(&s_low.id, expected_low_next, t_due)
+        .await
+        .unwrap();
+    assert!(duplicate_claim.is_none(), "double claim must be rejected atomically");
+
+    // Claiming 2nd time at t_due + 5m hits max_runs=2 -> auto-disables and clears next_run_at.
+    let t_due2 = t_due + chrono::Duration::minutes(5);
+    let claimed_low2 = store
+        .claim_due_schedule_atomic(&s_low.id, claimed_low.next_run_at.unwrap(), t_due2)
+        .await
+        .unwrap()
+        .expect("second claim up to max_runs=2 must succeed");
+    assert_eq!(claimed_low2.run_count, 2);
+    assert!(!claimed_low2.enabled);
+    assert_eq!(claimed_low2.next_run_at, None);
+
+    // One-shot schedule auto-disables after its single claim.
+    let claimed_once = store
+        .claim_due_schedule_atomic(&s_mid.id, s_mid.next_run_at.unwrap(), t_due)
+        .await
+        .unwrap()
+        .expect("once schedule claim must succeed");
+    assert_eq!(claimed_once.run_count, 1);
+    assert!(!claimed_once.enabled);
+    assert_eq!(claimed_once.next_run_at, None);
+
+    // 7. record_schedule_trigger_result emits task.schedule_triggered / skipped / failed and syncs metadata.
+    let trig = store
+        .record_schedule_trigger_result(&s_low.id, ScheduleRunStatus::Triggered, Some("run-sched-1"), None, t_due)
+        .await
+        .unwrap();
+    assert_eq!(trig.last_run_id.as_deref(), Some("run-sched-1"));
+    let skipped = store
+        .record_schedule_trigger_result(&s_high.id, ScheduleRunStatus::SkippedBusy, None, Some("task busy"), t_due)
+        .await
+        .unwrap();
+    assert_eq!(skipped.last_status, ScheduleRunStatus::SkippedBusy);
+    assert_eq!(skipped.last_error.as_deref(), Some("task busy"));
+    let failed = store
+        .record_schedule_trigger_result(&s_mid.id, ScheduleRunStatus::Failed, None, Some("compile failed"), t_due)
+        .await
+        .unwrap();
+    assert_eq!(failed.last_status, ScheduleRunStatus::Failed);
+    assert_eq!(
+        TaskScheduleRecord::from_task_metadata(&store.get_task("ts-mid").await.unwrap().metadata)
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("compile failed")
+    );
+
+    let events = store.list_timeline("ws-sched", None, None, None, Some(100)).await.unwrap();
+    let event_types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert!(event_types.contains(&"task.schedule_updated"));
+    assert!(event_types.contains(&"task.schedule_triggered"));
+    assert!(event_types.contains(&"task.schedule_skipped"));
+    assert!(event_types.contains(&"task.schedule_failed"));
+
+    // 8. delete_task_schedule removes DB row and cleans tasks.metadata_json["schedule"].
+    assert!(store.delete_task_schedule("ts-high", "human_director").await.unwrap());
+    assert!(store.get_task_schedule("ts-high").await.unwrap().is_none());
+    assert!(store.get_task("ts-high").await.unwrap().metadata.get("schedule").is_none());
+    assert!(!store.delete_task_schedule("ts-high", "human_director").await.unwrap());
+
+    // 9. Cascade delete of parent task removes child's task_schedules row automatically via FK ON DELETE CASCADE.
+    assert!(store.get_task_schedule_by_id(&s_child.id).await.unwrap().is_some());
+    store.delete_task("ts-parent").await.unwrap();
+    assert!(store.get_task_schedule_by_id(&s_child.id).await.unwrap().is_none());
+
+    // 10. Concurrent file-backed WAL double-claim race: strictly 1 winner!
+    let tmp_dir = std::env::temp_dir().join(format!("lokiro-sched-race-{}", uuid::Uuid::new_v4()));
+    let db_path = tmp_dir.join("race.db");
+    let wal_store = Store::connect_path(&db_path).await.unwrap();
+    wal_store.create_workspace(make_workspace("ws-race", "/tmp/ws-race")).await.unwrap();
+    wal_store
+        .create_task(make_task("t-race", "ws-race", TaskStatus::Ready, IsolationMode::SharedLock, &[]))
+        .await
+        .unwrap();
+    let race_sched = wal_store
+        .upsert_task_schedule_at(
+            "t-race",
+            TaskScheduleSpec {
+                enabled: true,
+                kind: ScheduleKind::Interval,
+                cron_expr: None,
+                interval_seconds: Some(60),
+                run_at: None,
+                timezone: "UTC".to_string(),
+                priority_override: None,
+                run_mode: RunMode::Default,
+                dispatch_mode: ScheduleDispatchMode::Live,
+                max_runs: None,
+                metadata: json!({}),
+            },
+            "human_director",
+            t0,
+        )
+        .await
+        .unwrap();
+    let expected = race_sched.next_run_at.unwrap();
+    let fire_at = t0 + chrono::Duration::seconds(90);
+    let (r1, r2, r3, r4) = tokio::join!(
+        wal_store.claim_due_schedule_atomic(&race_sched.id, expected, fire_at),
+        wal_store.claim_due_schedule_atomic(&race_sched.id, expected, fire_at),
+        wal_store.claim_due_schedule_atomic(&race_sched.id, expected, fire_at),
+        wal_store.claim_due_schedule_atomic(&race_sched.id, expected, fire_at),
+    );
+    let winners = [r1, r2, r3, r4].into_iter().filter(|r| r.as_ref().ok().and_then(|o| o.as_ref()).is_some()).count();
+    assert_eq!(winners, 1, "BEGIN IMMEDIATE atomic schedule claim must allow strictly 1 winner");
+    wal_store.pool().close().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

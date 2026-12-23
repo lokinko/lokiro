@@ -1,9 +1,10 @@
 use chrono::Utc;
 use lokiro_core::{
-    AgentProvider, AntigravityProjectDescriptor, IsolationMode, ReasoningEffort,
-    ResolveWorkspaceResult, RunMode, TodoItem, TodoPriority, TodoScheduleKind, TodoStatus,
-    WorkflowRun, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus,
-    default_workspace_name_from_path, normalize_workspace_root_path, workspace_path_key,
+    AgentProvider, AntigravityProjectDescriptor, IsolationMode, ResolveWorkspaceResult, RunMode,
+    TodoItem, TodoItemWithWorkspace, TodoPriority, TodoScheduleKind, TodoStatus,
+    TodoWorkspaceBinding, WorkflowRun, Workspace, WorkspaceAntigravityBinding,
+    WorkspaceProjectBindingStatus, default_workspace_name_from_path,
+    normalize_workspace_root_path, workspace_path_key,
 };
 use serde_json::json;
 
@@ -90,25 +91,27 @@ fn todo_item_and_workspace_dtos_roundtrip_json_and_schema() {
         title: "Triage nightly webhook alert".to_string(),
         description: "Inspect failing alert payload and summarize root cause".to_string(),
         source: "webhook".to_string(),
-        event_payload: json!({ "alert_id": "alrt-42", "severity": "high" }),
-        status: TodoStatus::Succeeded,
+        status: TodoStatus::Completed,
         priority: TodoPriority::P0,
-        auto_run: true,
-        preferred_provider: Some(AgentProvider::Antigravity),
-        model: Some("gemini-pro-orchestrator-neon".to_string()),
-        effort: Some(ReasoningEffort::High),
-        schedule_kind: Some(TodoScheduleKind::Cron),
+        scheduled_at: Some(now),
         cron_expr: Some("0 9 * * *".to_string()),
-        next_run_at: Some(now),
-        last_scheduled_at: Some(now),
+        preferred_provider: Some(AgentProvider::Antigravity),
         result_summary: Some("Root cause identified: stale cache token.".to_string()),
-        result_payload: json!({ "status": "ok", "actions_taken": ["checked logs"] }),
-        error_message: None,
-        conversation_id: Some("conv-todo-1".to_string()),
-        started_at: Some(now),
-        finished_at: Some(now),
+        result_payload: json!({ "status": "ok", "actions_taken": ["checked logs"], "conversation_id": "conv-todo-1" }),
+        last_error: None,
+        linked_task_id: None,
+        linked_run_id: None,
+        metadata: json!({
+            "auto_run": true,
+            "event_payload": { "alert_id": "alrt-42", "severity": "high" },
+            "model": "gemini-pro-orchestrator-neon",
+            "effort": "high",
+            "schedule_kind": "cron",
+        }),
         created_at: now,
         updated_at: now,
+        executed_at: Some(now),
+        completed_at: Some(now),
     };
 
     let raw = serde_json::to_string(&todo).unwrap();
@@ -118,7 +121,7 @@ fn todo_item_and_workspace_dtos_roundtrip_json_and_schema() {
     // Defaults & priority ordering checks.
     assert_eq!(TodoStatus::default(), TodoStatus::Pending);
     assert!(!TodoStatus::Running.is_terminal());
-    assert!(TodoStatus::Succeeded.is_terminal());
+    assert!(TodoStatus::Completed.is_terminal());
     assert!(TodoStatus::Failed.is_terminal());
     assert!(TodoStatus::Cancelled.is_terminal());
 
@@ -126,9 +129,8 @@ fn todo_item_and_workspace_dtos_roundtrip_json_and_schema() {
     assert!(TodoPriority::P0 < TodoPriority::P1);
     assert!(TodoPriority::P1 < TodoPriority::P2);
     assert!(TodoPriority::P2 < TodoPriority::P3);
-    assert_eq!(TodoPriority::P0.sort_weight(), 0);
-    assert_eq!(TodoPriority::P3.sort_weight(), 3);
-    assert!(TodoPriority::P0.rank_score() > TodoPriority::P2.rank_score());
+    assert_eq!(TodoPriority::P0.rank(), 0);
+    assert_eq!(TodoPriority::P3.rank(), 3);
     assert_eq!(serde_json::from_str::<TodoPriority>("\"P0\"").unwrap(), TodoPriority::P0);
     assert_eq!(serde_json::from_str::<TodoPriority>("\"p1\"").unwrap(), TodoPriority::P1);
     assert_eq!("p2".parse::<TodoPriority>().unwrap(), TodoPriority::P2);
@@ -144,8 +146,17 @@ fn todo_item_and_workspace_dtos_roundtrip_json_and_schema() {
     assert_eq!(minimal.source, "manual");
     assert_eq!(minimal.status, TodoStatus::Pending);
     assert_eq!(minimal.priority, TodoPriority::P2);
-    assert!(minimal.auto_run);
     assert_eq!(minimal.workspace_id, None);
+    assert_eq!(minimal.result_payload, json!({}));
+    assert_eq!(minimal.metadata, json!({}));
+
+    let wrapped = TodoItemWithWorkspace::with_binding(
+        todo,
+        TodoWorkspaceBinding::from_workspace(&ws),
+    );
+    let wrapped_raw = serde_json::to_string(&wrapped).unwrap();
+    let wrapped_decoded: TodoItemWithWorkspace = serde_json::from_str(&wrapped_raw).unwrap();
+    assert_eq!(wrapped_decoded, wrapped);
 
     let resolved = ResolveWorkspaceResult { workspace: ws, created: true, normalized_root_path: "D:/workspace/lokiro".to_string() };
     let res_raw = serde_json::to_string(&resolved).unwrap();
@@ -154,6 +165,8 @@ fn todo_item_and_workspace_dtos_roundtrip_json_and_schema() {
 
     // Ensure JsonSchema generation works cleanly for all active DTOs.
     let _ = schemars::schema_for!(TodoItem);
+    let _ = schemars::schema_for!(TodoItemWithWorkspace);
+    let _ = schemars::schema_for!(TodoWorkspaceBinding);
     let _ = schemars::schema_for!(TodoStatus);
     let _ = schemars::schema_for!(TodoPriority);
     let _ = schemars::schema_for!(TodoScheduleKind);

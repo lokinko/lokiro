@@ -17,7 +17,7 @@ use lokiro_core::context::ContextPacket;
 use lokiro_core::policy::{allowed_peers, can_access_channel, can_discover, visibility_entry};
 use lokiro_core::{
     AgentInfo, AgentProvider, AgentStatus, AgentTransport, ApprovalKind, ApprovalRequest, ApprovalStatus, CompiledChannelSpec, ContextPatchProposal, DiscoveryMode, DiscussionChannel,
-    DiscussionMessage, EdgeKind, FileLease, IsolationMode, LlmUsageRecord, LlmUsageStats, LokiroError, ReasoningEffort, RunStatus, RunStep, SenderType, TaskAuthorType, TaskEdge, TaskNode, TaskStatus,
+    DiscussionMessage, EdgeKind, FileLease, IsolationMode, LlmUsageRecord, LlmUsageStats, LokiroError, PriorityLevel, ReasoningEffort, RunStatus, RunStep, SenderType, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, resolve_priority_weight,
 };
 use lokiro_runtime::{DEFAULT_LEASE_TTL_SECONDS, LeaseEvaluator};
 use lokiro_store::CreateSubtaskInput;
@@ -248,6 +248,7 @@ pub struct TaskCreateSubtaskRequest {
     pub title: String,
     pub description: String,
     #[serde(default)] pub priority: Option<i32>,
+    #[serde(default)] pub priority_level: Option<PriorityLevel>,
     #[serde(default)] pub isolation_mode: Option<IsolationMode>,
     #[serde(default)] pub write_scope: Vec<String>,
     #[serde(default)] pub read_scope: Vec<String>,
@@ -610,10 +611,19 @@ impl LokiroMcpServer {
     )]
     pub async fn task_create_subtask(&self, Parameters(req): Parameters<TaskCreateSubtaskRequest>) -> Result<CallToolResult, McpError> {
         let enforced_isolation = match req.isolation_mode { Some(IsolationMode::ReadOnly) => Some(IsolationMode::ReadOnly), _ => Some(IsolationMode::GitWorktree) };
+        let resolved_priority = resolve_priority_weight(req.priority, req.priority_level);
+        let mut metadata = req.metadata;
+        if let Some(weight) = resolved_priority
+            && req.priority_level.is_some()
+        {
+            let mut meta_val = metadata.unwrap_or_else(|| serde_json::json!({}));
+            PriorityLevel::from_weight(weight).write_to_task_metadata(&mut meta_val);
+            metadata = Some(meta_val);
+        }
         let created = self.store.create_subtask(CreateSubtaskInput {
                 workspace_id: req.workspace_id, parent_task_id: req.parent_task_id, title: req.title, description: req.description, created_by_type: TaskAuthorType::Agent,
-                created_by_id: req.agent_id, priority: req.priority, isolation_mode: enforced_isolation, approval_policy: None, write_scope: req.write_scope,
-                read_scope: req.read_scope, preferred_provider: req.preferred_provider, edge_kind: req.edge_kind, metadata: req.metadata,
+                created_by_id: req.agent_id, priority: resolved_priority, isolation_mode: enforced_isolation, approval_policy: None, write_scope: req.write_scope,
+                read_scope: req.read_scope, preferred_provider: req.preferred_provider, edge_kind: req.edge_kind, metadata,
             }).await.map_err(map_lokiro_err)?;
 
         ok_json(&TaskCreateSubtaskResponse { task: created.task, edge: created.edge, remaining_child_slots: created.remaining_child_slots })

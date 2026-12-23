@@ -22,6 +22,7 @@ import {
   MAX_CHILDREN_PER_PARENT,
   type ApprovalRequest,
   type EdgeKind,
+  type PriorityLevel,
   type RunStep,
   type TaskEdge,
   type TaskNode,
@@ -39,10 +40,19 @@ import {
   resolveAdjacentTaskId,
   stepCanvasZoom,
 } from "../../utils/taskInteraction";
+import {
+  compareTasksByPriority,
+  matchesPriorityFilter,
+  priorityLevelToWeight,
+  resolveTaskPriorityLevel,
+} from "../../utils/taskPriority";
+import { extractTaskSchedule } from "../../utils/taskSchedule";
 import { isOverlyLongTaskTitle, resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { ModalShell } from "../shared/ModalShell";
+import { PriorityBadge, PrioritySelector } from "../shared/PriorityBadge";
 import { TASK_STATUS_META, TaskPhasePill, TaskStatusPill, type TaskPhasePillKind } from "../shared/StatusBadges";
 import { TaskConversationBadge, type LiveActivityView } from "../shared/TaskConversationBadge";
+import { ScheduleBadge } from "../shared/TaskScheduleEditor";
 import { EmptyState, Field } from "../shared/ui";
 
 export function matchesTaskSearch(task: TaskNode, normalizedQuery: string): boolean {
@@ -149,7 +159,9 @@ interface TaskTreeViewProps {
   store: LokiroStore;
   orientation: TreeOrientation;
   searchQuery: string;
+  priorityFilter?: readonly PriorityLevel[];
   onClearSearch: () => void;
+  onClearPriorityFilter?: () => void;
   treeAction: { kind: "expand" | "collapse"; seq: number } | null;
   showLegend: boolean;
   onCloseLegend: () => void;
@@ -188,16 +200,15 @@ const STAGE_DOT: Partial<Record<TaskPhasePillKind, string>> = {
   optimizing: "bg-sky-400 animate-pulse",
 };
 
-const compareTasks = (a: TaskNode, b: TaskNode) =>
-  b.priority - a.priority || a.created_at.localeCompare(b.created_at) || a.title.localeCompare(b.title);
+const compareTasks = (a: TaskNode, b: TaskNode) => compareTasksByPriority(a, b);
 
 export function TaskTreeView({
-  store, orientation, searchQuery, onClearSearch, treeAction, showLegend, onCloseLegend, onCreateRootTask,
+  store, orientation, searchQuery, priorityFilter = [], onClearSearch, onClearPriorityFilter, treeAction, showLegend, onCloseLegend, onCreateRootTask,
 }: TaskTreeViewProps) {
   const { t, edgeKindLabel, taskStatusLabel, authorLabel } = useI18n();
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [branchModal, setBranchModal] = useState<{
-    parentId: string; title: string; desc: string; scope: string; edgeKind: EdgeKind; advanced: boolean; submitting: boolean;
+    parentId: string; title: string; desc: string; scope: string; edgeKind: EdgeKind; priorityLevel: PriorityLevel; advanced: boolean; submitting: boolean;
   } | null>(null);
   const [linkModal, setLinkModal] = useState<{
     parentId: string; targetId: string; edgeKind: EdgeKind; submitting: boolean;
@@ -323,14 +334,15 @@ export function TaskTreeView({
 
   const visibleTaskIds = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return null;
+    const hasPriorityFilter = priorityFilter.length > 0;
+    if (!q && !hasPriorityFilter) return null;
     const matched = new Set<string>();
     const visit = (id: string, stack: Set<string>): boolean => {
       if (stack.has(id)) return false;
       const task = taskMap.get(id);
       if (!task) return false;
       const nextStack = new Set(stack).add(id);
-      const selfHit = matchesTaskSearch(task, q);
+      const selfHit = matchesTaskSearch(task, q) && matchesPriorityFilter(task, priorityFilter);
       let childHit = false;
       for (const link of childrenMap.get(id) ?? []) if (visit(link.childId, nextStack)) childHit = true;
       if (selfHit || childHit) { matched.add(id); return true; }
@@ -338,7 +350,7 @@ export function TaskTreeView({
     };
     rootTasks.forEach((r) => visit(r.id, new Set()));
     return matched;
-  }, [searchQuery, taskMap, childrenMap, rootTasks]);
+  }, [searchQuery, priorityFilter, taskMap, childrenMap, rootTasks]);
 
   const visibleRoots = useMemo(
     () => rootTasks.filter((root) => !visibleTaskIds || visibleTaskIds.has(root.id)),
@@ -493,9 +505,12 @@ export function TaskTreeView({
         description: cur.desc.trim(),
         created_by_type: "human",
         created_by_id: "human_director",
+        priority: priorityLevelToWeight(cur.priorityLevel),
+        priority_level: cur.priorityLevel,
         isolation_mode: parentTask?.isolation_mode === "read_only" ? "read_only" : "git_worktree",
         edge_kind: cur.edgeKind,
         write_scope: parseCsvList(cur.scope),
+        metadata: { priority_level: cur.priorityLevel },
       });
       uncollapse(cur.parentId);
       setBranchModal(null);
@@ -574,6 +589,7 @@ export function TaskTreeView({
     const isConvRunning = Boolean(activity?.active) || isDecomposing;
     const isResumeState = effectiveStatus === "failed" || effectiveStatus === "running" || effectiveStatus === "claimed";
     const resolved = resolveReadableTaskTitle(task);
+    const taskSchedule = extractTaskSchedule(task, store.schedulesByTaskId);
     const metaSummary = [
       `${authorLabel(task.created_by_type)}${isHuman ? ` ${childCount}/${MAX_CHILDREN_PER_PARENT}` : ""}`,
       task.preferred_provider ? `${task.preferred_provider[0].toUpperCase()}${task.preferred_provider.slice(1)}` : null,
@@ -637,7 +653,9 @@ export function TaskTreeView({
         {task.description && <p className="mt-1.5 line-clamp-1 pl-4 lk-muted">{task.description}</p>}
 
         <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-4">
+          <PriorityBadge task={task} compact />
           <TaskStatusPill status={effectiveStatus} />
+          {taskSchedule && <ScheduleBadge schedule={taskSchedule} compact />}
           {parentStage && <TaskPhasePill kind={parentStage} progress={mergeProgress} compact />}
           {effectiveStatus === "in_review" && (
             <button
@@ -692,7 +710,7 @@ export function TaskTreeView({
               <>
                 <button
                   type="button"
-                  onClick={(e) => { e.stopPropagation(); setBranchModal({ parentId: task.id, title: "", desc: "", scope: "", edgeKind: "hard_dependency", advanced: false, submitting: false }); }}
+                  onClick={(e) => { e.stopPropagation(); setBranchModal({ parentId: task.id, title: "", desc: "", scope: "", edgeKind: "hard_dependency", priorityLevel: resolveTaskPriorityLevel(task), advanced: false, submitting: false }); }}
                   title={t("添加子分支", "Add child branch")}
                   className="lk-btn-ghost gap-0.5 rounded-md px-1.5 py-1 text-[11px]"
                 >
@@ -988,7 +1006,16 @@ export function TaskTreeView({
                   <Plus className="h-3.5 w-3.5" /> {t("新建任务", "New Task")}
                 </button>
               ) : (
-                <button type="button" onClick={onClearSearch} className="lk-btn-secondary">{t("清空筛选", "Clear Filter")}</button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearSearch();
+                    onClearPriorityFilter?.();
+                  }}
+                  className="lk-btn-secondary"
+                >
+                  {t("清空筛选", "Clear Filter")}
+                </button>
               )
             }
           />
@@ -1050,6 +1077,12 @@ export function TaskTreeView({
               placeholder={t("目标说明或验收标准（可选）...", "Goal or criteria (optional)...")}
               className="lk-input px-3 py-2"
             />
+            <Field label={t("优先级", "Priority")}>
+              <PrioritySelector
+                value={branchModal.priorityLevel}
+                onChange={(lvl) => setBranchModal({ ...branchModal, priorityLevel: lvl })}
+              />
+            </Field>
             <button
               type="button"
               onClick={() => setBranchModal({ ...branchModal, advanced: !branchModal.advanced })}

@@ -1,5 +1,5 @@
 import type {
-  AgentInfo, ApprovalRequest, AuditEvent, CompiledPlan, ConnectorsStatusResponse, ConsoleTab, ContextPatchProposal, DiscussionChannel, DiscussionMessage, FileLease, MasterContextDoc, MasterContextRevision, RunStep, TaskEdge, TaskNode, WorkflowRun, WorktreeMergeConflict,
+  AgentInfo, ApprovalRequest, AuditEvent, CompiledPlan, ConnectorsStatusResponse, ConsoleTab, ContextPatchProposal, DiscussionChannel, DiscussionMessage, FileLease, MasterContextDoc, MasterContextRevision, RunStep, TaskEdge, TaskNode, TaskScheduleConfig, WorkflowRun, WorktreeMergeConflict,
 } from "../types";
 import { normalizeConsoleTab } from "../utils/keyboardNav";
 
@@ -237,6 +237,7 @@ export function pruneWorkspaceSummaries(summaries: Record<string, WorkspaceSumma
 export interface WorkspaceSwitchResetState {
   hydratedWorkspaceId: string;
   tasks: TaskNode[];
+  schedulesByTaskId: Record<string, TaskScheduleConfig>;
   edges: TaskEdge[];
   docs: MasterContextDoc[];
   revisionsByDoc: Record<string, MasterContextRevision[]>;
@@ -271,7 +272,7 @@ export interface WorkspaceSwitchResetState {
  */
 export function createWorkspaceSwitchResetState(): WorkspaceSwitchResetState {
   return {
-    hydratedWorkspaceId: "", tasks: [], edges: [], docs: [], revisionsByDoc: {}, proposals: [], runs: [], activeRunId: null, runSteps: [], agents: [], leases: [], channels: [],
+    hydratedWorkspaceId: "", tasks: [], schedulesByTaskId: {}, edges: [], docs: [], revisionsByDoc: {}, proposals: [], runs: [], activeRunId: null, runSteps: [], agents: [], leases: [], channels: [],
     messagesByChannel: {}, approvals: [], worktreeConflicts: [], auditEvents: [], connectors: null, selectedTaskId: null, focusedChannelId: null, compileModalEntryIds: null, lastCompiledPlan: null, decomposingTaskIds: {}, summarizingApprovalIds: {}, summarizingAllApprovals: false, liveDashboard: null, dashboardLoading: false, dashboardError: null,
   };
 }

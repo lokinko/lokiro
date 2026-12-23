@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertOctagon, AlertTriangle, ChevronDown, Columns3, HelpCircle, ListTree, Loader2, Network, Pause, Play, Plus, RotateCcw, Search, Sparkles, Square, Workflow, X } from "lucide-react";
+import { AlertOctagon, AlertTriangle, ChevronDown, Clock, Columns3, HelpCircle, ListTree, Loader2, Network, Pause, Play, Plus, RotateCcw, Search, Sparkles, Square, Workflow, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { getWorkspaceAccent } from "../../state/workspaceSync";
-import type { AgentProvider, IsolationMode, TaskStatus } from "../../types";
+import type { AgentProvider, IsolationMode, PriorityLevel, TaskScheduleConfig, TaskStatus } from "../../types";
+import { DEFAULT_UI_PRIORITY_LEVEL, priorityLevelToWeight, resolveTaskPriorityLevel } from "../../utils/taskPriority";
+import { createDefaultScheduleConfig, validateScheduleLocal } from "../../utils/taskSchedule";
 import { isOverlyLongTaskTitle } from "../../utils/taskTitle";
 import { deriveWorkspaceAntigravityBinding } from "../../utils/workspacePath";
 import { ModalShell } from "../shared/ModalShell";
+import { PriorityFilterPills, PrioritySelector } from "../shared/PriorityBadge";
+import { TaskScheduleEditor } from "../shared/TaskScheduleEditor";
 import { WorkspaceSettingsModal } from "../shared/WorkspaceModals";
 import { KanbanBoard } from "./KanbanBoard";
 import { TaskInspectorDrawer } from "./TaskInspectorDrawer";
@@ -30,6 +34,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
     } catch { return false; }
   });
   const [searchQuery, setSearchQuery] = useState("");
+  const [priorityFilter, setPriorityFilter] = useState<PriorityLevel[]>([]);
   const [showLegend, setShowLegend] = useState(false);
   const [treeAction, setTreeAction] = useState<{ kind: "expand" | "collapse"; seq: number } | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -40,6 +45,9 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
 
   const [newTitle, setNewTitle] = useState("");
   const [newDesc, setNewDesc] = useState("");
+  const [newPriorityLevel, setNewPriorityLevel] = useState<PriorityLevel>(DEFAULT_UI_PRIORITY_LEVEL);
+  const [newScheduleEnabled, setNewScheduleEnabled] = useState(false);
+  const [newScheduleDraft, setNewScheduleDraft] = useState<TaskScheduleConfig>(() => createDefaultScheduleConfig("cron"));
   const [newStatus, setNewStatus] = useState<TaskStatus>("ready");
   const [newIso, setNewIso] = useState<IsolationMode>(store.activeWorkspace?.default_isolation ?? "git_worktree");
   const [newProvider, setNewProvider] = useState<AgentProvider | "">("antigravity");
@@ -61,10 +69,19 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
   // Reset transient workbench filters & modals when switching project spaces
   useEffect(() => {
     setSearchQuery("");
+    setPriorityFilter([]);
     setShowCreateModal(false);
     setRunMenuOpen(false);
     setNewIso(store.activeWorkspace?.default_isolation ?? "git_worktree");
   }, [store.activeWorkspaceId, store.activeWorkspace?.default_isolation]);
+
+  const priorityCounts = useMemo(() => {
+    const counts: Record<PriorityLevel, number> = { P0: 0, P1: 0, P2: 0, P3: 0 };
+    for (const task of store.tasks) {
+      counts[resolveTaskPriorityLevel(task)] += 1;
+    }
+    return counts;
+  }, [store.tasks]);
 
   const activeWorkspace = store.activeWorkspace;
   const activeBinding = useMemo(() => {
@@ -214,23 +231,60 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [runMenuOpen, showCreateModal, showLegend, store]);
 
-  const openQuickCreate = (status: TaskStatus = "ready") => { setNewStatus(status); setNewIso(store.activeWorkspace?.default_isolation ?? "git_worktree"); setShowMoreOptions(false); setShowCreateModal(true); };
+  const openQuickCreate = (status: TaskStatus = "ready") => {
+    setNewStatus(status);
+    setNewPriorityLevel(DEFAULT_UI_PRIORITY_LEVEL);
+    setNewScheduleEnabled(false);
+    setNewScheduleDraft(createDefaultScheduleConfig("cron"));
+    setNewIso(store.activeWorkspace?.default_isolation ?? "git_worktree");
+    setShowMoreOptions(false);
+    setShowCreateModal(true);
+  };
+
+  const newScheduleValid = !newScheduleEnabled || validateScheduleLocal({
+    kind: newScheduleDraft.kind,
+    cron_expr: newScheduleDraft.cron_expr,
+    interval_seconds: newScheduleDraft.interval_seconds,
+    run_at: newScheduleDraft.run_at,
+    timezone: newScheduleDraft.timezone,
+    preview_count: 1,
+  }).valid;
 
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim() || creatingTask) return;
+    if (!newTitle.trim() || creatingTask || !newScheduleValid) return;
     setCreatingTask(true);
     try {
       const created = await store.createTask({
-        title: newTitle.trim(), description: newDesc.trim(), status: newStatus, kanban_column: newStatus, isolation_mode: newIso, preferred_provider: newProvider ? newProvider : null, write_scope: newWriteScope
+        title: newTitle.trim(),
+        description: newDesc.trim(),
+        status: newStatus,
+        kanban_column: newStatus,
+        priority: priorityLevelToWeight(newPriorityLevel),
+        priority_level: newPriorityLevel,
+        isolation_mode: newIso,
+        preferred_provider: newProvider ? newProvider : null,
+        write_scope: newWriteScope
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
-        metadata: newRoleTag.trim() ? { role_tag: newRoleTag.trim() } : {},
+        metadata: {
+          ...(newRoleTag.trim() ? { role_tag: newRoleTag.trim() } : {}),
+          priority_level: newPriorityLevel,
+        },
       });
+      if (newScheduleEnabled) {
+        try {
+          await store.upsertTaskSchedule(created.id, newScheduleDraft);
+        } catch {
+          // upsertTaskSchedule already notifies the user on validation/API error
+        }
+      }
       setShowCreateModal(false);
       setNewTitle("");
       setNewDesc("");
+      setNewPriorityLevel(DEFAULT_UI_PRIORITY_LEVEL);
+      setNewScheduleEnabled(false);
       setNewWriteScope("");
       setNewRoleTag("");
       store.setSelectedTaskId(created.id);
@@ -252,6 +306,8 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
         onCreateTask={() => openQuickCreate("ready")}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
+        priorityFilter={priorityFilter}
+        onPriorityFilterChange={setPriorityFilter}
       />
 
       {/* Active Workspace Main Workbench Column */}
@@ -474,7 +530,16 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
             ) : null}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {store.tasks.length > 0 && (
+              <PriorityFilterPills
+                selected={priorityFilter}
+                onChange={setPriorityFilter}
+                counts={priorityCounts}
+                compact
+                className="hidden md:inline-flex"
+              />
+            )}
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-zinc-400" />
               <input
@@ -552,14 +617,22 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 store={store}
                 orientation={viewMode === "outline" ? "outline" : "horizontal"}
                 searchQuery={searchQuery}
+                priorityFilter={priorityFilter}
                 onClearSearch={() => setSearchQuery("")}
+                onClearPriorityFilter={() => setPriorityFilter([])}
                 treeAction={treeAction}
                 showLegend={showLegend}
                 onCloseLegend={() => setShowLegend(false)}
                 onCreateRootTask={() => openQuickCreate("ready")}
               />
             ) : (
-              <KanbanBoard key={store.activeWorkspaceId || "empty"} store={store} searchQuery={searchQuery} onCreateQuickTask={openQuickCreate} />
+              <KanbanBoard
+                key={store.activeWorkspaceId || "empty"}
+                store={store}
+                searchQuery={searchQuery}
+                priorityFilter={priorityFilter}
+                onCreateQuickTask={openQuickCreate}
+              />
             )}
           </div>
 
@@ -586,7 +659,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
           }
           footer={<>
             <button type="button" onClick={() => setShowCreateModal(false)} className="rounded-lg px-3 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800">{t("取消", "Cancel")}</button>
-            <button type="submit" disabled={creatingTask || !newTitle.trim()} className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50">{creatingTask ? t("创建中...", "Creating...") : t("创建任务", "Create Task")}</button>
+            <button type="submit" disabled={creatingTask || !newTitle.trim() || !newScheduleValid} className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50">{creatingTask ? t("创建中...", "Creating...") : t("创建任务", "Create Task")}</button>
           </>}
         >
             <div className="space-y-3.5 text-xs">
@@ -638,6 +711,42 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                 placeholder={t("任务目标或说明（可选）...", "Add description or goals (optional)...")}
                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
               />
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="font-medium text-zinc-600 dark:text-zinc-400">{t("优先级", "Priority")}</label>
+                  <span className="font-mono text-[10px] text-zinc-400">
+                    {t("权重", "Weight")} {priorityLevelToWeight(newPriorityLevel)}
+                  </span>
+                </div>
+                <PrioritySelector value={newPriorityLevel} onChange={setNewPriorityLevel} />
+              </div>
+
+              <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/50">
+                <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] font-medium text-zinc-700 dark:text-zinc-200">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Clock className="h-3.5 w-3.5 text-indigo-500" />
+                    <span>{t("配置定时执行（可选）", "Schedule execution (optional)")}</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={newScheduleEnabled}
+                    onChange={(e) => setNewScheduleEnabled(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-indigo-600"
+                  />
+                </label>
+                {newScheduleEnabled && (
+                  <div className="mt-2.5 border-t border-zinc-200/80 pt-2.5 dark:border-zinc-800">
+                    <TaskScheduleEditor
+                      mode="embedded"
+                      schedule={newScheduleDraft}
+                      onChangeDraft={setNewScheduleDraft}
+                      onValidate={store.validateSchedule}
+                      compact
+                    />
+                  </div>
+                )}
+              </div>
 
               <button type="button" onClick={() => setShowMoreOptions((v) => !v)} className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200">
                 <ChevronDown className={`h-3.5 w-3.5 transition-transform ${ showMoreOptions ? "rotate-180" : "" }`} />

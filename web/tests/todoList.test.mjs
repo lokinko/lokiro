@@ -73,7 +73,7 @@ test("countTodosByStatus accurately tallies every status plus active and in_flig
     makeTodo({ id: "t1", status: "pending" }),
     makeTodo({ id: "t2", status: "queued" }),
     makeTodo({ id: "t3", status: "running" }),
-    makeTodo({ id: "t4", status: "succeeded" }),
+    makeTodo({ id: "t4", status: "completed" }),
     makeTodo({ id: "t5", status: "failed" }),
     makeTodo({ id: "t6", status: "cancelled" }),
     makeTodo({ id: "t7", status: "pending" }),
@@ -84,7 +84,7 @@ test("countTodosByStatus accurately tallies every status plus active and in_flig
     pending: 2,
     queued: 1,
     running: 1,
-    succeeded: 1,
+    completed: 1,
     failed: 1,
     cancelled: 1,
     in_flight: 2,
@@ -98,7 +98,7 @@ test("filterTodos filters by status (including queued under running), search que
     makeTodo({ id: "t-queue", status: "queued", title: "Inspect webhook alert", source: "webhook", workspace_id: null }),
     makeTodo({
       id: "t-done",
-      status: "succeeded",
+      status: "completed",
       title: "Generate weekly digest",
       source: "cron",
       result_summary: "Found 2 regressions in payment flow",
@@ -135,7 +135,7 @@ test("filterTodos filters by status (including queued under running), search que
 
 test("sortTodos orders by lifecycle urgency, priority (p0..p3), then newest updated_at without mutating input", () => {
   const list = [
-    makeTodo({ id: "done-p0", status: "succeeded", priority: "p0", updated_at: "2026-12-23T07:00:00Z" }),
+    makeTodo({ id: "done-p0", status: "completed", priority: "p0", updated_at: "2026-12-23T07:00:00Z" }),
     makeTodo({ id: "pend-p2-old", status: "pending", priority: "p2", updated_at: "2026-12-23T05:00:00Z" }),
     makeTodo({ id: "pend-p2-new", status: "pending", priority: "p2", updated_at: "2026-12-23T06:30:00Z" }),
     makeTodo({ id: "pend-p0", status: "pending", priority: "p0", updated_at: "2026-12-23T04:00:00Z" }),

@@ -519,7 +519,7 @@ async fn mcp_task_create_subtask_enforces_limit_3_and_single_agent_layer() {
         let res = parse_tool_json(
             server.task_create_subtask(Parameters(TaskCreateSubtaskRequest {
                     workspace_id: ws.id.clone(), parent_task_id: "root-human".to_string(), agent_id: "agent-decomposer".to_string(), title: format!("MCP Subtask {i}"),
-                    description: format!("Leaf optimization {i}"), priority: Some(20), isolation_mode: Some(IsolationMode::GitWorktree),
+                    description: format!("Leaf optimization {i}"), priority: Some(20), priority_level: None, isolation_mode: Some(IsolationMode::GitWorktree),
                     write_scope: vec![format!("src/sub_{i}.rs")], read_scope: vec![], preferred_provider: Some(AgentProvider::Antigravity), edge_kind: None, metadata: None,
                 })).await.unwrap(),
         );
@@ -531,14 +531,14 @@ async fn mcp_task_create_subtask_enforces_limit_3_and_single_agent_layer() {
     // 4th child fails
     let err_4th = server.task_create_subtask(Parameters(TaskCreateSubtaskRequest {
             workspace_id: ws.id.clone(), parent_task_id: "root-human".to_string(), agent_id: "agent-decomposer".to_string(), title: "MCP Subtask 4".to_string(),
-            description: "Overflow".to_string(), priority: None, isolation_mode: None, write_scope: vec![], read_scope: vec![], preferred_provider: None, edge_kind: None, metadata: None,
+            description: "Overflow".to_string(), priority: None, priority_level: None, isolation_mode: None, write_scope: vec![], read_scope: vec![], preferred_provider: None, edge_kind: None, metadata: None,
         })).await;
     assert!(err_4th.is_err());
 
     // Agent cannot nest beneath agent-created subtask
     let err_nested = server.task_create_subtask(Parameters(TaskCreateSubtaskRequest {
             workspace_id: ws.id.clone(), parent_task_id: child_ids[0].clone(), agent_id: "agent-decomposer".to_string(), title: "Nested Subtask".to_string(),
-            description: "Should be forbidden".to_string(), priority: None, isolation_mode: None, write_scope: vec![], read_scope: vec![], preferred_provider: None, edge_kind: None, metadata: None,
+            description: "Should be forbidden".to_string(), priority: None, priority_level: None, isolation_mode: None, write_scope: vec![], read_scope: vec![], preferred_provider: None, edge_kind: None, metadata: None,
         })).await;
     assert!(err_nested.is_err());
 }
@@ -719,7 +719,7 @@ async fn mcp_create_subtask_enforces_git_worktree_and_conflict_channel_allows_bo
     let sub1 = parse_tool_json(
         server.task_create_subtask(Parameters(TaskCreateSubtaskRequest {
                 workspace_id: ws.id.clone(), parent_task_id: "root-human-wt".to_string(), agent_id: "planner".to_string(), title: "Sub A".to_string(),
-                description: "Work A".to_string(), priority: None, isolation_mode: Some(IsolationMode::SharedLock), write_scope: vec!["src/shared.rs".to_string()], read_scope: vec![], preferred_provider: None, edge_kind: None, metadata: None,
+                description: "Work A".to_string(), priority: None, priority_level: None, isolation_mode: Some(IsolationMode::SharedLock), write_scope: vec!["src/shared.rs".to_string()], read_scope: vec![], preferred_provider: None, edge_kind: None, metadata: None,
             })).await.unwrap(),
     );
     assert_eq!(sub1["task"]["isolation_mode"], "git_worktree");
@@ -728,7 +728,7 @@ async fn mcp_create_subtask_enforces_git_worktree_and_conflict_channel_allows_bo
     let sub2 = parse_tool_json(
         server.task_create_subtask(Parameters(TaskCreateSubtaskRequest {
                 workspace_id: ws.id.clone(), parent_task_id: "root-human-wt".to_string(), agent_id: "planner".to_string(), title: "Sub B".to_string(),
-                description: "Work B".to_string(), priority: None, isolation_mode: None, write_scope: vec!["src/shared.rs".to_string()], read_scope: vec![], preferred_provider: None, edge_kind: None, metadata: None,
+                description: "Work B".to_string(), priority: None, priority_level: None, isolation_mode: None, write_scope: vec!["src/shared.rs".to_string()], read_scope: vec![], preferred_provider: None, edge_kind: None, metadata: None,
             })).await.unwrap(),
     );
     assert_eq!(sub2["task"]["isolation_mode"], "git_worktree");
@@ -859,4 +859,150 @@ async fn list_resources_caps_runs_and_tasks_per_workspace_prioritizing_active_it
         let expected_uri = format!("lokiro://tasks/task-{active_i:02}/packet");
         assert!(task_uris.contains(&expected_uri.as_str()), "missing active task URI {expected_uri}");
     }
+}
+
+#[tokio::test]
+async fn mcp_task_create_subtask_priority_level_orders_task_claim_next_p0_before_p1_p2_p3() {
+    use lokiro_core::PriorityLevel;
+
+    let store = Store::in_memory().await.unwrap();
+    let server = LokiroMcpServer::from_store(store.clone());
+    let ws = setup_workspace(&store, "/tmp/lokiro-mcp-priority").await;
+
+    // Two Backlog parents so we can create 4 Ready subtasks without exceeding MAX_CHILDREN_PER_PARENT=3.
+    let mut parent_a = make_task(&ws.id, "parent-a", "Parent A", IsolationMode::SharedLock, ApprovalPolicy::None, DiscoveryPolicy::default(), vec!["src/a/**"]);
+    parent_a.status = TaskStatus::Backlog;
+    store.create_task(parent_a).await.unwrap();
+
+    let mut parent_b = make_task(&ws.id, "parent-b", "Parent B", IsolationMode::SharedLock, ApprovalPolicy::None, DiscoveryPolicy::default(), vec!["src/b/**"]);
+    parent_b.status = TaskStatus::Backlog;
+    store.create_task(parent_b).await.unwrap();
+
+    // Verify case-insensitive JSON deserialization of `priority_level` on TaskCreateSubtaskRequest.
+    let req_p3: TaskCreateSubtaskRequest = serde_json::from_value(json!({
+        "workspace_id": ws.id,
+        "parent_task_id": "parent-a",
+        "agent_id": "planner",
+        "title": "Sub P3",
+        "description": "Low priority",
+        "priority_level": "p3",
+        "write_scope": ["src/a/p3.rs"]
+    }))
+    .unwrap();
+    let res_p3 = parse_tool_json(server.task_create_subtask(Parameters(req_p3)).await.unwrap());
+    assert_eq!(res_p3["task"]["priority"], 10);
+    assert_eq!(res_p3["task"]["metadata"]["priority_level"], "P3");
+
+    let res_p2 = parse_tool_json(
+        server
+            .task_create_subtask(Parameters(TaskCreateSubtaskRequest {
+                workspace_id: ws.id.clone(),
+                parent_task_id: "parent-a".to_string(),
+                agent_id: "planner".to_string(),
+                title: "Sub P2".to_string(),
+                description: "Medium priority".to_string(),
+                priority: None,
+                priority_level: Some(PriorityLevel::P2),
+                isolation_mode: Some(IsolationMode::GitWorktree),
+                write_scope: vec!["src/a/p2.rs".to_string()],
+                read_scope: vec![],
+                preferred_provider: None,
+                edge_kind: None,
+                metadata: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(res_p2["task"]["priority"], 40);
+    assert_eq!(res_p2["task"]["metadata"]["priority_level"], "P2");
+
+    // Explicit numeric priority=75 takes precedence while still preserving priority_level resolution.
+    let res_p1 = parse_tool_json(
+        server
+            .task_create_subtask(Parameters(TaskCreateSubtaskRequest {
+                workspace_id: ws.id.clone(),
+                parent_task_id: "parent-b".to_string(),
+                agent_id: "planner".to_string(),
+                title: "Sub P1".to_string(),
+                description: "High priority".to_string(),
+                priority: Some(75),
+                priority_level: Some(PriorityLevel::P1),
+                isolation_mode: Some(IsolationMode::GitWorktree),
+                write_scope: vec!["src/b/p1.rs".to_string()],
+                read_scope: vec![],
+                preferred_provider: None,
+                edge_kind: None,
+                metadata: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(res_p1["task"]["priority"], 75);
+    assert_eq!(res_p1["task"]["metadata"]["priority_level"], "P1");
+
+    // Create P0 LAST so created_at is newest; it must still be claimed FIRST!
+    let res_p0 = parse_tool_json(
+        server
+            .task_create_subtask(Parameters(TaskCreateSubtaskRequest {
+                workspace_id: ws.id.clone(),
+                parent_task_id: "parent-b".to_string(),
+                agent_id: "planner".to_string(),
+                title: "Sub P0".to_string(),
+                description: "Urgent priority".to_string(),
+                priority: None,
+                priority_level: Some(PriorityLevel::P0),
+                isolation_mode: Some(IsolationMode::GitWorktree),
+                write_scope: vec!["src/b/p0.rs".to_string()],
+                read_scope: vec![],
+                preferred_provider: None,
+                edge_kind: None,
+                metadata: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(res_p0["task"]["priority"], 100);
+    assert_eq!(res_p0["task"]["metadata"]["priority_level"], "P0");
+
+    // task_list_ready returns strictly [P0, P1, P2, P3].
+    let ready = parse_tool_json(
+        server
+            .task_list_ready(Parameters(TaskListReadyRequest {
+                workspace_id: ws.id.clone(),
+                run_id: None,
+                preferred_provider: None,
+                limit: None,
+            }))
+            .await
+            .unwrap(),
+    );
+    let ready_titles: Vec<&str> = ready["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(ready_titles, vec!["Sub P0", "Sub P1", "Sub P2", "Sub P3"]);
+
+    // Claim 4 times via task_claim_next -> strict order P0 -> P1 -> P2 -> P3.
+    let mut claimed_titles = Vec::new();
+    for idx in 0..4 {
+        let aid = format!("worker-{idx}");
+        reg_agent(&server, &ws.id, &aid, AgentProvider::Antigravity, AgentTransport::McpStreamableHttp).await;
+        let next = parse_tool_json(
+            server
+                .task_claim_next(Parameters(TaskClaimNextRequest {
+                    workspace_id: ws.id.clone(),
+                    agent_id: aid,
+                    run_id: None,
+                    preferred_provider: None,
+                    lease_ttl_seconds: Some(120),
+                }))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(next["claimed"], true);
+        claimed_titles.push(next["task"]["title"].as_str().unwrap().to_string());
+    }
+    assert_eq!(claimed_titles, vec!["Sub P0", "Sub P1", "Sub P2", "Sub P3"]);
 }

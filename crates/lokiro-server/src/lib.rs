@@ -1,5 +1,6 @@
 //! Lokiro HTTP/WebSocket control plane, orchestrator, and CLI library exports.
 
+pub mod antigravity_models;
 pub mod app;
 pub mod cli;
 pub mod orchestrator;

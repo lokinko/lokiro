@@ -70,12 +70,12 @@ pub(super) struct CreateTaskByPathRequest {
 pub(super) struct CreateTaskByPathResponse { pub(super) workspace: Workspace, pub(super) workspace_created: bool, pub(super) normalized_root_path: String, pub(super) task: TaskNode }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct AntigravitySessionInfo {
-    pub(super) ls_base_url: Option<String>,
-    pub(super) csrf_token: Option<String>,
-    pub(super) host_project_id: Option<String>,
-    pub(super) host_workspace_root: Option<String>,
-    pub(super) local_discovery_paths: Option<lokiro_runtime::LocalProjectDiscoveryPaths>,
+pub(crate) struct AntigravitySessionInfo {
+    pub(crate) ls_base_url: Option<String>,
+    pub(crate) csrf_token: Option<String>,
+    pub(crate) host_project_id: Option<String>,
+    pub(crate) host_workspace_root: Option<String>,
+    pub(crate) local_discovery_paths: Option<lokiro_runtime::LocalProjectDiscoveryPaths>,
 }
 
 const MAX_LS_PROJECT_DISCOVERY_CACHE_ENTRIES: usize = 64;
@@ -111,12 +111,25 @@ pub(super) fn normalize_ls_base_url(raw: &str) -> Option<String> {
     } else { Some(format!("http://{}", trimmed.trim_end_matches('/'))) }
 }
 
-pub(super) async fn resolve_antigravity_session_info(state: &AppState) -> AntigravitySessionInfo {
+pub(crate) async fn resolve_antigravity_session_info(state: &AppState) -> AntigravitySessionInfo {
     if let Some(ov) = state.antigravity_session_override.read().await.clone() {
         return AntigravitySessionInfo {
             ls_base_url: ov.ls_base_url.as_deref().and_then(normalize_ls_base_url), csrf_token: ov.csrf_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
             host_project_id: ov.host_project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string), host_workspace_root: ov.host_workspace_root.as_deref().map(resolve_local_workspace_root_path).filter(|s| !s.is_empty()),
             local_discovery_paths: ov.local_discovery_paths,
+        };
+    }
+
+    if let Some(adapter) = state.antigravity_conversation_override.read().await.clone() {
+        return AntigravitySessionInfo {
+            ls_base_url: normalize_ls_base_url(adapter.base_url()),
+            csrf_token: None,
+            host_project_id: adapter.default_project_id().map(ToString::to_string),
+            host_workspace_root: adapter
+                .host_workspace_root()
+                .map(|p| resolve_local_workspace_root_path(&p.to_string_lossy()))
+                .filter(|s| !s.is_empty()),
+            local_discovery_paths: None,
         };
     }
 

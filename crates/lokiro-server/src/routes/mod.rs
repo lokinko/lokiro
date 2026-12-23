@@ -17,11 +17,14 @@ pub(super) use lokiro_core::{
     AgentInfo, AgentProvider, AgentTransport, AntigravityProjectDescriptor, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan, CompilerDiagnostic,
     ConnectorProfile, ContextPatchProposal, DashboardQueryOptions, DashboardSnapshot, DiagnosticSeverity, DiscoveryPolicy, DiscussionChannel, DiscussionMessage, EdgeKind, FileLease,
     IsolationMode, LlmUsageRecord, LokiroError, MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, PatchStatus, ReasoningEffort, RunMode, RunStatus, RunStep, SenderType,
-    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, TodoItem, TodoPriority, TodoScheduleKind, TodoStatus, WorkflowRun, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs,
+    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, TodoItemWithWorkspace, TodoWorkspaceBinding, WorkflowRun, Workspace, WorkspaceAntigravityBinding,
+    WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs,
 };
+pub(super) use lokiro_core::model::TodoScheduleKind;
+pub(super) use lokiro_core::todo::{TodoItem, TodoPriority, TodoStatus};
 pub(super) use lokiro_runtime::{
-    ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityConnector, AntigravityModelPreset, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
-    DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_MODEL, antigravity_model_presets, antigravity_preset_model_ids, antigravity_tier_for_effort, detect_local_runtimes, is_standalone_antigravity_project_id,
+    ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityConnector,
+    DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_MODEL, antigravity_tier_for_effort, detect_local_runtimes, is_standalone_antigravity_project_id,
 };
 pub(super) use lokiro_store::repo::WorkspaceSummary;
 pub(super) use lokiro_store::{ ConnectorProfilePatch, RunDispatchMode, RunRuntimeState, TaskUpdatePatch, TodoListFilter, TodoUpdatePatch, WorkspaceUpdatePatch, WorktreeMergeConflictRecord };
@@ -36,6 +39,7 @@ pub(super) use crate::workspace_path::{
 mod collab_context;
 mod connectors;
 pub mod fs;
+mod schedules;
 mod tasks_runs;
 mod todos;
 mod workspaces;
@@ -44,10 +48,14 @@ mod worktrees;
 use collab_context::*;
 use connectors::*;
 use fs::*;
+use schedules::*;
 use tasks_runs::*;
 use todos::*;
 use workspaces::*;
 use worktrees::*;
+
+pub use connectors::{AntigravityModelsResponse, ProviderModelOption, ProviderModelPreset};
+pub(crate) use workspaces::{AntigravitySessionInfo, resolve_antigravity_session_info};
 
 async fn sync_and_enrich_workspace_audit(state: &AppState, workspace_id: &str, run_id: Option<&str>) -> ApiResult<Vec<AuditEvent>> {
     let mut events = state.store.list_latest_timeline(workspace_id, run_id, Some(0), None, Some(2000)).await?;
@@ -65,13 +73,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces", get(list_workspaces).post(create_workspace))
         .route("/api/v1/workspaces/resolve", post(resolve_workspace))
         .route("/api/v1/workspaces/summaries", get(list_workspace_summaries))
-        .route("/api/v1/todos", get(list_todos).post(create_todo))
-        .route("/api/v1/todos/{todo_id}", get(get_todo).patch(update_todo).delete(delete_todo))
-        .route("/api/v1/todos/{todo_id}/run", post(run_todo))
-        .route("/api/v1/todos/{todo_id}/cancel", post(cancel_todo))
         .route("/api/v1/workspaces/{id}", get(get_workspace).patch(update_workspace))
         .route("/api/v1/workspaces/{id}/antigravity-project/resolve", post(resolve_workspace_antigravity_project))
         .route("/api/v1/antigravity/projects", get(list_antigravity_projects))
+        .route("/api/v1/antigravity/models", get(get_antigravity_models))
         .route("/api/v1/workspaces/{id}/context", get(get_workspace_context))
         .route("/api/v1/workspaces/{id}/context/arch-map", get(get_workspace_arch_map))
         .route("/api/v1/workspaces/{id}/context/docs", post(create_context_doc))
@@ -80,9 +85,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}/context/proposals", get(list_context_proposals).post(propose_context_patch))
         .route("/api/v1/context/proposals/{proposal_id}/resolve", post(resolve_context_proposal))
         .route("/api/v1/workspaces/{id}/tasks", get(list_tasks).post(create_task))
+        .route("/api/v1/workspaces/{id}/schedules", get(list_workspace_schedules))
         .route("/api/v1/workspaces/{id}/tasks/generate-title", post(generate_task_title))
         .route("/api/v1/tasks/by-path", post(create_task_by_path))
         .route("/api/v1/tasks/{task_id}", get(get_task).patch(update_task).delete(delete_task))
+        .route("/api/v1/tasks/{task_id}/schedule", get(get_task_schedule_handler).put(upsert_task_schedule_handler).delete(delete_task_schedule_handler))
+        .route("/api/v1/tasks/{task_id}/schedule/trigger", post(trigger_task_schedule_handler))
+        .route("/api/v1/schedules/validate", post(validate_schedule_handler))
         .route("/api/v1/tasks/{task_id}/context-packet", get(get_task_context_packet))
         .route("/api/v1/tasks/{parent_task_id}/subtasks", post(create_subtask))
         .route("/api/v1/tasks/{task_id}/decompose", post(decompose_task))
@@ -127,6 +136,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}/audit", get(list_workspace_audit))
         .route("/api/v1/workspaces/{id}/dashboard", get(get_workspace_dashboard))
         .route("/api/v1/workspaces/{id}/telemetry/usage", get(list_workspace_telemetry_usage).post(record_workspace_telemetry_usage))
+        .route("/api/v1/todos", get(list_todos).post(create_todo))
+        .route("/api/v1/todos/{todo_id}", get(get_todo).patch(update_todo).delete(delete_todo))
+        .route("/api/v1/todos/{todo_id}/bind-workspace", post(bind_todo_workspace))
+        .route("/api/v1/todos/{todo_id}/execute", post(execute_todo))
+        .route("/api/v1/todos/{todo_id}/run", post(run_todo))
+        .route("/api/v1/todos/{todo_id}/cancel", post(cancel_todo))
+        .route("/api/v1/workspaces/{id}/todos", get(list_workspace_todos).post(create_workspace_todo))
 }
 
 // =============================================================================

@@ -1,6 +1,7 @@
 use super::*;
 
 const INHERITED_DECOMPOSE_METADATA_KEYS: &[&str] = &[
+    "priority_level",
     "model",
     "effort",
     "connector_profile_id",

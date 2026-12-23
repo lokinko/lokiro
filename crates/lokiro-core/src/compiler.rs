@@ -137,6 +137,10 @@ pub fn scopes_overlap(patterns_a: &[String], patterns_b: &[String]) -> bool {
     false
 }
 
+fn task_priority_order_key(task: &TaskNode) -> (Reverse<i32>, chrono::DateTime<Utc>, &str) {
+    (Reverse(task.priority), task.created_at, task.id.as_str())
+}
+
 fn effective_write_scope(task: &TaskNode) -> Vec<String> {
     if task.isolation_mode == IsolationMode::SharedLock && task.write_scope.is_empty() {
         vec!["**/*".to_string()]
@@ -396,10 +400,17 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
     }
 
     let mut ready_queue: BTreeSet<(Reverse<i32>, chrono::DateTime<Utc>, String)> = BTreeSet::new();
-    for id in &included_task_ids { if indeg[id] == 0 { let t = task_map[id]; ready_queue.insert((Reverse(t.priority), t.created_at, id.clone())); } }
+    for id in &included_task_ids {
+        if indeg[id] == 0 {
+            let (rev_prio, created_at, tid) = task_priority_order_key(task_map[id]);
+            ready_queue.insert((rev_prio, created_at, tid.to_string()));
+        }
+    }
 
     let mut visited_count = 0usize;
+    let mut kahn_rank: HashMap<String, usize> = HashMap::with_capacity(included_task_ids.len());
     while let Some((_, _, u)) = ready_queue.pop_first() {
+        kahn_rank.insert(u.clone(), visited_count);
         visited_count += 1;
         let u_depth = topo_depth[&u];
         if let Some(neighbors) = internal_adj.get(&u) {
@@ -408,7 +419,10 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
                 *d_entry = (*d_entry).max(u_depth + 1);
                 let deg = indeg.get_mut(v).expect("included task in indeg");
                 *deg -= 1;
-                if *deg == 0 { let tv = task_map[v]; ready_queue.insert((Reverse(tv.priority), tv.created_at, v.clone())); }
+                if *deg == 0 {
+                    let (rev_prio, created_at, tid) = task_priority_order_key(task_map[v]);
+                    ready_queue.insert((rev_prio, created_at, tid.to_string()));
+                }
             }
         }
     }
@@ -451,13 +465,17 @@ pub fn compile_workflow_with_docs(tasks: &[TaskNode], edges: &[TaskEdge], docs: 
         }
     }
 
-    // Step 5: Order PlannedTasks deterministically by Bottom-Up topological depth, priority DESC, created_at ASC, id ASC
+    // Step 5: Order PlannedTasks deterministically by Bottom-Up topological depth, priority DESC (P0 > P1 > P2 > P3), created_at ASC, id ASC
     let mut by_depth: BTreeMap<usize, Vec<&TaskNode>> = BTreeMap::new();
     for id in &included_task_ids { let d = topo_depth[id]; by_depth.entry(d).or_default().push(task_map[id]); }
 
     let mut planned_tasks: Vec<PlannedTask> = Vec::with_capacity(included_task_ids.len());
     for (_depth, mut depth_tasks) in by_depth {
-        depth_tasks.sort_by(|a, b| { Reverse(a.priority).cmp(&Reverse(b.priority)).then_with(|| a.created_at.cmp(&b.created_at)).then_with(|| a.id.cmp(&b.id)) });
+        depth_tasks.sort_by(|a, b| {
+            task_priority_order_key(a)
+                .cmp(&task_priority_order_key(b))
+                .then_with(|| kahn_rank.get(&a.id).cmp(&kahn_rank.get(&b.id)))
+        });
         for t in depth_tasks {
             let worktree_branch = if t.isolation_mode == IsolationMode::GitWorktree {
                 Some(preview_worktree_branch(&t.id))

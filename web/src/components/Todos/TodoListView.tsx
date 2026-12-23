@@ -51,7 +51,7 @@ const FILTER_TABS: Array<{ id: TodoStatusFilter; zh: string; en: string }> = [
   { id: "all", zh: "全部", en: "All" },
   { id: "pending", zh: "待处理", en: "Pending" },
   { id: "running", zh: "进行中", en: "Running" },
-  { id: "succeeded", zh: "已完成", en: "Succeeded" },
+  { id: "completed", zh: "已完成", en: "Completed" },
   { id: "failed", zh: "失败", en: "Failed" },
   { id: "cancelled", zh: "已取消", en: "Cancelled" },
 ];
@@ -250,8 +250,8 @@ export function TodoListView({ store }: TodoListViewProps) {
         return statusCounts.pending;
       case "running":
         return statusCounts.in_flight;
-      case "succeeded":
-        return statusCounts.succeeded;
+      case "completed":
+        return statusCounts.completed;
       case "failed":
         return statusCounts.failed;
       case "cancelled":
@@ -635,7 +635,7 @@ export function TodoListView({ store }: TodoListViewProps) {
                           </span>
                           <span className="lk-pill font-mono">
                             <Tag className="h-2.5 w-2.5 opacity-60" />
-                            {item.source}
+                            {item.source || "manual"}
                           </span>
                         </div>
 
@@ -788,7 +788,7 @@ export function TodoListView({ store }: TodoListViewProps) {
 
                       <span className="lk-pill font-mono">
                         <Tag className="h-2.5 w-2.5 opacity-60" />
-                        {selectedTodo.source}
+                        {selectedTodo.source || "manual"}
                       </span>
 
                       {selectedTodo.workspace_id ? (
@@ -831,7 +831,7 @@ export function TodoListView({ store }: TodoListViewProps) {
                     {(selectedTodo.status === "pending" ||
                       selectedTodo.status === "failed" ||
                       selectedTodo.status === "cancelled" ||
-                      selectedTodo.status === "succeeded") && (
+                      selectedTodo.status === "completed") && (
                       <button
                         type="button"
                         disabled={busyTodoId === selectedTodo.id}
@@ -913,7 +913,7 @@ export function TodoListView({ store }: TodoListViewProps) {
                 )}
 
                 {/* Schedule Metadata (if scheduled) */}
-                {(selectedTodo.schedule_kind || selectedTodo.cron_expr || selectedTodo.next_run_at) && (
+                {(selectedTodo.schedule_kind || selectedTodo.cron_expr || selectedTodo.next_run_at || selectedTodo.scheduled_at) && (
                   <div className="flex flex-wrap items-center gap-3 rounded-xl border border-zinc-200/70 bg-zinc-50/70 px-3 py-2 text-[11px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950/50 dark:text-zinc-300">
                     <span className="inline-flex items-center gap-1 font-medium">
                       <CalendarClock className="h-3.5 w-3.5 text-indigo-500" />
@@ -927,10 +927,10 @@ export function TodoListView({ store }: TodoListViewProps) {
                         {selectedTodo.cron_expr}
                       </span>
                     )}
-                    {selectedTodo.next_run_at && (
+                    {(selectedTodo.next_run_at || selectedTodo.scheduled_at) && (
                       <span className="text-zinc-500 dark:text-zinc-400">
                         {t("下次运行：", "Next run: ")}
-                        {formatDateTime(selectedTodo.next_run_at)}
+                        {formatDateTime(selectedTodo.next_run_at ?? selectedTodo.scheduled_at)}
                       </span>
                     )}
                   </div>
@@ -943,20 +943,23 @@ export function TodoListView({ store }: TodoListViewProps) {
                     {t("创建：", "Created: ")}
                     {formatDateTime(selectedTodo.created_at)}
                   </span>
-                  {selectedTodo.started_at && (
+                  {(selectedTodo.started_at || selectedTodo.executed_at) && (
                     <span>
                       {t("开始：", "Started: ")}
-                      {formatDateTime(selectedTodo.started_at)}
+                      {formatDateTime(selectedTodo.started_at ?? selectedTodo.executed_at)}
                     </span>
                   )}
-                  {selectedTodo.finished_at && (
+                  {(selectedTodo.finished_at || selectedTodo.completed_at) && (
                     <span>
                       {t("结束：", "Finished: ")}
-                      {formatDateTime(selectedTodo.finished_at)}
+                      {formatDateTime(selectedTodo.finished_at ?? selectedTodo.completed_at)}
                     </span>
                   )}
                   {(() => {
-                    const dur = formatDurationLabel(selectedTodo.started_at, selectedTodo.finished_at);
+                    const dur = formatDurationLabel(
+                      selectedTodo.started_at ?? selectedTodo.executed_at,
+                      selectedTodo.finished_at ?? selectedTodo.completed_at
+                    );
                     return dur ? (
                       <span className="rounded bg-zinc-100 px-1.5 py-0.25 font-mono text-[10px] text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
                         {dur}
@@ -984,7 +987,7 @@ export function TodoListView({ store }: TodoListViewProps) {
               {/* Prominent Result Return Card */}
               <div
                 className={`lk-card space-y-3 ${
-                  selectedTodo.status === "succeeded"
+                  selectedTodo.status === "completed"
                     ? "border-emerald-300/70 dark:border-emerald-500/35"
                     : selectedTodo.status === "failed"
                     ? "border-rose-300/70 dark:border-rose-500/35"
@@ -995,7 +998,7 @@ export function TodoListView({ store }: TodoListViewProps) {
               >
                 <div className="lk-row-between">
                   <div className="flex items-center gap-2">
-                    {selectedTodo.status === "succeeded" ? (
+                    {selectedTodo.status === "completed" ? (
                       <CheckCircle2 className="h-4 w-4 text-emerald-500" />
                     ) : selectedTodo.status === "failed" ? (
                       <AlertCircle className="h-4 w-4 text-rose-500" />

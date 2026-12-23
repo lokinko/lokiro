@@ -7,6 +7,7 @@ import type {
   DiscoveryMode,
   IsolationMode,
   MasterContextDoc,
+  PriorityLevel,
   ProviderModelPreset,
   ReasoningEffort,
   RunMode,
@@ -19,6 +20,7 @@ import type {
 import { DEFAULT_PROVIDER_PRESETS, findProviderPreset, readStr } from "./modelPresets";
 import { normalizeRunMode } from "./runMode";
 import { normalizeSubagentAssist, normalizeSubagentMaxParallel } from "./taskInteraction";
+import { resolveTaskPriorityLevel } from "./taskPriority";
 import { resolveReadableTaskTitle } from "./taskTitle";
 
 export type PreviewLocale = "zh" | "en";
@@ -88,6 +90,8 @@ export interface TaskPreviewItem {
   title: string;
   shortId: string;
   status: TaskStatus;
+  priority: number;
+  priorityLevel: PriorityLevel;
   authorType: TaskAuthorType;
   role: TaskRole;
   action: TaskExecutionAction;
@@ -1008,6 +1012,8 @@ export function buildCompiledPlanPreview(
       title: formatTaskDisplayLabel(pt.task_id, taskMap, false),
       shortId: shortTaskId(pt.task_id),
       status: task?.status ?? "backlog",
+      priority: task?.priority ?? 0,
+      priorityLevel: resolveTaskPriorityLevel(task),
       authorType,
       role,
       action,

@@ -1,6 +1,6 @@
 import type { TodoItem, TodoPriority, TodoStatus } from "../../types";
 
-export type TodoStatusFilter = "all" | "pending" | "running" | "succeeded" | "failed" | "cancelled" | "queued" | "active";
+export type TodoStatusFilter = "all" | "pending" | "running" | "completed" | "failed" | "cancelled" | "queued" | "active";
 
 export interface TodoStatusMeta {
   zh: string;
@@ -32,9 +32,9 @@ export const TODO_STATUS_META: Record<TodoStatus, TodoStatusMeta> = {
     dotClass: "bg-indigo-500",
     isInFlight: true,
   },
-  succeeded: {
+  completed: {
     zh: "已完成",
-    en: "Succeeded",
+    en: "Completed",
     badgeClass: "border-emerald-300/60 bg-emerald-500/10 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300",
     dotClass: "bg-emerald-500",
     isInFlight: false,
@@ -101,7 +101,7 @@ const STATUS_SORT_RANK: Record<TodoStatus, number> = {
   queued: 1,
   pending: 2,
   failed: 3,
-  succeeded: 4,
+  completed: 4,
   cancelled: 5,
 };
 
@@ -116,7 +116,7 @@ export interface TodoStatusCounts {
   pending: number;
   queued: number;
   running: number;
-  succeeded: number;
+  completed: number;
   failed: number;
   cancelled: number;
   in_flight: number;
@@ -129,7 +129,7 @@ export function countTodosByStatus(todos: readonly Pick<TodoItem, "status">[]): 
     pending: 0,
     queued: 0,
     running: 0,
-    succeeded: 0,
+    completed: 0,
     failed: 0,
     cancelled: 0,
     in_flight: 0,
@@ -151,8 +151,8 @@ export function countTodosByStatus(todos: readonly Pick<TodoItem, "status">[]): 
         counts.in_flight += 1;
         counts.active += 1;
         break;
-      case "succeeded":
-        counts.succeeded += 1;
+      case "completed":
+        counts.completed += 1;
         break;
       case "failed":
         counts.failed += 1;
@@ -201,12 +201,13 @@ export function filterTodos(
     return (
       item.title.toLowerCase().includes(q) ||
       item.description.toLowerCase().includes(q) ||
-      item.source.toLowerCase().includes(q) ||
+      (item.source?.toLowerCase().includes(q) ?? false) ||
       item.id.toLowerCase().includes(q) ||
       item.priority.toLowerCase().includes(q) ||
       (item.preferred_provider?.toLowerCase().includes(q) ?? false) ||
       (item.result_summary?.toLowerCase().includes(q) ?? false) ||
       (item.error_message?.toLowerCase().includes(q) ?? false) ||
+      (item.last_error?.toLowerCase().includes(q) ?? false) ||
       (item.conversation_id?.toLowerCase().includes(q) ?? false)
     );
   });

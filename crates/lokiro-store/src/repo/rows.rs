@@ -12,7 +12,7 @@ use lokiro_core::{
     AgentInfo, ApprovalRequest, AuditEvent, ConnectorProfile, ContextPatchProposal,
     DiscussionChannel, DiscussionMessage, FileLease, LlmUsageRecord, LokiroError, LokiroResult,
     MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, RunStatus, RunStep,
-    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, TodoItem, WorkflowRun, Workspace,
+    TaskAuthorType, TaskEdge, TaskNode, TaskScheduleRecord, TaskStatus, WorkflowRun, Workspace,
 };
 
 use super::{
@@ -446,15 +446,17 @@ row_mapper!(row_to_worktree_merge_conflict -> WorktreeMergeConflictRecord {
     os: [incoming_agent_id, counterparty_task_id, counterparty_agent_id, conflict_channel_id, resolved_merge_sha, resolution_summary, last_error],
     jsuf: [conflicted_files], parsed: [status], u32: [rounds_attempted], dt: [created_at, updated_at], odt: [resolved_at]
 });
-row_mapper!(row_to_todo_item -> TodoItem {
-    s: [id, title, description, source],
-    os: [workspace_id, model, cron_expr, result_summary, error_message, conversation_id],
-    jsuf: [event_payload, result_payload],
-    parsed: [status, priority],
-    b: [auto_run],
-    oparsed: [preferred_provider, effort, schedule_kind],
-    odt: [next_run_at, last_scheduled_at, started_at, finished_at],
-    dt: [created_at, updated_at]
+row_mapper!(row_to_task_schedule -> TaskScheduleRecord {
+    s: [id, workspace_id, task_id, timezone],
+    os: [cron_expr, last_run_id, last_error],
+    get: [priority_override],
+    b: [enabled],
+    parsed: [kind, run_mode, dispatch_mode, last_status],
+    u64: [run_count],
+    ou64: [interval_seconds, max_runs],
+    jsuf: [metadata],
+    dt: [created_at, updated_at],
+    odt: [run_at, next_run_at, last_run_at]
 });
 
 /// Computes the deterministic, cycle-safe cascade deletion set starting from `root_task_id` within a workspace.

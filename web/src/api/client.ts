@@ -1,17 +1,20 @@
 import type {
-  AgentInfo, AntigravityProjectsResponse, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan,
-  ConnectorProfile, ConnectorsStatusResponse, ContextPatchProposal, CreateConnectorProfileRequest, CreateContextDocRequest,
-  CreateEdgeRequest, CreateSubtaskRequest, CreateSubtaskResponse, CreateTaskByPathRequest, CreateTaskByPathResponse,
-  CreateTaskRequest, CreateTodoRequest, CreateWorkspaceRequest, DashboardRange, DashboardSnapshot, DecomposeBatchRequest,
-  DecomposeBatchResponse, DecomposeTaskRequest, DecomposeTaskResponse, DiscussionChannel, DiscussionMessage, FileLease,
-  GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest, InitConnectorsResponse,
-  ListDirectoriesResponse, LlmUsageRecord, MasterContextDoc, MasterContextRevision, PickDirectoryRequest,
-  PickDirectoryResponse, PostChannelMessageRequest, ResolveApprovalRequest, ResolvePatchProposalRequest,
-  ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest, ResolveWorkspaceResult,
-  RunStep, RunTodoRequest, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse,
-  SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskContextPacketPreview, TaskEdge, TaskNode,
-  TodoItem, TodoPriority, TodoStatus, UpdateConnectorProfileRequest, UpdateContextDocRequest, UpdateRunModeRequest,
-  UpdateTaskRequest, UpdateTodoRequest, UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace,
+  AgentInfo, AntigravityModelsResponse, AntigravityProjectsResponse, ApprovalRequest, ApprovalStatus, AuditEvent, BindTodoWorkspaceRequest,
+  BindTodoWorkspaceResponse, CompileOptions, CompiledPlan, ConnectorProfile, ConnectorsStatusResponse,
+  ContextPatchProposal, CreateConnectorProfileRequest, CreateContextDocRequest, CreateEdgeRequest,
+  CreateSubtaskRequest, CreateSubtaskResponse, CreateTaskByPathRequest, CreateTaskByPathResponse, CreateTaskRequest,
+  CreateTodoRequest, CreateWorkspaceRequest, DashboardRange, DashboardSnapshot, DecomposeBatchRequest,
+  DecomposeBatchResponse, DecomposeTaskRequest, DecomposeTaskResponse, DiscussionChannel, DiscussionMessage,
+  ExecuteTodoRequest, ExecuteTodoResponse, FileLease, GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest,
+  InitConnectorsResponse, ListDirectoriesResponse, ListTodosQuery, LlmUsageRecord, MasterContextDoc,
+  MasterContextRevision, PickDirectoryRequest, PickDirectoryResponse, PostChannelMessageRequest, ReasoningEffort,
+  ResolveApprovalRequest, ResolvePatchProposalRequest, ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse,
+  ResolveWorkspaceRequest, ResolveWorkspaceResult, RunStep, RunTodoRequest, StartRunRequest, SummarizeApprovalRequest,
+  SummarizeApprovalResponse, SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse,
+  TaskContextPacketPreview, TaskEdge, TaskNode, TaskScheduleConfig, TaskScheduleView, TodoExecResult,
+  TodoItemWithWorkspace, TodoScheduleKind, TodoWorkspaceBinding, TriggerScheduleResponse, UpdateConnectorProfileRequest,
+  UpdateContextDocRequest, UpdateRunModeRequest, UpdateTaskRequest, UpdateTodoRequest, UpdateWorkspaceRequest,
+  ValidateScheduleRequest, ValidateScheduleResponse, WorkflowRun, WorkflowRunDetail, Workspace,
   WorkspaceArchMapPreview, WorkspaceContextResponse, WorktreeMergeConflict,
 } from "../types";
 import { computeWorkspaceSummary, type WorkspaceSummary } from "../state/workspaceSync";
@@ -113,6 +116,221 @@ function unwrapArray<T>(raw: unknown, key: string): T[] {
   return [];
 }
 
+function normalizeTodoWorkspaceBinding(
+  rawBinding: unknown,
+  workspace: Workspace | null,
+  fallbackWorkspaceId: string | null
+): TodoWorkspaceBinding | null {
+  if (!rawBinding || typeof rawBinding !== "object") return null;
+  const b = rawBinding as Record<string, unknown>;
+  const workspaceId =
+    (typeof b.workspace_id === "string" && b.workspace_id.trim() ? b.workspace_id : null) ??
+    workspace?.id ??
+    fallbackWorkspaceId ??
+    "";
+  const normalizedRootPath =
+    (typeof b.normalized_root_path === "string" && b.normalized_root_path.trim()
+      ? b.normalized_root_path
+      : null) ??
+    (typeof b.root_path === "string" && b.root_path.trim() ? b.root_path : null) ??
+    workspace?.root_path ??
+    "";
+  const rootPath =
+    (typeof b.root_path === "string" && b.root_path.trim() ? b.root_path : null) ??
+    workspace?.root_path ??
+    normalizedRootPath;
+  const workspaceName =
+    (typeof b.workspace_name === "string" && b.workspace_name.trim() ? b.workspace_name : null) ??
+    workspace?.name ??
+    workspaceId;
+
+  return {
+    ...(b as unknown as TodoWorkspaceBinding),
+    workspace_id: workspaceId,
+    workspace_name: workspaceName,
+    root_path: rootPath,
+    normalized_root_path: normalizedRootPath,
+    default_isolation: (b.default_isolation as TodoWorkspaceBinding["default_isolation"]) ?? workspace?.default_isolation,
+    default_run_mode: (b.default_run_mode as TodoWorkspaceBinding["default_run_mode"]) ?? workspace?.default_run_mode,
+    antigravity_project_id:
+      b.antigravity_project_id !== undefined
+        ? (b.antigravity_project_id as string | null)
+        : workspace?.antigravity_project_id ?? null,
+  };
+}
+
+/**
+ * Normalizes a Todo response from:
+ * 1. Canonical Rust `TodoItemWithWorkspace` / `TodoWorkspaceMutationResponse` (`{ item, workspace_binding, workspace? }`),
+ * 2. Wrapped `{ todo, workspace, workspace_binding }` envelopes (including `{ todo: { item, workspace_binding } }`), or
+ * 3. Flat `TodoItemWithWorkspace` objects
+ * into a single canonical `TodoItemWithWorkspace`.
+ */
+export function normalizeTodoItem(raw: unknown): TodoItemWithWorkspace {
+  const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const nestedItem =
+    obj.item && typeof obj.item === "object" ? (obj.item as Record<string, unknown>) : null;
+  const nestedTodo =
+    !nestedItem && obj.todo && typeof obj.todo === "object"
+      ? (obj.todo as Record<string, unknown>)
+      : null;
+  const deeplyNestedItem =
+    nestedTodo && nestedTodo.item && typeof nestedTodo.item === "object"
+      ? (nestedTodo.item as Record<string, unknown>)
+      : null;
+
+  const base = (deeplyNestedItem ?? nestedItem ?? nestedTodo ?? obj) as unknown as TodoItemWithWorkspace;
+  const workspace =
+    (obj.workspace as Workspace | null | undefined) ??
+    (nestedTodo?.workspace as Workspace | null | undefined) ??
+    (nestedItem?.workspace as Workspace | null | undefined) ??
+    base.workspace ??
+    null;
+  const rawBinding =
+    obj.workspace_binding ??
+    nestedTodo?.workspace_binding ??
+    nestedItem?.workspace_binding ??
+    base.workspace_binding ??
+    null;
+  const rawBindingWsId =
+    rawBinding && typeof rawBinding === "object" && typeof (rawBinding as Record<string, unknown>).workspace_id === "string"
+      ? ((rawBinding as Record<string, unknown>).workspace_id as string)
+      : null;
+  const resolvedWorkspaceId =
+    base.workspace_id ?? rawBindingWsId ?? workspace?.id ?? null;
+  const workspaceBinding = normalizeTodoWorkspaceBinding(rawBinding, workspace, resolvedWorkspaceId);
+  const errorMessage = base.error_message ?? base.last_error ?? null;
+  const startedAt = base.started_at ?? base.executed_at ?? null;
+  const completedAt = base.completed_at ?? base.finished_at ?? null;
+  const metaObj =
+    base.metadata && typeof base.metadata === "object" && !Array.isArray(base.metadata)
+      ? (base.metadata as Record<string, unknown>)
+      : null;
+  const resultObj =
+    base.result_payload && typeof base.result_payload === "object" && !Array.isArray(base.result_payload)
+      ? (base.result_payload as Record<string, unknown>)
+      : null;
+  const eventPayload =
+    base.event_payload ??
+    (metaObj?.event_payload && typeof metaObj.event_payload === "object" && !Array.isArray(metaObj.event_payload)
+      ? (metaObj.event_payload as Record<string, unknown>)
+      : {});
+  const autoRun =
+    base.auto_run !== undefined
+      ? base.auto_run
+      : typeof metaObj?.auto_run === "boolean"
+      ? metaObj.auto_run
+      : undefined;
+  const model =
+    base.model !== undefined
+      ? base.model
+      : typeof metaObj?.model === "string"
+      ? metaObj.model
+      : null;
+  const effort =
+    base.effort !== undefined
+      ? base.effort
+      : typeof metaObj?.effort === "string"
+      ? (metaObj.effort as ReasoningEffort)
+      : null;
+  const scheduleKind =
+    base.schedule_kind !== undefined
+      ? base.schedule_kind
+      : typeof metaObj?.schedule_kind === "string"
+      ? (metaObj.schedule_kind as TodoScheduleKind)
+      : null;
+  const scheduledAt = base.scheduled_at ?? base.next_run_at ?? null;
+  const lastScheduledAt =
+    base.last_scheduled_at !== undefined
+      ? base.last_scheduled_at
+      : typeof metaObj?.last_scheduled_at === "string"
+      ? metaObj.last_scheduled_at
+      : null;
+  const conversationId =
+    base.conversation_id !== undefined
+      ? base.conversation_id
+      : typeof resultObj?.conversation_id === "string"
+      ? resultObj.conversation_id
+      : null;
+
+  return {
+    ...base,
+    description: base.description ?? "",
+    workspace_id: resolvedWorkspaceId,
+    workspace,
+    workspace_binding: workspaceBinding,
+    event_payload: eventPayload,
+    ...(autoRun !== undefined ? { auto_run: autoRun } : {}),
+    ...(model !== null || base.model !== undefined ? { model } : {}),
+    ...(effort !== null || base.effort !== undefined ? { effort } : {}),
+    ...(scheduleKind !== null || base.schedule_kind !== undefined ? { schedule_kind: scheduleKind } : {}),
+    ...(scheduledAt !== null || base.scheduled_at !== undefined ? { scheduled_at: scheduledAt } : {}),
+    ...(scheduledAt !== null || base.next_run_at !== undefined ? { next_run_at: scheduledAt } : {}),
+    ...(lastScheduledAt !== null || base.last_scheduled_at !== undefined ? { last_scheduled_at: lastScheduledAt } : {}),
+    ...(conversationId !== null || base.conversation_id !== undefined ? { conversation_id: conversationId } : {}),
+    error_message: errorMessage,
+    last_error: errorMessage,
+    started_at: startedAt,
+    executed_at: startedAt,
+    ...(completedAt !== null || base.completed_at !== undefined ? { completed_at: completedAt } : {}),
+    ...(completedAt !== null || base.finished_at !== undefined ? { finished_at: completedAt } : {}),
+  };
+}
+
+/**
+ * Normalizes `POST /api/v1/todos/:todoId/bind-workspace` responses across Rust `{ item, workspace_binding, workspace_created }`
+ * and wrapped/flat `{ todo, workspace, workspace_binding }` forms.
+ */
+export function normalizeBindTodoWorkspaceResponse(raw: unknown): BindTodoWorkspaceResponse {
+  const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const todo = normalizeTodoItem(raw);
+  const workspace = (obj.workspace as Workspace | null | undefined) ?? todo.workspace ?? null;
+  const workspaceBinding =
+    normalizeTodoWorkspaceBinding(obj.workspace_binding, workspace, todo.workspace_id ?? null) ??
+    todo.workspace_binding ??
+    null;
+  const normalizedRootPath =
+    (typeof obj.normalized_root_path === "string" ? obj.normalized_root_path : null) ??
+    workspaceBinding?.normalized_root_path ??
+    workspace?.root_path ??
+    null;
+
+  return {
+    todo,
+    workspace,
+    workspace_binding: workspaceBinding,
+    workspace_created: Boolean(obj.workspace_created),
+    normalized_root_path: normalizedRootPath,
+  };
+}
+
+/**
+ * Normalizes `POST /api/v1/todos/:todoId/execute` responses into a canonical `ExecuteTodoResponse`.
+ */
+export function normalizeExecuteTodoResponse(raw: unknown): ExecuteTodoResponse {
+  const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const bound = normalizeBindTodoWorkspaceResponse(raw);
+  return {
+    todo: bound.todo,
+    workspace: bound.workspace ?? null,
+    workspace_binding: bound.workspace_binding ?? null,
+    workspace_created: Boolean(bound.workspace_created),
+    normalized_root_path: bound.normalized_root_path ?? null,
+    execution: (obj.execution ?? {}) as TodoExecResult,
+  };
+}
+
+function unwrapTodoArray(raw: unknown): TodoItemWithWorkspace[] {
+  const rows = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && "todos" in raw && Array.isArray((raw as Record<string, unknown>).todos)
+    ? ((raw as Record<string, unknown>).todos as unknown[])
+    : raw && typeof raw === "object" && "items" in raw && Array.isArray((raw as Record<string, unknown>).items)
+    ? ((raw as Record<string, unknown>).items as unknown[])
+    : [];
+  return rows.map((entry) => normalizeTodoItem(entry));
+}
+
 const get = <T>(path: string, timeoutMs?: number) => request<T>(path, {}, timeoutMs);
 const getList = async <T>(path: string, key: string): Promise<T[]> => unwrapArray<T>(await request<unknown>(path), key);
 const send = <T>(method: "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown, timeoutMs?: number) =>
@@ -131,6 +349,8 @@ export const lokiroApi = {
   updateWorkspace: (id: string, payload: UpdateWorkspaceRequest) => patch<Workspace>(wsUrl(id), payload),
   listAntigravityProjects: (params: { refresh?: boolean } = {}) =>
     get<AntigravityProjectsResponse>(`/api/v1/antigravity/projects${params.refresh ? "?refresh=true" : ""}`),
+  listAntigravityModels: (params: { refresh?: boolean } = {}) =>
+    get<AntigravityModelsResponse>(`/api/v1/antigravity/models${params.refresh ? "?refresh=true" : ""}`),
   resolveWorkspaceAntigravityProject: (id: string, payload: ResolveWorkspaceProjectRequest = {}) =>
     post<ResolveWorkspaceProjectResponse>(wsUrl(id, "/antigravity-project/resolve"), payload),
   resolveWorkspaceByPath: (payload: ResolveWorkspaceRequest) => post<ResolveWorkspaceResult>("/api/v1/workspaces/resolve", payload),
@@ -138,16 +358,6 @@ export const lokiroApi = {
     get<ListDirectoriesResponse>(`/api/v1/fs/directories${qsOf({ path: params.path?.trim() || undefined, show_hidden: params.show_hidden })}`),
   pickDirectory: (payload: PickDirectoryRequest = {}) => post<PickDirectoryResponse>("/api/v1/fs/pick-directory", payload, 120_000),
   createTaskByPath: (payload: CreateTaskByPathRequest) => post<CreateTaskByPathResponse>("/api/v1/tasks/by-path", payload),
-
-  // Todos
-  listTodos: (params: { workspace_id?: string; status?: TodoStatus; priority?: TodoPriority; limit?: number } = {}) =>
-    getList<TodoItem>(`/api/v1/todos${qsOf(params)}`, "todos"),
-  createTodo: (payload: CreateTodoRequest) => post<TodoItem>("/api/v1/todos", payload),
-  getTodo: (todoId: string) => get<TodoItem>(`/api/v1/todos/${enc(todoId)}`),
-  updateTodo: (todoId: string, payload: UpdateTodoRequest) => patch<TodoItem>(`/api/v1/todos/${enc(todoId)}`, payload),
-  deleteTodo: (todoId: string) => del(`/api/v1/todos/${enc(todoId)}`),
-  runTodo: (todoId: string, payload?: RunTodoRequest) => post<TodoItem>(`/api/v1/todos/${enc(todoId)}/run`, payload),
-  cancelTodo: (todoId: string, reason?: string) => post<TodoItem>(`/api/v1/todos/${enc(todoId)}/cancel`, reason ? { reason } : {}),
 
   listWorkspaceSummaries: async (
     options: { workspaceIds?: ReadonlyArray<string>; skipWorkspaceId?: string } = {}
@@ -217,6 +427,56 @@ export const lokiroApi = {
     post<DecomposeBatchResponse>(wsUrl(workspaceId, "/tasks/decompose-batch"), payload, 180_000),
   updateTask: (taskId: string, payload: UpdateTaskRequest) => patch<TaskNode>(`/api/v1/tasks/${enc(taskId)}`, payload),
   deleteTask: (taskId: string) => del(`/api/v1/tasks/${enc(taskId)}`),
+
+  // Task Schedules
+  listWorkspaceSchedules: (workspaceId: string) =>
+    getList<TaskScheduleView>(wsUrl(workspaceId, "/schedules"), "schedules"),
+  upsertTaskSchedule: async (taskId: string, payload: TaskScheduleConfig): Promise<TaskScheduleView> => {
+    const raw = await put<TaskScheduleView | { task?: TaskNode; schedule?: TaskScheduleConfig } | TaskScheduleConfig>(
+      `/api/v1/tasks/${enc(taskId)}/schedule`,
+      payload
+    );
+    if (raw && typeof raw === "object" && "schedule" in raw && raw.schedule) {
+      const view = raw as Partial<TaskScheduleView> & { task?: TaskNode; schedule: TaskScheduleConfig };
+      return {
+        task_id: view.task_id ?? view.task?.id ?? taskId,
+        workspace_id: view.workspace_id ?? view.task?.workspace_id ?? "",
+        task_title: view.task_title ?? view.task?.title,
+        task_status: view.task_status ?? view.task?.status,
+        priority: view.priority ?? view.task?.priority,
+        priority_level: view.priority_level ?? view.task?.metadata?.priority_level,
+        schedule: view.schedule,
+        updated_at: view.updated_at ?? view.task?.updated_at,
+      };
+    }
+    return {
+      task_id: taskId,
+      workspace_id: "",
+      schedule: (raw as TaskScheduleConfig) ?? payload,
+    };
+  },
+  deleteTaskSchedule: (taskId: string) => del(`/api/v1/tasks/${enc(taskId)}/schedule`),
+  triggerTaskSchedule: (taskId: string) =>
+    post<TriggerScheduleResponse>(`/api/v1/tasks/${enc(taskId)}/schedule/trigger`),
+  validateSchedule: async (payload: ValidateScheduleRequest): Promise<ValidateScheduleResponse> => {
+    const res = await post<ValidateScheduleResponse & { next_run_ats?: string[] }>(
+      "/api/v1/schedules/validate",
+      payload
+    );
+    const nextRuns = Array.isArray(res?.next_runs)
+      ? res.next_runs
+      : Array.isArray(res?.next_run_ats)
+        ? res.next_run_ats
+        : [];
+    return {
+      valid: Boolean(res?.valid),
+      error: res?.error ?? null,
+      next_runs: nextRuns,
+      next_run_at: res?.next_run_at ?? nextRuns[0] ?? null,
+      summary: res?.summary ?? null,
+    };
+  },
+
   listEdges: (workspaceId: string) => getList<TaskEdge>(wsUrl(workspaceId, "/edges"), "edges"),
   createEdge: (workspaceId: string, payload: CreateEdgeRequest) => post<TaskEdge>(wsUrl(workspaceId, "/edges"), payload),
   deleteEdge: (edgeId: string) => del(`/api/v1/edges/${enc(edgeId)}`),
@@ -284,4 +544,63 @@ export const lokiroApi = {
     getList<WorktreeMergeConflict>(wsUrl(workspaceId, `/worktree-conflicts${qsOf({ run_id: runId })}`), "conflicts"),
   retryWorktreeConflict: (conflictId: string, guidance?: string) =>
     post<WorktreeMergeConflict>(`/api/v1/worktree-conflicts/${enc(conflictId)}/retry`, guidance ? { guidance } : {}),
+
+  // To-Do List & Workspace Binding
+  listTodos: async (params: ListTodosQuery = {}): Promise<TodoItemWithWorkspace[]> => {
+    const raw = await get<unknown>(
+      `/api/v1/todos${qsOf({
+        workspace_id: params.workspace_id?.trim() || undefined,
+        unbound_only: params.unbound_only ? true : undefined,
+        status: params.status,
+        priority: params.priority,
+        q: params.q?.trim() || undefined,
+        limit: typeof params.limit === "number" && Number.isFinite(params.limit) ? Math.max(1, Math.floor(params.limit)) : undefined,
+      })}`
+    );
+    return unwrapTodoArray(raw);
+  },
+  listWorkspaceTodos: async (
+    workspaceId: string,
+    params: Omit<ListTodosQuery, "workspace_id" | "unbound_only"> = {}
+  ): Promise<TodoItemWithWorkspace[]> => {
+    const raw = await get<unknown>(
+      wsUrl(
+        workspaceId,
+        `/todos${qsOf({
+          status: params.status,
+          priority: params.priority,
+          q: params.q?.trim() || undefined,
+          limit: typeof params.limit === "number" && Number.isFinite(params.limit) ? Math.max(1, Math.floor(params.limit)) : undefined,
+        })}`
+      )
+    );
+    return unwrapTodoArray(raw);
+  },
+  createTodo: async (payload: CreateTodoRequest): Promise<TodoItemWithWorkspace> =>
+    normalizeTodoItem(await post<unknown>("/api/v1/todos", payload)),
+  createWorkspaceTodo: async (workspaceId: string, payload: CreateTodoRequest): Promise<TodoItemWithWorkspace> =>
+    normalizeTodoItem(await post<unknown>(wsUrl(workspaceId, "/todos"), payload)),
+  getTodo: async (todoId: string): Promise<TodoItemWithWorkspace> =>
+    normalizeTodoItem(await get<unknown>(`/api/v1/todos/${enc(todoId)}`)),
+  updateTodo: async (todoId: string, payload: UpdateTodoRequest): Promise<TodoItemWithWorkspace> =>
+    normalizeTodoItem(await patch<unknown>(`/api/v1/todos/${enc(todoId)}`, payload)),
+  deleteTodo: (todoId: string) => del(`/api/v1/todos/${enc(todoId)}`),
+  bindTodoWorkspace: async (
+    todoId: string,
+    payload: BindTodoWorkspaceRequest
+  ): Promise<BindTodoWorkspaceResponse> =>
+    normalizeBindTodoWorkspaceResponse(
+      await post<unknown>(`/api/v1/todos/${enc(todoId)}/bind-workspace`, payload)
+    ),
+  executeTodo: async (
+    todoId: string,
+    payload: ExecuteTodoRequest = {}
+  ): Promise<ExecuteTodoResponse> =>
+    normalizeExecuteTodoResponse(
+      await post<unknown>(`/api/v1/todos/${enc(todoId)}/execute`, payload, 180_000)
+    ),
+  runTodo: async (todoId: string, payload?: RunTodoRequest): Promise<TodoItemWithWorkspace> =>
+    normalizeTodoItem(await post<unknown>(`/api/v1/todos/${enc(todoId)}/run`, payload)),
+  cancelTodo: async (todoId: string, reason?: string): Promise<TodoItemWithWorkspace> =>
+    normalizeTodoItem(await post<unknown>(`/api/v1/todos/${enc(todoId)}/cancel`, reason ? { reason } : {})),
 };

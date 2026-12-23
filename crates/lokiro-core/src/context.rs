@@ -407,6 +407,7 @@ const VOLATILE_METADATA_KEYS: &[&str] = &[
     "fallback_full_prompt", "model", "effort", "connector_profile_id", "runtime_hint", "decomposed_by",
     "case_index", "shared_conversation", "shared_conversation_mode", "conversation_title", "conversation_tags",
     "subagent_assist", "subagent_max_parallel", "subagent_allow_write", "subagent_model", "subagent_policy",
+    "priority_level", "schedule",
 ];
 
 fn semantic_metadata_text(metadata: &serde_json::Value) -> String {

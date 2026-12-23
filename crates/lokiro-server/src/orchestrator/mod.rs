@@ -31,6 +31,20 @@ pub(super) use crate::state::{ AppState, OrchestratorCommand, OrchestratorModelO
 /// Default interval for sweeping expired file leases and running the recovery watchdog (15 seconds).
 pub const LEASE_REAPER_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Default interval for background Antigravity model catalog polling (`LOKIRO_ANTIGRAVITY_MODELS_POLL_SECS`).
+pub const DEFAULT_ANTIGRAVITY_MODELS_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Reads the effective Antigravity model catalog background poll interval from
+/// `LOKIRO_ANTIGRAVITY_MODELS_POLL_SECS` (default `60s`; `0` disables background polling).
+pub fn antigravity_models_poll_interval_from_env() -> Option<Duration> {
+    if let Ok(raw) = std::env::var("LOKIRO_ANTIGRAVITY_MODELS_POLL_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return if secs == 0 { None } else { Some(Duration::from_secs(secs)) };
+    }
+    Some(DEFAULT_ANTIGRAVITY_MODELS_POLL_INTERVAL)
+}
+
 /// Default maximum number of concurrent top-down task decompositions across branches/batches (`< 16`).
 pub const MAX_PARALLEL_DECOMPOSES: usize = 12;
 
@@ -88,9 +102,10 @@ mod merge_conflict;
 mod mock_exec;
 mod prompts;
 mod recovery;
+mod scheduler;
 mod telemetry;
 mod titles_summary;
-mod todo_runner;
+mod todo_exec;
 mod turbo_review;
 mod worktree_gc;
 
@@ -98,8 +113,13 @@ pub use context_cache::*;
 pub use decompose::*;
 pub use prompts::build_cacheable_context_prefix;
 pub use recovery::{recover_orchestrator_state, recover_run, recover_run_with_options};
+pub use scheduler::*;
 pub use titles_summary::{ ApprovalAiSummary, GenerateTaskTitleOutcome, SubmitApprovalSummaryInput, compact_readable_title, generate_concise_task_title, is_overly_long_task_title, submit_approval_summary, summarize_approval_with_model };
-pub use todo_runner::{cancel_todo_execution, dispatch_todo};
+pub use todo_exec::{
+    ExecutePersistedTodoOptions, TodoExecRequest, TodoExecResult, TodoWorkspaceExecContext,
+    TodoWorkspaceTarget, execute_persisted_todo, execute_todo_in_workspace,
+    resolve_todo_workspace_context,
+};
 pub use turbo_review::{ MAX_TURBO_REVISIONS_PER_TASK, TurboReviewDecision, evaluate_turbo_approval_decision };
 pub use worktree_gc::{ WorkspaceWorktreeInfo, WorkspaceWorktreesInventory, WorktreeProtectionStatus, inspect_workspace_worktrees, prune_workspace_stale_worktrees, reap_stale_worktrees_all_workspaces, shutdown_orchestrator_and_store };
 pub(crate) use live_exec::cleanup_worktree_checkpoints_for_tasks;
@@ -354,6 +374,16 @@ impl Drop for WatchdogGuard {
     }
 }
 
+struct SchedulerTickGuard {
+    state: AppState,
+}
+
+impl Drop for SchedulerTickGuard {
+    fn drop(&mut self) {
+        self.state.end_scheduler_tick();
+    }
+}
+
 /// Spawns the background orchestrator loop listening to `store.subscribe_audit()`,
 /// orchestrator commands, and the periodic lease TTL + recovery watchdog reaper.
 pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<OrchestratorCommand>) -> JoinHandle<()> {
@@ -368,6 +398,20 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
         // Consume the immediate first tick so startup doesn't run a redundant sweep.
         reaper.tick().await;
         let mut reaper_ticks: u64 = 0;
+
+        let models_poll_interval = state
+            .antigravity_models_poll_interval
+            .or_else(antigravity_models_poll_interval_from_env);
+        let mut models_poller = models_poll_interval.map(|dur| {
+            let mut iv = tokio::time::interval(dur);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            iv
+        });
+        if let Some(ref mut poller) = models_poller {
+            // Consume the immediate first tick so startup doesn't probe before overrides are ready.
+            poller.tick().await;
+        }
+        let models_poll_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         loop {
             tokio::select! {
@@ -452,14 +496,28 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                         Some(OrchestratorCommand::DispatchTodo { todo_id }) => {
                             let state_c = state.clone();
                             tokio::spawn(async move {
-                                todo_runner::dispatch_todo(&state_c, &todo_id).await;
+                                dispatch_todo(&state_c, &todo_id).await;
                             });
                         }
                         Some(OrchestratorCommand::CancelTodo { todo_id }) => {
                             let state_c = state.clone();
                             tokio::spawn(async move {
-                                todo_runner::cancel_todo_execution(&state_c, &todo_id).await;
+                                cancel_todo_execution(&state_c, &todo_id).await;
                             });
+                        }
+                        Some(OrchestratorCommand::SweepDueSchedules) => {
+                            if state.try_begin_scheduler_tick() {
+                                let state_c = state.clone();
+                                tokio::spawn(async move {
+                                    let _guard = SchedulerTickGuard { state: state_c.clone() };
+                                    let report = run_due_schedules_tick(&state_c, Utc::now()).await;
+                                    if report.triggered > 0 || report.failed > 0 {
+                                        tracing::info!(?report, "scheduled task sweep finished");
+                                    }
+                                });
+                            } else {
+                                tracing::debug!("skipping overlapping manual SweepDueSchedules tick");
+                            }
                         }
                         None => break,
                     }
@@ -480,6 +538,18 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                 }
                 _ = reaper.tick() => {
                     reaper_ticks = reaper_ticks.wrapping_add(1);
+                    if state.try_begin_scheduler_tick() {
+                        let state_sched = state.clone();
+                        tokio::spawn(async move {
+                            let _guard = SchedulerTickGuard { state: state_sched.clone() };
+                            let report = run_due_schedules_tick(&state_sched, Utc::now()).await;
+                            if report.triggered > 0 || report.failed > 0 {
+                                tracing::info!(?report, "periodic due schedule sweep finished");
+                            }
+                        });
+                    } else {
+                        tracing::debug!(reaper_ticks, "skipping overlapping orchestrator scheduler tick");
+                    }
                     if !state.try_begin_watchdog_tick() {
                         tracing::debug!(reaper_ticks, "skipping overlapping orchestrator watchdog tick");
                         continue;
@@ -499,6 +569,35 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                             trim_process_memory(false);
                         }
                     });
+                }
+                _ = async {
+                    match models_poller.as_mut() {
+                        Some(poller) => { poller.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if models_poll_running
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        let state_c = state.clone();
+                        let flag_c = Arc::clone(&models_poll_running);
+                        tokio::spawn(async move {
+                            struct PollGuard(Arc<std::sync::atomic::AtomicBool>);
+                            impl Drop for PollGuard {
+                                fn drop(&mut self) {
+                                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                            let _guard = PollGuard(flag_c);
+                            let _ = crate::antigravity_models::poll_antigravity_models_and_notify(&state_c).await;
+                        });
+                    }
                 }
             }
         }
@@ -685,4 +784,88 @@ pub(super) async fn cleanup_run_orchestrator_state(state: &AppState, run_id: &st
     }
     state.store.compact_memory().await;
     trim_process_memory(false);
+}
+
+/// Dispatches an automated background execution worker for a persisted To-Do item (`todo_id`)
+/// using [`execute_persisted_todo`] if not already in flight.
+pub async fn dispatch_todo(state: &AppState, todo_id: &str) {
+    let todo_id_owned = todo_id.to_string();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    {
+        let mut guard = state.in_flight_todos.lock().await;
+        if let Some(existing) = guard.get(&todo_id_owned) {
+            if !existing.is_finished() {
+                tracing::debug!(todo_id = %todo_id_owned, "skipping duplicate todo dispatch while worker is in flight");
+                return;
+            }
+            guard.remove(&todo_id_owned);
+        }
+
+        let state_c = state.clone();
+        let tid = todo_id_owned.clone();
+        let handle = tokio::spawn(async move {
+            if ready_rx.await.is_err() {
+                return;
+            }
+            let initial = match state_c.store.get_todo(&tid).await {
+                Ok(item) => item,
+                Err(err) => {
+                    tracing::warn!(todo_id = %tid, error = %err, "failed to load todo for background dispatch");
+                    state_c.finish_in_flight_todo(&tid).await;
+                    return;
+                }
+            };
+            if initial.status == lokiro_core::todo::TodoStatus::Cancelled {
+                state_c.finish_in_flight_todo(&tid).await;
+                return;
+            }
+
+            let meta_model = read_nonempty_json_str(&initial.metadata, "model");
+            let meta_effort = read_nonempty_json_str(&initial.metadata, "effort")
+                .and_then(|raw| raw.parse::<ReasoningEffort>().ok());
+            let use_mock = initial.preferred_provider == Some(AgentProvider::Mock);
+            let model_override = if initial.preferred_provider.is_some()
+                || meta_model.is_some()
+                || meta_effort.is_some()
+            {
+                Some(OrchestratorModelOverride {
+                    provider: initial.preferred_provider,
+                    model: meta_model,
+                    effort: meta_effort,
+                })
+            } else {
+                None
+            };
+
+            if let Err(err) = execute_persisted_todo(
+                &state_c,
+                &tid,
+                ExecutePersistedTodoOptions {
+                    workspace_target_override: None,
+                    model_override,
+                    use_mock,
+                },
+            )
+            .await
+            {
+                tracing::warn!(todo_id = %tid, error = %err, "background todo execution failed");
+            }
+            state_c.finish_in_flight_todo(&tid).await;
+        });
+
+        guard.insert(todo_id_owned, handle.abort_handle());
+    }
+
+    let _ = ready_tx.send(());
+}
+
+/// Aborts any in-flight background worker for `todo_id` and marks non-terminal rows as `cancelled`.
+pub async fn cancel_todo_execution(state: &AppState, todo_id: &str) {
+    let _ = state.abort_in_flight_todo(todo_id).await;
+    if let Ok(item) = state.store.get_todo(todo_id).await
+        && !item.status.is_terminal()
+    {
+        let _ = state.store.cancel_todo(todo_id, Some("cancelled")).await;
+    }
 }
