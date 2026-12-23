@@ -97,6 +97,55 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
 
     struct Candidate { step: lokiro_core::RunStep, task: TaskNode, binding: ResolvedLiveBinding }
 
+    #[derive(Hash, PartialEq, Eq, Clone)]
+    struct SiblingGroupKey { parent_id: String, provider: AgentProvider, transport: AgentTransport, model: Option<String>, effort: Option<ReasoningEffort> }
+
+    fn sort_candidates(items: &mut [Candidate]) {
+        items.sort_by(|a, b| compare_tasks_by_priority(&a.task, &b.task));
+    }
+
+    fn sort_candidate_groups(groups: &mut [(SiblingGroupKey, Vec<Candidate>)]) {
+        for (_, items) in groups.iter_mut() {
+            sort_candidates(items);
+        }
+        groups.sort_by(|(ka, ia), (kb, ib)| {
+            compare_tasks_by_priority(&ia[0].task, &ib[0].task)
+                .then_with(|| ka.parent_id.cmp(&kb.parent_id))
+                .then_with(|| ka.provider.as_str().cmp(kb.provider.as_str()))
+                .then_with(|| ka.transport.as_str().cmp(kb.transport.as_str()))
+        });
+    }
+
+    enum LiveDispatchUnit {
+        SharedBatch { gkey: SiblingGroupKey, items: Vec<Candidate> },
+        ResumableChain { gkey: SiblingGroupKey, items: Vec<Candidate> },
+        Individual(Box<Candidate>),
+    }
+
+    impl LiveDispatchUnit {
+        fn lead_task(&self) -> &TaskNode {
+            match self {
+                Self::SharedBatch { items, .. } | Self::ResumableChain { items, .. } => &items[0].task,
+                Self::Individual(c) => &c.task,
+            }
+        }
+
+        fn kind_rank(&self) -> u8 {
+            match self {
+                Self::SharedBatch { .. } => 0,
+                Self::ResumableChain { .. } => 1,
+                Self::Individual(_) => 2,
+            }
+        }
+
+        fn tie_id(&self) -> &str {
+            match self {
+                Self::SharedBatch { gkey, .. } | Self::ResumableChain { gkey, .. } => &gkey.parent_id,
+                Self::Individual(c) => &c.task.id,
+            }
+        }
+    }
+
     let mut candidates = Vec::new();
     for step in ready_steps {
         let key = (run_id.to_string(), step.task_id.clone());
@@ -105,9 +154,6 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
         let binding = resolve_live_binding_with_context(state, workspace_root, &task, run_override.as_ref(), &mut binding_ctx).await;
         candidates.push(Candidate { step, task, binding });
     }
-
-    #[derive(Hash, PartialEq, Eq, Clone)]
-    struct SiblingGroupKey { parent_id: String, provider: AgentProvider, transport: AgentTransport, model: Option<String>, effort: Option<ReasoningEffort> }
 
     let mut batch_groups: HashMap<SiblingGroupKey, Vec<Candidate>> = HashMap::new();
     let mut resumable_groups: HashMap<SiblingGroupKey, Vec<Candidate>> = HashMap::new();
@@ -136,221 +182,212 @@ pub(super) async fn dispatch_live_run(state: &AppState, run_id: &str) -> LokiroR
     let mut active_batch_groups = Vec::new();
     for (gkey, mut items) in batch_groups {
         if items.len() >= 2 {
-            items.sort_by(|a, b| { b.task.priority.cmp(&a.task.priority).then_with(|| a.task.created_at.cmp(&b.task.created_at)).then_with(|| a.task.id.cmp(&b.task.id)) });
             active_batch_groups.push((gkey, items));
         } else if let Some(single) = items.pop() { individuals.push(single); }
     }
-    active_batch_groups.sort_by(|(ka, ia), (kb, ib)| {
-        ib[0].task.priority.cmp(&ia[0].task.priority)
-            .then_with(|| ia[0].task.created_at.cmp(&ib[0].task.created_at))
-            .then_with(|| ka.parent_id.cmp(&kb.parent_id))
+    sort_candidate_groups(&mut active_batch_groups);
+
+    let mut ordered_resumable: Vec<(SiblingGroupKey, Vec<Candidate>)> = resumable_groups.into_iter().collect();
+    sort_candidate_groups(&mut ordered_resumable);
+    sort_candidates(&mut individuals);
+
+    // Merge all dispatch units into a single strict priority queue so P0 tasks deterministically
+    // preempt P1/P2/P3 across shared batches, resumable chains, and individual steps.
+    let mut dispatch_units: Vec<LiveDispatchUnit> =
+        Vec::with_capacity(active_batch_groups.len() + ordered_resumable.len() + individuals.len());
+    for (gkey, items) in active_batch_groups {
+        dispatch_units.push(LiveDispatchUnit::SharedBatch { gkey, items });
+    }
+    for (gkey, items) in ordered_resumable {
+        dispatch_units.push(LiveDispatchUnit::ResumableChain { gkey, items });
+    }
+    for item in individuals {
+        dispatch_units.push(LiveDispatchUnit::Individual(Box::new(item)));
+    }
+    dispatch_units.sort_by(|a, b| {
+        compare_tasks_by_priority(a.lead_task(), b.lead_task())
+            .then_with(|| a.kind_rank().cmp(&b.kind_rank()))
+            .then_with(|| a.tie_id().cmp(b.tie_id()))
     });
 
-    let max_parallel = state.max_parallel_steps.max(1);
-    let mut capacity_throttled = false;
-
-    // 1. Dispatch explicit single-prompt shared sibling batches (consumes 1 concurrency slot per batch)
-    for (gkey, items) in active_batch_groups {
-        let mut claimed_items = Vec::new();
-        {
-            let mut in_flight = state.in_flight_steps.lock().await;
-            let mut batch_extra = state.shared_batch_extra_steps.lock().await;
-            let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
-            if occupied >= max_parallel {
-                capacity_throttled = true;
-                break;
-            }
-            for item in items {
-                let key = (run_id.to_string(), item.step.task_id.clone());
-                if in_flight.insert(key.clone()) {
-                    if !claimed_items.is_empty() {
-                        batch_extra.insert(key);
-                    }
-                    claimed_items.push(item);
-                }
-            }
-        }
-        if claimed_items.is_empty() { continue; }
-        if claimed_items.len() == 1 {
-            let single = claimed_items.pop().unwrap();
-            let single_key = (run_id.to_string(), single.step.task_id.clone());
-            let mut in_flight = state.in_flight_steps.lock().await;
-            let mut batch_extra = state.shared_batch_extra_steps.lock().await;
-            in_flight.remove(&single_key);
-            batch_extra.remove(&single_key);
-            drop(batch_extra);
-            drop(in_flight);
-            individuals.push(single);
-            continue;
-        }
-
-        let state_c = state.clone();
-        let workspace_c = workspace.clone();
-        let plan_c = run.compiled_plan.clone();
-        let run_id_c = run_id.to_string();
-        let parent_id_c = gkey.parent_id;
-        let first_binding = claimed_items.remove(0);
-        let binding = first_binding.binding;
-        let mut steps_and_tasks = Vec::with_capacity(claimed_items.len() + 1);
-        steps_and_tasks.push((first_binding.step, first_binding.task));
-        for item in claimed_items { steps_and_tasks.push((item.step, item.task)); }
-        let keys: Vec<(String, String)> = steps_and_tasks.iter().map(|(s, _)| (run_id_c.clone(), s.task_id.clone())).collect();
-        let keys_for_register = keys.clone();
+    let spawn_individual = |item: Candidate, key: (String, String)| {
+        let state_cloned = state.clone();
+        let workspace_cloned = workspace.clone();
+        let plan_cloned = run.compiled_plan.clone();
+        let run_id_owned = run_id.to_string();
+        let step = item.step;
+        let pre_resolved = (item.task, item.binding);
+        let task_id_for_register = step.task_id.clone();
 
         let handle = tokio::spawn(async move {
-            let res = execute_live_shared_group(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &parent_id_c, &steps_and_tasks, binding).await;
+            let res = execute_live_step_with_session_and_binding(
+                &state_cloned,
+                &workspace_cloned.id,
+                Path::new(&workspace_cloned.root_path),
+                &run_id_owned,
+                &plan_cloned,
+                &step.id,
+                &step.task_id,
+                None,
+                Some(pre_resolved),
+            ).await;
 
-            state_c.finish_in_flight_steps(&keys).await;
+            state_cloned.finish_in_flight_steps(std::slice::from_ref(&key)).await;
 
             if let Err(err) = res {
                 if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
-                    tracing::debug!(run_id = %run_id_c, parent_task_id = %parent_id_c, error = %err, "shared sibling group deferred by transient lease/claim contention");
+                    tracing::debug!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live worker step deferred by transient lease/claim contention");
                 } else {
-                    tracing::warn!(run_id = %run_id_c, parent_task_id = %parent_id_c, error = %err, "shared sibling conversation execution failed");
+                    tracing::warn!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live runtime step execution failed");
                 }
-                for (step, _) in &steps_and_tasks {
-                    let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
-                    handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
-                }
+                let fallback_agent = format!("live-{}-{}", short_id(&run_id_owned), short_id(&step.task_id));
+                handle_worker_step_error(&state_cloned, &workspace_cloned.id, &run_id_owned, &step.task_id, &fallback_agent, &err).await;
             }
         });
-        for (rid, tid) in &keys_for_register {
-            state.register_in_flight_step_handle(rid, tid, handle.abort_handle()).await;
-        }
-    }
+        (task_id_for_register, handle.abort_handle())
+    };
 
-    // 2. Dispatch multi-turn resumable sibling groups sequentially per parent (parallel across parents; 1 slot per active chain)
-    if !capacity_throttled {
-        let mut ordered_resumable: Vec<(SiblingGroupKey, Vec<Candidate>)> = resumable_groups
-            .into_iter()
-            .map(|(gkey, mut items)| {
-                items.sort_by(|a, b| { b.task.priority.cmp(&a.task.priority).then_with(|| a.task.created_at.cmp(&b.task.created_at)).then_with(|| a.task.id.cmp(&b.task.id)) });
-                (gkey, items)
-            })
-            .collect();
-        ordered_resumable.sort_by(|(ka, ia), (kb, ib)| {
-            ib[0].task.priority.cmp(&ia[0].task.priority)
-                .then_with(|| ia[0].task.created_at.cmp(&ib[0].task.created_at))
-                .then_with(|| ka.parent_id.cmp(&kb.parent_id))
-        });
+    let max_parallel = state.max_parallel_steps.max(1);
 
-        for (gkey, items) in ordered_resumable {
-            let mut claimed_items = Vec::new();
-            {
-                let mut in_flight = state.in_flight_steps.lock().await;
-                let mut batch_extra = state.shared_batch_extra_steps.lock().await;
-                let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
-                if occupied >= max_parallel {
-                    capacity_throttled = true;
-                    break;
-                }
-                for item in items {
-                    let key = (run_id.to_string(), item.step.task_id.clone());
-                    if in_flight.insert(key.clone()) {
-                        if !claimed_items.is_empty() {
-                            batch_extra.insert(key);
+    for unit in dispatch_units {
+        match unit {
+            LiveDispatchUnit::SharedBatch { gkey, items } => {
+                let mut claimed_items = Vec::new();
+                {
+                    let mut in_flight = state.in_flight_steps.lock().await;
+                    let mut batch_extra = state.shared_batch_extra_steps.lock().await;
+                    let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
+                    if occupied >= max_parallel {
+                        state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
+                        break;
+                    }
+                    for item in items {
+                        let key = (run_id.to_string(), item.step.task_id.clone());
+                        if in_flight.insert(key.clone()) {
+                            if !claimed_items.is_empty() {
+                                batch_extra.insert(key);
+                            }
+                            claimed_items.push(item);
                         }
-                        claimed_items.push(item);
                     }
                 }
-            }
-            if claimed_items.is_empty() { continue; }
+                if claimed_items.is_empty() { continue; }
+                if claimed_items.len() == 1 {
+                    let single = claimed_items.pop().unwrap();
+                    let single_key = (run_id.to_string(), single.step.task_id.clone());
+                    let (tid, abort_h) = spawn_individual(single, single_key);
+                    state.register_in_flight_step_handle(run_id, &tid, abort_h).await;
+                    continue;
+                }
 
-            let state_c = state.clone();
-            let workspace_c = workspace.clone();
-            let plan_c = run.compiled_plan.clone();
-            let run_id_c = run_id.to_string();
-            let parent_id_c = gkey.parent_id;
-            let step_items: Vec<(lokiro_core::RunStep, TaskNode)> = claimed_items.into_iter().map(|c| (c.step, c.task)).collect();
-            let register_keys: Vec<(String, String)> = step_items.iter().map(|(s, _)| (run_id_c.clone(), s.task_id.clone())).collect();
+                let state_c = state.clone();
+                let workspace_c = workspace.clone();
+                let plan_c = run.compiled_plan.clone();
+                let run_id_c = run_id.to_string();
+                let parent_id_c = gkey.parent_id;
+                let first_binding = claimed_items.remove(0);
+                let binding = first_binding.binding;
+                let mut steps_and_tasks = Vec::with_capacity(claimed_items.len() + 1);
+                steps_and_tasks.push((first_binding.step, first_binding.task));
+                for item in claimed_items { steps_and_tasks.push((item.step, item.task)); }
+                let keys: Vec<(String, String)> = steps_and_tasks.iter().map(|(s, _)| (run_id_c.clone(), s.task_id.clone())).collect();
+                let keys_for_register = keys.clone();
 
-            let handle = tokio::spawn(async move {
-                let lock = state_c.workspace_parent_session_lock(&workspace_c.id, Some(&run_id_c), &parent_id_c).await;
-                let _guard = lock.lock().await;
+                let handle = tokio::spawn(async move {
+                    let res = execute_live_shared_group(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &parent_id_c, &steps_and_tasks, binding).await;
 
-                for (step, _) in &step_items {
-                    state_c.promote_batch_slot(&run_id_c, &step.task_id).await;
-                    let res = execute_live_step_with_session(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &step.id, &step.task_id, Some(&parent_id_c)).await;
-
-                    let key = (run_id_c.clone(), step.task_id.clone());
-                    state_c.finish_in_flight_steps(std::slice::from_ref(&key)).await;
+                    state_c.finish_in_flight_steps(&keys).await;
 
                     if let Err(err) = res {
                         if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
-                            tracing::debug!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step deferred by transient lease/claim contention");
+                            tracing::debug!(run_id = %run_id_c, parent_task_id = %parent_id_c, error = %err, "shared sibling group deferred by transient lease/claim contention");
                         } else {
-                            tracing::warn!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step execution failed");
+                            tracing::warn!(run_id = %run_id_c, parent_task_id = %parent_id_c, error = %err, "shared sibling conversation execution failed");
                         }
-                        let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
-                        handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
+                        for (step, _) in &steps_and_tasks {
+                            let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
+                            handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
+                        }
+                    }
+                });
+                for (rid, tid) in &keys_for_register {
+                    state.register_in_flight_step_handle(rid, tid, handle.abort_handle()).await;
+                }
+            }
+            LiveDispatchUnit::ResumableChain { gkey, items } => {
+                let mut claimed_items = Vec::new();
+                {
+                    let mut in_flight = state.in_flight_steps.lock().await;
+                    let mut batch_extra = state.shared_batch_extra_steps.lock().await;
+                    let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
+                    if occupied >= max_parallel {
+                        state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
+                        break;
+                    }
+                    for item in items {
+                        let key = (run_id.to_string(), item.step.task_id.clone());
+                        if in_flight.insert(key.clone()) {
+                            if !claimed_items.is_empty() {
+                                batch_extra.insert(key);
+                            }
+                            claimed_items.push(item);
+                        }
                     }
                 }
-            });
-            for (rid, tid) in &register_keys {
-                state.register_in_flight_step_handle(rid, tid, handle.abort_handle()).await;
-            }
-        }
-    }
+                if claimed_items.is_empty() { continue; }
 
-    // 3. Dispatch remaining individual steps (default parallel siblings, singletons, parent roll-ups, MCP pull tasks)
-    individuals.sort_by(|a, b| {
-        b.task.priority.cmp(&a.task.priority)
-            .then_with(|| a.task.created_at.cmp(&b.task.created_at))
-            .then_with(|| a.task.id.cmp(&b.task.id))
-    });
-    if !capacity_throttled {
-        for item in individuals {
-            let key = (run_id.to_string(), item.step.task_id.clone());
-            {
-                let mut in_flight = state.in_flight_steps.lock().await;
-                let batch_extra = state.shared_batch_extra_steps.lock().await;
-                let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
-                if occupied >= max_parallel {
-                    capacity_throttled = true;
-                    break;
-                }
-                if !in_flight.insert(key.clone()) { continue; }
-            }
+                let state_c = state.clone();
+                let workspace_c = workspace.clone();
+                let plan_c = run.compiled_plan.clone();
+                let run_id_c = run_id.to_string();
+                let parent_id_c = gkey.parent_id;
+                let step_items: Vec<(lokiro_core::RunStep, TaskNode)> = claimed_items.into_iter().map(|c| (c.step, c.task)).collect();
+                let register_keys: Vec<(String, String)> = step_items.iter().map(|(s, _)| (run_id_c.clone(), s.task_id.clone())).collect();
 
-            let state_cloned = state.clone();
-            let workspace_cloned = workspace.clone();
-            let plan_cloned = run.compiled_plan.clone();
-            let run_id_owned = run_id.to_string();
-            let step = item.step;
-            let pre_resolved = (item.task, item.binding);
-            let task_id_for_register = step.task_id.clone();
+                let handle = tokio::spawn(async move {
+                    let lock = state_c.workspace_parent_session_lock(&workspace_c.id, Some(&run_id_c), &parent_id_c).await;
+                    let _guard = lock.lock().await;
 
-            let handle = tokio::spawn(async move {
-                let res = execute_live_step_with_session_and_binding(
-                    &state_cloned,
-                    &workspace_cloned.id,
-                    Path::new(&workspace_cloned.root_path),
-                    &run_id_owned,
-                    &plan_cloned,
-                    &step.id,
-                    &step.task_id,
-                    None,
-                    Some(pre_resolved),
-                ).await;
+                    for (idx, (step, _)) in step_items.iter().enumerate() {
+                        state_c.promote_batch_slot(&run_id_c, &step.task_id).await;
+                        let res = execute_live_step_with_session(&state_c, &workspace_c.id, Path::new(&workspace_c.root_path), &run_id_c, &plan_c, &step.id, &step.task_id, Some(&parent_id_c)).await;
 
-                state_cloned.finish_in_flight_steps(std::slice::from_ref(&key)).await;
+                        let key = (run_id_c.clone(), step.task_id.clone());
+                        let next_key = step_items.get(idx + 1).map(|(next_s, _)| (run_id_c.clone(), next_s.task_id.clone()));
+                        state_c.finish_in_flight_step_and_promote_next(key, next_key).await;
 
-                if let Err(err) = res {
-                    if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
-                        tracing::debug!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live worker step deferred by transient lease/claim contention");
-                    } else {
-                        tracing::warn!(run_id = %run_id_owned, task_id = %step.task_id, error = %err, "live runtime step execution failed");
+                        if let Err(err) = res {
+                            if matches!(err, LokiroError::LeaseDenied(_) | LokiroError::Conflict(_)) {
+                                tracing::debug!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step deferred by transient lease/claim contention");
+                            } else {
+                                tracing::warn!(run_id = %run_id_c, task_id = %step.task_id, error = %err, "resumable sibling step execution failed");
+                            }
+                            let fallback_agent = format!("live-{}-{}", short_id(&run_id_c), short_id(&step.task_id));
+                            handle_worker_step_error(&state_c, &workspace_c.id, &run_id_c, &step.task_id, &fallback_agent, &err).await;
+                        }
                     }
-                    let fallback_agent = format!("live-{}-{}", short_id(&run_id_owned), short_id(&step.task_id));
-                    handle_worker_step_error(&state_cloned, &workspace_cloned.id, &run_id_owned, &step.task_id, &fallback_agent, &err).await;
+                });
+                for (rid, tid) in &register_keys {
+                    state.register_in_flight_step_handle(rid, tid, handle.abort_handle()).await;
                 }
-            });
-            state.register_in_flight_step_handle(run_id, &task_id_for_register, handle.abort_handle()).await;
+            }
+            LiveDispatchUnit::Individual(item) => {
+                let item = *item;
+                let key = (run_id.to_string(), item.step.task_id.clone());
+                {
+                    let mut in_flight = state.in_flight_steps.lock().await;
+                    let batch_extra = state.shared_batch_extra_steps.lock().await;
+                    let occupied = AppState::effective_in_flight_slot_count_locked(&in_flight, &batch_extra);
+                    if occupied >= max_parallel {
+                        state.throttled_dispatch_runs.lock().await.insert(run_id.to_string());
+                        break;
+                    }
+                    if !in_flight.insert(key.clone()) { continue; }
+                }
+                let (tid, abort_h) = spawn_individual(item, key);
+                state.register_in_flight_step_handle(run_id, &tid, abort_h).await;
+            }
         }
-    }
-
-    if capacity_throttled {
-        state.mark_run_throttled(run_id).await;
     }
 
     Ok(())

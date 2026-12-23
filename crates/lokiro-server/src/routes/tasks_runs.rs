@@ -16,7 +16,7 @@ pub(super) async fn list_tasks(State(state): State<AppState>, AxumPath(id): Axum
 pub(super) struct CreateTaskRequest {
     title: String,
     #[serde(default)] description: String,
-    status: Option<TaskStatus>, priority: Option<i32>, isolation_mode: Option<IsolationMode>, approval_policy: Option<ApprovalPolicy>, discovery_policy: Option<DiscoveryPolicy>,
+    status: Option<TaskStatus>, priority: Option<i32>, priority_level: Option<String>, isolation_mode: Option<IsolationMode>, approval_policy: Option<ApprovalPolicy>, discovery_policy: Option<DiscoveryPolicy>,
     #[serde(default)] write_scope: Vec<String>,
     #[serde(default)] read_scope: Vec<String>,
     #[serde(default)] context_doc_ids: Vec<String>,
@@ -26,17 +26,22 @@ pub(super) struct CreateTaskRequest {
 
 pub(super) async fn create_task_in_workspace(state: &AppState, ws: &Workspace, req: CreateTaskRequest) -> ApiResult<TaskNode> {
     if req.title.trim().is_empty() { return Err(LokiroError::Validation("task title must not be empty".into()).into()); }
+    let (priority, metadata) = orchestrator::resolve_create_task_priority(
+        req.priority,
+        req.priority_level.as_deref(),
+        req.metadata,
+    )?;
     let status = req.status.unwrap_or(TaskStatus::Backlog);
     let created_by_type = req.created_by_type.unwrap_or(TaskAuthorType::Human);
     let created_by_id = req.created_by_id.unwrap_or_else(|| { if created_by_type == TaskAuthorType::Human { "human_director".to_string() } else { "agent_worker".to_string() } });
     let now = Utc::now();
     let task = TaskNode {
-        id: Uuid::new_v4().to_string(), workspace_id: ws.id.clone(), title: req.title, description: req.description, status, priority: req.priority.unwrap_or(0),
+        id: Uuid::new_v4().to_string(), workspace_id: ws.id.clone(), title: req.title, description: req.description, status, priority,
         isolation_mode: req.isolation_mode.unwrap_or(ws.default_isolation), approval_policy: req.approval_policy.unwrap_or_default(),
         discovery_policy: req.discovery_policy.unwrap_or_default(), write_scope: req.write_scope, read_scope: req.read_scope, context_doc_ids: req.context_doc_ids,
         assigned_agent_id: req.assigned_agent_id, preferred_provider: req.preferred_provider, created_by_type, created_by_id, parent_task_id: req.parent_task_id,
         kanban_column: req.kanban_column.unwrap_or_else(|| status.as_str().to_string()), position_x: req.position_x.unwrap_or(0.0), position_y: req.position_y.unwrap_or(0.0),
-        version: 1, metadata: req.metadata.unwrap_or_else(|| json!({})), created_at: now, updated_at: now,
+        version: 1, metadata, created_at: now, updated_at: now,
     };
     Ok(state.store.create_task(task).await?)
 }
@@ -62,7 +67,7 @@ pub(super) struct CreateSubtaskRequest {
     #[serde(default)] description: String,
     #[serde(default)] created_by_type: Option<TaskAuthorType>,
     #[serde(default)] created_by_id: Option<String>,
-    priority: Option<i32>, isolation_mode: Option<IsolationMode>, approval_policy: Option<ApprovalPolicy>,
+    priority: Option<i32>, priority_level: Option<String>, isolation_mode: Option<IsolationMode>, approval_policy: Option<ApprovalPolicy>,
     #[serde(default)] write_scope: Vec<String>,
     #[serde(default)] read_scope: Vec<String>,
     preferred_provider: Option<AgentProvider>, edge_kind: Option<EdgeKind>, metadata: Option<Value>,
@@ -70,11 +75,17 @@ pub(super) struct CreateSubtaskRequest {
 
 pub(super) async fn create_subtask(State(state): State<AppState>, AxumPath(parent_task_id): AxumPath<String>, Json(req): Json<CreateSubtaskRequest>) -> ApiResult<(StatusCode, Json<Value>)> {
     let parent = state.store.get_task(&parent_task_id).await?;
+    let (priority, metadata) = orchestrator::resolve_create_subtask_priority(
+        &parent,
+        req.priority,
+        req.priority_level.as_deref(),
+        req.metadata,
+    )?;
     let created_by_type = req.created_by_type.unwrap_or(TaskAuthorType::Human);
     let created_by_id = req.created_by_id.unwrap_or_else(|| { if created_by_type == TaskAuthorType::Human { "human_director".to_string() } else { "agent_worker".to_string() } });
     let res = state.store.create_subtask(lokiro_store::CreateSubtaskInput {
-            workspace_id: parent.workspace_id, parent_task_id, title: req.title, description: req.description, created_by_type, created_by_id, priority: req.priority,
-            isolation_mode: req.isolation_mode, approval_policy: req.approval_policy, write_scope: req.write_scope, read_scope: req.read_scope, preferred_provider: req.preferred_provider, edge_kind: req.edge_kind, metadata: req.metadata,
+            workspace_id: parent.workspace_id, parent_task_id, title: req.title, description: req.description, created_by_type, created_by_id, priority,
+            isolation_mode: req.isolation_mode, approval_policy: req.approval_policy, write_scope: req.write_scope, read_scope: req.read_scope, preferred_provider: req.preferred_provider, edge_kind: req.edge_kind, metadata,
         }).await?;
     Ok((StatusCode::CREATED, Json(json!({ "task": res.task, "edge": res.edge, "remaining_child_slots": res.remaining_child_slots, "max_children_per_parent": MAX_CHILDREN_PER_PARENT, }))))
 }
@@ -151,7 +162,7 @@ pub(super) async fn get_task(State(state): State<AppState>, AxumPath(task_id): A
 
 #[derive(Debug, Deserialize)]
 pub(super) struct UpdateTaskRequest {
-    title: Option<String>, description: Option<String>, status: Option<TaskStatus>, priority: Option<i32>, isolation_mode: Option<IsolationMode>,
+    title: Option<String>, description: Option<String>, status: Option<TaskStatus>, priority: Option<i32>, priority_level: Option<String>, isolation_mode: Option<IsolationMode>,
     approval_policy: Option<ApprovalPolicy>, discovery_policy: Option<DiscoveryPolicy>, write_scope: Option<Vec<String>>, read_scope: Option<Vec<String>>, context_doc_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")] assigned_agent_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")] preferred_provider: Option<Option<AgentProvider>>,
@@ -159,10 +170,24 @@ pub(super) struct UpdateTaskRequest {
 }
 
 pub(super) async fn update_task(State(state): State<AppState>, AxumPath(task_id): AxumPath<String>, Json(req): Json<UpdateTaskRequest>) -> ApiResult<Json<TaskNode>> {
+    let needs_existing = req.priority.is_some()
+        || req.priority_level.is_some()
+        || req.metadata.as_ref().and_then(|m| m.get("priority_level")).is_some();
+    let existing = if needs_existing {
+        Some(state.store.get_task(&task_id).await?)
+    } else {
+        None
+    };
+    let (priority, metadata) = orchestrator::resolve_update_task_priority(
+        existing.as_ref(),
+        req.priority,
+        req.priority_level.as_deref(),
+        req.metadata,
+    )?;
     let patch = TaskUpdatePatch {
-        title: req.title, description: req.description, status: req.status, priority: req.priority, isolation_mode: req.isolation_mode, approval_policy: req.approval_policy,
+        title: req.title, description: req.description, status: req.status, priority, isolation_mode: req.isolation_mode, approval_policy: req.approval_policy,
         discovery_policy: req.discovery_policy, write_scope: req.write_scope, read_scope: req.read_scope, context_doc_ids: req.context_doc_ids,
-        assigned_agent_id: req.assigned_agent_id, preferred_provider: req.preferred_provider, kanban_column: req.kanban_column, position_x: req.position_x, position_y: req.position_y, metadata: req.metadata, expected_version: req.expected_version,
+        assigned_agent_id: req.assigned_agent_id, preferred_provider: req.preferred_provider, kanban_column: req.kanban_column, position_x: req.position_x, position_y: req.position_y, metadata, expected_version: req.expected_version,
     };
     let status_requested = patch.status.is_some();
     let updated = state.store.update_task(&task_id, patch).await?;

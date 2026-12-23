@@ -1088,3 +1088,137 @@ fn earlier() -> Result<(), ()> {
             assert_eq!(ct.metadata["subagent_model"], "flash");
         }
     }
+
+    #[tokio::test]
+    async fn live_exec_priority_ordering_preempts_across_shared_batch_and_individuals() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state_raw, _cmd_rx) = AppState::new(store);
+        let state = state_raw.with_max_parallel_steps(1);
+        let now = Utc::now();
+
+        state.store.create_workspace(Workspace {
+            id: "ws-live-prio".into(), name: "Live Priority WS".into(), root_path: "/tmp/live-prio-ws".into(),
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        // Create a P3 parent with 2 explicit shared_batch agent siblings (priority=10 / P3)
+        let mut parent = sample_task_node("p-low-batch", "ws-live-prio", "Low Batch Parent");
+        parent.priority = 10;
+        parent.metadata = json!({ "priority_level": "P3" });
+        let parent = state.store.create_task(parent).await.unwrap();
+
+        let make_sibling = |id: &str, title: &str, scope: &str| {
+            let mut t = sample_task_node(id, "ws-live-prio", title);
+            t.parent_task_id = Some(parent.id.clone());
+            t.created_by_type = TaskAuthorType::Agent;
+            t.priority = 10;
+            t.isolation_mode = IsolationMode::SharedLock;
+            t.preferred_provider = Some(AgentProvider::Mock);
+            t.write_scope = vec![scope.to_string()];
+            t.metadata = json!({ "priority_level": "P3", "shared_conversation_mode": "shared_batch" });
+            t
+        };
+        let sb1 = state.store.create_task(make_sibling("sb-1", "Low Sibling 1", "src/sb1.rs")).await.unwrap();
+        let sb2 = state.store.create_task(make_sibling("sb-2", "Low Sibling 2", "src/sb2.rs")).await.unwrap();
+
+        // Create a P0 individual task (using metadata priority_level="P0" over legacy priority=0!)
+        let mut p0_ind = sample_task_node("ind-p0", "ws-live-prio", "Urgent P0 Individual");
+        p0_ind.priority = 0;
+        p0_ind.isolation_mode = IsolationMode::SharedLock;
+        p0_ind.preferred_provider = Some(AgentProvider::Mock);
+        p0_ind.write_scope = vec!["src/p0.rs".to_string()];
+        p0_ind.metadata = json!({ "priority_level": "P0" });
+        let p0_ind = state.store.create_task(p0_ind).await.unwrap();
+        assert_eq!(effective_task_priority(&p0_ind), 100);
+
+        let plan = compile_workflow(
+            &[sb1.clone(), sb2.clone(), p0_ind.clone()],
+            &[],
+            &[sb1.id.clone(), sb2.id.clone(), p0_ind.id.clone()],
+            &CompileOptions {
+                entry_task_ids: vec![sb1.id.clone(), sb2.id.clone(), p0_ind.id.clone()],
+                include_pinned_context: false,
+            },
+        ).unwrap();
+        let (run, _, _) = state.store.start_run("ws-live-prio", plan, "human_director").await.unwrap();
+        ensure_run_runtime_state(&state.store, &run.id, "ws-live-prio", RunDispatchMode::Live).await.unwrap();
+
+        // Dispatch with max_parallel_steps=1: ONLY ind-p0 must occupy the single slot first!
+        dispatch_live_run(&state, &run.id).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let timeline = state.store.list_timeline("ws-live-prio", Some(&run.id), None, None, Some(50)).await.unwrap();
+            let first_dispatched = timeline
+                .iter()
+                .find(|e| e.event_type == "orchestrator.step_dispatched")
+                .and_then(|e| e.task_id.as_deref());
+            if let Some(tid) = first_dispatched {
+                assert_eq!(tid, "ind-p0", "P0 individual must preempt P3 siblings under max_parallel_steps=1");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for first live step dispatch");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(state.throttled_dispatch_runs.lock().await.contains(&run.id));
+    }
+
+    #[tokio::test]
+    async fn scheduler_busy_guard_detects_active_waiting_approval_workflow_run() {
+        let store = lokiro_store::Store::in_memory().await.unwrap();
+        let (state, _cmd_rx) = AppState::new(store);
+        let now = Utc::now();
+
+        state.store.create_workspace(Workspace {
+            id: "ws-busy-run".into(), name: "Busy Run WS".into(), root_path: "/tmp/busy-run-ws".into(),
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            created_at: now, updated_at: now,
+        }).await.unwrap();
+
+        let mut task = sample_task_node("t-in-run", "ws-busy-run", "Task In Active Run");
+        task.status = TaskStatus::Ready;
+        task.priority = 100;
+        let task = state.store.create_task(task).await.unwrap();
+
+        // Start an active run containing this task (run.status == Running)
+        let plan = compile_workflow(
+            std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id),
+            &CompileOptions { entry_task_ids: vec![task.id.clone()], include_pinned_context: false },
+        ).unwrap();
+        let (run, _, _) = state.store.start_run("ws-busy-run", plan, "human_director").await.unwrap();
+        assert_eq!(run.status, lokiro_core::RunStatus::Running);
+
+        // Attach a due interval schedule to the task
+        let _ = upsert_task_schedule(
+            &state,
+            &task.id,
+            ScheduleSpecInput {
+                enabled: true,
+                kind: ScheduleKind::Interval,
+                cron_expr: None,
+                interval_seconds: Some(60),
+                run_at: None,
+                timezone: Some("UTC".to_string()),
+                run_mode: None,
+                dispatch_mode: Some(ScheduleDispatchMode::Mock),
+                max_runs: None,
+                reset_stats: false,
+            },
+            "human_director",
+            now,
+        ).await.unwrap();
+
+        // Tick at now + 120s: task.status is Ready, but it belongs to active Running workflow run -> MUST skip!
+        let tick_time = now + chrono::Duration::seconds(120);
+        let report = run_due_schedules_tick(&state, tick_time).await;
+        assert_eq!(report.due_count, 1);
+        assert_eq!(report.triggered, 0);
+        assert_eq!(report.skipped_busy, 1);
+        assert_eq!(report.skipped_task_ids, vec![task.id.clone()]);
+
+        let updated = state.store.get_task(&task.id).await.unwrap();
+        let sched = read_task_schedule(&updated).unwrap();
+        assert_eq!(sched.last_status, ScheduleLastStatus::SkippedBusy);
+        assert_eq!(sched.next_run_at, Some(tick_time + chrono::Duration::seconds(60)));
+    }

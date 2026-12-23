@@ -37,6 +37,7 @@ pub(super) use crate::workspace_path::{
 mod collab_context;
 mod connectors;
 pub mod fs;
+mod schedules;
 mod tasks_runs;
 mod todos;
 mod workspaces;
@@ -45,6 +46,7 @@ mod worktrees;
 use collab_context::*;
 use connectors::*;
 use fs::*;
+use schedules::*;
 use tasks_runs::*;
 use todos::*;
 use workspaces::*;
@@ -78,9 +80,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/workspaces/{id}/context/proposals", get(list_context_proposals).post(propose_context_patch))
         .route("/api/v1/context/proposals/{proposal_id}/resolve", post(resolve_context_proposal))
         .route("/api/v1/workspaces/{id}/tasks", get(list_tasks).post(create_task))
+        .route("/api/v1/workspaces/{id}/schedules", get(list_workspace_schedules))
         .route("/api/v1/workspaces/{id}/tasks/generate-title", post(generate_task_title))
         .route("/api/v1/tasks/by-path", post(create_task_by_path))
         .route("/api/v1/tasks/{task_id}", get(get_task).patch(update_task).delete(delete_task))
+        .route("/api/v1/tasks/{task_id}/schedule", get(get_task_schedule_handler).put(upsert_task_schedule_handler).delete(delete_task_schedule_handler))
+        .route("/api/v1/tasks/{task_id}/schedule/trigger", post(trigger_task_schedule_handler))
+        .route("/api/v1/schedules/validate", post(validate_schedule_handler))
         .route("/api/v1/tasks/{task_id}/context-packet", get(get_task_context_packet))
         .route("/api/v1/tasks/{task_id}/session", get(get_task_session))
         .route("/api/v1/tasks/{task_id}/session/message", post(post_task_session_message))
