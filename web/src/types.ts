@@ -484,3 +484,139 @@ export interface TaskLiveActivity { taskId: string; runId?: string; phase: TaskA
   requestedModel?: string; effectiveModel?: string; actualModel?: string; fallbackUsed?: boolean; fallbackFrom?: string; fallbackReason?: string; conversationId?: string;
   conversationState?: ConversationRunState; summary?: string; message?: string; createdSubtasks?: number; sharedConversation?: boolean; sharedParentTaskId?: string;
   sharedSiblingCount?: number; inheritedFromParent?: boolean; error?: string; updatedAt?: string; }
+
+// To-Do List & Workspace Binding Contracts
+
+export type TodoStatus = "pending" | "queued" | "running" | "completed" | "failed" | "cancelled";
+
+export type TodoPriority = "p0" | "p1" | "p2" | "p3";
+
+export type TodoWorkspaceFilterMode = "all" | "active_workspace" | "workspace" | "unbound";
+
+export interface TodoWorkspaceFilter {
+  mode: TodoWorkspaceFilterMode;
+  workspaceId?: string | null;
+}
+
+export interface TodoWorkspaceBinding {
+  workspace_id: string;
+  workspace_name: string;
+  root_path: string;
+  normalized_root_path: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+  host_antigravity_project_id?: string | null;
+  host_workspace_root?: string | null;
+  matched_project_id?: string | null;
+  matched_project_name?: string | null;
+  project_binding_status?: WorkspaceProjectBindingStatus;
+  project_binding_warning?: string | null;
+}
+
+export interface TodoItem {
+  id: string;
+  workspace_id?: string | null;
+  title: string;
+  description: string;
+  status: TodoStatus;
+  priority: TodoPriority;
+  source?: string | null;
+  tags?: string[];
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  isolation_mode?: IsolationMode | null;
+  cron_expr?: string | null;
+  scheduled_at?: string | null;
+  due_at?: string | null;
+  linked_task_id?: string | null;
+  linked_run_id?: string | null;
+  result_summary?: string | null;
+  error_message?: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface TodoItemWithWorkspace extends TodoItem {
+  workspace?: Workspace | null;
+  workspace_binding?: TodoWorkspaceBinding | null;
+}
+
+export interface ListTodosQuery {
+  workspace_id?: string | null;
+  unbound_only?: boolean;
+  status?: TodoStatus;
+  priority?: TodoPriority;
+  q?: string;
+  limit?: number;
+}
+
+export interface CreateTodoRequest {
+  title: string;
+  description?: string;
+  status?: TodoStatus;
+  priority?: TodoPriority;
+  workspace_id?: string | null;
+  working_path?: string;
+  workspace_name?: string;
+  workspace_description?: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+  source?: string | null;
+  tags?: string[];
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  isolation_mode?: IsolationMode | null;
+  cron_expr?: string | null;
+  scheduled_at?: string | null;
+  due_at?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface UpdateTodoRequest {
+  title?: string;
+  description?: string;
+  status?: TodoStatus;
+  priority?: TodoPriority;
+  workspace_id?: string | null;
+  working_path?: string;
+  workspace_name?: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+  source?: string | null;
+  tags?: string[];
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  isolation_mode?: IsolationMode | null;
+  cron_expr?: string | null;
+  scheduled_at?: string | null;
+  due_at?: string | null;
+  result_summary?: string | null;
+  error_message?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface BindTodoWorkspaceRequest {
+  workspace_id?: string | null;
+  working_path?: string;
+  workspace_name?: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+}
+
+export interface BindTodoWorkspaceResponse {
+  todo: TodoItemWithWorkspace;
+  workspace?: Workspace | null;
+  workspace_binding?: TodoWorkspaceBinding | null;
+  workspace_created?: boolean;
+  normalized_root_path?: string | null;
+}
