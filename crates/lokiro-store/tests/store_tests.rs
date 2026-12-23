@@ -2646,6 +2646,204 @@ async fn run_mode_migration_workspace_persistence_and_run_mode_transitions() {
 }
 
 #[tokio::test]
+async fn todo_items_crud_lifecycle_filtering_audit_and_workspace_fk_set_null() {
+    use lokiro_core::todo::{TodoItem, TodoPriority, TodoStatus};
+    use lokiro_store::{TodoListFilter, TodoUpdatePatch};
+
+    let store = Store::in_memory().await.unwrap();
+    let now = Utc::now();
+
+    // 1. Global todo (workspace_id = None) works cleanly even with zero workspaces in DB.
+    let global_todo = store
+        .create_todo(TodoItem {
+            id: "todo-global-1".to_string(),
+            workspace_id: None,
+            title: "Check nightly backups".to_string(),
+            description: "Verify S3 snapshots".to_string(),
+            source: "event".to_string(),
+            status: TodoStatus::Pending,
+            priority: TodoPriority::P1,
+            scheduled_at: None,
+            cron_expr: None,
+            preferred_provider: Some(AgentProvider::Mock),
+            result_summary: None,
+            result_payload: json!({}),
+            last_error: None,
+            linked_task_id: None,
+            linked_run_id: None,
+            metadata: json!({ "event_payload": { "bucket": "prod-backups" }, "auto_run": false }),
+            created_at: now,
+            updated_at: now,
+            executed_at: None,
+            completed_at: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(global_todo.workspace_id, None);
+    assert_eq!(global_todo.status, TodoStatus::Pending);
+
+    // 2. Workspace-bound todo emits audit events and broadcasts over audit channel.
+    let ws = make_workspace("ws-todo", "/tmp/ws-todo");
+    store.create_workspace(ws).await.unwrap();
+    let mut audit_rx = store.subscribe_audit();
+
+    let bound_todo = store
+        .create_todo(TodoItem {
+            id: "todo-ws-1".to_string(),
+            workspace_id: Some("ws-todo".to_string()),
+            title: "Investigate webhook 500".to_string(),
+            description: "Stripe webhook returned 500".to_string(),
+            source: "webhook".to_string(),
+            status: TodoStatus::Pending,
+            priority: TodoPriority::P0,
+            scheduled_at: Some(now),
+            cron_expr: Some("*/15 * * * *".to_string()),
+            preferred_provider: Some(AgentProvider::Mock),
+            result_summary: None,
+            result_payload: json!({}),
+            last_error: None,
+            linked_task_id: None,
+            linked_run_id: None,
+            metadata: json!({
+                "event_payload": { "endpoint": "/hooks/stripe", "status": 500 },
+                "auto_run": true,
+                "model": "mock-fast",
+                "effort": "low"
+            }),
+            created_at: now,
+            updated_at: now,
+            executed_at: None,
+            completed_at: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bound_todo.workspace_id.as_deref(), Some("ws-todo"));
+    assert_eq!(bound_todo.priority, TodoPriority::P0);
+    let created_ev = audit_rx.try_recv().unwrap();
+    assert_eq!(created_ev.event_type, "todo.created");
+    assert_eq!(created_ev.workspace_id, "ws-todo");
+    assert_eq!(created_ev.payload["todo_id"], "todo-ws-1");
+
+    // 3. Filtering & priority ordering (P0 ahead of P1).
+    let all = store.list_todos(TodoListFilter::default()).await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, "todo-ws-1");
+    assert_eq!(all[1].id, "todo-global-1");
+
+    let ws_only = store
+        .list_todos(TodoListFilter {
+            workspace_id: Some("ws-todo".to_string()),
+            priority: Some(TodoPriority::P0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ws_only.len(), 1);
+    assert_eq!(ws_only[0].id, "todo-ws-1");
+
+    // 4. Lifecycle transitions: queued -> running -> completed, plus failed & cancelled.
+    let queued = store
+        .mark_todo_queued("todo-ws-1", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(queued.status, TodoStatus::Queued);
+
+    let running = store
+        .update_todo(
+            "todo-ws-1",
+            TodoUpdatePatch {
+                status: Some(TodoStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(running.status, TodoStatus::Running);
+    assert!(running.executed_at.is_some());
+
+    let completed = store
+        .update_todo(
+            "todo-ws-1",
+            TodoUpdatePatch {
+                status: Some(TodoStatus::Completed),
+                result_summary: Some(Some("Replayed webhook successfully; schema mismatch fixed.".to_string())),
+                result_payload: Some(json!({ "status": "ok", "replayed": true, "conversation_id": "conv-todo-ws-1" })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed.status, TodoStatus::Completed);
+    assert_eq!(
+        completed.result_summary.as_deref(),
+        Some("Replayed webhook successfully; schema mismatch fixed.")
+    );
+    assert_eq!(completed.result_payload["replayed"], true);
+    assert!(completed.completed_at.is_some());
+
+    // Completed todos cannot be cancelled.
+    let cancel_err = store.cancel_todo("todo-ws-1", Some("too late")).await;
+    assert!(matches!(cancel_err, Err(LokiroError::Conflict(_))));
+
+    // Fail and then cancel global_todo.
+    let failed = store
+        .update_todo(
+            "todo-global-1",
+            TodoUpdatePatch {
+                status: Some(TodoStatus::Failed),
+                last_error: Some(Some("timeout connecting to backup bucket".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status, TodoStatus::Failed);
+    assert_eq!(failed.last_error.as_deref(), Some("timeout connecting to backup bucket"));
+
+    let cancelled = store
+        .cancel_todo("todo-global-1", Some("no longer needed"))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, TodoStatus::Cancelled);
+
+    // Update & delete check.
+    let updated = store
+        .update_todo(
+            "todo-global-1",
+            TodoUpdatePatch {
+                title: Some("Check nightly backups (archived)".to_string()),
+                priority: Some(TodoPriority::P3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.title, "Check nightly backups (archived)");
+    assert_eq!(updated.priority, TodoPriority::P3);
+
+    store.delete_todo("todo-global-1").await.unwrap();
+    assert!(matches!(store.get_todo("todo-global-1").await, Err(LokiroError::NotFound(_))));
+
+    // 5. Deleting workspace sets todo_items.workspace_id to NULL (ON DELETE SET NULL).
+    sqlx::query("DELETE FROM workspaces WHERE id = 'ws-todo'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let orphaned = store.get_todo("todo-ws-1").await.unwrap();
+    assert_eq!(orphaned.workspace_id, None, "ON DELETE SET NULL must preserve todo_items row");
+
+    // 6. CHECK constraint rejects invalid status/priority values.
+    let bad_status = sqlx::query("UPDATE todo_items SET status = 'invalid_status' WHERE id = 'todo-ws-1'")
+        .execute(store.pool())
+        .await;
+    assert!(bad_status.is_err());
+    let bad_prio = sqlx::query("UPDATE todo_items SET priority = 'p9' WHERE id = 'todo-ws-1'")
+        .execute(store.pool())
+        .await;
+    assert!(bad_prio.is_err());
+}
+
+#[tokio::test]
 async fn priority_tiers_ordering_in_list_ready_and_claim_next_ready_task() {
     use lokiro_core::PriorityLevel;
 

@@ -11,8 +11,8 @@ import {
   History,
   Keyboard,
   Languages,
+  ListTodo,
   MessageSquare,
-  MessagesSquare,
   Moon,
   Plug,
   RefreshCw,
@@ -46,9 +46,7 @@ interface CommandPaletteProps {
 
 interface ActionableCommandItem extends CommandPaletteItem {
   icon: ReactNode;
-  secondaryLabel?: string;
-  onSelect: (opts?: { shiftKey?: boolean }) => void;
-  onSecondary?: () => void;
+  onSelect: () => void;
 }
 
 const TAB_META: Record<
@@ -56,7 +54,7 @@ const TAB_META: Record<
   { zh: string; en: string; Icon: typeof GitBranch; keywords: string[] }
 > = {
   board: { zh: "任务板", en: "Board", Icon: GitBranch, keywords: ["dag", "tree", "kanban", "tasks", "任务树", "看板"] },
-  sessions: { zh: "会话", en: "Sessions", Icon: MessagesSquare, keywords: ["chat", "workbench", "workspace", "对话", "工作台"] },
+  todos: { zh: "待办", en: "To-Do", Icon: ListTodo, keywords: ["todo", "todos", "events", "automation", "inbox", "待办", "事件", "自动处理"] },
   dashboard: { zh: "看板", en: "Dashboard", Icon: BarChart3, keywords: ["telemetry", "tokens", "cost", "cache", "统计", "仪表盘"] },
   approvals: { zh: "审批", en: "Approvals", Icon: CheckSquare, keywords: ["review", "gate", "handoff", "验收", "队列"] },
   context: { zh: "上下文", en: "Context", Icon: BookOpen, keywords: ["docs", "master", "proposals", "文档", "规范"] },
@@ -115,13 +113,8 @@ export function CommandPalette({ open, mode, onModeChange, onClose, store }: Com
         badge: statusText,
         priority: (task.priority ?? 0) + urgencyBoost,
         icon: <span className={`h-2 w-2 rounded-full ${statusMeta.dotClass}`} />,
-        secondaryLabel: t("会话", "Session"),
-        onSelect: (opts) => {
-          store.navigateToTask(task.id, opts?.shiftKey ? "sessions" : "board");
-          onClose();
-        },
-        onSecondary: () => {
-          store.navigateToTask(task.id, "sessions");
+        onSelect: () => {
+          store.navigateToTask(task.id, "board");
           onClose();
         },
       });
@@ -132,7 +125,9 @@ export function CommandPalette({ open, mode, onModeChange, onClose, store }: Com
       const meta = TAB_META[tabId];
       const Icon = meta.Icon;
       const badge =
-        tabId === "approvals" && store.pendingApprovalsCount > 0
+        tabId === "todos" && store.activeTodosCount > 0
+          ? String(store.activeTodosCount)
+          : tabId === "approvals" && store.pendingApprovalsCount > 0
           ? String(store.pendingApprovalsCount)
           : tabId === "context" && store.pendingProposalsCount > 0
           ? String(store.pendingProposalsCount)
@@ -329,7 +324,7 @@ export function CommandPalette({ open, mode, onModeChange, onClose, store }: Com
         const targetItem = flatItems[activeIndex];
         if (!targetItem) return;
         e.preventDefault();
-        targetItem.onSelect({ shiftKey: e.shiftKey });
+        targetItem.onSelect();
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -366,7 +361,7 @@ export function CommandPalette({ open, mode, onModeChange, onClose, store }: Com
       rows: [
         { keys: ["Ctrl/⌘", "S"], desc: t("保存任务详情或上下文文档", "Save task drawer or context doc") },
         { keys: ["Ctrl/⌘", "Enter"], desc: t("弹窗提交 / 审批快捷批准", "Submit modal / quick approve") },
-        { keys: ["Shift", "Enter"], desc: t("命令面板会话打开 / 讨论换行", "Open task in Sessions / newline") },
+        { keys: ["Shift", "Enter"], desc: t("讨论输入框换行 / 审批补充推进", "Newline in discussions / supplement approval") },
       ],
     },
     {
@@ -469,7 +464,7 @@ export function CommandPalette({ open, mode, onModeChange, onClose, store }: Com
                               role="option"
                               aria-selected={isActive}
                               onMouseEnter={() => setActiveIndex(flatIdx)}
-                              onClick={() => item.onSelect({ shiftKey: false })}
+                              onClick={() => item.onSelect()}
                               className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 transition ${
                                 isActive
                                   ? "bg-indigo-500/12 text-zinc-900 dark:bg-indigo-500/20 dark:text-zinc-50"
@@ -496,23 +491,6 @@ export function CommandPalette({ open, mode, onModeChange, onClose, store }: Com
                               </div>
 
                               <div className="flex shrink-0 items-center gap-1.5">
-                                {item.secondaryLabel && item.onSecondary && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      item.onSecondary?.();
-                                    }}
-                                    title={t("在会话工作台打开 (Shift+Enter)", "Open in Sessions (Shift+Enter)")}
-                                    className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
-                                      isActive
-                                        ? "border-indigo-300/80 bg-white/80 text-indigo-700 hover:bg-white dark:border-indigo-500/40 dark:bg-zinc-900 dark:text-indigo-300"
-                                        : "border-zinc-200/80 text-zinc-500 hover:border-zinc-300 hover:text-zinc-800 dark:border-zinc-700 dark:text-zinc-400"
-                                    }`}
-                                  >
-                                    {item.secondaryLabel}
-                                  </button>
-                                )}
                                 {item.shortcut && (
                                   <kbd className="rounded-md border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
                                     {item.shortcut}
@@ -542,10 +520,6 @@ export function CommandPalette({ open, mode, onModeChange, onClose, store }: Com
                 <span className="inline-flex items-center gap-1">
                   <kbd className="rounded border border-zinc-200 bg-white px-1 font-mono dark:border-zinc-700 dark:bg-zinc-900">Enter</kbd>
                   {t("打开", "Open")}
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <kbd className="rounded border border-zinc-200 bg-white px-1 font-mono dark:border-zinc-700 dark:bg-zinc-900">Shift+Enter</kbd>
-                  {t("任务会话", "Task Session")}
                 </span>
               </div>
               <span className="inline-flex items-center gap-1 font-mono text-zinc-400">

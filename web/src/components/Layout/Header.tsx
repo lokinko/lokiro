@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, Link2, ListTodo, MessageSquare, MessagesSquare, Moon, MoreHorizontal, Pause, Play, Plug, Plus, RefreshCw, Settings2, ShieldCheck, Square, Sun, Zap,
+  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, Link2, ListTodo, MessageSquare, Moon, MoreHorizontal, Pause, Play, Plug, Plus, RefreshCw, Settings2, ShieldCheck, Square, Sun, Zap,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
@@ -55,7 +55,12 @@ export function Header({ store }: HeaderProps) {
 
   const primaryNavItems: NavItem[] = [
     { id: "board", label: t("任务板", "Board"), Icon: GitBranch },
-    { id: "sessions", label: t("会话", "Sessions"), Icon: MessagesSquare },
+    {
+      id: "todos",
+      label: t("待办", "To-Do"),
+      Icon: ListTodo,
+      badge: store.activeTodosCount > 0 ? store.activeTodosCount : undefined,
+    },
     {
       id: "approvals",
       label: t("审批", "Approvals"),
@@ -511,10 +516,10 @@ export function Header({ store }: HeaderProps) {
               >
                 <button
                   type="button"
-                  onClick={() => store.setActiveTab("sessions")}
+                  onClick={() => store.setActiveTab("board")}
                   title={t(
-                    `当前运行 #${liveOrPausedRun.id.slice(0, 8)} · ${runStatusLabel(liveOrPausedRun.status)}（点击查看会话）`,
-                    `Active run #${liveOrPausedRun.id.slice(0, 8)} · ${runStatusLabel(liveOrPausedRun.status)} (open Sessions)`
+                    `当前运行 #${liveOrPausedRun.id.slice(0, 8)} · ${runStatusLabel(liveOrPausedRun.status)}（点击查看任务板）`,
+                    `Active run #${liveOrPausedRun.id.slice(0, 8)} · ${runStatusLabel(liveOrPausedRun.status)} (open Board)`
                   )}
                   className="inline-flex items-center gap-1.5 rounded-full px-1.5 py-0.5 transition hover:bg-black/5 dark:hover:bg-white/10"
                 >

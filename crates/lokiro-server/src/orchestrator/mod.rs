@@ -493,6 +493,18 @@ pub fn spawn_orchestrator(state: AppState, mut cmd_rx: mpsc::Receiver<Orchestrat
                                 sweep_turbo_pending_approvals_for_run(&state_c, &run_id).await;
                             });
                         }
+                        Some(OrchestratorCommand::DispatchTodo { todo_id }) => {
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                dispatch_todo(&state_c, &todo_id).await;
+                            });
+                        }
+                        Some(OrchestratorCommand::CancelTodo { todo_id }) => {
+                            let state_c = state.clone();
+                            tokio::spawn(async move {
+                                cancel_todo_execution(&state_c, &todo_id).await;
+                            });
+                        }
                         Some(OrchestratorCommand::SweepDueSchedules) => {
                             if state.try_begin_scheduler_tick() {
                                 let state_c = state.clone();
@@ -772,4 +784,88 @@ pub(super) async fn cleanup_run_orchestrator_state(state: &AppState, run_id: &st
     }
     state.store.compact_memory().await;
     trim_process_memory(false);
+}
+
+/// Dispatches an automated background execution worker for a persisted To-Do item (`todo_id`)
+/// using [`execute_persisted_todo`] if not already in flight.
+pub async fn dispatch_todo(state: &AppState, todo_id: &str) {
+    let todo_id_owned = todo_id.to_string();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    {
+        let mut guard = state.in_flight_todos.lock().await;
+        if let Some(existing) = guard.get(&todo_id_owned) {
+            if !existing.is_finished() {
+                tracing::debug!(todo_id = %todo_id_owned, "skipping duplicate todo dispatch while worker is in flight");
+                return;
+            }
+            guard.remove(&todo_id_owned);
+        }
+
+        let state_c = state.clone();
+        let tid = todo_id_owned.clone();
+        let handle = tokio::spawn(async move {
+            if ready_rx.await.is_err() {
+                return;
+            }
+            let initial = match state_c.store.get_todo(&tid).await {
+                Ok(item) => item,
+                Err(err) => {
+                    tracing::warn!(todo_id = %tid, error = %err, "failed to load todo for background dispatch");
+                    state_c.finish_in_flight_todo(&tid).await;
+                    return;
+                }
+            };
+            if initial.status == lokiro_core::todo::TodoStatus::Cancelled {
+                state_c.finish_in_flight_todo(&tid).await;
+                return;
+            }
+
+            let meta_model = read_nonempty_json_str(&initial.metadata, "model");
+            let meta_effort = read_nonempty_json_str(&initial.metadata, "effort")
+                .and_then(|raw| raw.parse::<ReasoningEffort>().ok());
+            let use_mock = initial.preferred_provider == Some(AgentProvider::Mock);
+            let model_override = if initial.preferred_provider.is_some()
+                || meta_model.is_some()
+                || meta_effort.is_some()
+            {
+                Some(OrchestratorModelOverride {
+                    provider: initial.preferred_provider,
+                    model: meta_model,
+                    effort: meta_effort,
+                })
+            } else {
+                None
+            };
+
+            if let Err(err) = execute_persisted_todo(
+                &state_c,
+                &tid,
+                ExecutePersistedTodoOptions {
+                    workspace_target_override: None,
+                    model_override,
+                    use_mock,
+                },
+            )
+            .await
+            {
+                tracing::warn!(todo_id = %tid, error = %err, "background todo execution failed");
+            }
+            state_c.finish_in_flight_todo(&tid).await;
+        });
+
+        guard.insert(todo_id_owned, handle.abort_handle());
+    }
+
+    let _ = ready_tx.send(());
+}
+
+/// Aborts any in-flight background worker for `todo_id` and marks non-terminal rows as `cancelled`.
+pub async fn cancel_todo_execution(state: &AppState, todo_id: &str) {
+    let _ = state.abort_in_flight_todo(todo_id).await;
+    if let Ok(item) = state.store.get_todo(todo_id).await
+        && !item.status.is_terminal()
+    {
+        let _ = state.store.cancel_todo(todo_id, Some("cancelled")).await;
+    }
 }

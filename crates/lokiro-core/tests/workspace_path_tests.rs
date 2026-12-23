@@ -1,8 +1,10 @@
 use chrono::Utc;
 use lokiro_core::{
-    AgentProvider, AgentTransport, AntigravityProjectDescriptor, ApprovalPolicy, DiscoveryPolicy,
-    IsolationMode, ResolveWorkspaceResult, RunMode, TaskAuthorType, TaskNode, TaskSessionSummary, TaskStatus, WorkflowRun, Workspace, WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus,
-    WorkspaceSessionGroup, WorkspaceTaskCounts, default_workspace_name_from_path, normalize_workspace_root_path, workspace_path_key,
+    AgentProvider, AntigravityProjectDescriptor, IsolationMode, ResolveWorkspaceResult, RunMode,
+    TodoItem, TodoItemWithWorkspace, TodoPriority, TodoScheduleKind, TodoStatus,
+    TodoWorkspaceBinding, WorkflowRun, Workspace, WorkspaceAntigravityBinding,
+    WorkspaceProjectBindingStatus, default_workspace_name_from_path,
+    normalize_workspace_root_path, workspace_path_key,
 };
 use serde_json::json;
 
@@ -76,42 +78,98 @@ fn derives_default_workspace_name_from_basename() {
 }
 
 #[test]
-fn workspace_session_dtos_roundtrip_json_and_schema() {
+fn todo_item_and_workspace_dtos_roundtrip_json_and_schema() {
     let now = Utc::now();
     let ws = Workspace {
         id: "ws-1".to_string(), name: "lokiro".to_string(), root_path: "D:/workspace/lokiro".to_string(), description: None, default_isolation: IsolationMode::GitWorktree,
         default_run_mode: RunMode::Default, antigravity_project_id: Some("proj-lokiro".to_string()), created_at: now, updated_at: now,
     };
-    let task = TaskNode {
-        id: "task-1".to_string(), workspace_id: "ws-1".to_string(), title: "Implement sessions".to_string(), description: "Desc".to_string(), status: TaskStatus::Running,
-        priority: 10, isolation_mode: IsolationMode::GitWorktree, approval_policy: ApprovalPolicy::OnComplete, discovery_policy: DiscoveryPolicy::default(),
-        write_scope: vec!["crates/**".to_string()], read_scope: vec![], context_doc_ids: vec![], assigned_agent_id: Some("ag-1".to_string()),
-        preferred_provider: Some(AgentProvider::Antigravity), created_by_type: TaskAuthorType::Human, created_by_id: "human_director".to_string(), parent_task_id: None,
-        kanban_column: "running".to_string(), position_x: 0.0, position_y: 0.0, version: 1, metadata: json!({}), created_at: now, updated_at: now,
+
+    let todo = TodoItem {
+        id: "todo-1".to_string(),
+        workspace_id: Some("ws-1".to_string()),
+        title: "Triage nightly webhook alert".to_string(),
+        description: "Inspect failing alert payload and summarize root cause".to_string(),
+        source: "webhook".to_string(),
+        status: TodoStatus::Completed,
+        priority: TodoPriority::P0,
+        scheduled_at: Some(now),
+        cron_expr: Some("0 9 * * *".to_string()),
+        preferred_provider: Some(AgentProvider::Antigravity),
+        result_summary: Some("Root cause identified: stale cache token.".to_string()),
+        result_payload: json!({ "status": "ok", "actions_taken": ["checked logs"], "conversation_id": "conv-todo-1" }),
+        last_error: None,
+        linked_task_id: None,
+        linked_run_id: None,
+        metadata: json!({
+            "auto_run": true,
+            "event_payload": { "alert_id": "alrt-42", "severity": "high" },
+            "model": "gemini-pro-orchestrator-neon",
+            "effort": "high",
+            "schedule_kind": "cron",
+        }),
+        created_at: now,
+        updated_at: now,
+        executed_at: Some(now),
+        completed_at: Some(now),
     };
 
-    let group = WorkspaceSessionGroup {
-        workspace: ws.clone(), normalized_root_path: "D:/workspace/lokiro".to_string(), task_counts: WorkspaceTaskCounts { total: 3, active: 1, in_review: 1, done: 1, blocked: 0 }, active_run_id: Some("run-1".to_string()),
-        antigravity_project_id: Some("proj-lokiro".to_string()), host_antigravity_project_id: Some("proj-lokiro".to_string()),
-        host_workspace_root: Some("D:/workspace/lokiro".to_string()), project_binding_status: Some(WorkspaceProjectBindingStatus::Bound), project_binding_warning: None,
-        tasks: vec![TaskSessionSummary {
-            task, conversation_id: Some("conv-123".to_string()), conversation_state: Some("RUN_STATE_RUNNING".to_string()), phase: Some("executing".to_string()), active: true,
-            provider: Some(AgentProvider::Antigravity), transport: Some(AgentTransport::AntigravityConversation), model: Some("gemini-pro-orchestrator-neon".to_string()),
-            shared_conversation: true, shared_parent_task_id: Some("parent-1".to_string()), child_count: 2, pending_approvals: 1, latest_summary: Some("Working on path grouping".to_string()), last_activity_at: now,
-        }],
-    };
+    let raw = serde_json::to_string(&todo).unwrap();
+    let decoded: TodoItem = serde_json::from_str(&raw).unwrap();
+    assert_eq!(decoded, todo);
 
-    let raw = serde_json::to_string(&group).unwrap();
-    let decoded: WorkspaceSessionGroup = serde_json::from_str(&raw).unwrap();
-    assert_eq!(decoded, group);
+    // Defaults & priority ordering checks.
+    assert_eq!(TodoStatus::default(), TodoStatus::Pending);
+    assert!(!TodoStatus::Running.is_terminal());
+    assert!(TodoStatus::Completed.is_terminal());
+    assert!(TodoStatus::Failed.is_terminal());
+    assert!(TodoStatus::Cancelled.is_terminal());
+
+    assert_eq!(TodoPriority::default(), TodoPriority::P2);
+    assert!(TodoPriority::P0 < TodoPriority::P1);
+    assert!(TodoPriority::P1 < TodoPriority::P2);
+    assert!(TodoPriority::P2 < TodoPriority::P3);
+    assert_eq!(TodoPriority::P0.rank(), 0);
+    assert_eq!(TodoPriority::P3.rank(), 3);
+    assert_eq!(serde_json::from_str::<TodoPriority>("\"P0\"").unwrap(), TodoPriority::P0);
+    assert_eq!(serde_json::from_str::<TodoPriority>("\"p1\"").unwrap(), TodoPriority::P1);
+    assert_eq!("p2".parse::<TodoPriority>().unwrap(), TodoPriority::P2);
+    assert_eq!("cron".parse::<TodoScheduleKind>().unwrap(), TodoScheduleKind::Cron);
+
+    let minimal: TodoItem = serde_json::from_value(json!({
+        "id": "todo-min",
+        "title": "Quick note",
+        "created_at": now.to_rfc3339(),
+        "updated_at": now.to_rfc3339()
+    }))
+    .unwrap();
+    assert_eq!(minimal.source, "manual");
+    assert_eq!(minimal.status, TodoStatus::Pending);
+    assert_eq!(minimal.priority, TodoPriority::P2);
+    assert_eq!(minimal.workspace_id, None);
+    assert_eq!(minimal.result_payload, json!({}));
+    assert_eq!(minimal.metadata, json!({}));
+
+    let wrapped = TodoItemWithWorkspace::with_binding(
+        todo,
+        TodoWorkspaceBinding::from_workspace(&ws),
+    );
+    let wrapped_raw = serde_json::to_string(&wrapped).unwrap();
+    let wrapped_decoded: TodoItemWithWorkspace = serde_json::from_str(&wrapped_raw).unwrap();
+    assert_eq!(wrapped_decoded, wrapped);
 
     let resolved = ResolveWorkspaceResult { workspace: ws, created: true, normalized_root_path: "D:/workspace/lokiro".to_string() };
     let res_raw = serde_json::to_string(&resolved).unwrap();
     let res_decoded: ResolveWorkspaceResult = serde_json::from_str(&res_raw).unwrap();
     assert_eq!(res_decoded, resolved);
 
-    // Ensure JsonSchema generation works cleanly for all new DTOs.
-    let _ = schemars::schema_for!(WorkspaceSessionGroup);
+    // Ensure JsonSchema generation works cleanly for all active DTOs.
+    let _ = schemars::schema_for!(TodoItem);
+    let _ = schemars::schema_for!(TodoItemWithWorkspace);
+    let _ = schemars::schema_for!(TodoWorkspaceBinding);
+    let _ = schemars::schema_for!(TodoStatus);
+    let _ = schemars::schema_for!(TodoPriority);
+    let _ = schemars::schema_for!(TodoScheduleKind);
     let _ = schemars::schema_for!(ResolveWorkspaceResult);
     let _ = schemars::schema_for!(AntigravityProjectDescriptor);
     let _ = schemars::schema_for!(WorkspaceAntigravityBinding);

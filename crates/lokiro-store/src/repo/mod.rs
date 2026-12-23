@@ -306,4 +306,80 @@ impl Store {
     pub(super) fn broadcast_events(&self, events: Vec<AuditEvent>) {
         for ev in events { let _ = self.audit_tx.send(ev); }
     }
+
+    /// Transitions a [`lokiro_core::todo::TodoItem`] to `queued` (optionally overriding provider/model/effort)
+    /// and clears prior error/completion fields so it can be cleanly dispatched.
+    pub async fn mark_todo_queued(
+        &self,
+        todo_id: &str,
+        preferred_provider: Option<AgentProvider>,
+        model: Option<&str>,
+        effort: Option<ReasoningEffort>,
+    ) -> LokiroResult<lokiro_core::todo::TodoItem> {
+        let existing = self.get_todo(todo_id).await?;
+        if existing.status == lokiro_core::todo::TodoStatus::Running {
+            return Err(LokiroError::Conflict(format!("todo '{todo_id}' is already running")));
+        }
+
+        let mut next_meta = existing.metadata.clone();
+        let mut meta_changed = false;
+        let clean_model = model.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+        if clean_model.is_some() || effort.is_some() {
+            if !next_meta.is_object() {
+                next_meta = serde_json::json!({});
+            }
+            if let Some(obj) = next_meta.as_object_mut() {
+                if let Some(m) = clean_model {
+                    obj.insert("model".to_string(), serde_json::json!(m));
+                    meta_changed = true;
+                }
+                if let Some(e) = effort {
+                    obj.insert("effort".to_string(), serde_json::json!(e.as_str()));
+                    meta_changed = true;
+                }
+            }
+        }
+
+        self.update_todo(
+            todo_id,
+            TodoUpdatePatch {
+                status: Some(lokiro_core::todo::TodoStatus::Queued),
+                preferred_provider: preferred_provider.map(Some),
+                last_error: Some(None),
+                completed_at: Some(None),
+                metadata: meta_changed.then_some(next_meta),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Cancels a [`lokiro_core::todo::TodoItem`] (`status = cancelled`), recording optional `reason`
+    /// and stamping `completed_at`. Returns `Conflict` if the item is already `completed`.
+    pub async fn cancel_todo(
+        &self,
+        todo_id: &str,
+        reason: Option<&str>,
+    ) -> LokiroResult<lokiro_core::todo::TodoItem> {
+        let existing = self.get_todo(todo_id).await?;
+        if existing.status == lokiro_core::todo::TodoStatus::Completed {
+            return Err(LokiroError::Conflict(format!(
+                "todo '{todo_id}' already completed and cannot be cancelled"
+            )));
+        }
+        if existing.status == lokiro_core::todo::TodoStatus::Cancelled {
+            return Ok(existing);
+        }
+        let reason_opt = reason.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+        self.update_todo(
+            todo_id,
+            TodoUpdatePatch {
+                status: Some(lokiro_core::todo::TodoStatus::Cancelled),
+                last_error: reason_opt.map(Some),
+                completed_at: existing.completed_at.is_none().then(|| Some(Utc::now())),
+                ..Default::default()
+            },
+        )
+        .await
+    }
 }

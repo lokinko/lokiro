@@ -78,14 +78,14 @@ test("ConsoleTab validation, Alt+1..8 mapping, and URL tab/task query param pars
   assert.equal(isValidConsoleTab("approvals"), true);
   assert.equal(isValidConsoleTab("unknown_tab"), false);
 
-  assert.equal(normalizeConsoleTab("  SESSIONS  "), "sessions");
+  assert.equal(normalizeConsoleTab("  TODOS  "), "todos");
   assert.equal(normalizeConsoleTab("Replay"), "replay");
   assert.equal(normalizeConsoleTab("invalid"), null);
   assert.equal(normalizeConsoleTab(""), null);
   assert.equal(normalizeConsoleTab(null), null);
 
   assert.equal(resolveTabForDigitShortcut(1), "board");
-  assert.equal(resolveTabForDigitShortcut(2), "sessions");
+  assert.equal(resolveTabForDigitShortcut(2), "todos");
   assert.equal(resolveTabForDigitShortcut(4), "approvals");
   assert.equal(resolveTabForDigitShortcut(8), "replay");
   assert.equal(resolveTabForDigitShortcut(0), null);
@@ -115,10 +115,10 @@ test("workspaceSync URL deep-link helpers read and build workspace/tab/task para
   // Setting tab and task preserves workspace, extra query params, and hash
   assert.equal(
     buildConsoleUrl("http://127.0.0.1:7420/?workspace=ws-1&foo=bar#anchor", {
-      tab: "sessions",
+      tab: "todos",
       taskId: "task-abc",
     }),
-    "/?workspace=ws-1&foo=bar&tab=sessions&task=task-abc#anchor"
+    "/?workspace=ws-1&foo=bar&tab=todos&task=task-abc#anchor"
   );
 
   // Clearing taskId removes only ?task while keeping ?workspace and ?tab intact

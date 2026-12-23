@@ -9,7 +9,7 @@ import { useLokiroStore } from "./state/useLokiroStore";
 import { isEditableElement, resolveTabForDigitShortcut } from "./utils/keyboardNav";
 
 const RunConfirmModal = lazy(() => import("./components/BoardAndDag/RunConfirmModal").then((m) => ({ default: m.RunConfirmModal })));
-const WorkspaceSessionsView = lazy(() => import("./components/Sessions/WorkspaceSessionsView").then((m) => ({ default: m.WorkspaceSessionsView })));
+const TodoListView = lazy(() => import("./components/Todos/TodoListView").then((m) => ({ default: m.TodoListView })));
 const DashboardView = lazy(() => import("./components/Dashboard/DashboardView").then((m) => ({ default: m.DashboardView })));
 const MasterContextView = lazy(() => import("./components/Context/MasterContextView").then((m) => ({ default: m.MasterContextView })));
 const DiscussionView = lazy(() => import("./components/Discussion/DiscussionView").then((m) => ({ default: m.DiscussionView })));
@@ -83,7 +83,7 @@ export default function App() {
           <BoardAndDagWorkbench store={store} />
         ) : (
           <Suspense fallback={<LazyFallback label={t("加载视图中...", "Loading view...")} />}>
-            {store.activeTab === "sessions" && <WorkspaceSessionsView store={store} />}
+            {store.activeTab === "todos" && <TodoListView store={store} />}
             {store.activeTab === "dashboard" && <DashboardView store={store} />}
             {store.activeTab === "context" && <MasterContextView store={store} />}
             {store.activeTab === "discussions" && <DiscussionView store={store} />}

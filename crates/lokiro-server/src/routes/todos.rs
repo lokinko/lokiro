@@ -1,7 +1,7 @@
 use super::*;
 
 // =============================================================================
-// To-Do List & Workspace Binding REST API
+// To-Do List Intake, Workspace Binding, Auto-Execution & Result Return API
 // =============================================================================
 
 #[derive(Debug, Default, Deserialize)]
@@ -33,13 +33,24 @@ pub(super) struct TodoDetailQuery {
 pub(super) struct CreateTodoRequest {
     title: String,
     #[serde(default)]
-    description: String,
+    description: Option<String>,
     source: Option<String>,
     status: Option<TodoStatus>,
     priority: Option<TodoPriority>,
+    #[serde(default)]
+    auto_run: Option<bool>,
+    #[serde(default)]
+    event_payload: Option<Value>,
+    #[serde(default, alias = "next_run_at")]
     scheduled_at: Option<DateTime<Utc>>,
     cron_expr: Option<String>,
+    #[serde(default)]
+    schedule_kind: Option<TodoScheduleKind>,
     preferred_provider: Option<AgentProvider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<ReasoningEffort>,
     result_summary: Option<String>,
     result_payload: Option<Value>,
     #[serde(alias = "error_message")]
@@ -58,7 +69,7 @@ pub(super) struct CreateTodoRequest {
     refresh: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(super) struct UpdateTodoRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     workspace_id: Option<Option<String>>,
@@ -74,12 +85,20 @@ pub(super) struct UpdateTodoRequest {
     source: Option<String>,
     status: Option<TodoStatus>,
     priority: Option<TodoPriority>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    auto_run: Option<bool>,
+    event_payload: Option<Value>,
+    #[serde(default, alias = "next_run_at", deserialize_with = "deserialize_double_option")]
     scheduled_at: Option<Option<DateTime<Utc>>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     cron_expr: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
+    schedule_kind: Option<Option<TodoScheduleKind>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     preferred_provider: Option<Option<AgentProvider>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    effort: Option<Option<ReasoningEffort>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     result_summary: Option<Option<String>>,
     result_payload: Option<Value>,
@@ -92,7 +111,7 @@ pub(super) struct UpdateTodoRequest {
     metadata: Option<Value>,
     #[serde(default, alias = "started_at", deserialize_with = "deserialize_double_option")]
     executed_at: Option<Option<DateTime<Utc>>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, alias = "finished_at", deserialize_with = "deserialize_double_option")]
     completed_at: Option<Option<DateTime<Utc>>>,
     refresh: Option<bool>,
 }
@@ -150,6 +169,20 @@ pub(super) struct ExecuteTodoResponse {
     pub(super) normalized_root_path: Option<String>,
     pub(super) workspace_created: bool,
     pub(super) execution: orchestrator::TodoExecResult,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct RunTodoRequest {
+    preferred_provider: Option<AgentProvider>,
+    model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    refresh: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct CancelTodoRequest {
+    reason: Option<String>,
+    refresh: Option<bool>,
 }
 
 fn clean_opt_text(val: Option<&str>) -> Option<String> {
@@ -243,14 +276,45 @@ fn build_new_todo_item(req: &CreateTodoRequest, workspace_id: Option<String>) ->
         return Err(LokiroError::Validation("todo title must not be empty".into()).into());
     }
     let now = Utc::now();
-    let status = req.status.unwrap_or(TodoStatus::Pending);
+    let status = req.status.unwrap_or_else(|| {
+        if req.auto_run == Some(true) {
+            TodoStatus::Queued
+        } else {
+            TodoStatus::Pending
+        }
+    });
     let executed_at = (status == TodoStatus::Running).then_some(now);
     let completed_at = status.is_terminal().then_some(now);
+
+    let mut metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
+    if !metadata.is_object() {
+        metadata = json!({});
+    }
+    if let Some(obj) = metadata.as_object_mut() {
+        if let Some(auto_run) = req.auto_run {
+            obj.insert("auto_run".to_string(), json!(auto_run));
+        }
+        if let Some(ref payload) = req.event_payload
+            && !payload.is_null()
+        {
+            obj.insert("event_payload".to_string(), payload.clone());
+        }
+        if let Some(m) = clean_opt_text(req.model.as_deref()) {
+            obj.insert("model".to_string(), json!(m));
+        }
+        if let Some(e) = req.effort {
+            obj.insert("effort".to_string(), json!(e.as_str()));
+        }
+        if let Some(sk) = req.schedule_kind {
+            obj.insert("schedule_kind".to_string(), json!(sk.as_str()));
+        }
+    }
+
     Ok(TodoItem {
         id: Uuid::new_v4().to_string(),
         workspace_id,
         title: title.to_string(),
-        description: req.description.clone(),
+        description: req.description.clone().unwrap_or_default(),
         source: clean_opt_text(req.source.as_deref()).unwrap_or_else(|| "manual".to_string()),
         status,
         priority: req.priority.unwrap_or_default(),
@@ -262,7 +326,7 @@ fn build_new_todo_item(req: &CreateTodoRequest, workspace_id: Option<String>) ->
         last_error: clean_opt_text(req.last_error.as_deref()),
         linked_task_id: clean_opt_text(req.linked_task_id.as_deref()),
         linked_run_id: clean_opt_text(req.linked_run_id.as_deref()),
-        metadata: req.metadata.clone().unwrap_or_else(|| json!({})),
+        metadata,
         created_at: now,
         updated_at: now,
         executed_at,
@@ -331,6 +395,12 @@ pub(super) async fn create_todo(
 
     let item = build_new_todo_item(&req, resolved_ws.as_ref().map(|w| w.id.clone()))?;
     let saved = state.store.create_todo(item).await?;
+    if req.auto_run == Some(true) {
+        let _ = state
+            .orchestrator_tx
+            .send(OrchestratorCommand::DispatchTodo { todo_id: saved.id.clone() })
+            .await;
+    }
     let enriched = enrich_todo_item(
         &state,
         saved,
@@ -398,6 +468,12 @@ pub(super) async fn create_workspace_todo(
     }
     let item = build_new_todo_item(&req, Some(ws.id.clone()))?;
     let saved = state.store.create_todo(item).await?;
+    if req.auto_run == Some(true) {
+        let _ = state
+            .orchestrator_tx
+            .send(OrchestratorCommand::DispatchTodo { todo_id: saved.id.clone() })
+            .await;
+    }
     let enriched =
         enrich_todo_item(&state, saved, Some(&ws), req.refresh.unwrap_or(false)).await?;
     Ok((StatusCode::CREATED, Json(enriched)))
@@ -419,7 +495,7 @@ pub(super) async fn update_todo(
     Json(req): Json<UpdateTodoRequest>,
 ) -> ApiResult<Json<TodoItemWithWorkspace>> {
     // Ensure todo exists before resolving/creating any workspace from working_path.
-    let _existing = state.store.get_todo(&todo_id).await?;
+    let existing = state.store.get_todo(&todo_id).await?;
 
     let mut known_workspace: Option<Workspace> = None;
     let workspace_id_patch = if let Some(ref raw_path) = req.working_path {
@@ -449,6 +525,51 @@ pub(super) async fn update_todo(
         req.workspace_id
     };
 
+    let has_meta_extras = req.auto_run.is_some()
+        || req.event_payload.is_some()
+        || req.model.is_some()
+        || req.effort.is_some()
+        || req.schedule_kind.is_some();
+    let merged_metadata = if req.metadata.is_some() || has_meta_extras {
+        let mut meta = req.metadata.unwrap_or_else(|| existing.metadata.clone());
+        if !meta.is_object() {
+            meta = json!({});
+        }
+        if let Some(obj) = meta.as_object_mut() {
+            if let Some(auto_run) = req.auto_run {
+                obj.insert("auto_run".to_string(), json!(auto_run));
+            }
+            if let Some(payload) = req.event_payload {
+                if payload.is_null() {
+                    obj.remove("event_payload");
+                } else {
+                    obj.insert("event_payload".to_string(), payload);
+                }
+            }
+            if let Some(model_opt) = req.model {
+                match clean_opt_text(model_opt.as_deref()) {
+                    Some(m) => { obj.insert("model".to_string(), json!(m)); }
+                    None => { obj.remove("model"); }
+                }
+            }
+            if let Some(effort_opt) = req.effort {
+                match effort_opt {
+                    Some(e) => { obj.insert("effort".to_string(), json!(e.as_str())); }
+                    None => { obj.remove("effort"); }
+                }
+            }
+            if let Some(sk_opt) = req.schedule_kind {
+                match sk_opt {
+                    Some(sk) => { obj.insert("schedule_kind".to_string(), json!(sk.as_str())); }
+                    None => { obj.remove("schedule_kind"); }
+                }
+            }
+        }
+        Some(meta)
+    } else {
+        None
+    };
+
     let patch = TodoUpdatePatch {
         workspace_id: workspace_id_patch,
         title: req.title,
@@ -464,7 +585,7 @@ pub(super) async fn update_todo(
         last_error: req.last_error,
         linked_task_id: req.linked_task_id,
         linked_run_id: req.linked_run_id,
-        metadata: req.metadata,
+        metadata: merged_metadata,
         executed_at: req.executed_at,
         completed_at: req.completed_at,
     };
@@ -484,8 +605,54 @@ pub(super) async fn delete_todo(
     State(state): State<AppState>,
     AxumPath(todo_id): AxumPath<String>,
 ) -> ApiResult<StatusCode> {
+    let _ = state.abort_in_flight_todo(&todo_id).await;
     let _ = state.store.delete_todo(&todo_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn run_todo(
+    State(state): State<AppState>,
+    AxumPath(todo_id): AxumPath<String>,
+    body: Option<Json<RunTodoRequest>>,
+) -> ApiResult<Json<TodoItemWithWorkspace>> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    if state.is_todo_in_flight(&todo_id).await {
+        return Err(LokiroError::Conflict(format!("todo '{todo_id}' is already executing")).into());
+    }
+    let queued = state
+        .store
+        .mark_todo_queued(
+            &todo_id,
+            req.preferred_provider,
+            req.model.as_deref(),
+            req.effort,
+        )
+        .await?;
+    let _ = state
+        .orchestrator_tx
+        .send(OrchestratorCommand::DispatchTodo { todo_id: queued.id.clone() })
+        .await;
+    let enriched = enrich_todo_item(&state, queued, None, req.refresh.unwrap_or(false)).await?;
+    Ok(Json(enriched))
+}
+
+pub(super) async fn cancel_todo(
+    State(state): State<AppState>,
+    AxumPath(todo_id): AxumPath<String>,
+    body: Option<Json<CancelTodoRequest>>,
+) -> ApiResult<Json<TodoItemWithWorkspace>> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let cancelled = state
+        .store
+        .cancel_todo(&todo_id, req.reason.as_deref())
+        .await?;
+    let _ = state.abort_in_flight_todo(&todo_id).await;
+    let _ = state
+        .orchestrator_tx
+        .send(OrchestratorCommand::CancelTodo { todo_id: cancelled.id.clone() })
+        .await;
+    let enriched = enrich_todo_item(&state, cancelled, None, req.refresh.unwrap_or(false)).await?;
+    Ok(Json(enriched))
 }
 
 pub(super) async fn bind_todo_workspace(

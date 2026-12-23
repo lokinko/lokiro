@@ -17,9 +17,11 @@ pub(super) use lokiro_core::{
     AgentInfo, AgentProvider, AgentTransport, AntigravityProjectDescriptor, ApprovalPolicy, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan, CompilerDiagnostic,
     ConnectorProfile, ContextPatchProposal, DashboardQueryOptions, DashboardSnapshot, DiagnosticSeverity, DiscoveryPolicy, DiscussionChannel, DiscussionMessage, EdgeKind, FileLease,
     IsolationMode, LlmUsageRecord, LokiroError, MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, PatchStatus, ReasoningEffort, RunMode, RunStatus, RunStep, SenderType,
-    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, TodoItem, TodoItemWithWorkspace, TodoPriority, TodoStatus, TodoWorkspaceBinding, WorkflowRun, Workspace, WorkspaceAntigravityBinding,
-    WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs, read_nonempty_json_str,
+    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, TodoItemWithWorkspace, TodoWorkspaceBinding, WorkflowRun, Workspace, WorkspaceAntigravityBinding,
+    WorkspaceProjectBindingStatus, build_dashboard_snapshot, compile_workflow_with_docs,
 };
+pub(super) use lokiro_core::model::TodoScheduleKind;
+pub(super) use lokiro_core::todo::{TodoItem, TodoPriority, TodoStatus};
 pub(super) use lokiro_runtime::{
     ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS, AntigravityConnector,
     DEFAULT_CODEX_API_MODEL, DEFAULT_GEMINI_MODEL, antigravity_tier_for_effort, detect_local_runtimes, is_standalone_antigravity_project_id,
@@ -70,7 +72,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/fs/pick-directory", post(pick_directory))
         .route("/api/v1/workspaces", get(list_workspaces).post(create_workspace))
         .route("/api/v1/workspaces/resolve", post(resolve_workspace))
-        .route("/api/v1/workspaces/sessions", get(list_workspace_sessions))
         .route("/api/v1/workspaces/summaries", get(list_workspace_summaries))
         .route("/api/v1/workspaces/{id}", get(get_workspace).patch(update_workspace))
         .route("/api/v1/workspaces/{id}/antigravity-project/resolve", post(resolve_workspace_antigravity_project))
@@ -92,8 +93,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/tasks/{task_id}/schedule/trigger", post(trigger_task_schedule_handler))
         .route("/api/v1/schedules/validate", post(validate_schedule_handler))
         .route("/api/v1/tasks/{task_id}/context-packet", get(get_task_context_packet))
-        .route("/api/v1/tasks/{task_id}/session", get(get_task_session))
-        .route("/api/v1/tasks/{task_id}/session/message", post(post_task_session_message))
         .route("/api/v1/tasks/{parent_task_id}/subtasks", post(create_subtask))
         .route("/api/v1/tasks/{task_id}/decompose", post(decompose_task))
         .route("/api/v1/workspaces/{id}/tasks/decompose-batch", post(decompose_tasks_batch))
@@ -141,6 +140,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/todos/{todo_id}", get(get_todo).patch(update_todo).delete(delete_todo))
         .route("/api/v1/todos/{todo_id}/bind-workspace", post(bind_todo_workspace))
         .route("/api/v1/todos/{todo_id}/execute", post(execute_todo))
+        .route("/api/v1/todos/{todo_id}/run", post(run_todo))
+        .route("/api/v1/todos/{todo_id}/cancel", post(cancel_todo))
         .route("/api/v1/workspaces/{id}/todos", get(list_workspace_todos).post(create_workspace_todo))
 }
 
