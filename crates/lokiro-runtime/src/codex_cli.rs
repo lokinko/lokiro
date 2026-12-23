@@ -1,28 +1,704 @@
 //! 100% ToS-compliant local official Codex CLI adapters (`codex exec` & `codex app-server`).
 
+use std::path::Path;
 use std::process::Stdio;
-use std::time::Instant;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::ChildStdin;
 use tokio::sync::mpsc;
 
 use lokiro_core::{
     AgentProvider, AgentTransport, ApprovalKind, ApprovalPolicy, IsolationMode, LlmUsageStats,
     LokiroError, LokiroResult, ReasoningEffort, estimate_tokens, extract_usage_from_json,
-    read_first_nonempty_json_str, read_nonempty_json_str,
+    read_first_nonempty_json_str, read_nonempty_json_str, truncate_utf8_bytes,
 };
 
 use crate::adapter::{
     AdapterEvent, ApprovalDecision, BoxFuture, CancelRegistry, EventSink, ExecutionContext,
     ExecutionOutcome, RuntimeAdapter, RuntimeApprovalRequest, RuntimeHealth, SessionContinuation,
-    detect_local_runtimes, extract_json_error_message, finalize_usage_stats,
-    insert_conversation_id, run_streaming_cli_child, strip_system_prefix,
+    build_resolved_command, command_for_resolved_path, detect_local_runtimes,
+    extract_json_error_message, finalize_usage_stats, find_binary_in_path, insert_conversation_id,
+    resolve_binary_path, run_streaming_cli_child, strip_system_prefix,
 };
-use crate::non_empty_trimmed;
+use crate::{TtlCache, non_empty_trimmed};
+
+const CODEX_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
+const CODEX_DISCOVERY_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(6);
+const CODEX_DISCOVERY_LOGIN_STATUS_TIMEOUT: Duration = Duration::from_secs(4);
+const CODEX_MODEL_LIST_MAX_PAGES: usize = 5;
+
+/// Redacted local Codex CLI authentication / subscription status (never stores tokens or PII).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CodexSubscriptionStatus {
+    pub authenticated: bool,
+    /// Account auth type from v2 `account/read`: `"chatgpt"`, `"apiKey"`, `"amazonBedrock"`, `"gcp"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_type: Option<String>,
+    /// Subscription plan tier for ChatGPT accounts (e.g. `"plus"`, `"pro"`, `"team"`, `"enterprise"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_type: Option<String>,
+    /// Display name of the selected ChatGPT workspace, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    pub requires_openai_auth: bool,
+    /// Discovery source: `"app_server"`, `"login_status"`, or `"unavailable"`.
+    pub source: String,
+}
+
+impl CodexSubscriptionStatus {
+    pub fn unavailable() -> Self {
+        Self {
+            authenticated: false,
+            auth_type: None,
+            plan_type: None,
+            workspace_name: None,
+            requires_openai_auth: true,
+            source: "unavailable".to_string(),
+        }
+    }
+
+    /// Returns a human-readable, strictly redacted summary suitable for connector status displays.
+    pub fn detail_summary(&self) -> String {
+        if !self.authenticated {
+            return if self.source == "unavailable" {
+                "Official Codex CLI / App-Server".to_string()
+            } else {
+                "Official Codex CLI / App-Server (Not signed in; run `codex login`)".to_string()
+            };
+        }
+        match self.auth_type.as_deref() {
+            Some("chatgpt") => {
+                let plan_label = self
+                    .plan_type
+                    .as_deref()
+                    .and_then(non_empty_trimmed)
+                    .map(format_codex_plan_label);
+                let ws_label = self.workspace_name.as_deref().and_then(non_empty_trimmed);
+                match (plan_label, ws_label) {
+                    (Some(plan), Some(ws)) => {
+                        format!("Official Codex CLI / App-Server (ChatGPT {plan} — {ws})")
+                    }
+                    (Some(plan), None) => {
+                        format!("Official Codex CLI / App-Server (ChatGPT {plan})")
+                    }
+                    (None, Some(ws)) => {
+                        format!("Official Codex CLI / App-Server (ChatGPT — {ws})")
+                    }
+                    (None, None) => {
+                        "Official Codex CLI / App-Server (ChatGPT subscription)".to_string()
+                    }
+                }
+            }
+            Some("apiKey") => "Official Codex CLI / App-Server (API Key auth)".to_string(),
+            Some("amazonBedrock") => "Official Codex CLI / App-Server (Amazon Bedrock)".to_string(),
+            Some("gcp") => "Official Codex CLI / App-Server (GCP Vertex AI)".to_string(),
+            Some(other) => format!("Official Codex CLI / App-Server ({other})"),
+            None => "Official Codex CLI / App-Server (Authenticated)".to_string(),
+        }
+    }
+}
+
+fn format_codex_plan_label(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "free" => "Free".into(),
+        "go" => "Go".into(),
+        "plus" => "Plus".into(),
+        "pro" => "Pro".into(),
+        "prolite" => "Pro Lite".into(),
+        "promax" => "Pro Max".into(),
+        "team" => "Team".into(),
+        "business" => "Business".into(),
+        "enterprise" => "Enterprise".into(),
+        "edu" => "Edu".into(),
+        "edu_plus" => "Edu Plus".into(),
+        "edu_pro" => "Edu Pro".into(),
+        _ => raw.to_string(),
+    }
+}
+
+/// Reasoning effort option advertised by a model in v2 `model/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexReasoningEffortOption {
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Service tier advertised by a model in v2 `model/list` (e.g. `priority` / Fast).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexModelServiceTier {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Model entry discovered live from `codex app-server --stdio` JSON-RPC v2 `model/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexDiscoveredModel {
+    pub id: String,
+    pub model: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub supported_reasoning_efforts: Vec<CodexReasoningEffortOption>,
+    #[serde(default)]
+    pub service_tiers: Vec<CodexModelServiceTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<String>,
+}
+
+impl CodexDiscoveredModel {
+    pub fn parsed_default_effort(&self) -> Option<ReasoningEffort> {
+        self.default_reasoning_effort.as_deref().and_then(parse_codex_reasoning_effort)
+    }
+
+    pub fn parsed_supported_efforts(&self) -> Vec<ReasoningEffort> {
+        let mut out = Vec::new();
+        for opt in &self.supported_reasoning_efforts {
+            if let Some(eff) = parse_codex_reasoning_effort(&opt.reasoning_effort)
+                && !out.contains(&eff)
+            {
+                out.push(eff);
+            }
+        }
+        out
+    }
+}
+
+/// Combined cached snapshot from a single ToS-compliant `codex app-server --stdio` discovery probe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexDiscoverySnapshot {
+    pub subscription: CodexSubscriptionStatus,
+    #[serde(default)]
+    pub models: Vec<CodexDiscoveredModel>,
+}
+
+impl CodexDiscoverySnapshot {
+    pub fn unavailable() -> Self {
+        Self { subscription: CodexSubscriptionStatus::unavailable(), models: Vec::new() }
+    }
+}
+
+fn codex_discovery_cache() -> &'static TtlCache<String, CodexDiscoverySnapshot> {
+    static CACHE: OnceLock<TtlCache<String, CodexDiscoverySnapshot>> = OnceLock::new();
+    CACHE.get_or_init(|| TtlCache::new(16))
+}
+
+/// Maps a Codex v2 reasoning effort string (e.g. `"low"`, `"xhigh"`, `"max"`, `"ultra"`) to [`ReasoningEffort`].
+pub fn parse_codex_reasoning_effort(raw: &str) -> Option<ReasoningEffort> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "none" => Some(ReasoningEffort::Minimal),
+        "low" => Some(ReasoningEffort::Low),
+        "medium" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        "xhigh" => Some(ReasoningEffort::XHigh),
+        "max" | "ultra" => Some(ReasoningEffort::Max),
+        _ => None,
+    }
+}
+
+/// Parses a Codex App-Server v2 `account/read` (`GetAccountResponse`) JSON payload into a strictly
+/// redacted [`CodexSubscriptionStatus`] (never extracts or retains tokens, emails, or account IDs).
+pub fn parse_codex_account_response(result: &Value) -> CodexSubscriptionStatus {
+    let requires_openai_auth = result
+        .get("requiresOpenaiAuth")
+        .or_else(|| result.get("requires_openai_auth"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let account = result.get("account").filter(|v| v.is_object());
+    let Some(account) = account else {
+        return CodexSubscriptionStatus {
+            authenticated: false,
+            auth_type: None,
+            plan_type: None,
+            workspace_name: None,
+            requires_openai_auth,
+            source: "app_server".to_string(),
+        };
+    };
+
+    let auth_type = account
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(non_empty_trimmed)
+        .map(ToString::to_string);
+    let plan_type = account
+        .get("planType")
+        .or_else(|| account.get("plan_type"))
+        .and_then(Value::as_str)
+        .and_then(non_empty_trimmed)
+        .map(ToString::to_string);
+    let workspace_name = account
+        .get("workspaceName")
+        .or_else(|| account.get("workspace_name"))
+        .and_then(Value::as_str)
+        .and_then(non_empty_trimmed)
+        .map(ToString::to_string);
+
+    CodexSubscriptionStatus {
+        authenticated: auth_type.is_some(),
+        auth_type,
+        plan_type,
+        workspace_name,
+        requires_openai_auth,
+        source: "app_server".to_string(),
+    }
+}
+
+/// Parses `codex login status` CLI output as a graceful fallback when `app-server` probing fails.
+pub fn parse_codex_login_status(output: &str, exit_success: bool) -> CodexSubscriptionStatus {
+    let lower = output.trim().to_ascii_lowercase();
+    if !exit_success || lower.is_empty() || lower.contains("not logged in") || lower.contains("logged out") {
+        return CodexSubscriptionStatus {
+            authenticated: false,
+            auth_type: None,
+            plan_type: None,
+            workspace_name: None,
+            requires_openai_auth: true,
+            source: "login_status".to_string(),
+        };
+    }
+    let auth_type = if lower.contains("chatgpt") {
+        Some("chatgpt".to_string())
+    } else if lower.contains("api key") || lower.contains("apikey") {
+        Some("apiKey".to_string())
+    } else if lower.contains("bedrock") {
+        Some("amazonBedrock".to_string())
+    } else if lower.contains("gcp") || lower.contains("vertex") {
+        Some("gcp".to_string())
+    } else {
+        None
+    };
+    let authenticated = auth_type.is_some() || lower.contains("logged in");
+    CodexSubscriptionStatus {
+        authenticated,
+        auth_type,
+        plan_type: None,
+        workspace_name: None,
+        requires_openai_auth: true,
+        source: "login_status".to_string(),
+    }
+}
+
+/// Parses a Codex App-Server v2 `model/list` (`ModelListResponse`) JSON payload.
+pub fn parse_codex_model_list_response(result: &Value) -> Vec<CodexDiscoveredModel> {
+    let Some(items) = result.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let model = item
+            .get("model")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .and_then(non_empty_trimmed);
+        let Some(model) = model else { continue };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(non_empty_trimmed)
+            .unwrap_or(model)
+            .to_string();
+        let display_name = item
+            .get("displayName")
+            .or_else(|| item.get("display_name"))
+            .and_then(Value::as_str)
+            .and_then(non_empty_trimmed)
+            .unwrap_or(model)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let is_default = item
+            .get("isDefault")
+            .or_else(|| item.get("is_default"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let hidden = item.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+        let default_reasoning_effort = item
+            .get("defaultReasoningEffort")
+            .or_else(|| item.get("default_reasoning_effort"))
+            .and_then(Value::as_str)
+            .and_then(non_empty_trimmed)
+            .map(ToString::to_string);
+
+        let supported_reasoning_efforts = item
+            .get("supportedReasoningEfforts")
+            .or_else(|| item.get("supported_reasoning_efforts"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| {
+                        if let Some(s) = entry.as_str().and_then(non_empty_trimmed) {
+                            return Some(CodexReasoningEffortOption {
+                                reasoning_effort: s.to_string(),
+                                description: String::new(),
+                            });
+                        }
+                        let effort = entry
+                            .get("reasoningEffort")
+                            .or_else(|| entry.get("reasoning_effort"))
+                            .and_then(Value::as_str)
+                            .and_then(non_empty_trimmed)?;
+                        let desc = entry
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_string();
+                        Some(CodexReasoningEffortOption {
+                            reasoning_effort: effort.to_string(),
+                            description: desc,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let service_tiers = item
+            .get("serviceTiers")
+            .or_else(|| item.get("service_tiers"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|tier| {
+                        let tid = tier.get("id").and_then(Value::as_str).and_then(non_empty_trimmed)?;
+                        let name = tier
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .and_then(non_empty_trimmed)
+                            .unwrap_or(tid);
+                        let desc = tier
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_string();
+                        Some(CodexModelServiceTier {
+                            id: tid.to_string(),
+                            name: name.to_string(),
+                            description: desc,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let upgrade = item
+            .get("upgrade")
+            .and_then(Value::as_str)
+            .and_then(non_empty_trimmed)
+            .map(ToString::to_string)
+            .or_else(|| {
+                item.get("upgradeInfo")
+                    .or_else(|| item.get("upgrade_info"))
+                    .and_then(|u| u.get("model"))
+                    .and_then(Value::as_str)
+                    .and_then(non_empty_trimmed)
+                    .map(ToString::to_string)
+            });
+
+        out.push(CodexDiscoveredModel {
+            id,
+            model: model.to_string(),
+            display_name,
+            description,
+            is_default,
+            hidden,
+            default_reasoning_effort,
+            supported_reasoning_efforts,
+            service_tiers,
+            upgrade,
+        });
+    }
+    out
+}
+
+async fn probe_codex_login_status_fallback(resolved_bin: &Path) -> Option<CodexSubscriptionStatus> {
+    let out = tokio::time::timeout(
+        CODEX_DISCOVERY_LOGIN_STATUS_TIMEOUT,
+        command_for_resolved_path(resolved_bin)
+            .args(["login", "status"])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = if !stdout.trim().is_empty() {
+        stdout.into_owned()
+    } else {
+        stderr.into_owned()
+    };
+    Some(parse_codex_login_status(&combined, out.status.success()))
+}
+
+async fn probe_codex_via_app_server(
+    resolved_bin: &Path,
+) -> LokiroResult<(Option<CodexSubscriptionStatus>, Vec<CodexDiscoveredModel>)> {
+    let mut child = command_for_resolved_path(resolved_bin)
+        .args(["app-server", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| {
+            LokiroError::Runtime(format!(
+                "failed to spawn '{} app-server --stdio' for discovery: {err}",
+                resolved_bin.display()
+            ))
+        })?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| LokiroError::Runtime("codex discovery stdin unavailable".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| LokiroError::Runtime("codex discovery stdout unavailable".into()))?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let init_req = build_codex_initialize_request();
+    let initialized_notif = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
+    write_jsonrpc_line(&mut stdin, &init_req).await?;
+    let _ = wait_for_response(&mut lines, &Value::from(1)).await?;
+    write_jsonrpc_line(&mut stdin, &initialized_notif).await?;
+
+    let account_req_id: i64 = 2;
+    let mut models_req_id: i64 = 3;
+    write_jsonrpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": account_req_id,
+            "method": "account/read",
+            "params": { "refreshToken": false }
+        }),
+    )
+    .await?;
+    write_jsonrpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": models_req_id,
+            "method": "model/list",
+            "params": { "includeHidden": false }
+        }),
+    )
+    .await?;
+
+    let mut subscription: Option<CodexSubscriptionStatus> = None;
+    let mut models: Vec<CodexDiscoveredModel> = Vec::new();
+    let mut account_done = false;
+    let mut models_done = false;
+    let mut pages_fetched: usize = 1;
+
+    while !(account_done && models_done) {
+        let Some(line) = lines.next_line().await.map_err(|err| {
+            LokiroError::Runtime(format!("error reading codex discovery stdout: {err}"))
+        })?
+        else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(frame) = parse_jsonrpc_frame(&line) else {
+            continue;
+        };
+        match frame {
+            JsonRpcFrame::Response { id, result, error } => {
+                if id == Value::from(account_req_id) {
+                    if error.is_none()
+                        && let Some(ref res) = result
+                    {
+                        subscription = Some(parse_codex_account_response(res));
+                    }
+                    account_done = true;
+                } else if id == Value::from(models_req_id) {
+                    if error.is_none()
+                        && let Some(ref res) = result
+                    {
+                        for m in parse_codex_model_list_response(res) {
+                            if !models.iter().any(|existing| existing.id == m.id) {
+                                models.push(m);
+                            }
+                        }
+                        let next_cursor = res
+                            .get("nextCursor")
+                            .or_else(|| res.get("next_cursor"))
+                            .and_then(Value::as_str)
+                            .and_then(non_empty_trimmed);
+                        if let Some(cursor) = next_cursor
+                            && pages_fetched < CODEX_MODEL_LIST_MAX_PAGES
+                        {
+                            pages_fetched += 1;
+                            models_req_id += 1;
+                            write_jsonrpc_line(
+                                &mut stdin,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": models_req_id,
+                                    "method": "model/list",
+                                    "params": { "cursor": cursor, "includeHidden": false }
+                                }),
+                            )
+                            .await?;
+                        } else {
+                            models_done = true;
+                        }
+                    } else {
+                        models_done = true;
+                    }
+                }
+            }
+            JsonRpcFrame::ServerRequest { id, method, .. } => {
+                let _ = write_jsonrpc_line(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("unsupported discovery request: {method}") }
+                    }),
+                )
+                .await;
+            }
+            JsonRpcFrame::Notification { .. } => {}
+        }
+    }
+
+    drop(stdin);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    Ok((subscription, models))
+}
+
+/// Probes local Codex subscription status and available models via `codex app-server --stdio`
+/// JSON-RPC v2 (`account/read` + `model/list`), cached for 60s unless `force_refresh` is true.
+///
+/// 100% ToS-compliant: never reads auth files or extracts OAuth tokens; gracefully falls back to
+/// `codex login status` and empty model list when `app-server` is unavailable or unauthenticated.
+pub async fn probe_codex_discovery(force_refresh: bool) -> CodexDiscoverySnapshot {
+    probe_codex_discovery_with_bin("codex", force_refresh).await
+}
+
+/// Same as [`probe_codex_discovery`] targeting an explicit Codex binary name or path.
+pub async fn probe_codex_discovery_with_bin(
+    codex_bin: &str,
+    force_refresh: bool,
+) -> CodexDiscoverySnapshot {
+    let bin_owned = codex_bin.to_string();
+    let resolved_opt = tokio::task::spawn_blocking(move || {
+        let p = Path::new(&bin_owned);
+        if p.is_absolute() || bin_owned.contains('/') || bin_owned.contains('\\') {
+            let resolved = resolve_binary_path(&bin_owned);
+            resolved.is_file().then_some(resolved)
+        } else {
+            find_binary_in_path(&bin_owned)
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(resolved) = resolved_opt else {
+        return CodexDiscoverySnapshot::unavailable();
+    };
+
+    let cache_key = resolved.to_string_lossy().into_owned();
+    if !force_refresh
+        && let Some(cached) = codex_discovery_cache().get(&cache_key, CODEX_DISCOVERY_CACHE_TTL)
+    {
+        return cached;
+    }
+
+    let (sub_opt, models) = match tokio::time::timeout(
+        CODEX_DISCOVERY_APP_SERVER_TIMEOUT,
+        probe_codex_via_app_server(&resolved),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        _ => (None, Vec::new()),
+    };
+
+    let subscription = match sub_opt {
+        Some(sub) => sub,
+        None => probe_codex_login_status_fallback(&resolved)
+            .await
+            .unwrap_or_else(CodexSubscriptionStatus::unavailable),
+    };
+
+    let snapshot = CodexDiscoverySnapshot { subscription, models };
+    codex_discovery_cache().insert(cache_key, snapshot.clone(), CODEX_DISCOVERY_CACHE_TTL);
+    snapshot
+}
+
+/// Returns the cached, redacted local Codex subscription/auth status (bypassing cache when `force_refresh` is true).
+pub async fn probe_codex_subscription(force_refresh: bool) -> CodexSubscriptionStatus {
+    probe_codex_discovery(force_refresh).await.subscription
+}
+
+/// Returns the cached live Codex model list from `codex app-server --stdio` `model/list` (empty when unavailable/unauthenticated).
+pub async fn discover_codex_models(force_refresh: bool) -> Vec<CodexDiscoveredModel> {
+    probe_codex_discovery(force_refresh).await.models
+}
+
+fn is_inside_git_repo(dir: &Path) -> bool {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(dir)
+    } else {
+        dir.to_path_buf()
+    };
+    abs.ancestors().any(|anc| anc.join(".git").exists())
+}
+
+fn codex_approval_policy(policy: ApprovalPolicy) -> &'static str {
+    match policy {
+        ApprovalPolicy::None => "never",
+        _ => "on-request",
+    }
+}
+
+fn build_codex_initialize_request() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "lokiro",
+                "title": "Lokiro Orchestrator",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": {
+                "experimentalApi": false,
+            }
+        }
+    })
+}
 
 fn sandbox_for(isolation: IsolationMode) -> &'static str {
     match isolation {
@@ -159,6 +835,9 @@ impl CodexExecAdapter {
                 sandbox_for(ctx.task.isolation_mode).into(),
             ]),
         }
+        if !is_inside_git_repo(&ctx.working_dir) {
+            args.push("--skip-git-repo-check".into());
+        }
         if let Some(model) = ctx.model.as_deref().and_then(non_empty_trimmed) {
             args.extend(["--model".into(), model.into()]);
         }
@@ -184,7 +863,8 @@ impl CodexExecAdapter {
         if let Some(ref cont) = ctx.session_continuation {
             args.push(cont.session_id().to_string());
         }
-        args.push(Self::compose_prompt(ctx));
+        // Deliver prompt over stdin (`-`) to avoid Windows cmd.exe 8,191-char / newline limits.
+        args.push("-".to_string());
         args
     }
 
@@ -330,9 +1010,10 @@ impl CodexExecAdapter {
         include_subagent_config: bool,
     ) -> LokiroResult<ExecutionOutcome> {
         let started_at = Instant::now();
-        let mut cmd = Command::new(&self.codex_bin);
+        let mut cmd = build_resolved_command(&self.codex_bin);
         cmd.args(Self::build_args_with_subagent_config(ctx, include_subagent_config))
             .current_dir(&ctx.working_dir);
+        let prompt = Self::compose_prompt(ctx);
         let stream = run_streaming_cli_child(
             cmd,
             &self.codex_bin,
@@ -342,6 +1023,7 @@ impl CodexExecAdapter {
             &self.cancellations,
             false,
             false,
+            Some(prompt),
             Self::parse_jsonl_line,
         )
         .await?;
@@ -448,17 +1130,39 @@ pub fn parse_codex_approval_request(id: &Value, method: &str, params: &Value) ->
     let kind = match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => ApprovalKind::CommandExecution,
         "item/fileChange/requestApproval" | "applyPatchApproval" => ApprovalKind::FileConflictOverride,
+        "item/permissions/requestApproval" => ApprovalKind::Custom,
         _ => return None,
     };
     let request_id = match id {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    let title = if kind == ApprovalKind::CommandExecution {
-        let cmd = params.get("command").or_else(|| params.get("parsedCmd")).and_then(Value::as_str).unwrap_or("Command execution approval");
-        format!("Codex Command Approval: {cmd}")
-    } else {
-        "Codex File Change Approval".into()
+    let title = match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let cmd = params
+                .get("command")
+                .or_else(|| params.get("parsedCmd"))
+                .and_then(Value::as_str)
+                .unwrap_or("Command execution approval");
+            format!("Codex Command Approval: {cmd}")
+        }
+        "item/permissions/requestApproval" => {
+            let mut scopes = Vec::new();
+            if let Some(perms) = params.get("permissions").and_then(Value::as_object) {
+                if perms.get("network").is_some_and(|v| !v.is_null()) {
+                    scopes.push("network");
+                }
+                if perms.get("fileSystem").or_else(|| perms.get("file_system")).is_some_and(|v| !v.is_null()) {
+                    scopes.push("fileSystem");
+                }
+            }
+            if scopes.is_empty() {
+                "Codex Permissions Approval".into()
+            } else {
+                format!("Codex Permissions Approval ({})", scopes.join(", "))
+            }
+        }
+        _ => "Codex File Change Approval".into(),
     };
     let description = read_first_nonempty_json_str(params, &["reason", "cwd"]).unwrap_or_else(|| method.into());
     Some(RuntimeApprovalRequest { request_id, kind, title, description, payload: json!({ "method": method, "params": params }) })
@@ -468,6 +1172,74 @@ pub fn format_codex_approval_response(id: Value, decision: ApprovalDecision) -> 
     json!({ "jsonrpc": "2.0", "id": id, "result": { "decision": decision.as_codex_str() } })
 }
 
+/// Formats a JSON-RPC v2 approval response matching the exact server request method schema
+/// (handling `item/permissions/requestApproval`'s `PermissionsRequestApprovalResponse` shape).
+pub fn format_codex_approval_response_for_request(
+    id: Value,
+    method: &str,
+    params: &Value,
+    decision: ApprovalDecision,
+) -> Value {
+    if method == "item/permissions/requestApproval" {
+        let permissions = match decision {
+            ApprovalDecision::Accept => {
+                params.get("permissions").cloned().filter(|v| v.is_object()).unwrap_or_else(|| json!({}))
+            }
+            ApprovalDecision::Decline => json!({}),
+        };
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "permissions": permissions,
+                "scope": "turn"
+            }
+        });
+    }
+    format_codex_approval_response(id, decision)
+}
+
+fn extract_turn_error_message(turn: &Value, fallback_params: &Value, status: &str) -> String {
+    if let Some(err) = turn.get("error") {
+        if let Some(msg) = err.as_str().and_then(non_empty_trimmed) {
+            return msg.to_string();
+        }
+        if let Some(msg) = err.get("message").and_then(Value::as_str).and_then(non_empty_trimmed) {
+            let details = err
+                .get("additionalDetails")
+                .or_else(|| err.get("additional_details"))
+                .and_then(Value::as_str)
+                .and_then(non_empty_trimmed);
+            return match details {
+                Some(extra) => format!("{msg} ({extra})"),
+                None => msg.to_string(),
+            };
+        }
+    }
+    extract_json_error_message(turn)
+        .or_else(|| extract_json_error_message(fallback_params))
+        .unwrap_or_else(|| format!("codex app-server turn {status}"))
+}
+
+fn extract_turn_completed_summary(params: &Value) -> String {
+    let direct = extract_text_field(params);
+    if !direct.is_empty() {
+        return direct;
+    }
+    if let Some(items) = params.get("turn").and_then(|t| t.get("items")).and_then(Value::as_array) {
+        for item in items.iter().rev() {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(item_type, "agentMessage" | "agent_message") {
+                let text = extract_text_field(item);
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 pub fn parse_codex_notification(step_id: &str, method: &str, params: &Value) -> Option<AdapterEvent> {
     match method {
         "item/agentMessage/delta" | "item/commandExecution/outputDelta" => Some(AdapterEvent::OutputDelta {
@@ -475,21 +1247,130 @@ pub fn parse_codex_notification(step_id: &str, method: &str, params: &Value) -> 
             stream: if method.contains("commandExecution") { "command" } else { "assistant" }.into(),
             text: params.get("delta").or_else(|| params.get("text")).and_then(Value::as_str).unwrap_or("").into(),
         }),
+        "item/fileChange/outputDelta" => Some(AdapterEvent::OutputDelta {
+            step_id: step_id.into(),
+            stream: "file_change".into(),
+            text: params.get("delta").or_else(|| params.get("text")).and_then(Value::as_str).unwrap_or("").into(),
+        }),
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => Some(AdapterEvent::OutputDelta {
+            step_id: step_id.into(),
+            stream: "reasoning".into(),
+            text: params.get("delta").or_else(|| params.get("text")).and_then(Value::as_str).unwrap_or("").into(),
+        }),
+        "item/mcpToolCall/progress" => {
+            let msg = read_first_nonempty_json_str(params, &["message", "text", "summary"])
+                .unwrap_or_else(|| "item/mcpToolCall/progress".into());
+            Some(AdapterEvent::Progress {
+                step_id: step_id.into(),
+                percent: None,
+                message: msg,
+            })
+        }
+        "turn/diff/updated" => {
+            let diff = params.get("diff").and_then(Value::as_str).unwrap_or("");
+            let summary = if diff.trim().is_empty() {
+                "turn diff updated".to_string()
+            } else {
+                let line_count = diff.lines().count();
+                let preview = truncate_utf8_bytes(diff.trim(), 240, "...");
+                format!("turn diff updated ({line_count} lines): {preview}")
+            };
+            Some(AdapterEvent::Artifact {
+                step_id: step_id.into(),
+                name: "turn_diff".into(),
+                path: None,
+                summary,
+            })
+        }
+        "model/rerouted" => {
+            let from_model = params
+                .get("fromModel")
+                .or_else(|| params.get("from_model"))
+                .and_then(Value::as_str)
+                .and_then(non_empty_trimmed);
+            let to_model = params
+                .get("toModel")
+                .or_else(|| params.get("to_model"))
+                .and_then(Value::as_str)
+                .and_then(non_empty_trimmed);
+            let reason = params.get("reason").and_then(Value::as_str).and_then(non_empty_trimmed);
+            let msg = match (from_model, to_model, reason) {
+                (Some(f), Some(t), Some(r)) => format!("model rerouted: {f} -> {t} ({r})"),
+                (Some(f), Some(t), None) => format!("model rerouted: {f} -> {t}"),
+                (_, Some(t), Some(r)) => format!("model rerouted to {t} ({r})"),
+                (_, Some(t), None) => format!("model rerouted to {t}"),
+                _ => "model rerouted".to_string(),
+            };
+            if let Some(tid) = params
+                .get("threadId")
+                .or_else(|| params.get("thread_id"))
+                .and_then(Value::as_str)
+                .and_then(non_empty_trimmed)
+            {
+                Some(AdapterEvent::ConversationState {
+                    step_id: step_id.into(),
+                    conversation_id: tid.into(),
+                    provider: AgentProvider::Codex,
+                    model: to_model.map(ToString::to_string),
+                    run_state: "RUN_STATE_RUNNING".into(),
+                    summary: Some(msg),
+                })
+            } else {
+                Some(AdapterEvent::Progress {
+                    step_id: step_id.into(),
+                    percent: None,
+                    message: msg,
+                })
+            }
+        }
         "item/started" | "item/completed" => {
             if let Some(item) = params.get("item")
                 && let Some(item_type) = item.get("type").and_then(Value::as_str)
-                && is_subagent_item_type(item_type)
             {
-                let tool = read_first_nonempty_json_str(item, &["tool", "name", "action"]).unwrap_or_else(|| item_type.to_string());
-                return Some(AdapterEvent::ToolCall {
-                    step_id: step_id.into(),
-                    tool_name: format!("subagent:{tool}"),
-                    arguments: json!({
-                        "method": method,
-                        "item_type": item_type,
-                        "item": item,
-                    }),
-                });
+                if is_subagent_item_type(item_type) {
+                    let tool = read_first_nonempty_json_str(item, &["tool", "name", "action"])
+                        .unwrap_or_else(|| item_type.to_string());
+                    return Some(AdapterEvent::ToolCall {
+                        step_id: step_id.into(),
+                        tool_name: format!("subagent:{tool}"),
+                        arguments: json!({
+                            "method": method,
+                            "item_type": item_type,
+                            "item": item,
+                        }),
+                    });
+                }
+                if method == "item/started" && matches!(item_type, "mcpToolCall" | "mcp_tool_call") {
+                    let server = item.get("server").and_then(Value::as_str).and_then(non_empty_trimmed);
+                    let tool = read_first_nonempty_json_str(item, &["tool", "name"]).unwrap_or_else(|| "mcp_tool".into());
+                    let tool_name = match server {
+                        Some(srv) => format!("mcp:{srv}:{tool}"),
+                        None => format!("mcp:{tool}"),
+                    };
+                    return Some(AdapterEvent::ToolCall {
+                        step_id: step_id.into(),
+                        tool_name,
+                        arguments: item.get("arguments").cloned().unwrap_or_else(|| item.clone()),
+                    });
+                }
+                if method == "item/started" && matches!(item_type, "commandExecution" | "command_execution") {
+                    let cmd = item.get("command").and_then(Value::as_str).unwrap_or("command");
+                    return Some(AdapterEvent::ToolCall {
+                        step_id: step_id.into(),
+                        tool_name: "command_execution".into(),
+                        arguments: json!({ "command": cmd, "method": method }),
+                    });
+                }
+                if method == "item/completed" && matches!(item_type, "agentMessage" | "agent_message") {
+                    let text = extract_text_field(item);
+                    if !text.is_empty() {
+                        return Some(AdapterEvent::OutputDelta {
+                            step_id: step_id.into(),
+                            stream: "assistant".into(),
+                            text,
+                        });
+                    }
+                }
             }
             if method == "item/started" {
                 return Some(AdapterEvent::Progress { step_id: step_id.into(), percent: None, message: "codex item started".into() });
@@ -518,11 +1399,22 @@ pub fn parse_codex_notification(step_id: &str, method: &str, params: &Value) -> 
                 })
             }
         }
-        "turn/completed" => Some(AdapterEvent::Completed {
-            step_id: step_id.into(),
-            summary: extract_text_field(params),
-            raw_output: Some(params.clone()),
-        }),
+        "turn/completed" => {
+            if let Some(turn) = params.get("turn")
+                && let Some(status) = turn.get("status").and_then(Value::as_str)
+                && matches!(status, "failed" | "interrupted")
+            {
+                return Some(AdapterEvent::Failed {
+                    step_id: step_id.into(),
+                    error: extract_turn_error_message(turn, params, status),
+                });
+            }
+            Some(AdapterEvent::Completed {
+                step_id: step_id.into(),
+                summary: extract_turn_completed_summary(params),
+                raw_output: Some(params.clone()),
+            })
+        }
         "turn/failed" | "error" => Some(AdapterEvent::Failed {
             step_id: step_id.into(),
             error: extract_json_error_message(params).unwrap_or_else(|| "codex app-server turn failed".into()),
@@ -546,6 +1438,17 @@ impl CodexAppServerAdapter {
         Self { codex_bin: codex_bin.into(), cancellations: CancelRegistry::new() }
     }
 
+    /// Builds CLI arguments for launching `codex app-server --stdio`, propagating `ctx.mcp_server_url`
+    /// via `-c mcp_servers.lokiro.url="..."` so Lokiro MCP tools connect automatically.
+    pub fn build_spawn_args(ctx: &ExecutionContext) -> Vec<String> {
+        let mut args = vec!["app-server".to_string()];
+        if let Some(mcp_url) = ctx.mcp_server_url.as_deref().and_then(non_empty_trimmed) {
+            args.extend(["-c".into(), format!("mcp_servers.lokiro.url=\"{mcp_url}\"")]);
+        }
+        args.push("--stdio".to_string());
+        args
+    }
+
     pub fn build_handshake_requests(ctx: &ExecutionContext) -> (Value, Value, Value) {
         Self::build_handshake_requests_with_subagent_config(ctx, true)
     }
@@ -554,22 +1457,29 @@ impl CodexAppServerAdapter {
         ctx: &ExecutionContext,
         include_subagent_config: bool,
     ) -> (Value, Value, Value) {
-        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "lokiro", "version": env!("CARGO_PKG_VERSION") } } });
+        let init = build_codex_initialize_request();
         let initialized = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
-        let mut thread_params = json!({ "cwd": ctx.working_dir.to_string_lossy().into_owned(), "sandbox": sandbox_for(ctx.task.isolation_mode) });
+        let mut thread_params = json!({
+            "cwd": ctx.working_dir.to_string_lossy().into_owned(),
+            "sandbox": sandbox_for(ctx.task.isolation_mode),
+            "approvalPolicy": codex_approval_policy(ctx.task.approval_policy),
+        });
         if let Some(model) = ctx.model.as_deref().and_then(non_empty_trimmed) {
             thread_params["model"] = json!(model);
         }
+        let mut config_map = serde_json::Map::new();
         if include_subagent_config {
             let policy = ctx.subagent_policy();
-            thread_params["config"] = if policy.enabled {
-                json!({
-                    "features": { "multi_agent": true },
-                    "agents": { "max_threads": policy.max_parallel_subagents }
-                })
-            } else {
-                json!({ "features": { "multi_agent": false } })
-            };
+            config_map.insert("features".to_string(), json!({ "multi_agent": policy.enabled }));
+            if policy.enabled {
+                config_map.insert("agents".to_string(), json!({ "max_threads": policy.max_parallel_subagents }));
+            }
+        }
+        if let Some(mcp_url) = ctx.mcp_server_url.as_deref().and_then(non_empty_trimmed) {
+            config_map.insert("mcp_servers".to_string(), json!({ "lokiro": { "url": mcp_url } }));
+        }
+        if !config_map.is_empty() {
+            thread_params["config"] = Value::Object(config_map);
         }
         let thread_method = match &ctx.session_continuation {
             Some(SessionContinuation::Resume { session_id }) => { thread_params["threadId"] = json!(session_id); "thread/resume" }
@@ -589,7 +1499,7 @@ impl CodexAppServerAdapter {
     }
 
     pub fn build_turn_start_request(thread_id: &str, prompt: &str) -> Value {
-        Self::build_turn_start_request_with_effort(thread_id, prompt, None)
+        Self::build_turn_start_request_with_options(thread_id, prompt, None, None)
     }
 
     pub fn build_turn_start_request_with_effort(
@@ -597,7 +1507,19 @@ impl CodexAppServerAdapter {
         prompt: &str,
         effort: Option<ReasoningEffort>,
     ) -> Value {
+        Self::build_turn_start_request_with_options(thread_id, prompt, None, effort)
+    }
+
+    pub fn build_turn_start_request_with_options(
+        thread_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+        effort: Option<ReasoningEffort>,
+    ) -> Value {
         let mut params = json!({ "threadId": thread_id, "input": [{ "type": "text", "text": prompt }] });
+        if let Some(m) = model.and_then(non_empty_trimmed) {
+            params["model"] = json!(m);
+        }
         if let Some(eff) = effort {
             params["effort"] = json!(eff.as_str());
         }
@@ -610,8 +1532,8 @@ impl CodexAppServerAdapter {
         sink: EventSink<'_>,
         include_subagent_config: bool,
     ) -> LokiroResult<ExecutionOutcome> {
-        let mut child = Command::new(&self.codex_bin)
-            .args(["app-server", "--stdio"])
+        let mut child = build_resolved_command(&self.codex_bin)
+            .args(Self::build_spawn_args(ctx))
             .current_dir(&ctx.working_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -623,6 +1545,16 @@ impl CodexAppServerAdapter {
         let (_guard, mut cancel_rx) = self.cancellations.register(&ctx.step_id);
         let mut stdin = child.stdin.take().ok_or_else(|| LokiroError::Runtime("codex app-server stdin unavailable".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| LokiroError::Runtime("codex app-server stdout unavailable".into()))?;
+        let stderr_handle = child.stderr.take().map(|pipe| {
+            tokio::spawn(async move {
+                let mut err_lines = BufReader::new(pipe).lines();
+                let mut buf = Vec::new();
+                while let Ok(Some(line)) = err_lines.next_line().await {
+                    buf.push(line);
+                }
+                buf.join("\n")
+            })
+        });
         let mut lines = BufReader::new(stdout).lines();
 
         let (init_req, initialized_notif, thread_req) =
@@ -646,16 +1578,32 @@ impl CodexAppServerAdapter {
             .and_then(Value::as_str)
             .ok_or_else(|| LokiroError::Runtime("codex app-server thread/start missing threadId".into()))?
             .to_string();
-        sink.conv_state(&thread_id, AgentProvider::Codex, ctx.model.clone(), "RUN_STATE_RUNNING", Some(format!("codex app-server thread {thread_id}"))).await;
+        let mut active_model = thread_resp
+            .get("model")
+            .and_then(Value::as_str)
+            .and_then(non_empty_trimmed)
+            .map(ToString::to_string)
+            .or_else(|| ctx.model.clone());
+        sink.conv_state(&thread_id, AgentProvider::Codex, active_model.clone(), "RUN_STATE_RUNNING", Some(format!("codex app-server thread {thread_id}"))).await;
 
         let started_at = Instant::now();
-        write_jsonrpc_line(&mut stdin, &Self::build_turn_start_request_with_effort(&thread_id, &Self::effective_turn_prompt(ctx), ctx.effort)).await?;
+        write_jsonrpc_line(
+            &mut stdin,
+            &Self::build_turn_start_request_with_options(
+                &thread_id,
+                &Self::effective_turn_prompt(ctx),
+                ctx.model.as_deref(),
+                ctx.effort,
+            ),
+        )
+        .await?;
 
         let mut accumulated_text = String::new();
         let mut final_raw: Option<Value> = None;
         let mut latest_usage: Option<LlmUsageStats> = None;
         let mut first_delta_at: Option<Instant> = None;
         let mut tool_calls_count: u64 = 0;
+        let mut turn_completed = false;
 
         loop {
             tokio::select! {
@@ -680,7 +1628,7 @@ impl CodexAppServerAdapter {
                                 sink.send(AdapterEvent::ApprovalRequested { step_id: ctx.step_id.clone(), request: req.clone() }).await;
                                 let decision = resolve_approval(ctx, req.clone()).await?;
                                 sink.send(AdapterEvent::ApprovalResolved { step_id: ctx.step_id.clone(), request_id: req.request_id, decision }).await;
-                                write_jsonrpc_line(&mut stdin, &format_codex_approval_response(id, decision)).await?;
+                                write_jsonrpc_line(&mut stdin, &format_codex_approval_response_for_request(id, &method, &params, decision)).await?;
                             } else {
                                 write_jsonrpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unsupported server request: {method}") } })).await?;
                             }
@@ -692,12 +1640,16 @@ impl CodexAppServerAdapter {
                             if let Some(evt) = parse_codex_notification(&ctx.step_id, &method, &params) {
                                 let is_done = matches!(evt, AdapterEvent::Completed { .. });
                                 match &evt {
+                                    AdapterEvent::ConversationState { model: Some(m), .. } => {
+                                        active_model = Some(m.clone());
+                                    }
                                     AdapterEvent::OutputDelta { stream, text, .. } if stream == "assistant" => {
                                         if !text.is_empty() { first_delta_at.get_or_insert_with(Instant::now); }
                                         accumulated_text.push_str(text);
                                     }
                                     AdapterEvent::ToolCall { .. } => tool_calls_count += 1,
                                     AdapterEvent::Completed { raw_output, summary, .. } => {
+                                        turn_completed = true;
                                         if accumulated_text.is_empty() && !summary.is_empty() { accumulated_text = summary.clone(); }
                                         final_raw = raw_output.clone();
                                     }
@@ -718,7 +1670,30 @@ impl CodexAppServerAdapter {
         }
 
         drop(stdin);
-        let _ = child.wait().await;
+        let status = child.wait().await.ok();
+        let stderr_text = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        if !turn_completed
+            && let Some(st) = status
+            && !st.success()
+        {
+            let msg = format!(
+                "codex app-server exited before turn/completed with status {:?}: {}",
+                st.code(),
+                stderr_text.trim()
+            );
+            sink.failed(&msg).await;
+            return Err(LokiroError::Runtime(msg));
+        }
+
+        if let Some(ref resolved_model) = active_model {
+            let obj = final_raw.get_or_insert_with(|| json!({}));
+            if let Some(map) = obj.as_object_mut() {
+                map.entry("effective_model".to_string()).or_insert_with(|| json!(resolved_model));
+            }
+        }
         let summary = if accumulated_text.trim().is_empty() {
             format!("codex app-server completed task {}", ctx.task.id)
         } else {
@@ -731,7 +1706,7 @@ impl CodexAppServerAdapter {
             final_raw,
             Some(thread_id),
             latest_usage,
-            "codex-app-server",
+            active_model.as_deref().unwrap_or("codex-app-server"),
             started_at,
             first_delta_at,
             tool_calls_count,

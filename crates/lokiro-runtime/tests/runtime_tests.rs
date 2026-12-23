@@ -16,8 +16,8 @@ use lokiro_runtime::{
     ApprovalDecision, BoxFuture, CliProjectEnvAction, CodexApiAdapter, CodexAppServerAdapter, CodexExecAdapter, ConversationTurn, DEFAULT_ANTIGRAVITY_EFFORT, DEFAULT_ANTIGRAVITY_MODEL,
     ExecutionContext, GeminiApiAdapter, JsonRpcFrame, LeaseAcquireRequest, LeaseEvaluator, LeaseManager, MAX_CODEX_API_CONCURRENCY, MAX_PROMPT_CACHE_KEY_LEN, MockAgentAdapter,
     MockAgentConfig, MockFileWrite, MockRuntimeCallbacks, RuntimeAdapter, SessionContinuation, WorktreeManager, WorktreeResumeState, antigravity_default_effort_for_model, antigravity_preset_model_ids, antigravity_project_path_matches, antigravity_tier_for_effort,
-    compact_gemini_conversation_history, detect_local_runtimes, find_antigravity_model_preset, format_codex_approval_response, normalize_antigravity_project_path, normalize_prompt_cache_key,
-    parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame, resolve_git_binary,
+    compact_gemini_conversation_history, detect_local_runtimes, find_antigravity_model_preset, format_codex_approval_response, format_codex_approval_response_for_request, normalize_antigravity_project_path, normalize_prompt_cache_key,
+    parse_codex_account_response, parse_codex_approval_request, parse_codex_login_status, parse_codex_model_list_response, parse_codex_notification, parse_jsonrpc_frame, resolve_binary_path, resolve_git_binary, build_resolved_command,
 };
 
 struct TempDirGuard { path: PathBuf }
@@ -298,21 +298,89 @@ async fn codex_jsonrpc_approval_parsing_serialization_and_bridge() {
     let decline_json = format_codex_approval_response(id, ApprovalDecision::Decline);
     assert_eq!(decline_json["result"]["decision"], "decline");
 
-    // Notification parser
+    // Notification parser (v2 deltas, reroutes, MCP progress, reasoning, diffs, and turn/completed failures)
     let delta_evt = parse_codex_notification("step-1", "item/agentMessage/delta", &json!({ "delta": "hello " })).unwrap();
-    assert!(matches!(delta_evt, AdapterEvent::OutputDelta { ref text, .. } if text == "hello "));
+    assert!(matches!(delta_evt, AdapterEvent::OutputDelta { ref stream, ref text, .. } if stream == "assistant" && text == "hello "));
 
-    // Codex exec CLI args + JSONL line parsing
+    let fc_delta = parse_codex_notification("step-1", "item/fileChange/outputDelta", &json!({ "delta": "+line" })).unwrap();
+    assert!(matches!(fc_delta, AdapterEvent::OutputDelta { ref stream, ref text, .. } if stream == "file_change" && text == "+line"));
+
+    let reasoning_delta = parse_codex_notification("step-1", "item/reasoning/summaryTextDelta", &json!({ "delta": "checking tests" })).unwrap();
+    assert!(matches!(reasoning_delta, AdapterEvent::OutputDelta { ref stream, ref text, .. } if stream == "reasoning" && text == "checking tests"));
+
+    let mcp_prog = parse_codex_notification("step-1", "item/mcpToolCall/progress", &json!({ "message": "querying lokiro context" })).unwrap();
+    assert!(matches!(mcp_prog, AdapterEvent::Progress { ref message, .. } if message == "querying lokiro context"));
+
+    let diff_evt = parse_codex_notification("step-1", "turn/diff/updated", &json!({ "diff": "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-old\n+new" })).unwrap();
+    assert!(matches!(diff_evt, AdapterEvent::Artifact { ref name, ref summary, .. } if name == "turn_diff" && summary.contains("5 lines")));
+
+    let rerouted_evt = parse_codex_notification(
+        "step-1",
+        "model/rerouted",
+        &json!({ "threadId": "th-reroute-1", "turnId": "turn-1", "fromModel": "gpt-6.3-astra", "toModel": "gpt-6.2-sol", "reason": "highRiskCyberActivity" }),
+    ).unwrap();
+    assert!(matches!(
+        rerouted_evt,
+        AdapterEvent::ConversationState { ref conversation_id, model: Some(ref m), ref summary, .. }
+            if conversation_id == "th-reroute-1" && m == "gpt-6.2-sol" && summary.as_deref().unwrap_or("").contains("gpt-6.3-astra -> gpt-6.2-sol")
+    ));
+
+    let failed_turn = parse_codex_notification(
+        "step-1",
+        "turn/completed",
+        &json!({ "threadId": "th-1", "turn": { "id": "turn-1", "status": "failed", "items": [], "error": { "message": "Usage limit exceeded", "additionalDetails": "retry later" } } }),
+    ).unwrap();
+    assert!(matches!(failed_turn, AdapterEvent::Failed { ref error, .. } if error.contains("Usage limit exceeded") && error.contains("retry later")));
+
+    let interrupted_turn = parse_codex_notification(
+        "step-1",
+        "turn/completed",
+        &json!({ "threadId": "th-1", "turn": { "id": "turn-2", "status": "interrupted", "items": [], "error": null } }),
+    ).unwrap();
+    assert!(matches!(interrupted_turn, AdapterEvent::Failed { ref error, .. } if error.contains("interrupted")));
+
+    let ok_turn = parse_codex_notification(
+        "step-1",
+        "turn/completed",
+        &json!({ "threadId": "th-1", "turn": { "id": "turn-3", "status": "completed", "items": [{ "type": "agentMessage", "text": "Implemented v2 handler" }], "error": null } }),
+    ).unwrap();
+    assert!(matches!(ok_turn, AdapterEvent::Completed { ref summary, .. } if summary == "Implemented v2 handler"));
+
+    // v2 permissions approval request & response schema
+    let perm_params = json!({
+        "cwd": "/repo",
+        "itemId": "item-perm-1",
+        "threadId": "th-1",
+        "turnId": "turn-1",
+        "reason": "Allow outbound docs fetch",
+        "permissions": { "network": { "enabled": true } }
+    });
+    let perm_approval = parse_codex_approval_request(&json!("perm-7"), "item/permissions/requestApproval", &perm_params)
+        .expect("should parse v2 permissions approval");
+    assert_eq!(perm_approval.request_id, "perm-7");
+    assert_eq!(perm_approval.kind, ApprovalKind::Custom);
+    assert!(perm_approval.title.contains("network"));
+    let perm_accept = format_codex_approval_response_for_request(json!("perm-7"), "item/permissions/requestApproval", &perm_params, ApprovalDecision::Accept);
+    assert_eq!(perm_accept["result"]["permissions"]["network"]["enabled"], true);
+    assert_eq!(perm_accept["result"]["scope"], "turn");
+    let perm_decline = format_codex_approval_response_for_request(json!("perm-7"), "item/permissions/requestApproval", &perm_params, ApprovalDecision::Decline);
+    assert_eq!(perm_decline["result"]["permissions"], json!({}));
+    assert_eq!(perm_decline["result"]["scope"], "turn");
+
+    // Codex exec CLI args (stdin `-` delivery + `--skip-git-repo-check` outside Git repo) + JSONL line parsing
     let task = sample_task("t-exec", vec!["crates/lokiro-runtime/**"], IsolationMode::GitWorktree);
     let ctx = sample_ctx(PathBuf::from("/tmp/repo"), task);
     let exec_args = CodexExecAdapter::build_args(&ctx);
     assert!(exec_args.starts_with(&["exec".to_string(), "--json".to_string(), "--cd".to_string()]));
     assert!(exec_args.contains(&"workspace-write".to_string()));
+    assert!(exec_args.contains(&"--skip-git-repo-check".to_string()));
     assert!(exec_args.contains(&"model_reasoning_effort=\"high\"".to_string()));
     assert!(exec_args.contains(&"mcp_servers.lokiro.url=\"http://127.0.0.1:8787/mcp\"".to_string()));
+    assert_eq!(exec_args.last().map(String::as_str), Some("-"));
 
-    let turn_req = CodexAppServerAdapter::build_turn_start_request_with_effort("thread-1", "Run tests", Some(lokiro_core::ReasoningEffort::XHigh));
+    let turn_req = CodexAppServerAdapter::build_turn_start_request_with_options("thread-1", "Run tests", Some("gpt-6.3-astra"), Some(lokiro_core::ReasoningEffort::XHigh));
     assert_eq!(turn_req["params"]["effort"], "xhigh");
+    assert_eq!(turn_req["params"]["model"], "gpt-6.3-astra");
 
     let exec_evt = CodexExecAdapter::parse_jsonl_line(
         "step-1",
@@ -320,11 +388,22 @@ async fn codex_jsonrpc_approval_parsing_serialization_and_bridge() {
     ).unwrap();
     assert!(matches!(exec_evt, AdapterEvent::OutputDelta { ref text, .. } if text == "All tests passed"));
 
-    // App-server handshake serialization
+    // App-server spawn args + v2 handshake serialization (capabilities, approvalPolicy, MCP config)
+    let spawn_args = CodexAppServerAdapter::build_spawn_args(&ctx);
+    assert_eq!(spawn_args, vec!["app-server", "-c", "mcp_servers.lokiro.url=\"http://127.0.0.1:8787/mcp\"", "--stdio"]);
     let (init, initialized, thread_start) = CodexAppServerAdapter::build_handshake_requests(&ctx);
     assert_eq!(init["method"], "initialize");
+    assert_eq!(init["params"]["clientInfo"]["name"], "lokiro");
+    assert_eq!(init["params"]["capabilities"]["experimentalApi"], false);
     assert_eq!(initialized["method"], "initialized");
     assert_eq!(thread_start["method"], "thread/start");
+    assert_eq!(thread_start["params"]["approvalPolicy"], "never");
+    assert_eq!(thread_start["params"]["config"]["mcp_servers"]["lokiro"]["url"], "http://127.0.0.1:8787/mcp");
+
+    let mut gated_ctx = ctx.clone();
+    gated_ctx.task.approval_policy = ApprovalPolicy::BeforeExecute;
+    let (_, _, gated_start) = CodexAppServerAdapter::build_handshake_requests(&gated_ctx);
+    assert_eq!(gated_start["params"]["approvalPolicy"], "on-request");
 }
 
 #[tokio::test]
@@ -998,6 +1077,13 @@ fn codex_exec_and_app_server_build_resume_and_fork_commands() {
     assert!(resume_args.contains(&"thread-prev-123".to_string()));
     assert!(!resume_args.contains(&"--cd".to_string()));
     assert!(!resume_args.contains(&"-s".to_string()));
+    assert!(!resume_args.contains(&"--skip-git-repo-check".to_string()), "inside Git repo should not force --skip-git-repo-check");
+    assert_eq!(resume_args.last().map(String::as_str), Some("-"));
+
+    let non_git_tmp = TempDirGuard::new("lokiro-codex-non-git");
+    let mut non_git_ctx = resume_ctx.clone();
+    non_git_ctx.working_dir = non_git_tmp.path.clone();
+    assert!(CodexExecAdapter::build_args(&non_git_ctx).contains(&"--skip-git-repo-check".to_string()));
 
     let mut fork_ctx = sample_ctx(PathBuf::from("."), task);
     fork_ctx.session_continuation = Some(SessionContinuation::Fork { session_id: "thread-parent-9".to_string(), });
@@ -1006,6 +1092,7 @@ fn codex_exec_and_app_server_build_resume_and_fork_commands() {
     assert!(fork_args.contains(&"thread-parent-9".to_string()));
     assert!(!fork_args.contains(&"--cd".to_string()));
     assert!(!fork_args.contains(&"-s".to_string()));
+    assert_eq!(fork_args.last().map(String::as_str), Some("-"));
 
     let started = CodexExecAdapter::parse_jsonl_line("step-1", r#"{"type":"thread.started","thread_id":"thread-new-42"}"#);
     match started {
@@ -1695,20 +1782,24 @@ fn prompt_cache_key_normalization_codex_prefix_pinning_and_antigravity_cache_sta
     assert_eq!(fork_req["method"], "thread/fork");
     assert!(fork_req["params"].get("developerInstructions").is_none(), "thread/fork must not re-inject developerInstructions: {fork_req}");
 
-    // 3. CodexExecAdapter handles fresh (idempotent) vs resume/fork (minimal delta only)
+    // 3. CodexExecAdapter composes fresh (idempotent) vs resume/fork (minimal delta only) and delivers via stdin (`-`)
+    assert_eq!(CodexExecAdapter::compose_prompt(&fresh_ctx), "Stable Workspace Prefix\n\nImplement delta task");
     let fresh_args_already_prefixed = CodexExecAdapter::build_args(&fresh_ctx);
-    assert_eq!(fresh_args_already_prefixed.last().unwrap(), "Stable Workspace Prefix\n\nImplement delta task");
+    assert_eq!(fresh_args_already_prefixed.last().map(String::as_str), Some("-"));
 
     let mut fresh_delta_ctx = sample_ctx(PathBuf::from("."), task);
     fresh_delta_ctx.system_prompt = Some("Stable Workspace Prefix".to_string());
     fresh_delta_ctx.prompt = "Implement delta task".to_string();
+    assert_eq!(CodexExecAdapter::compose_prompt(&fresh_delta_ctx), "Stable Workspace Prefix\n\nImplement delta task");
     let fresh_args_joined = CodexExecAdapter::build_args(&fresh_delta_ctx);
-    assert_eq!(fresh_args_joined.last().unwrap(), "Stable Workspace Prefix\n\nImplement delta task");
+    assert_eq!(fresh_args_joined.last().map(String::as_str), Some("-"));
 
+    assert_eq!(CodexExecAdapter::compose_prompt(&resume_ctx), "Implement delta task", "resume exec must strip duplicated system_prompt and send minimal delta");
     let resume_exec_args = CodexExecAdapter::build_args(&resume_ctx);
-    assert_eq!(resume_exec_args.last().unwrap(), "Implement delta task", "resume exec must strip duplicated system_prompt and send minimal delta");
+    assert_eq!(resume_exec_args.last().map(String::as_str), Some("-"));
+    assert_eq!(CodexExecAdapter::compose_prompt(&fork_ctx), "Implement delta task");
     let fork_exec_args = CodexExecAdapter::build_args(&fork_ctx);
-    assert_eq!(fork_exec_args.last().unwrap(), "Implement delta task");
+    assert_eq!(fork_exec_args.last().map(String::as_str), Some("-"));
 
     // 4. Antigravity preset cache stability metadata & resolve_cache_stable_model
     let orch_neon = find_antigravity_model_preset("gemini-pro-orchestrator-neon").unwrap();
@@ -3401,6 +3492,199 @@ fn find_binary_in_path_caches_and_invalidates_on_path_change() {
 }
 
 #[tokio::test]
+async fn windows_pathext_precedence_resolved_command_and_codex_v2_discovery_parsers() {
+    use lokiro_runtime::find_binary_in_path;
+
+    // 1. Windows PATHEXT precedence over extensionless POSIX shims & resolved .cmd execution
+    #[cfg(windows)]
+    {
+        static WIN_PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WIN_PATH_LOCK.lock().unwrap();
+
+        struct EnvRestoreGuard {
+            path: Option<std::ffi::OsString>,
+            pathext: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.path.as_ref() {
+                        Some(v) => std::env::set_var("PATH", v),
+                        None => std::env::remove_var("PATH"),
+                    }
+                    match self.pathext.as_ref() {
+                        Some(v) => std::env::set_var("PATHEXT", v),
+                        None => std::env::remove_var("PATHEXT"),
+                    }
+                }
+            }
+        }
+
+        let orig_path = std::env::var_os("PATH");
+        let orig_pathext = std::env::var_os("PATHEXT");
+        let _restore = EnvRestoreGuard { path: orig_path.clone(), pathext: orig_pathext.clone() };
+
+        let tmp = TempDirGuard::new("lokiro-win-pathext");
+        let shim_dir = tmp.path.join("npm_bin");
+        let shim_only_dir = tmp.path.join("posix_only");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&shim_only_dir).unwrap();
+
+        let stem = format!("lokiro_codex_shim_{}", Uuid::new_v4().simple());
+        let posix_shim = shim_dir.join(&stem);
+        let cmd_shim = shim_dir.join(format!("{stem}.cmd"));
+        std::fs::write(&posix_shim, "#!/bin/sh\necho posix\n").unwrap();
+        std::fs::write(&cmd_shim, "@echo off\r\necho codex-cli 0.167.0-test\r\n").unwrap();
+
+        let mut paths = vec![shim_dir.clone()];
+        if let Some(ref orig) = orig_path {
+            paths.extend(std::env::split_paths(orig));
+        }
+        unsafe {
+            std::env::set_var("PATH", std::env::join_paths(&paths).unwrap());
+            std::env::set_var("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+        }
+
+        // Must resolve `.cmd` ahead of extensionless POSIX shim in the same directory.
+        assert_eq!(find_binary_in_path(&stem), Some(cmd_shim.clone()));
+        assert_eq!(resolve_binary_path(&posix_shim.to_string_lossy()), cmd_shim);
+
+        // Executable `.cmd` shim must run cleanly via `build_resolved_command`.
+        let out = build_resolved_command(&stem)
+            .arg("--version")
+            .output()
+            .await
+            .expect("spawn resolved .cmd shim");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "codex-cli 0.167.0-test");
+
+        // When `.exe` is also present, PATHEXT order (.EXE before .CMD) chooses `.exe`,
+        // and reversing PATHEXT (.CMD;.EXE) chooses `.cmd`.
+        let exe_path = shim_dir.join(format!("{stem}.exe"));
+        std::fs::write(&exe_path, b"fake-exe").unwrap();
+        unsafe { std::env::set_var("PATHEXT", ".EXE;.CMD"); }
+        assert_eq!(find_binary_in_path(&stem), Some(exe_path));
+        unsafe { std::env::set_var("PATHEXT", ".CMD;.EXE"); }
+        assert_eq!(find_binary_in_path(&stem), Some(cmd_shim.clone()));
+
+        // Extensionless shim in an earlier PATH dir must not shadow `.cmd` in a later PATH dir.
+        let stem2 = format!("lokiro_codex_split_{}", Uuid::new_v4().simple());
+        std::fs::write(shim_only_dir.join(&stem2), "#!/bin/sh\n").unwrap();
+        let cmd_in_second = shim_dir.join(format!("{stem2}.cmd"));
+        std::fs::write(&cmd_in_second, "@echo off\r\necho ok\r\n").unwrap();
+        let mut split_paths = vec![shim_only_dir.clone(), shim_dir.clone()];
+        if let Some(ref orig) = orig_path {
+            split_paths.extend(std::env::split_paths(orig));
+        }
+        unsafe {
+            std::env::set_var("PATH", std::env::join_paths(&split_paths).unwrap());
+            std::env::set_var("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+        }
+        assert_eq!(find_binary_in_path(&stem2), Some(cmd_in_second));
+    }
+
+    // 2. Codex v2 `account/read` parsing (all account variants + strict redaction)
+    let chatgpt_sub = parse_codex_account_response(&json!({
+        "account": {
+            "type": "chatgpt",
+            "email": "secret-user@example.com",
+            "planType": "team",
+            "workspaceName": "Acme Engineering",
+            "accessToken": "tok-should-never-be-kept"
+        },
+        "requiresOpenaiAuth": true,
+        "workspaceRouting": { "chatgptAccountId": "acct-secret-id" }
+    }));
+    assert!(chatgpt_sub.authenticated);
+    assert_eq!(chatgpt_sub.auth_type.as_deref(), Some("chatgpt"));
+    assert_eq!(chatgpt_sub.plan_type.as_deref(), Some("team"));
+    assert_eq!(chatgpt_sub.workspace_name.as_deref(), Some("Acme Engineering"));
+    assert!(chatgpt_sub.requires_openai_auth);
+    assert_eq!(chatgpt_sub.source, "app_server");
+    let serialized = serde_json::to_string(&chatgpt_sub).unwrap();
+    assert!(!serialized.contains("secret-user@example.com"), "email must never be retained: {serialized}");
+    assert!(!serialized.contains("tok-should-never-be-kept"), "token must never be retained: {serialized}");
+    assert!(!serialized.contains("acct-secret-id"), "account id must never be retained: {serialized}");
+    assert!(chatgpt_sub.detail_summary().contains("ChatGPT Team — Acme Engineering"));
+
+    let apikey_sub = parse_codex_account_response(&json!({ "account": { "type": "apiKey" }, "requiresOpenaiAuth": true }));
+    assert!(apikey_sub.authenticated);
+    assert_eq!(apikey_sub.auth_type.as_deref(), Some("apiKey"));
+    assert!(apikey_sub.detail_summary().contains("API Key"));
+
+    let bedrock_sub = parse_codex_account_response(&json!({ "account": { "type": "amazonBedrock", "usesCodexManagedCredentials": false }, "requiresOpenaiAuth": false }));
+    assert!(bedrock_sub.authenticated);
+    assert_eq!(bedrock_sub.auth_type.as_deref(), Some("amazonBedrock"));
+    assert!(!bedrock_sub.requires_openai_auth);
+
+    let gcp_sub = parse_codex_account_response(&json!({ "account": { "type": "gcp" }, "requiresOpenaiAuth": false }));
+    assert!(gcp_sub.authenticated);
+    assert_eq!(gcp_sub.auth_type.as_deref(), Some("gcp"));
+
+    let logged_out = parse_codex_account_response(&json!({ "account": null, "requiresOpenaiAuth": true }));
+    assert!(!logged_out.authenticated);
+    assert!(logged_out.detail_summary().contains("Not signed in"));
+
+    let login_cli_ok = parse_codex_login_status("Logged in using ChatGPT\n", true);
+    assert!(login_cli_ok.authenticated);
+    assert_eq!(login_cli_ok.auth_type.as_deref(), Some("chatgpt"));
+    assert_eq!(login_cli_ok.source, "login_status");
+
+    let login_cli_out = parse_codex_login_status("Not logged in\n", false);
+    assert!(!login_cli_out.authenticated);
+
+    // 3. Codex v2 `model/list` parsing
+    let models = parse_codex_model_list_response(&json!({
+        "data": [
+            {
+                "id": "gpt-6.3-astra",
+                "model": "gpt-6.3-astra",
+                "displayName": "GPT-6.3-Astra",
+                "description": "Most capable coding model.",
+                "isDefault": true,
+                "hidden": false,
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [
+                    { "reasoningEffort": "low", "description": "Fast" },
+                    { "reasoningEffort": "medium", "description": "Balanced" },
+                    { "reasoningEffort": "high", "description": "Deep" },
+                    { "reasoningEffort": "xhigh", "description": "Extra deep" },
+                    { "reasoningEffort": "ultra", "description": "Ultra" }
+                ],
+                "serviceTiers": [{ "id": "priority", "name": "Fast", "description": "2x speed" }],
+                "upgrade": null
+            },
+            {
+                "id": "gpt-5.6-legacy",
+                "model": "gpt-5.6-legacy",
+                "displayName": "GPT-5.6 Legacy",
+                "description": "Older model.",
+                "isDefault": false,
+                "hidden": true,
+                "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": [{ "reasoningEffort": "medium", "description": "Default" }],
+                "serviceTiers": [],
+                "upgrade": "gpt-6.3-astra"
+            }
+        ],
+        "nextCursor": null
+    }));
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "gpt-6.3-astra");
+    assert!(models[0].is_default);
+    assert!(!models[0].hidden);
+    assert_eq!(models[0].parsed_default_effort(), Some(ReasoningEffort::Low));
+    assert_eq!(
+        models[0].parsed_supported_efforts(),
+        vec![ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh, ReasoningEffort::Max]
+    );
+    assert_eq!(models[0].service_tiers.len(), 1);
+    assert_eq!(models[0].service_tiers[0].id, "priority");
+    assert!(models[1].hidden);
+    assert_eq!(models[1].upgrade.as_deref(), Some("gpt-6.3-astra"));
+}
+
+#[tokio::test]
 async fn antigravity_resolved_model_skips_full_transcript_scan_adaptive_poll_and_list_projects_cache() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3745,8 +4029,15 @@ async fn subagent_assist_policy_flows_through_antigravity_and_codex_adapters_wit
     let (_, _, start_req) = CodexAppServerAdapter::build_handshake_requests(&enabled_ctx);
     assert_eq!(start_req["params"]["config"]["features"]["multi_agent"], true);
     assert_eq!(start_req["params"]["config"]["agents"]["max_threads"], 6);
+    assert_eq!(start_req["params"]["config"]["mcp_servers"]["lokiro"]["url"], "http://127.0.0.1:8787/mcp");
     let (_, _, compat_req) = CodexAppServerAdapter::build_handshake_requests_with_subagent_config(&enabled_ctx, false);
-    assert!(compat_req["params"].get("config").is_none());
+    assert!(compat_req["params"]["config"].get("features").is_none());
+    assert!(compat_req["params"]["config"].get("agents").is_none());
+    assert_eq!(compat_req["params"]["config"]["mcp_servers"]["lokiro"]["url"], "http://127.0.0.1:8787/mcp");
+    let mut no_mcp_ctx = enabled_ctx.clone();
+    no_mcp_ctx.mcp_server_url = None;
+    let (_, _, compat_no_mcp) = CodexAppServerAdapter::build_handshake_requests_with_subagent_config(&no_mcp_ctx, false);
+    assert!(compat_no_mcp["params"].get("config").is_none());
 
     // 4. Codex JSONL & App-Server subagent/collab event parsing
     let collab_evt = CodexExecAdapter::parse_jsonl_line(
