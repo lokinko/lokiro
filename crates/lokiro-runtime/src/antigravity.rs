@@ -1316,14 +1316,15 @@ impl AntigravityConversationAdapter {
                         }
                         if waiting_polls >= self.waiting_state_max_polls {
                             if capture_waiting_for_user && is_capturable_waiting_for_user_state(run_state) {
+                                let captured_state = run_state.to_string();
                                 let _ = events.send(AdapterEvent::Progress {
                                     step_id: step_id.to_string(),
                                     percent: Some(90),
-                                    message: format!("Captured Antigravity waiting-for-user state {run_state} on conversation {conv_id} for dialogue triage"),
+                                    message: format!("Captured Antigravity waiting-for-user state {captured_state} on conversation {conv_id} for dialogue triage"),
                                 }).await;
                                 break Ok(PollConversationOutcome::WaitingForUser {
                                     conversation: conv,
-                                    run_state: run_state.to_string(),
+                                    run_state: captured_state,
                                 });
                             }
                             break Err(LokiroError::Runtime(format!("Antigravity conversation {conv_id} stalled in waiting state {run_state} after {waiting_polls} poll(s) waiting for manual user input")));

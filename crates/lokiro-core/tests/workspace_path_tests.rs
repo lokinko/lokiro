@@ -1,9 +1,9 @@
 use chrono::Utc;
 use lokiro_core::{
-    AgentProvider, AntigravityProjectDescriptor, IsolationMode, ResolveWorkspaceResult, RunMode,
-    TodoItem, TodoItemWithWorkspace, TodoPriority, TodoScheduleKind, TodoStatus,
-    TodoWorkspaceBinding, WorkflowRun, Workspace, WorkspaceAntigravityBinding,
-    WorkspaceProjectBindingStatus, default_workspace_name_from_path,
+    AgentProvider, AntigravityProjectDescriptor, ExecutionMode, IsolationMode,
+    ResolveWorkspaceResult, RunMode, TodoItem, TodoItemWithWorkspace, TodoPriority,
+    TodoScheduleKind, TodoStatus, TodoWorkspaceBinding, WorkflowRun, Workspace,
+    WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus, default_workspace_name_from_path,
     normalize_workspace_root_path, workspace_path_key,
 };
 use serde_json::json;

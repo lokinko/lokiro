@@ -1,7 +1,7 @@
 use chrono::Utc;
 use lokiro_core::{
-    AgentProvider, IsolationMode, RunMode, TodoItem, TodoItemWithWorkspace, TodoPriority,
-    TodoStatus, TodoWorkspaceBinding, Workspace, WorkspaceAntigravityBinding,
+    AgentProvider, ExecutionMode, IsolationMode, RunMode, TodoItem, TodoItemWithWorkspace,
+    TodoPriority, TodoStatus, TodoWorkspaceBinding, Workspace, WorkspaceAntigravityBinding,
     WorkspaceProjectBindingStatus,
 };
 use serde_json::json;
