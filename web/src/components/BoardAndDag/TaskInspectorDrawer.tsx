@@ -235,6 +235,15 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     () => mergeProviderPresets(store.connectors?.provider_presets),
     [store.connectors?.provider_presets]
   );
+  const antigravityPreset = useMemo(
+    () => findProviderPreset(presets, "antigravity"),
+    [presets]
+  );
+
+  useEffect(() => {
+    if (drawerTab !== "settings" || store.backendMode !== "live") return;
+    void store.refreshAntigravityModels({ silent: true });
+  }, [drawerTab, store.backendMode, store.refreshAntigravityModels]);
   const childTaskIds = Array.from(
     new Set([...store.tasks .filter((item) => item.parent_task_id === task.id && item.status !== "cancelled") .map((item) => item.id), ...outgoingEdges .map((e) => e.to_task_id) .filter((tid) => { const ct = taskMap.get(tid); return ct && ct.status !== "cancelled"; })])
   );
@@ -903,8 +912,17 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                     emptyLabel={t("默认（跟随提供方/配置）", "Default (follow provider / profile)")}
                     placeholder={t("选择预设或输入模型 ID...", "Select preset or custom model...")}
                     dropdownClassName="w-full"
+                    onRefreshModels={store.refreshAntigravityModels}
+                    refreshingModels={store.antigravityModelsRefreshing}
+                    autoRefreshOnOpen
                   />
-                  <ModelTierCorrespondenceHint provider={preferredProvider} selectedModel={modelOverride} onSelectModel={setModelOverride} compact />
+                  <ModelTierCorrespondenceHint
+                    provider={preferredProvider}
+                    selectedModel={modelOverride}
+                    onSelectModel={setModelOverride}
+                    preset={antigravityPreset}
+                    compact
+                  />
                 </div>
 
                 {/* In-Task Subagent Parallel Assistance (Default On) */}

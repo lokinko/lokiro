@@ -576,13 +576,11 @@ pub(super) async fn execute_todo(
             default_run_mode: req.default_run_mode,
             antigravity_project_id: req.antigravity_project_id,
         })
-    } else if let Some(ws_opt) = req.workspace_id {
-        Some(match clean_opt_text(ws_opt.as_deref()) {
+    } else {
+        req.workspace_id.map(|ws_opt| match clean_opt_text(ws_opt.as_deref()) {
             Some(ws_id) => orchestrator::TodoWorkspaceTarget::WorkspaceId(ws_id),
             None => orchestrator::TodoWorkspaceTarget::Unbound,
         })
-    } else {
-        None
     };
 
     let model_override = if req.provider.is_some() || req.model.is_some() || req.effort.is_some() {
