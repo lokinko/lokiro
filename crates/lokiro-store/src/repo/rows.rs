@@ -12,7 +12,7 @@ use lokiro_core::{
     AgentInfo, ApprovalRequest, AuditEvent, ConnectorProfile, ContextPatchProposal,
     DiscussionChannel, DiscussionMessage, FileLease, LlmUsageRecord, LokiroError, LokiroResult,
     MAX_CHILDREN_PER_PARENT, MasterContextDoc, MasterContextRevision, RunStatus, RunStep,
-    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, WorkflowRun, Workspace,
+    TaskAuthorType, TaskEdge, TaskNode, TaskStatus, TodoItem, WorkflowRun, Workspace,
 };
 
 use super::{
@@ -445,6 +445,16 @@ row_mapper!(row_to_worktree_merge_conflict -> WorktreeMergeConflictRecord {
     s: [id, workspace_id, run_id, incoming_task_id, branch, target_branch, worktree_path],
     os: [incoming_agent_id, counterparty_task_id, counterparty_agent_id, conflict_channel_id, resolved_merge_sha, resolution_summary, last_error],
     jsuf: [conflicted_files], parsed: [status], u32: [rounds_attempted], dt: [created_at, updated_at], odt: [resolved_at]
+});
+row_mapper!(row_to_todo_item -> TodoItem {
+    s: [id, title, description, source],
+    os: [workspace_id, model, cron_expr, result_summary, error_message, conversation_id],
+    jsuf: [event_payload, result_payload],
+    parsed: [status, priority],
+    b: [auto_run],
+    oparsed: [preferred_provider, effort, schedule_kind],
+    odt: [next_run_at, last_scheduled_at, started_at, finished_at],
+    dt: [created_at, updated_at]
 });
 
 /// Computes the deterministic, cycle-safe cascade deletion set starting from `root_task_id` within a workspace.

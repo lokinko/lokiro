@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCheck, CheckCircle2, FileDiff, GitBranch, GitPullRequest, Loader2, MessageSquare, MessagesSquare, RefreshCw, Send, ShieldAlert, ShieldCheck, Sparkles, Terminal, X, Zap } from "lucide-react";
+import { AlertTriangle, Check, CheckCheck, CheckCircle2, FileDiff, GitBranch, GitPullRequest, Loader2, MessageSquare, RefreshCw, Send, ShieldAlert, ShieldCheck, Sparkles, Terminal, X, Zap } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider, ApprovalAiSummary, ApprovalKind, ApprovalRequest, RunMode } from "../../types";
@@ -462,15 +462,6 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                                 {t("任务：", "Task: ")}
                                 {taskTitle}
                               </span>
-                            </button>
-                            <button
-                              type="button"
-                              title={t("在会话工作台打开此任务", "Open this task in Sessions workbench")}
-                              onClick={() => store.navigateToTask(app.task_id!, "sessions")}
-                              className="inline-flex items-center gap-1 rounded-md border border-zinc-200/80 bg-white px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-indigo-500/50 dark:hover:text-indigo-300"
-                            >
-                              <MessagesSquare className="h-2.5 w-2.5" />
-                              {t("会话", "Session")}
                             </button>
                           </div>
                         )}

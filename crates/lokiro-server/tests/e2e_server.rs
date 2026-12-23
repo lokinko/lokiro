@@ -3174,49 +3174,29 @@ async fn e2e_workspace_path_resolution_tasks_by_path_and_isolated_sessions() {
     assert_ne!(ws2_id, ws1_id);
     let t3_id = jid(&t3_json["task"]);
 
-    // 5. GET /api/v1/workspaces/sessions aggregates both workspaces cleanly
-    let sessions_res = api_get(addr, "/api/v1/workspaces/sessions").await;
-    let groups = sessions_res["workspaces"].as_array().unwrap().clone();
-    assert_eq!(groups.len(), 2);
+    // 5. GET /api/v1/workspaces/summaries aggregates both workspaces cleanly, while removed session endpoints return 404
+    let summaries = api_get(addr, "/api/v1/workspaces/summaries").await;
+    let sum_arr = summaries.as_array().unwrap();
+    let s1 = sum_arr.iter().find(|s| s["workspace_id"] == ws1_id).expect("ws1 summary missing");
+    assert_eq!(s1["total_tasks"], 2);
+    assert_eq!(s1["done_tasks"], 1);
+    let s2 = sum_arr.iter().find(|s| s["workspace_id"] == ws2_id).expect("ws2 summary missing");
+    assert_eq!(s2["total_tasks"], 1);
+    assert_eq!(s2["in_review_tasks"], 1);
 
-    let g1 = groups.iter().find(|g| g["workspace"]["id"] == ws1_id).expect("ws1 group missing");
-    assert_eq!(g1["normalized_root_path"], "D:/dir/proj");
-    assert_eq!(g1["task_counts"]["total"], 2);
-    assert_eq!(g1["task_counts"]["done"], 1);
-    assert_eq!(g1["tasks"].as_array().unwrap().len(), 2);
-
-    let g2 = groups.iter().find(|g| g["workspace"]["id"] == ws2_id).expect("ws2 group missing");
-    assert_eq!(g2["task_counts"]["total"], 1);
-    assert_eq!(g2["task_counts"]["in_review"], 1);
-
-    // Filter out done tasks while keeping counts intact
-    let filtered = api_get(addr, "/api/v1/workspaces/sessions?include_done=false&limit_per_workspace=1").await;
-    let fg1 = filtered["workspaces"].as_array().unwrap().iter().find(|g| g["workspace"]["id"] == ws1_id).unwrap();
-    assert_eq!(fg1["task_counts"]["total"], 2);
-    assert_eq!(fg1["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(fg1["tasks"][0]["task"]["id"], t1_id);
-
-    // 6. POST /api/v1/tasks/{id}/session/message auto-creates task:<id> channel & emits audit
-    let msg_res = api_post(addr, &format!("/api/v1/tasks/{t1_id}/session/message"), json!({ "content": "Please prioritize unit test coverage.", "sender_name": "Lead Architect" }), 201).await;
-    let msg_json = msg_res;
-    let ch1_id = jid(&msg_json["channel"]);
-    assert_eq!(msg_json["channel"]["workspace_id"], ws1_id);
-    assert_eq!(msg_json["channel"]["name"], format!("task:{t1_id}"));
-    assert_eq!(msg_json["message"]["sender_type"], "human_director");
-    assert_eq!(msg_json["message"]["sender_name"], "Lead Architect");
-    assert_eq!(msg_json["message"]["task_id"], t1_id);
-
-    // Cross-workspace channel posting must be rejected with 403 PolicyViolation
-    let _ = api_post(addr, &format!("/api/v1/tasks/{t3_id}/session/message"), json!({ "content": "Attempt cross-workspace leak", "channel_id": ch1_id }), 403).await;
-
-    // 7. GET /api/v1/tasks/{id}/session aggregates workspace, channels, messages & events
-    let detail = api_get(addr, &format!("/api/v1/tasks/{t1_id}/session")).await;
-    assert_eq!(detail["workspace"]["id"], ws1_id);
-    assert_eq!(detail["task"]["id"], t1_id);
-    assert_eq!(detail["channels"].as_array().unwrap().len(), 1);
-    assert_eq!(detail["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(detail["messages"][0]["content"], "Please prioritize unit test coverage.");
-    assert!(detail["events"].as_array().unwrap().iter().any(|ev| ev["event_type"] == "discussion.message_posted"), "expected discussion.message_posted audit event in task session detail");
+    let removed_sessions = http_request(addr, "GET", "/api/v1/workspaces/sessions", None).await;
+    assert_eq!(removed_sessions.status, 404);
+    let removed_task_session = http_request(addr, "GET", &format!("/api/v1/tasks/{t1_id}/session"), None).await;
+    assert_eq!(removed_task_session.status, 404);
+    let removed_task_msg = http_request(
+        addr,
+        "POST",
+        &format!("/api/v1/tasks/{t1_id}/session/message"),
+        Some(json!({ "content": "Removed endpoint" })),
+    )
+    .await;
+    assert_eq!(removed_task_msg.status, 404);
+    let _ = t3_id;
 }
 
 #[tokio::test]
@@ -3780,14 +3760,7 @@ async fn parent_worktree_merge_lifecycle_and_rollup_optimizing_sessions_e2e() {
     assert_eq!(c1_dispatch.payload["phase"], "executing");
     assert_eq!(c1_dispatch.payload["step_role"], "leaf");
 
-    // 5. Verify GET /api/v1/workspaces/sessions reflects parent optimizing phase
-    let sessions = api_get(addr, "/api/v1/workspaces/sessions").await;
-    let ws_group = sessions["workspaces"].as_array().unwrap().iter().find(|g| g["workspace"]["id"] == ws_id).expect("workspace group missing");
-    let parent_summary = ws_group["tasks"].as_array().unwrap().iter().find(|t| t["task"]["id"] == parent_id).expect("parent task summary missing");
-    assert_eq!(parent_summary["phase"], "optimizing");
-    assert_eq!(parent_summary["active"], false);
-
-    // 6. Verify worktree.merge_failed event emission when deferred merge fails + sessions "merging" phase
+    // 5. Verify worktree.merge_failed event emission when deferred merge fails
     let p2_res = http_request(
         addr, "POST", &format!("/api/v1/workspaces/{ws_id}/tasks"), Some(json!({ "title": "Parent Merge Failure Host", "description": "Parent tracking broken child merge", "isolation_mode": "shared_lock", "approval_policy": "none" })),
     ).await;
@@ -3799,16 +3772,20 @@ async fn parent_worktree_merge_lifecycle_and_rollup_optimizing_sessions_e2e() {
     let edge_c3 = http_request(addr, "POST", &format!("/api/v1/workspaces/{ws_id}/edges"), Some(json!({ "from_task_id": p2_id, "to_task_id": c3_id, "kind": "hard_dependency" }))).await;
     assert!(edge_c3.status == 201 || edge_c3.status == 409, "{}", edge_c3.text());
 
-    // Emit active merge_started on c3 -> sessions must surface parent p2 as phase="merging", active=true
+    // Emit active merge_started on c3 and verify it persists in workspace audit timeline.
     srv.state.store.append_audit_event(
             &ws_id, Some(&run_id), Some(&c3_id), Some("ag-c3"), "worktree.merge_started", "system",
             json!({ "branch": "lokiro/missing/c3", "target_branch": "main", "parent_task_id": p2_id, "merged_child_count": 0, "total_child_count": 1, "agent_id": "ag-c3" }),
         ).await.unwrap();
-    let sessions_merging = api_get(addr, "/api/v1/workspaces/sessions").await;
-    let p2_merging = sessions_merging["workspaces"].as_array().unwrap().iter().find(|g| g["workspace"]["id"] == ws_id)
-        .unwrap()["tasks"].as_array().unwrap().iter().find(|t| t["task"]["id"] == p2_id).unwrap();
-    assert_eq!(p2_merging["phase"], "merging");
-    assert_eq!(p2_merging["active"], true);
+    let merge_started_events = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/audit?event_type=worktree.merge_started")).await;
+    assert!(
+        merge_started_events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["task_id"] == c3_id && ev["payload"]["parent_task_id"] == p2_id),
+        "expected worktree.merge_started event for child c3 linked to parent p2"
+    );
 
     // Register a broken pending worktree merge + approval for c3, resolve approval -> emits worktree.merge_failed
     let run2_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [p2_id], "dispatch_mock_agents": false }), 201).await;
@@ -4486,13 +4463,7 @@ async fn workspace_antigravity_project_binding_discovery_resolve_and_orchestrato
     assert_eq!(beluga_binding["matched_project_id"], "proj-beluga-ls");
     assert!(beluga_binding["warning"].as_str().unwrap().contains("beluga-claw"));
 
-    // 5. GET /api/v1/workspaces/sessions & connectors/status expose binding status & mismatch warning.
-    let sessions_res = api_get(addr, "/api/v1/workspaces/sessions").await;
-    let sess_groups = sessions_res["workspaces"].as_array().unwrap().clone();
-    let beluga_grp = sess_groups.iter().find(|g| g["workspace"]["id"] == ws_beluga_id).expect("beluga session group");
-    assert_eq!(beluga_grp["project_binding_status"], "mismatch");
-    assert_eq!(beluga_grp["host_antigravity_project_id"], "proj-lokiro-host");
-
+    // 5. GET /api/v1/workspaces/{id}/connectors/status exposes binding status & mismatch warning.
     let conn_json = api_get(addr, &format!("/api/v1/workspaces/{ws_beluga_id}/connectors/status")).await;
     assert_eq!(conn_json["project_binding_status"], "mismatch");
     assert_eq!(conn_json["host_antigravity_project_id"], "proj-lokiro-host");
@@ -5114,20 +5085,20 @@ async fn workspace_path_change_clears_stale_binding_normalizes_standalone_and_ev
         "stale non-standalone binding should be auto-cleared on root_path change: {moved_to_beta}"
     );
 
-    // 4. Unbound beta-repo evaluated against LS projects in /sessions & /connectors/status exposes matched suggestion.
-    let sessions_unbound = api_get(addr, "/api/v1/workspaces/sessions").await;
-    let beta_sess_unbound = sessions_unbound["workspaces"]
+    // 4. Unbound beta-repo evaluated against LS projects in /antigravity/projects & /connectors/status exposes matched suggestion.
+    let proj_unbound = api_get(addr, "/api/v1/antigravity/projects").await;
+    let beta_binding_unbound = proj_unbound["workspace_bindings"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|g| g["workspace"]["id"] == ws_alpha_id)
-        .expect("beta workspace in sessions");
-    assert_eq!(beta_sess_unbound["project_binding_status"], "mismatch");
+        .find(|b| b["workspace_id"] == ws_alpha_id)
+        .expect("beta workspace binding in /antigravity/projects");
+    assert_eq!(beta_binding_unbound["status"], "mismatch");
     assert!(
-        beta_sess_unbound["project_binding_warning"]
+        beta_binding_unbound["warning"]
             .as_str()
             .is_some_and(|w| w.contains("proj-beta-ls")),
-        "sessions warning should mention LS matched project proj-beta-ls: {beta_sess_unbound}"
+        "binding warning should mention LS matched project proj-beta-ls: {beta_binding_unbound}"
     );
 
     let ws_conn_unbound = api_get(addr, &format!("/api/v1/workspaces/{ws_alpha_id}/connectors/status")).await;
@@ -5149,7 +5120,7 @@ async fn workspace_path_change_clears_stale_binding_normalizes_standalone_and_ev
     );
 
     // 5. Explicitly binding beta-repo to conflicting non-host LS project `proj-alpha-ls` is detected as `mismatch`
-    //    (requires LS project paths rather than `&[]`) across /sessions and /connectors/status.
+    //    (requires LS project paths rather than `&[]`) across /antigravity/projects and /connectors/status.
     let conflicting_patch = api_patch(
         addr,
         &format!("/api/v1/workspaces/{ws_alpha_id}"),
@@ -5159,19 +5130,19 @@ async fn workspace_path_change_clears_stale_binding_normalizes_standalone_and_ev
     .await;
     assert_eq!(conflicting_patch["antigravity_project_id"], "proj-alpha-ls");
 
-    let sessions_conflict = api_get(addr, "/api/v1/workspaces/sessions").await;
-    let beta_sess_conflict = sessions_conflict["workspaces"]
+    let proj_conflict = api_get(addr, "/api/v1/antigravity/projects").await;
+    let beta_binding_conflict = proj_conflict["workspace_bindings"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|g| g["workspace"]["id"] == ws_alpha_id)
-        .expect("beta workspace in sessions");
-    assert_eq!(beta_sess_conflict["project_binding_status"], "mismatch");
+        .find(|b| b["workspace_id"] == ws_alpha_id)
+        .expect("beta workspace binding in /antigravity/projects");
+    assert_eq!(beta_binding_conflict["status"], "mismatch");
     assert!(
-        beta_sess_conflict["project_binding_warning"]
+        beta_binding_conflict["warning"]
             .as_str()
             .is_some_and(|w| w.contains("proj-alpha-ls") && w.contains("proj-beta-ls")),
-        "sessions should detect non-host LS path conflict and suggest proj-beta-ls: {beta_sess_conflict}"
+        "binding should detect non-host LS path conflict and suggest proj-beta-ls: {beta_binding_conflict}"
     );
 
     let ws_conn_conflict = api_get(addr, &format!("/api/v1/workspaces/{ws_alpha_id}/connectors/status")).await;
@@ -5660,6 +5631,228 @@ async fn e2e_antigravity_explicit_shared_batch_mode_batches_siblings() {
     let c1 = events.iter().find(|e| e["event_type"] == "task.conversation_state" && e["task_id"] == leaf_ids[1] && e["payload"]["shared_conversation"] == true)
         .and_then(|e| e["payload"]["conversation_id"].as_str()).expect("leaf 1 shared conv");
     assert_eq!(c0, c1, "explicit shared_batch siblings must share one conversation");
+
+    ls_server.abort();
+}
+
+#[tokio::test]
+async fn e2e_todo_list_intake_auto_execute_and_result_return() {
+    let (ls_listener, ls_addr) = bind_mock().await;
+    let ls_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else { break; };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let Ok(n) = sock.read(&mut buf).await else { return; };
+                if n == 0 { return; }
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let structured = json!({
+                    "summary": "Triaged webhook alert and cleared stale queue backlog.",
+                    "status": "ok",
+                    "actions_taken": ["inspected event payload", "verified retry policy"],
+                    "findings": ["stale cache token expired at 02:00 UTC"],
+                    "next_steps": ["rotate API secret in next maintenance window"]
+                })
+                .to_string();
+                let resp_body = if req_text.contains("CreateConversation") {
+                    conv_json("conv-todo-ag-1", "RUN_STATE_RUNNING", "")
+                } else {
+                    conv_json("conv-todo-ag-1", "RUN_STATE_IDLE", &structured)
+                };
+                write_http_json(&mut sock, 200, &resp_body).await;
+            });
+        }
+    });
+
+    let temp_ws = TempDirGuard::new("lokiro-e2e-todos");
+    let db_path = temp_ws.path.join("test.db");
+    let srv = spawn_test_server(&db_path, None).await;
+    let addr = srv.addr;
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(
+            format!("http://{ls_addr}"),
+            "todo-csrf",
+            Some("proj-todo".to_string()),
+        )
+        .with_poll_interval(Duration::from_millis(15)),
+    );
+
+    // 1. Legacy session endpoints are completely removed (404).
+    let old_sessions = http_request(addr, "GET", "/api/v1/workspaces/sessions", None).await;
+    assert_eq!(old_sessions.status, 404);
+
+    let ws_id = create_ws_body(
+        addr,
+        json!({
+            "name": "todo-ws",
+            "root_path": temp_ws.path.to_string_lossy(),
+            "default_isolation": "shared_lock"
+        }),
+    )
+    .await;
+
+    // 2. Event intake with auto_run=true + Mock runtime executes automatically & returns structured result.
+    let created_mock = api_post(
+        addr,
+        "/api/v1/todos",
+        json!({
+            "workspace_id": ws_id,
+            "title": "Auto-process nightly billing anomaly",
+            "description": "Check duplicate invoice event and return summary",
+            "source": "webhook",
+            "priority": "p0",
+            "auto_run": true,
+            "preferred_provider": "mock",
+            "event_payload": { "invoice_id": "inv_991", "amount_cents": 4200 }
+        }),
+        201,
+    )
+    .await;
+    let mock_todo_id = jid(&created_mock);
+    assert_eq!(created_mock["priority"], "p0");
+    assert_eq!(created_mock["source"], "webhook");
+    assert_eq!(created_mock["auto_run"], true);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let completed_mock = loop {
+        let cur = api_get(addr, &format!("/api/v1/todos/{mock_todo_id}")).await;
+        if cur["status"] == "succeeded" {
+            break cur;
+        }
+        assert_ne!(cur["status"], "failed", "mock todo unexpectedly failed: {cur}");
+        assert!(Instant::now() < deadline, "timed out waiting for auto_run mock todo: {cur}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        completed_mock["result_summary"].as_str().is_some_and(|s| !s.trim().is_empty()),
+        "result_summary must be populated: {completed_mock}"
+    );
+    assert_eq!(completed_mock["result_payload"]["provider"], "mock");
+    assert_eq!(completed_mock["result_payload"]["transport"], "in_process");
+    assert!(completed_mock["started_at"].is_string());
+    assert!(completed_mock["finished_at"].is_string());
+
+    // Verify todo lifecycle audit events were written to the bound workspace timeline.
+    let audit = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/audit?limit=100")).await;
+    let audit_arr = audit.as_array().unwrap();
+    for ev_type in ["todo.created", "todo.dispatched", "todo.completed"] {
+        assert!(
+            audit_arr
+                .iter()
+                .any(|e| e["event_type"] == ev_type && e["payload"]["todo_id"] == mock_todo_id),
+            "missing audit event '{ev_type}' for todo {mock_todo_id}"
+        );
+    }
+
+    // 3. Antigravity Conversation live execution parses structured JSON result & captures conversation_id.
+    let created_ag = api_post(
+        addr,
+        "/api/v1/todos",
+        json!({
+            "workspace_id": ws_id,
+            "title": "Triage Antigravity webhook alert",
+            "description": "Investigate alert and return JSON summary",
+            "source": "event",
+            "priority": "p1",
+            "auto_run": true,
+            "preferred_provider": "antigravity",
+            "event_payload": { "alert": "queue_depth_high" }
+        }),
+        201,
+    )
+    .await;
+    let ag_todo_id = jid(&created_ag);
+
+    let deadline_ag = Instant::now() + Duration::from_secs(10);
+    let completed_ag = loop {
+        let cur = api_get(addr, &format!("/api/v1/todos/{ag_todo_id}")).await;
+        if cur["status"] == "succeeded" {
+            break cur;
+        }
+        assert_ne!(cur["status"], "failed", "antigravity todo unexpectedly failed: {cur}");
+        assert!(Instant::now() < deadline_ag, "timed out waiting for antigravity todo: {cur}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(
+        completed_ag["result_summary"],
+        "Triaged webhook alert and cleared stale queue backlog."
+    );
+    assert_eq!(completed_ag["conversation_id"], "conv-todo-ag-1");
+    assert_eq!(completed_ag["result_payload"]["provider"], "antigravity");
+    assert_eq!(completed_ag["result_payload"]["actions_taken"][0], "inspected event payload");
+
+    // 4. Manual todo (auto_run=false): stays pending -> PATCH -> cancel -> retry via /run -> delete.
+    let manual = api_post(
+        addr,
+        "/api/v1/todos",
+        json!({
+            "title": "Global ad-hoc checklist event",
+            "description": "Run only when manually triggered",
+            "source": "manual",
+            "priority": "p3",
+            "auto_run": false,
+            "preferred_provider": "mock"
+        }),
+        201,
+    )
+    .await;
+    let manual_id = jid(&manual);
+    assert_eq!(manual["status"], "pending");
+    assert!(manual.get("workspace_id").is_none());
+
+    let patched = api_patch(
+        addr,
+        &format!("/api/v1/todos/{manual_id}"),
+        json!({ "priority": "p1", "title": "Global ad-hoc checklist event (urgent)" }),
+        200,
+    )
+    .await;
+    assert_eq!(patched["priority"], "p1");
+    assert_eq!(patched["title"], "Global ad-hoc checklist event (urgent)");
+
+    let cancelled = api_post(
+        addr,
+        &format!("/api/v1/todos/{manual_id}/cancel"),
+        json!({ "reason": "paused by operator" }),
+        200,
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["error_message"], "paused by operator");
+
+    // Retry cancelled todo via POST /api/v1/todos/{id}/run
+    let retried = api_post(
+        addr,
+        &format!("/api/v1/todos/{manual_id}/run"),
+        json!({ "preferred_provider": "mock" }),
+        200,
+    )
+    .await;
+    assert_eq!(retried["status"], "queued");
+
+    let deadline_retry = Instant::now() + Duration::from_secs(10);
+    let manual_done = loop {
+        let cur = api_get(addr, &format!("/api/v1/todos/{manual_id}")).await;
+        if cur["status"] == "succeeded" {
+            break cur;
+        }
+        assert!(Instant::now() < deadline_retry, "timed out waiting for retried manual todo: {cur}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(manual_done.get("error_message").is_none());
+    assert!(manual_done["result_summary"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // Filter GET /api/v1/todos by workspace_id & priority.
+    let ws_todos = api_get(addr, &format!("/api/v1/todos?workspace_id={ws_id}&priority=p0")).await;
+    let ws_arr = ws_todos.as_array().unwrap();
+    assert_eq!(ws_arr.len(), 1);
+    assert_eq!(ws_arr[0]["id"], mock_todo_id);
+
+    // DELETE removes todo cleanly.
+    let del_res = http_request(addr, "DELETE", &format!("/api/v1/todos/{manual_id}"), None).await;
+    assert_eq!(del_res.status, 204);
+    let gone = http_request(addr, "GET", &format!("/api/v1/todos/{manual_id}"), None).await;
+    assert_eq!(gone.status, 404);
 
     ls_server.abort();
 }

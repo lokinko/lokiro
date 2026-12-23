@@ -1,6 +1,6 @@
 import type { ConsoleTab } from "../types";
 
-export const CONSOLE_TABS: readonly ConsoleTab[] = ["board", "sessions", "dashboard", "approvals", "context", "discussions", "connectors", "replay"] as const;
+export const CONSOLE_TABS: readonly ConsoleTab[] = ["board", "todos", "dashboard", "approvals", "context", "discussions", "connectors", "replay"] as const;
 const CONSOLE_TAB_SET = new Set<string>(CONSOLE_TABS);
 
 export type CommandPaletteCategory = "task" | "workspace" | "tab" | "action";

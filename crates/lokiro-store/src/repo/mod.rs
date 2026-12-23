@@ -22,6 +22,7 @@ macro_rules! in_tx {
 mod collab_runtime;
 mod rows;
 mod tasks_runs;
+mod todos;
 mod workspaces_context;
 
 use std::path::Path;
@@ -35,7 +36,7 @@ use tokio::sync::broadcast;
 use lokiro_core::{
     AgentProvider, AgentTransport, ApprovalPolicy, AuditEvent, DiscoveryPolicy, EdgeKind, FileLease,
     IsolationMode, LokiroError, LokiroResult, ReasoningEffort, RunMode, RunStep, TaskAuthorType,
-    TaskEdge, TaskNode, TaskStatus,
+    TaskEdge, TaskNode, TaskStatus, TodoPriority, TodoScheduleKind, TodoStatus,
 };
 
 pub use rows::collect_cascade_delete_task_ids;
@@ -93,6 +94,37 @@ pub struct ConnectorProfilePatch {
     pub custom_mcp_url: Option<Option<String>>,
     pub extra_config: Option<Value>,
     pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TodoUpdatePatch {
+    pub workspace_id: Option<Option<String>>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub source: Option<String>,
+    pub event_payload: Option<Value>,
+    pub status: Option<TodoStatus>,
+    pub priority: Option<TodoPriority>,
+    pub auto_run: Option<bool>,
+    pub preferred_provider: Option<Option<AgentProvider>>,
+    pub model: Option<Option<String>>,
+    pub effort: Option<Option<ReasoningEffort>>,
+    pub schedule_kind: Option<Option<TodoScheduleKind>>,
+    pub cron_expr: Option<Option<String>>,
+    pub next_run_at: Option<Option<DateTime<Utc>>>,
+    pub last_scheduled_at: Option<Option<DateTime<Utc>>>,
+    pub result_summary: Option<Option<String>>,
+    pub result_payload: Option<Value>,
+    pub error_message: Option<Option<String>>,
+    pub conversation_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TodoListFilter {
+    pub workspace_id: Option<String>,
+    pub status: Option<TodoStatus>,
+    pub priority: Option<TodoPriority>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]

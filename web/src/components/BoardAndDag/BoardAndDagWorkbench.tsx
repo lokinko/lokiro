@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertOctagon, AlertTriangle, ChevronDown, Columns3, HelpCircle, ListTree, Loader2, MessagesSquare, Network, Pause, Play, Plus, RotateCcw, Search, Sparkles, Square, Workflow, X } from "lucide-react";
+import { AlertOctagon, AlertTriangle, ChevronDown, Columns3, HelpCircle, ListTree, Loader2, Network, Pause, Play, Plus, RotateCcw, Search, Sparkles, Square, Workflow, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { getWorkspaceAccent } from "../../state/workspaceSync";
@@ -376,19 +376,6 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
                     </div>
 
                     <div className="space-y-0.5 pt-1">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setRunMenuOpen(false);
-                          store.setActiveTab("sessions");
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                      >
-                        <MessagesSquare className="h-3.5 w-3.5 text-indigo-500" />
-                        <span>{t("查看会话动态", "Open Sessions")}</span>
-                      </button>
-
                       {controllableRun.status === "running" && (
                         <button
                           type="button"
@@ -478,7 +465,7 @@ export function BoardAndDagWorkbench({ store }: BoardAndDagWorkbenchProps) {
             ) : activeRunsCount > 0 ? (
               <button
                 type="button"
-                onClick={() => store.setActiveTab("sessions")}
+                onClick={() => store.setActiveTab("replay")}
                 className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
               >
                 <Workflow className="h-3 w-3" />

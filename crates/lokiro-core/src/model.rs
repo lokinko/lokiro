@@ -61,42 +61,75 @@ pub struct Workspace {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Aggregated task counts for a workspace inside the multi-task session view.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-pub struct WorkspaceTaskCounts { pub total: usize, pub active: usize, pub in_review: usize, pub done: usize, pub blocked: usize }
+/// Execution lifecycle state of a To-Do automation item.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus { #[default] Pending, Queued, Running, Succeeded, Failed, Cancelled }
 
-/// Session-oriented summary of a single task within a workspace session group.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
-pub struct TaskSessionSummary {
-    pub task: TaskNode,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub conversation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub conversation_state: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub phase: Option<String>,
-    #[serde(default)] pub active: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub provider: Option<AgentProvider>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub transport: Option<AgentTransport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub model: Option<String>,
-    #[serde(default)] pub shared_conversation: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub shared_parent_task_id: Option<String>,
-    #[serde(default)] pub child_count: usize,
-    #[serde(default)] pub pending_approvals: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub latest_summary: Option<String>,
-    pub last_activity_at: DateTime<Utc>,
+impl TodoStatus {
+    /// Returns `true` if this To-Do item has reached a terminal lifecycle state.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
 }
 
-/// A workspace bucket grouping all task sessions bound to the same normalized working path.
+/// Priority tier governing To-Do queue ordering (`P0` highest urgency .. `P3` lowest).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoPriority {
+    #[serde(alias = "P0")] P0,
+    #[serde(alias = "P1")] P1,
+    #[default]
+    #[serde(alias = "P2")] P2,
+    #[serde(alias = "P3")] P3,
+}
+
+impl TodoPriority {
+    /// Ascending sort weight (`0` for `P0`, `3` for `P3`) for priority-first ordering.
+    pub const fn sort_weight(self) -> i32 {
+        match self { Self::P0 => 0, Self::P1 => 1, Self::P2 => 2, Self::P3 => 3 }
+    }
+
+    /// Descending urgency score (`100` for `P0`, `10` for `P3`).
+    pub const fn rank_score(self) -> i32 {
+        match self { Self::P0 => 100, Self::P1 => 70, Self::P2 => 40, Self::P3 => 10 }
+    }
+}
+
+/// Optional recurring or one-shot schedule kind reserved for scheduled To-Do triggers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoScheduleKind { #[default] Once, Interval, Cron }
+
+fn default_todo_source() -> String { "manual".to_string() }
+
+/// A persistent To-Do item representing an important or ad-hoc event processed automatically by Lokiro.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
-pub struct WorkspaceSessionGroup {
-    pub workspace: Workspace,
-    pub normalized_root_path: String,
-    pub task_counts: WorkspaceTaskCounts,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub active_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub antigravity_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub host_antigravity_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub host_workspace_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub project_binding_status: Option<WorkspaceProjectBindingStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub project_binding_warning: Option<String>,
-    #[serde(default)] pub tasks: Vec<TaskSessionSummary>,
+pub struct TodoItem {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub workspace_id: Option<String>,
+    pub title: String,
+    #[serde(default)] pub description: String,
+    #[serde(default = "default_todo_source")] pub source: String,
+    #[serde(default)] pub event_payload: Value,
+    #[serde(default)] pub status: TodoStatus,
+    #[serde(default)] pub priority: TodoPriority,
+    #[serde(default = "default_true")] pub auto_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub preferred_provider: Option<AgentProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub schedule_kind: Option<TodoScheduleKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub cron_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub next_run_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub last_scheduled_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub result_summary: Option<String>,
+    #[serde(default)] pub result_payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Result returned when idempotently resolving or creating a workspace by working path.
@@ -745,3 +778,9 @@ impl_snake_enum_conv!(TaskAuthorType, Human => "human", Agent => "agent");
 impl_snake_enum_conv!(ExecutionOrder, TopDown => "top_down", BottomUp => "bottom_up");
 
 impl_snake_enum_conv!(RunMode, Default => "default", Turbo => "turbo");
+
+impl_snake_enum_conv!(TodoStatus, Pending => "pending", Queued => "queued", Running => "running", Succeeded => "succeeded", Failed => "failed", Cancelled => "cancelled");
+
+impl_snake_enum_conv!(TodoPriority, P0 => "p0", P1 => "p1", P2 => "p2", P3 => "p3");
+
+impl_snake_enum_conv!(TodoScheduleKind, Once => "once", Interval => "interval", Cron => "cron");

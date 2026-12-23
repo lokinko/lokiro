@@ -337,8 +337,7 @@ async fn project_discovery_caches_ls_and_local_scans_and_invalidates_on_refresh_
     assert_eq!(discover_local_projects(&discovery_paths).await.len(), 1);
 
     // 2. End-to-end LS discovery cache across /api/v1/antigravity/projects,
-    //    /api/v1/workspaces/sessions, /api/v1/workspaces/{id}/connectors/status,
-    //    ?refresh=true, explicit bind, and CreateProject invalidation.
+    //    /api/v1/workspaces/{id}/connectors/status, ?refresh=true, explicit bind, and CreateProject invalidation.
     let ls_list_calls = Arc::new(AtomicUsize::new(0));
     let ls_list_calls_srv = ls_list_calls.clone();
     let ls_extra_project = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -427,14 +426,13 @@ async fn project_discovery_caches_ls_and_local_scans_and_invalidates_on_refresh_
     )
     .unwrap();
 
-    // Repeated hot reads across all 3 endpoints must reuse the warm cache (still 1 LS RPC call).
+    // Repeated hot reads across both endpoints must reuse the warm cache (still 1 LS RPC call).
     let p2 = api_get(addr, "/api/v1/antigravity/projects").await;
-    let _sessions = api_get(addr, "/api/v1/workspaces/sessions").await;
     let _conn = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/connectors/status")).await;
     assert_eq!(
         ls_list_calls.load(Ordering::SeqCst),
         1,
-        "cached /antigravity/projects, /workspaces/sessions, and /connectors/status must not re-hit LS"
+        "cached /antigravity/projects and /connectors/status must not re-hit LS"
     );
     assert!(
         !p2["projects"].as_array().unwrap().iter().any(|p| p["id"] == "proj-ls-beta"),
@@ -652,39 +650,21 @@ async fn workspace_sessions_and_task_session_recognize_active_runtime_jobs_by_wo
     assert_eq!(ws_jobs[0].task_id, target_task_id);
     assert_eq!(ws_jobs[0].conversation_id.as_deref(), Some("conv-active-ws-job-99"));
 
-    // 2. GET /api/v1/workspaces/sessions picks up the active RuntimeJob via workspace_id!
-    let sessions = api_get(addr, "/api/v1/workspaces/sessions").await;
-    let ws_group = sessions["workspaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|g| g["workspace"]["id"] == ws_id)
-        .expect("target workspace group");
-    let task_summary = ws_group["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["task"]["id"] == target_task_id)
-        .expect("target task session summary");
-    assert_eq!(task_summary["active"], true);
-    assert_eq!(task_summary["conversation_id"], "conv-active-ws-job-99");
-    assert_eq!(task_summary["phase"], "decomposing");
-    assert_eq!(task_summary["model"], "gemini-4-pro");
-
-    // 3. GET /api/v1/tasks/{id}/session picks up active_conversation_id AND retrieves the buried task event via task-scoped SQL!
-    let detail = api_get(addr, &format!("/api/v1/tasks/{target_task_id}/session")).await;
-    assert_eq!(detail["active_conversation_id"], "conv-active-ws-job-99");
-    let detail_events = detail["events"].as_array().unwrap();
+    // 2. Task-scoped SQL timeline still retrieves target task's early event even after 420 sibling events.
+    let task_events = store
+        .list_latest_task_timeline(&ws_id, &target_task_id, Some(400))
+        .await
+        .unwrap();
     assert!(
-        detail_events
+        task_events
             .iter()
-            .all(|ev| ev["task_id"].as_str() == Some(target_task_id.as_str())),
-        "task session events must contain only target task's events"
+            .all(|ev| ev.task_id.as_deref() == Some(target_task_id.as_str())),
+        "task-scoped SQL timeline must contain only target task's events"
     );
     assert!(
-        detail_events
+        task_events
             .iter()
-            .any(|ev| ev["payload"]["message"] == "early target milestone"),
+            .any(|ev| ev.payload["message"] == "early target milestone"),
         "task-scoped SQL timeline must still retrieve target task's event even after 420 sibling events"
     );
 }

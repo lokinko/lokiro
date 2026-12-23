@@ -2,17 +2,17 @@ import type {
   AgentInfo, AntigravityProjectsResponse, ApprovalRequest, ApprovalStatus, AuditEvent, CompileOptions, CompiledPlan,
   ConnectorProfile, ConnectorsStatusResponse, ContextPatchProposal, CreateConnectorProfileRequest, CreateContextDocRequest,
   CreateEdgeRequest, CreateSubtaskRequest, CreateSubtaskResponse, CreateTaskByPathRequest, CreateTaskByPathResponse,
-  CreateTaskRequest, CreateWorkspaceRequest, DashboardRange, DashboardSnapshot, DecomposeBatchRequest, DecomposeBatchResponse,
-  DecomposeTaskRequest, DecomposeTaskResponse, DiscussionChannel, DiscussionMessage, FileLease, GenerateTaskTitleRequest,
-  GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest, InitConnectorsResponse, ListDirectoriesResponse,
-  LlmUsageRecord, MasterContextDoc, MasterContextRevision, PickDirectoryRequest, PickDirectoryResponse,
-  PostChannelMessageRequest, PostTaskSessionMessageRequest, PostTaskSessionMessageResponse, ResolveApprovalRequest,
-  ResolvePatchProposalRequest, ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest,
-  ResolveWorkspaceResult, RunStep, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse,
+  CreateTaskRequest, CreateTodoRequest, CreateWorkspaceRequest, DashboardRange, DashboardSnapshot, DecomposeBatchRequest,
+  DecomposeBatchResponse, DecomposeTaskRequest, DecomposeTaskResponse, DiscussionChannel, DiscussionMessage, FileLease,
+  GenerateTaskTitleRequest, GenerateTaskTitleResponse, HealthResponse, InitConnectorsRequest, InitConnectorsResponse,
+  ListDirectoriesResponse, LlmUsageRecord, MasterContextDoc, MasterContextRevision, PickDirectoryRequest,
+  PickDirectoryResponse, PostChannelMessageRequest, ResolveApprovalRequest, ResolvePatchProposalRequest,
+  ResolveWorkspaceProjectRequest, ResolveWorkspaceProjectResponse, ResolveWorkspaceRequest, ResolveWorkspaceResult,
+  RunStep, RunTodoRequest, StartRunRequest, SummarizeApprovalRequest, SummarizeApprovalResponse,
   SummarizePendingApprovalsRequest, SummarizePendingApprovalsResponse, TaskContextPacketPreview, TaskEdge, TaskNode,
-  TaskSessionDetail, UpdateConnectorProfileRequest, UpdateContextDocRequest, UpdateRunModeRequest, UpdateTaskRequest,
-  UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace, WorkspaceArchMapPreview, WorkspaceContextResponse,
-  WorkspaceSessionGroup, WorkspaceSessionsResponse, WorktreeMergeConflict,
+  TodoItem, TodoPriority, TodoStatus, UpdateConnectorProfileRequest, UpdateContextDocRequest, UpdateRunModeRequest,
+  UpdateTaskRequest, UpdateTodoRequest, UpdateWorkspaceRequest, WorkflowRun, WorkflowRunDetail, Workspace,
+  WorkspaceArchMapPreview, WorkspaceContextResponse, WorktreeMergeConflict,
 } from "../types";
 import { computeWorkspaceSummary, type WorkspaceSummary } from "../state/workspaceSync";
 
@@ -139,15 +139,15 @@ export const lokiroApi = {
   pickDirectory: (payload: PickDirectoryRequest = {}) => post<PickDirectoryResponse>("/api/v1/fs/pick-directory", payload, 120_000),
   createTaskByPath: (payload: CreateTaskByPathRequest) => post<CreateTaskByPathResponse>("/api/v1/tasks/by-path", payload),
 
-  listWorkspaceSessions: (params: { include_done?: boolean; limit_per_workspace?: number; refresh?: boolean } = {}) =>
-    getList<WorkspaceSessionGroup>(
-      `/api/v1/workspaces/sessions${qsOf({ include_done: params.include_done, limit_per_workspace: params.limit_per_workspace, refresh: params.refresh ? true : undefined })}`,
-      "workspaces"
-    ) as Promise<WorkspaceSessionGroup[]> & Promise<WorkspaceSessionsResponse | WorkspaceSessionGroup[] extends never ? never : WorkspaceSessionGroup[]>,
-
-  getTaskSession: (taskId: string) => get<TaskSessionDetail>(`/api/v1/tasks/${enc(taskId)}/session`),
-  postTaskSessionMessage: (taskId: string, payload: PostTaskSessionMessageRequest) =>
-    post<PostTaskSessionMessageResponse>(`/api/v1/tasks/${enc(taskId)}/session/message`, payload),
+  // Todos
+  listTodos: (params: { workspace_id?: string; status?: TodoStatus; priority?: TodoPriority; limit?: number } = {}) =>
+    getList<TodoItem>(`/api/v1/todos${qsOf(params)}`, "todos"),
+  createTodo: (payload: CreateTodoRequest) => post<TodoItem>("/api/v1/todos", payload),
+  getTodo: (todoId: string) => get<TodoItem>(`/api/v1/todos/${enc(todoId)}`),
+  updateTodo: (todoId: string, payload: UpdateTodoRequest) => patch<TodoItem>(`/api/v1/todos/${enc(todoId)}`, payload),
+  deleteTodo: (todoId: string) => del(`/api/v1/todos/${enc(todoId)}`),
+  runTodo: (todoId: string, payload?: RunTodoRequest) => post<TodoItem>(`/api/v1/todos/${enc(todoId)}/run`, payload),
+  cancelTodo: (todoId: string, reason?: string) => post<TodoItem>(`/api/v1/todos/${enc(todoId)}/cancel`, reason ? { reason } : {}),
 
   listWorkspaceSummaries: async (
     options: { workspaceIds?: ReadonlyArray<string>; skipWorkspaceId?: string } = {}

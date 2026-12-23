@@ -42,6 +42,10 @@ pub enum OrchestratorCommand {
     SetRunTurboMode { run_id: String, enabled: bool },
     /// Sweep and auto-review all pending approvals for a Turbo-enabled `run_id`.
     TurboSweepRun { run_id: String },
+    /// Automatically dispatch and execute a persisted To-Do item (`todo_items.id`).
+    DispatchTodo { todo_id: String },
+    /// Cancel/abort an in-flight To-Do execution if currently running.
+    CancelTodo { todo_id: String },
 }
 
 /// Bookkeeping for a task worktree awaiting approval before merge/cleanup.
@@ -182,6 +186,7 @@ pub struct AppState {
     pub in_flight_turbo_reviews: Arc<Mutex<HashSet<String>>>,
     pub escalated_turbo_approvals: Arc<Mutex<HashSet<String>>>,
     pub pending_runtime_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
+    pub in_flight_todos: Arc<Mutex<HashMap<String, AbortHandle>>>,
     pub git_repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     pub run_lifecycle_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
@@ -246,7 +251,7 @@ impl AppState {
             turbo_runs: Arc::new(Mutex::new(HashSet::new())),
             in_flight_turbo_reviews: Arc::new(Mutex::new(HashSet::new())),
             escalated_turbo_approvals: Arc::new(Mutex::new(HashSet::new())),
-            pending_runtime_approvals: Arc::new(Mutex::new(HashMap::new())), git_repo_locks: Arc::new(Mutex::new(HashMap::new())),
+            pending_runtime_approvals: Arc::new(Mutex::new(HashMap::new())), in_flight_todos: Arc::new(Mutex::new(HashMap::new())), git_repo_locks: Arc::new(Mutex::new(HashMap::new())),
             run_lifecycle_locks: Arc::new(Mutex::new(HashMap::new())),
         };
         (state, orchestrator_rx)
@@ -534,6 +539,37 @@ impl AppState {
         }
     }
 
+    /// Returns `true` if a background worker is currently executing `todo_id`.
+    pub async fn is_todo_in_flight(&self, todo_id: &str) -> bool {
+        let mut guard = self.in_flight_todos.lock().await;
+        if let Some(handle) = guard.get(todo_id) {
+            if handle.is_finished() {
+                guard.remove(todo_id);
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Removes `todo_id` from `in_flight_todos` after normal completion or error.
+    pub async fn finish_in_flight_todo(&self, todo_id: &str) {
+        self.in_flight_todos.lock().await.remove(todo_id);
+    }
+
+    /// Aborts an in-flight To-Do worker for `todo_id`, returning `true` if an active handle was aborted.
+    pub async fn abort_in_flight_todo(&self, todo_id: &str) -> bool {
+        if let Some(handle) = self.in_flight_todos.lock().await.remove(todo_id) {
+            let was_active = !handle.is_finished();
+            handle.abort();
+            was_active
+        } else {
+            false
+        }
+    }
+
     /// Prunes idle `git_repo_locks`, `parent_session_locks`, `run_dispatch_coalesce`,
     /// `throttled_dispatch_runs`, and caps `handled_approvals` to prevent unbounded resident memory
     /// growth across long-lived server runs.
@@ -574,6 +610,11 @@ impl AppState {
         {
             let mut escalated = self.escalated_turbo_approvals.lock().await;
             if escalated.capacity() > 64 && escalated.capacity() > escalated.len().saturating_mul(4) { escalated.shrink_to_fit(); }
+        }
+        {
+            let mut todos = self.in_flight_todos.lock().await;
+            todos.retain(|_, handle| !handle.is_finished());
+            if todos.capacity() > 64 && todos.capacity() > todos.len().saturating_mul(4) { todos.shrink_to_fit(); }
         }
     }
 

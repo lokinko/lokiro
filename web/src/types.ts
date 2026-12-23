@@ -184,34 +184,82 @@ export interface PickDirectoryRequest { initial_path?: string; title?: string; }
 
 export interface PickDirectoryResponse { supported: boolean; cancelled: boolean; path?: string | null; message?: string | null; }
 
-export interface WorkspaceTaskCounts { total: number; active: number; in_review: number; done: number; blocked: number; }
-
-export interface TaskSessionSummary { task: TaskNode; conversation_id?: string | null; conversation_state?: ConversationRunState | string | null;
-  phase?: TaskActivityPhase | string | null; active: boolean; provider?: AgentProvider | null; transport?: AgentTransport | null; model?: string | null;
-  shared_conversation: boolean; shared_parent_task_id?: string | null; child_count: number; pending_approvals: number; latest_summary?: string | null;
-  last_activity_at: string; }
-
-export interface WorkspaceSessionGroup { workspace: Workspace; normalized_root_path: string; task_counts: WorkspaceTaskCounts; active_run_id?: string | null;
-  antigravity_project_id?: string | null; host_antigravity_project_id?: string | null; host_workspace_root?: string | null;
-  project_binding_status?: WorkspaceProjectBindingStatus; project_binding_warning?: string | null; tasks: TaskSessionSummary[]; }
-
-export interface WorkspaceSessionsResponse { workspaces: WorkspaceSessionGroup[]; }
-
 export interface CreateTaskByPathRequest extends CreateTaskRequest { working_path: string; workspace_name?: string; workspace_description?: string;
   default_isolation?: IsolationMode; default_run_mode?: RunMode; antigravity_project_id?: string | null; }
 
 export interface CreateTaskByPathResponse { workspace: Workspace; workspace_created: boolean; normalized_root_path?: string; task: TaskNode; }
 
-export interface TaskSharedSessionInfo { scope_key: string; parent_task_id: string; conversation_id: string; provider: AgentProvider; transport: AgentTransport;
-  model?: string | null; updated_at: string; }
+export type TodoStatus = "pending" | "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
-export interface TaskSessionDetail { workspace: Workspace; task: TaskNode; parent_task?: TaskNode | null; child_tasks: TaskNode[]; active_conversation_id?: string | null;
-  shared_session?: TaskSharedSessionInfo | null; channels: DiscussionChannel[]; messages: DiscussionMessage[]; events: AuditEvent[]; pending_approvals: ApprovalRequest[];
+export type TodoPriority = "p0" | "p1" | "p2" | "p3";
+
+export type TodoScheduleKind = "once" | "interval" | "cron";
+
+export interface TodoItem {
+  id: string;
+  workspace_id?: string | null;
+  title: string;
+  description: string;
+  source: string;
+  event_payload: Record<string, unknown>;
+  status: TodoStatus;
+  priority: TodoPriority;
+  auto_run: boolean;
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  schedule_kind?: TodoScheduleKind | null;
+  cron_expr?: string | null;
+  next_run_at?: string | null;
+  last_scheduled_at?: string | null;
+  result_summary?: string | null;
+  result_payload: Record<string, unknown>;
+  error_message?: string | null;
+  conversation_id?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
-export interface PostTaskSessionMessageRequest { content: string; sender_name?: string; channel_id?: string; }
+export interface CreateTodoRequest {
+  title: string;
+  description?: string;
+  workspace_id?: string | null;
+  source?: string;
+  event_payload?: Record<string, unknown>;
+  priority?: TodoPriority;
+  auto_run?: boolean;
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  schedule_kind?: TodoScheduleKind | null;
+  cron_expr?: string | null;
+  next_run_at?: string | null;
+}
 
-export interface PostTaskSessionMessageResponse { channel: DiscussionChannel; message: DiscussionMessage; }
+export interface UpdateTodoRequest {
+  title?: string;
+  description?: string;
+  workspace_id?: string | null;
+  source?: string;
+  event_payload?: Record<string, unknown>;
+  status?: TodoStatus;
+  priority?: TodoPriority;
+  auto_run?: boolean;
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  schedule_kind?: TodoScheduleKind | null;
+  cron_expr?: string | null;
+  next_run_at?: string | null;
+}
+
+export interface RunTodoRequest {
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+}
 
 export interface WorkspaceContextResponse { docs: MasterContextDoc[]; proposals: ContextPatchProposal[]; }
 
@@ -411,7 +459,7 @@ export interface InitConnectorsRequest { mcp_url?: string; mcp_server_name?: str
 export interface InitConnectorsResponse { config_path: string; antigravity_config_json: string; generic_mcp_config_json?: string; codex_mcp_add_command: string;
   codex_launch_command?: string; agent_bootstrap_prompt?: string; written: boolean; }
 
-export type ConsoleTab = "board" | "sessions" | "dashboard" | "context" | "discussions" | "approvals" | "connectors" | "replay";
+export type ConsoleTab = "board" | "todos" | "dashboard" | "context" | "discussions" | "approvals" | "connectors" | "replay";
 
 export type DashboardRange = "today" | "7d" | "30d" | "all";
 
