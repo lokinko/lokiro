@@ -1,8 +1,36 @@
-import type { AgentProvider, AuditEvent, ConversationRunState, ProviderModelOption, ProviderModelPreset, TaskLiveActivity } from "../types";
+import type {
+  AgentProvider,
+  AntigravityModelsResponse,
+  AuditEvent,
+  ConversationRunState,
+  ProviderModelOption,
+  ProviderModelPreset,
+  ReasoningEffort,
+  TaskLiveActivity,
+} from "../types";
 
-export interface NormalizedModelOption { id: string; label: string; description?: string; tier?: string; mapsTo?: string; kind?: string; }
+export interface NormalizedModelOption {
+  id: string;
+  label: string;
+  description?: string;
+  tier?: string;
+  mapsTo?: string;
+  kind?: string;
+  defaultEffort?: ReasoningEffort;
+  isDefault?: boolean;
+  deprecated?: boolean;
+  source?: string;
+}
 
 export interface AntigravityTierMappingItem { tier: "pro" | "flash" | "flash_lite"; label: string; mapsTo: string; effortHintZh: string; effortHintEn: string; }
+
+export interface AntigravityDefaultAndTierGuide {
+  defaultModel: string;
+  defaultLabel: string;
+  tiers: AntigravityTierMappingItem[];
+}
+
+export const FALLBACK_ANTIGRAVITY_DEFAULT_MODEL = "gemini-pro-orchestrator-neon";
 
 export const ANTIGRAVITY_TIER_GUIDE: AntigravityTierMappingItem[] = [
   { tier: "pro", label: "pro", mapsTo: "gemini-4-hydrogen-tiered-xhigh", effortHintZh: "服务端 Pro 档（非 Neon；推荐使用具体 ID gemini-pro-orchestrator-neon）", effortHintEn: "Server Pro tier (Hydrogen XHigh; use concrete gemini-pro-orchestrator-neon for Neon)" },
@@ -30,7 +58,7 @@ export const DEFAULT_PROVIDER_PRESETS: ProviderModelPreset[] = ([
     ["pro", "Antigravity Pro Tier (Hydrogen XHigh)", "Server-managed Pro tier alias; Antigravity routes 'pro' to gemini-4-hydrogen-tiered-xhigh (not Neon)", "tier", "pro", "gemini-4-hydrogen-tiered-xhigh (server pro tier)"],
     ["flash", "Antigravity Flash Tier (Hydrogen High)", "Server-managed Flash tier alias; Antigravity routes 'flash' to gemini-4-hydrogen-tiered-high", "tier", "flash", "gemini-4-hydrogen-tiered-high (server flash tier)"],
     ["flash_lite", "Antigravity Flash Lite Tier (Gemini 3.5 Flash Lite)", "Server-managed Flash Lite tier alias; Antigravity routes 'flash_lite' to Gemini 3.5 Flash Lite", "tier", "flash_lite", "gemini-3.5-flash-lite (Gemini 3.5 Flash Lite)"],
-  ], ["minimal", "low", "medium", "high", "xhigh", "max"], "gemini-pro-orchestrator-neon", "high"],
+  ], ["minimal", "low", "medium", "high", "xhigh", "max"], FALLBACK_ANTIGRAVITY_DEFAULT_MODEL, "high"],
   ["codex", "Codex (Subscription CLI / App-Server / API)", "mcp_streamable_http", ["mcp_streamable_http", "mcp_stdio", "codex_app_server", "codex_exec", "codex_api"], [
     ["codex/gpt-6.2-sol", "codex/gpt-6.2-sol", "Recommended Codex model (default)"], ["gpt-6.1-sol", "gpt-6.1-sol", "Codex 6.1 Sol model"], ["gpt-5-codex", "gpt-5-codex", "GPT-5 Codex model"], ["o3", "o3", "OpenAI o3 reasoning model"], ["gpt-4.1", "gpt-4.1", "GPT-4.1 general model"],
   ], ["minimal", "low", "medium", "high", "xhigh", "max"], "codex/gpt-6.2-sol", "high"],
@@ -46,21 +74,86 @@ export const DEFAULT_PROVIDER_PRESETS: ProviderModelPreset[] = ([
 
 export function readStr(val: unknown): string | undefined { return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined; }
 
-function normalizeSingleOption(raw: ProviderModelOption, fallbackMeta?: ProviderModelOption): NormalizedModelOption | null {
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>(["minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function readReasoningEffort(val: unknown): ReasoningEffort | undefined {
+  const s = readStr(val)?.toLowerCase();
+  return s && VALID_REASONING_EFFORTS.has(s as ReasoningEffort) ? (s as ReasoningEffort) : undefined;
+}
+
+export function isLiveModelCatalogSource(source?: string | null): boolean {
+  const norm = readStr(source)?.toLowerCase();
+  if (!norm) return false;
+  if (
+    norm.includes("fallback") ||
+    norm.includes("static") ||
+    norm.includes("default") ||
+    norm.includes("builtin") ||
+    norm.includes("offline") ||
+    norm.includes("demo") ||
+    norm.includes("unavailable") ||
+    norm === "none"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function normalizeSingleOption(
+  raw: ProviderModelOption,
+  fallbackMeta?: ProviderModelOption,
+  presetModelsSource?: string | null
+): NormalizedModelOption | null {
   const id = readStr(raw.id) ?? readStr(raw.value) ?? readStr(raw.model) ?? fallbackMeta?.id;
   if (!id) return null;
 
-  const label = readStr(raw.label) ?? readStr(raw.name) ?? fallbackMeta?.label ?? id;
-  const description = readStr(raw.description) ?? readStr(raw.detail) ?? readStr(raw.note) ?? readStr(fallbackMeta?.description);
-  const tier = readStr(raw.tier) ?? readStr(fallbackMeta?.tier);
-  const mapsTo = readStr(raw.maps_to) ?? readStr(raw.mapped_to) ?? readStr(raw.resolved_model) ?? readStr(raw.target_model) ?? readStr(fallbackMeta?.maps_to);
+  const isLive = isLiveModelCatalogSource(raw.source) || isLiveModelCatalogSource(presetModelsSource);
+  const label = readStr(raw.label) ?? readStr(raw.name) ?? (!isLive ? fallbackMeta?.label : undefined) ?? id;
+  const description =
+    readStr(raw.description) ??
+    readStr(raw.detail) ??
+    readStr(raw.note) ??
+    (!isLive ? readStr(fallbackMeta?.description) : undefined);
+  const tier = readStr(raw.tier) ?? readStr(raw.mapped_tier) ?? readStr(fallbackMeta?.tier);
   const kind = readStr(raw.kind) ?? readStr(fallbackMeta?.kind);
+  const mapsTo =
+    readStr(raw.maps_to) ??
+    readStr(raw.mapped_to) ??
+    readStr(raw.resolved_model) ??
+    readStr(raw.target_model) ??
+    (!isLive || kind === "tier" ? readStr(fallbackMeta?.maps_to) : undefined);
+  const defaultEffort = readReasoningEffort(raw.default_effort) ?? readReasoningEffort(fallbackMeta?.default_effort);
+  const isDefault =
+    typeof raw.is_default === "boolean"
+      ? raw.is_default
+      : typeof fallbackMeta?.is_default === "boolean"
+      ? fallbackMeta.is_default
+      : undefined;
+  const deprecated =
+    typeof raw.deprecated === "boolean"
+      ? raw.deprecated
+      : typeof fallbackMeta?.deprecated === "boolean"
+      ? fallbackMeta.deprecated
+      : undefined;
+  const source = readStr(raw.source) ?? readStr(fallbackMeta?.source);
 
-  return { id, label, description, tier, mapsTo, kind };
+  return {
+    id,
+    label,
+    description,
+    tier,
+    mapsTo,
+    kind,
+    ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+    ...(isDefault !== undefined ? { isDefault } : {}),
+    ...(deprecated !== undefined ? { deprecated } : {}),
+    ...(source !== undefined ? { source } : {}),
+  };
 }
 
 export function normalizeModelOptions(preset?: ProviderModelPreset | null): NormalizedModelOption[] {
   if (!preset) return [];
+  const isLivePreset = isLiveModelCatalogSource(preset.models_source);
   const fallbackPreset = DEFAULT_PROVIDER_PRESETS.find((p) => p.provider === preset.provider);
   const fallbackById = new Map<string, ProviderModelOption>();
   for (const opt of fallbackPreset?.model_options ?? []) { fallbackById.set(opt.id, opt); }
@@ -70,7 +163,7 @@ export function normalizeModelOptions(preset?: ProviderModelPreset | null): Norm
 
   for (const raw of preset.model_options ?? []) {
     const tentativeId = readStr(raw.id) ?? readStr(raw.value) ?? readStr(raw.model);
-    const norm = normalizeSingleOption(raw, tentativeId ? fallbackById.get(tentativeId) : undefined);
+    const norm = normalizeSingleOption(raw, tentativeId ? fallbackById.get(tentativeId) : undefined, preset.models_source);
     if (norm && !seen.has(norm.id)) { seen.add(norm.id); out.push(norm); }
   }
 
@@ -79,28 +172,246 @@ export function normalizeModelOptions(preset?: ProviderModelPreset | null): Norm
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const fb = fallbackById.get(id);
-    out.push({ id, label: readStr(fb?.label) ?? id, description: readStr(fb?.description), tier: readStr(fb?.tier), mapsTo: readStr(fb?.maps_to), kind: readStr(fb?.kind) });
+    const kind = readStr(fb?.kind);
+    const defaultEffort = readReasoningEffort(fb?.default_effort);
+    const isDefault = typeof fb?.is_default === "boolean" ? fb.is_default : undefined;
+    const deprecated = typeof fb?.deprecated === "boolean" ? fb.deprecated : undefined;
+    const source = readStr(fb?.source);
+    out.push({
+      id,
+      label: (!isLivePreset ? readStr(fb?.label) : undefined) ?? id,
+      description: !isLivePreset ? readStr(fb?.description) : undefined,
+      tier: readStr(fb?.tier),
+      mapsTo: !isLivePreset || kind === "tier" ? readStr(fb?.maps_to) : undefined,
+      kind,
+      ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+      ...(isDefault !== undefined ? { isDefault } : {}),
+      ...(deprecated !== undefined ? { deprecated } : {}),
+      ...(source !== undefined ? { source } : {}),
+    });
   }
 
   return out;
 }
 
+function normalizePresetRecord(preset: ProviderModelPreset): ProviderModelPreset {
+  const normalized = normalizeModelOptions(preset);
+  const orderedModelIds: string[] = [];
+  const seenIds = new Set<string>();
+  for (const rawId of preset.models ?? []) {
+    const id = readStr(rawId);
+    if (id && !seenIds.has(id)) {
+      seenIds.add(id);
+      orderedModelIds.push(id);
+    }
+  }
+  for (const opt of normalized) {
+    if (!seenIds.has(opt.id)) {
+      seenIds.add(opt.id);
+      orderedModelIds.push(opt.id);
+    }
+  }
+
+  const modelOptions: ProviderModelOption[] = normalized.map((o) => ({
+    id: o.id,
+    label: o.label,
+    description: o.description ?? null,
+    tier: o.tier ?? null,
+    maps_to: o.mapsTo ?? null,
+    kind: o.kind ?? null,
+    ...(o.defaultEffort !== undefined ? { default_effort: o.defaultEffort } : {}),
+    ...(o.isDefault !== undefined ? { is_default: o.isDefault } : {}),
+    ...(o.deprecated !== undefined ? { deprecated: o.deprecated } : {}),
+    ...(o.source !== undefined ? { source: o.source } : {}),
+  }));
+
+  const defaultModel =
+    readStr(preset.default_model) ??
+    normalized.find((o) => o.isDefault)?.id ??
+    (preset.provider === "custom" ? "" : normalized[0]?.id ?? "");
+
+  return {
+    ...preset,
+    models: orderedModelIds,
+    model_options: modelOptions,
+    default_model: defaultModel,
+    ...(preset.effort_tier_map !== undefined
+      ? { effort_tier_map: preset.effort_tier_map ? { ...preset.effort_tier_map } : preset.effort_tier_map }
+      : {}),
+    ...(preset.models_source !== undefined ? { models_source: preset.models_source } : {}),
+    ...(preset.models_refreshed_at !== undefined ? { models_refreshed_at: preset.models_refreshed_at } : {}),
+    ...(preset.models_fingerprint !== undefined ? { models_fingerprint: preset.models_fingerprint } : {}),
+  };
+}
+
 export function mergeProviderPresets(serverPresets?: ProviderModelPreset[] | null): ProviderModelPreset[] {
   if (!serverPresets || serverPresets.length === 0) { return DEFAULT_PROVIDER_PRESETS; }
 
-  const merged: ProviderModelPreset[] = serverPresets.map((preset): ProviderModelPreset => {
-    const normalized = normalizeModelOptions(preset);
-    const models = Array.from(new Set([...(preset.models ?? []), ...normalized.map((o) => o.id)]));
-    const modelOptions: ProviderModelOption[] = normalized.map((o) => ({
-      id: o.id, label: o.label, description: o.description ?? null, tier: o.tier ?? null, maps_to: o.mapsTo ?? null, kind: o.kind ?? null,
-    }));
-    return { ...preset, models, model_options: modelOptions };
-  });
+  const merged: ProviderModelPreset[] = serverPresets.map(normalizePresetRecord);
 
   const existingProviders = new Set(merged.map((p) => p.provider));
   for (const fb of DEFAULT_PROVIDER_PRESETS) { if (!existingProviders.has(fb.provider)) { merged.push(fb); } }
 
   return merged;
+}
+
+export function applyAntigravityModelsToPresets(
+  presets: ProviderModelPreset[] | null | undefined,
+  res: AntigravityModelsResponse
+): ProviderModelPreset[] {
+  const baseList: ProviderModelPreset[] =
+    presets && presets.length > 0 ? [...presets] : [...DEFAULT_PROVIDER_PRESETS];
+  const existingProviders = new Set(baseList.map((p) => p.provider));
+  for (const fb of DEFAULT_PROVIDER_PRESETS) {
+    if (!existingProviders.has(fb.provider)) {
+      baseList.push(fb);
+    }
+  }
+  const existingIdx = baseList.findIndex((p) => p.provider === "antigravity");
+  const fallbackAg = DEFAULT_PROVIDER_PRESETS.find((p) => p.provider === "antigravity")!;
+  const existing = existingIdx >= 0 ? baseList[existingIdx] : fallbackAg;
+  const incomingPreset = res.preset && res.preset.provider === "antigravity" ? res.preset : res.preset ?? null;
+
+  const hasResOptions = Array.isArray(res.model_options) && res.model_options.length > 0;
+  const hasPresetOptions = Array.isArray(incomingPreset?.model_options) && incomingPreset.model_options.length > 0;
+  const hasResModels = Array.isArray(res.models) && res.models.length > 0;
+  const hasPresetModels = Array.isArray(incomingPreset?.models) && incomingPreset.models.length > 0;
+  const hasIncomingCatalog = hasResOptions || hasPresetOptions || hasResModels || hasPresetModels;
+
+  const rawModelOptions: ProviderModelOption[] = hasResOptions
+    ? res.model_options
+    : hasPresetOptions
+    ? incomingPreset!.model_options!
+    : hasIncomingCatalog
+    ? []
+    : existing.model_options ?? [];
+
+  const rawModels: string[] = hasResModels
+    ? res.models
+    : hasPresetModels
+    ? incomingPreset!.models!
+    : hasIncomingCatalog
+    ? []
+    : existing.models;
+
+  const efforts: ReasoningEffort[] =
+    Array.isArray(res.efforts) && res.efforts.length > 0
+      ? res.efforts
+      : Array.isArray(incomingPreset?.efforts) && incomingPreset.efforts.length > 0
+      ? incomingPreset.efforts
+      : existing.efforts;
+
+  const modelsSource =
+    readStr(res.source) ??
+    readStr(incomingPreset?.models_source) ??
+    existing.models_source ??
+    null;
+
+  const modelsRefreshedAt =
+    readStr(res.refreshed_at) ??
+    readStr(incomingPreset?.models_refreshed_at) ??
+    existing.models_refreshed_at ??
+    null;
+
+  const modelsFingerprint =
+    res.fingerprint !== undefined
+      ? res.fingerprint
+      : incomingPreset?.models_fingerprint !== undefined
+      ? incomingPreset.models_fingerprint
+      : existing.models_fingerprint ?? null;
+
+  const effortTierMap =
+    res.effort_tier_map !== undefined
+      ? res.effort_tier_map
+      : incomingPreset?.effort_tier_map !== undefined
+      ? incomingPreset.effort_tier_map
+      : existing.effort_tier_map ?? null;
+
+  const defaultEffort =
+    res.default_effort !== undefined
+      ? res.default_effort
+      : incomingPreset?.default_effort !== undefined
+      ? incomingPreset.default_effort
+      : existing.default_effort ?? null;
+
+  const candidate: ProviderModelPreset = {
+    provider: "antigravity",
+    label: readStr(incomingPreset?.label) ?? existing.label,
+    default_transport: incomingPreset?.default_transport ?? existing.default_transport,
+    supported_transports:
+      Array.isArray(incomingPreset?.supported_transports) && incomingPreset.supported_transports.length > 0
+        ? [...incomingPreset.supported_transports]
+        : [...existing.supported_transports],
+    models: rawModels,
+    model_options: rawModelOptions,
+    efforts: [...efforts],
+    effort_tier_map: effortTierMap ? { ...effortTierMap } : effortTierMap,
+    default_model:
+      readStr(res.default_model) ??
+      readStr(incomingPreset?.default_model) ??
+      (hasIncomingCatalog ? "" : existing.default_model),
+    default_effort: defaultEffort,
+    models_source: modelsSource,
+    models_refreshed_at: modelsRefreshedAt,
+    models_fingerprint: modelsFingerprint,
+  };
+
+  const normalizedAg = normalizePresetRecord(candidate);
+  if (existingIdx >= 0) {
+    return baseList.map((item, idx) => (idx === existingIdx ? normalizedAg : item));
+  }
+  return [normalizedAg, ...baseList];
+}
+
+export function getAntigravityDefaultModel(
+  presetsOrPreset?: ProviderModelPreset[] | ProviderModelPreset | null
+): string {
+  const preset = Array.isArray(presetsOrPreset)
+    ? findProviderPreset(presetsOrPreset, "antigravity")
+    : presetsOrPreset && presetsOrPreset.provider === "antigravity"
+    ? presetsOrPreset
+    : undefined;
+  if (!preset) return FALLBACK_ANTIGRAVITY_DEFAULT_MODEL;
+  const explicit = readStr(preset.default_model);
+  if (explicit) return explicit;
+  const normalized = normalizeModelOptions(preset);
+  return (
+    normalized.find((o) => o.isDefault)?.id ??
+    normalized[0]?.id ??
+    FALLBACK_ANTIGRAVITY_DEFAULT_MODEL
+  );
+}
+
+export function buildAntigravityTierGuide(
+  preset?: ProviderModelPreset | null
+): AntigravityDefaultAndTierGuide {
+  const agPreset = preset && preset.provider === "antigravity" ? preset : undefined;
+  const defaultModel = getAntigravityDefaultModel(agPreset);
+  const normalizedOptions = agPreset ? normalizeModelOptions(agPreset) : [];
+  const optionById = new Map(normalizedOptions.map((o) => [o.id, o]));
+  const fallbackOption = DEFAULT_PROVIDER_PRESETS.find((p) => p.provider === "antigravity")?.model_options?.find(
+    (o) => o.id === defaultModel
+  );
+  const defaultLabel =
+    optionById.get(defaultModel)?.label ??
+    (!isLiveModelCatalogSource(agPreset?.models_source) ? readStr(fallbackOption?.label) : undefined) ??
+    defaultModel;
+
+  const tiers: AntigravityTierMappingItem[] = ANTIGRAVITY_TIER_GUIDE.map((item) => {
+    const liveTierOpt = optionById.get(item.tier);
+    const mapsTo = liveTierOpt?.mapsTo ?? item.mapsTo;
+    if (item.tier === "pro" && defaultModel !== FALLBACK_ANTIGRAVITY_DEFAULT_MODEL) {
+      return {
+        ...item,
+        mapsTo,
+        effortHintZh: `服务端 Pro 档（推荐使用具体默认 ID ${defaultModel}）`,
+        effortHintEn: `Server Pro tier (prefer concrete default ${defaultModel})`,
+      };
+    }
+    return { ...item, mapsTo };
+  });
+
+  return { defaultModel, defaultLabel, tiers };
 }
 
 export function findProviderPreset(presets: ProviderModelPreset[], provider?: AgentProvider | "" | null): ProviderModelPreset | undefined { if (!provider) return undefined; return presets.find((p) => p.provider === provider); }

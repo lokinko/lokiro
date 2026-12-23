@@ -94,6 +94,20 @@ export function RunConfirmModal({
     () => mergeProviderPresets(store.connectors?.provider_presets),
     [store.connectors?.provider_presets]
   );
+  const antigravityPreset = useMemo(
+    () => findProviderPreset(presets, "antigravity"),
+    [presets]
+  );
+
+  useEffect(() => {
+    if (store.backendMode !== "live") return;
+    void store.refreshAntigravityModels({ silent: true });
+  }, [store.backendMode, store.refreshAntigravityModels]);
+
+  useEffect(() => {
+    if (!showModelPicker || store.backendMode !== "live") return;
+    void store.refreshAntigravityModels({ silent: true });
+  }, [showModelPicker, store.backendMode, store.refreshAntigravityModels]);
 
   const runCompile = async (nextPinned = includePinned) => {
     setLoading(true);
@@ -1404,6 +1418,9 @@ export function RunConfirmModal({
                   )}
                   className="w-56"
                   dropdownClassName="w-80 sm:w-96"
+                  onRefreshModels={store.refreshAntigravityModels}
+                  refreshingModels={store.antigravityModelsRefreshing}
+                  autoRefreshOnOpen
                 />
 
                 <select
@@ -1426,6 +1443,7 @@ export function RunConfirmModal({
                 provider={defaultProvider}
                 selectedModel={defaultModel}
                 onSelectModel={setDefaultModel}
+                preset={antigravityPreset}
                 compact
               />
             </div>

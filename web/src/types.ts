@@ -443,9 +443,14 @@ export interface ProviderModelOption {
   label: string;
   description?: string | null;
   tier?: string | null;
+  mapped_tier?: string | null;
   maps_to?: string | null;
   resolved_model?: string | null;
   kind?: "tier" | "model" | string | null;
+  default_effort?: ReasoningEffort | null;
+  is_default?: boolean | null;
+  deprecated?: boolean | null;
+  source?: string | null;
   // Optional compatibility fields for backend serialization variants
   value?: string | null;
   model?: string | null;
@@ -456,8 +461,35 @@ export interface ProviderModelOption {
   note?: string | null;
 }
 
-export interface ProviderModelPreset { provider: AgentProvider; label: string; default_transport: AgentTransport; supported_transports: AgentTransport[];
-  models: string[]; model_options?: ProviderModelOption[]; efforts: ReasoningEffort[]; default_model: string; default_effort?: ReasoningEffort | null; }
+export interface ProviderModelPreset {
+  provider: AgentProvider;
+  label: string;
+  default_transport: AgentTransport;
+  supported_transports: AgentTransport[];
+  models: string[];
+  model_options?: ProviderModelOption[];
+  efforts: ReasoningEffort[];
+  effort_tier_map?: Record<string, string> | null;
+  default_model: string;
+  default_effort?: ReasoningEffort | null;
+  models_source?: string | null;
+  models_refreshed_at?: string | null;
+  models_fingerprint?: string | null;
+}
+
+export interface AntigravityModelsResponse {
+  available: boolean;
+  source: string;
+  refreshed_at: string;
+  fingerprint?: string | null;
+  default_model: string;
+  default_effort?: ReasoningEffort | null;
+  models: string[];
+  model_options: ProviderModelOption[];
+  efforts: ReasoningEffort[];
+  effort_tier_map?: Record<string, string> | null;
+  preset?: ProviderModelPreset | null;
+}
 
 export interface CreateConnectorProfileRequest { name: string; provider: AgentProvider; transport: AgentTransport; model?: string | null; effort?: ReasoningEffort | null;
   roles?: string[]; mcp_server_name?: string; custom_mcp_url?: string | null; extra_config?: Record<string, unknown>; enabled?: boolean; }

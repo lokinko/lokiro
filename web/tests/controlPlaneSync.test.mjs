@@ -182,6 +182,34 @@ test("lokiroApi.listAntigravityProjects forwards ?refresh=true only when request
   );
 });
 
+test("lokiroApi.listAntigravityModels forwards ?refresh=true only when requested", async () => {
+  await withMockFetch(
+    async () =>
+      jsonResponse({
+        available: true,
+        source: "live",
+        refreshed_at: "2026-12-23T08:00:00Z",
+        default_model: "gemini-5-neon-high",
+        models: ["gemini-5-neon-high"],
+        model_options: [],
+        efforts: ["high"],
+      }),
+    async (calls) => {
+      await lokiroApi.listAntigravityModels();
+      await lokiroApi.listAntigravityModels({ refresh: false });
+      await lokiroApi.listAntigravityModels({ refresh: true });
+      assert.deepEqual(
+        calls.map((c) => c.url),
+        [
+          "/api/v1/antigravity/models",
+          "/api/v1/antigravity/models",
+          "/api/v1/antigravity/models?refresh=true",
+        ]
+      );
+    }
+  );
+});
+
 test("accumulateWsEventRefresh batches worktree, context, connector, discussion, and dashboard events without immediate storms", () => {
   const batch = createEmptyPendingWsRefreshBatch();
 
@@ -231,6 +259,15 @@ test("accumulateWsEventRefresh batches worktree, context, connector, discussion,
     true
   );
   assert.equal(batch.dashboard, true);
+
+  // connectors.models_refreshed marks batch.connectors = true on a fresh batch
+  const modelsBatch = createEmptyPendingWsRefreshBatch();
+  assert.equal(
+    accumulateWsEventRefresh(modelsBatch, { event_type: "connectors.models_refreshed", run_id: null, payload: {} }, { activeRunId: "run-1", activeTab: "board" }),
+    true
+  );
+  assert.equal(modelsBatch.connectors, true);
+  assert.equal(modelsBatch.tasks, false);
 });
 
 test("SingleFlightRefreshQueue deduplicates in-flight requests, coalesces bursts into 1 trailing run, and cancels on reset", async () => {
@@ -329,4 +366,6 @@ test("regression guard: useLokiroStore wires batch summaries, debounced WS refre
   assert.ok(source.includes("wsRefreshQueueRef.current"), "WS refresh must deduplicate in-flight requests via SingleFlightRefreshQueue");
   assert.ok(source.includes("shouldResyncOnWsStatusTransition(prevState, nextState)"), "WS reconnect resync must guard on reconnecting -> connected");
   assert.ok(source.includes("needsAdditionalRunAuditFetch(auditList, preferredRun.id, 300)"), "loadWorkspaceData must reuse already-fetched active run audit events");
+  assert.ok(source.includes("refreshAntigravityModels"), "useLokiroStore must wire live Antigravity model catalog refresh");
+  assert.ok(source.includes('"connectors.models_refreshed"'), "accumulateWsEventRefresh must handle connectors.models_refreshed");
 });

@@ -451,12 +451,26 @@ async fn resolve_live_binding_with_context(
                 if let Some(ep) = matching_profile.as_ref().and_then(|p| p.extra_config.get("endpoint_url")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
                 { codex_api = codex_api.with_endpoint(ep); }
                 (AgentTransport::CodexApi, Some(Box::new(codex_api)), None)
-            } else if find_binary_in_path("codex").is_some() {
-                if preferred_transport == Some(AgentTransport::CodexAppServer) {
-                    (AgentTransport::CodexAppServer, Some(Box::new(CodexAppServerAdapter::default())), None)
-                } else { (AgentTransport::CodexExec, Some(Box::new(CodexExecAdapter::default())), None) }
+            } else if let Some(codex_bin) = matching_profile
+                .as_ref()
+                .and_then(|p| {
+                    p.extra_config
+                        .get("codex_bin")
+                        .or_else(|| p.extra_config.get("binary_path"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| lokiro_runtime::resolve_binary_path(raw).to_string_lossy().into_owned())
+                })
+                .or_else(|| find_binary_in_path("codex").map(|p| p.to_string_lossy().into_owned()))
+            {
+                if preferred_transport == Some(AgentTransport::CodexExec) {
+                    (AgentTransport::CodexExec, Some(Box::new(CodexExecAdapter::new(codex_bin))), None)
+                } else {
+                    (AgentTransport::CodexAppServer, Some(Box::new(CodexAppServerAdapter::new(codex_bin))), None)
+                }
             } else {
-                (AgentTransport::McpStreamableHttp, None, Some("`codex` binary not found on PATH; task remains Ready for MCP client pull." .to_string()))
+                (AgentTransport::McpStreamableHttp, None, Some("`codex` binary not found on PATH; task remains Ready for MCP client pull.".to_string()))
             }
         }
         AgentProvider::Gemini => {
@@ -471,6 +485,36 @@ async fn resolve_live_binding_with_context(
 
     let telemetry = resolve_model_telemetry(provider, transport, raw_model, raw_effort);
     ResolvedLiveBinding { provider, transport, model: telemetry.effective_model.clone(), effort: telemetry.effort, telemetry, adapter, fallback_reason }
+}
+
+async fn resolve_step_mcp_server_url(
+    state: &AppState,
+    workspace_id: &str,
+    task: &TaskNode,
+    provider: AgentProvider,
+) -> String {
+    if let Some(pid) = task
+        .metadata
+        .get("connector_profile_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(prof) = state.store.get_connector_profile(pid).await
+        && let Some(url) = prof.custom_mcp_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return url.to_string();
+    }
+    if let Ok(profiles) = state.store.list_connector_profiles(workspace_id).await
+        && let Some(url) = profiles
+            .into_iter()
+            .find(|p| p.enabled && p.provider == provider)
+            .and_then(|p| p.custom_mcp_url)
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+    {
+        return url;
+    }
+    format!("http://127.0.0.1:{}/mcp", state.http_port)
 }
 
 struct CheckpointRuntimeSpec<'a> {
@@ -1389,9 +1433,10 @@ async fn execute_live_step_with_session_and_binding(
         None
     };
 
+    let step_mcp_server_url = resolve_step_mcp_server_url(state, workspace_id, &task, binding.provider).await;
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), step_id: step_id.to_string(), agent_id: agent_id.clone(), task: task.clone(),
-        workspace_root: resolved_ws_root, working_dir: working_dir.clone(), mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
+        workspace_root: resolved_ws_root, working_dir: working_dir.clone(), mcp_server_url: Some(step_mcp_server_url),
         prompt: effective_prompt.clone(), system_prompt: effective_sys_prompt, session_continuation, cache_key, conversation_history,
         model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: approval_callback, metadata: exec_metadata,
     };
@@ -1612,11 +1657,21 @@ pub(super) async fn execute_live_shared_group(
 
     let prompt_for_usage = full_group_prompt;
     let step_id_for_usage = format!("shared-{}", short_id(parent_task_id));
+    let group_mcp_server_url = resolve_step_mcp_server_url(state, workspace_id, &lead.task, binding.provider).await;
+    let group_approval_callback = if binding.transport == AgentTransport::CodexAppServer {
+        Some(spawn_approval_bridge_relay(
+            state.clone(),
+            workspace_id.to_string(),
+            Some(run_id.to_string()),
+            Some(parent_task_id.to_string()),
+            Some(lead.agent_id.clone()),
+        ).into_callback())
+    } else { None };
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(), run_id: Some(run_id.to_string()), step_id: step_id_for_usage.clone(), agent_id: lead.agent_id.clone(), task: group_anchor_task,
-        workspace_root: resolved_ws_root.clone(), working_dir: resolved_ws_root, mcp_server_url: Some(format!("http://127.0.0.1:{}/mcp", state.http_port)),
+        workspace_root: resolved_ws_root.clone(), working_dir: resolved_ws_root, mcp_server_url: Some(group_mcp_server_url),
         prompt: effective_group_prompt, system_prompt: effective_group_sys_prompt, session_continuation: None,
-        cache_key: Some(lokiro_core::derive_prompt_cache_key(workspace_id, &group_prefix_sha256)), conversation_history: Vec::new(), model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: None, metadata: group_meta,
+        cache_key: Some(lokiro_core::derive_prompt_cache_key(workspace_id, &group_prefix_sha256)), conversation_history: Vec::new(), model: binding.telemetry.adapter_model.clone(), effort: binding.effort, approval_handler: group_approval_callback, metadata: group_meta,
     };
 
     let outcome = match adapter.execute(ctx, events_tx).await {

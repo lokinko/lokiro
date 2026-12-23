@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
@@ -305,9 +305,21 @@ fn find_binary_cache() -> &'static TtlCache<BinaryLookupCacheKey, Option<PathBuf
 /// Probes `git`, `codex`, and `agy` on `PATH` (cached 60s, non-blocking), plus live env
 /// presence of API keys, without reading or touching any OAuth credentials, cookies, or token files.
 pub async fn detect_local_runtimes() -> RuntimeHealth {
-    let (git, codex, agy) = match binary_probe_cache().get(&(), RUNTIME_HEALTH_CACHE_TTL) {
+    detect_local_runtimes_with_refresh(false).await
+}
+
+/// Probes `git`, `codex`, and `agy` on `PATH` (cached 60s unless `force_refresh` is true),
+/// without reading or touching any OAuth credentials, cookies, or token files.
+pub async fn detect_local_runtimes_with_refresh(force_refresh: bool) -> RuntimeHealth {
+    let cached = (!force_refresh)
+        .then(|| binary_probe_cache().get(&(), RUNTIME_HEALTH_CACHE_TTL))
+        .flatten();
+    let (git, codex, agy) = match cached {
         Some(probes) => probes,
         None => {
+            if force_refresh {
+                find_binary_cache().clear();
+            }
             let fresh = tokio::join!(
                 probe_binary("git", &["--version"]),
                 probe_binary("codex", &["--version"]),
@@ -336,6 +348,9 @@ pub async fn detect_local_runtimes() -> RuntimeHealth {
 }
 
 /// Searches `PATH` for `binary_name` (respecting `PATHEXT` on Windows) without touching credential files.
+///
+/// On Windows, executable `PATHEXT` entries (`.exe`, `.com`, `.cmd`, `.bat` in `PATHEXT` order)
+/// are strictly preferred ahead of extensionless POSIX shims (such as npm's `codex` shell script).
 pub fn find_binary_in_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     let key = BinaryLookupCacheKey {
@@ -347,12 +362,81 @@ pub fn find_binary_in_path(binary_name: &str) -> Option<PathBuf> {
         return cached;
     }
 
-    let candidates = binary_candidates(binary_name);
-    let found = std::env::split_paths(&path_var)
-        .flat_map(|dir| candidates.iter().map(move |c| dir.join(c)))
-        .find(|p| p.is_file());
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let found = find_binary_in_dirs(&dirs, binary_name);
     find_binary_cache().insert(key, found.clone(), FIND_BINARY_CACHE_TTL);
     found
+}
+
+fn find_binary_in_dirs(dirs: &[PathBuf], binary_name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if Path::new(binary_name).extension().is_some() {
+            return dirs.iter().map(|dir| dir.join(binary_name)).find(|p| p.is_file());
+        }
+        let pathext_candidates = binary_pathext_candidates(binary_name);
+        if let Some(found) = dirs
+            .iter()
+            .flat_map(|dir| pathext_candidates.iter().map(move |c| dir.join(c)))
+            .find(|p| p.is_file())
+        {
+            return Some(found);
+        }
+        dirs.iter().map(|dir| dir.join(binary_name)).find(|p| p.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        let candidates = binary_candidates(binary_name);
+        dirs.iter()
+            .flat_map(|dir| candidates.iter().map(move |c| dir.join(c)))
+            .find(|p| p.is_file())
+    }
+}
+
+/// Resolves a binary name or explicit path to a directly spawnable executable path.
+///
+/// Bare command names are resolved via [`find_binary_in_path`]. Explicit extensionless paths on
+/// Windows prefer sibling `PATHEXT` executables (e.g., `codex.cmd` / `codex.exe`) if present.
+pub fn resolve_binary_path(binary: &str) -> PathBuf {
+    let path = Path::new(binary);
+    if path.is_absolute() || binary.contains('/') || binary.contains('\\') {
+        #[cfg(windows)]
+        {
+            if path.extension().is_none()
+                && let (Some(parent), Some(file_name)) =
+                    (path.parent(), path.file_name().and_then(|n| n.to_str()))
+            {
+                for cand in binary_pathext_candidates(file_name) {
+                    let candidate_path = parent.join(cand);
+                    if candidate_path.is_file() {
+                        return candidate_path;
+                    }
+                }
+            }
+        }
+        return path.to_path_buf();
+    }
+    find_binary_in_path(binary).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Builds a `tokio::process::Command` for an already-resolved executable path.
+///
+/// On Windows, `.cmd`/`.bat` shims are executed cleanly via `Command::new(resolved)` with
+/// `CREATE_NO_WINDOW` so background runtime probes and CLI invocations never flash console windows.
+pub fn command_for_resolved_path(resolved: &Path) -> Command {
+    let mut cmd = Command::new(resolved);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Resolves `binary` (preferring Windows `PATHEXT` executables) and builds a spawn-ready `Command`.
+pub fn build_resolved_command(binary: &str) -> Command {
+    let resolved = resolve_binary_path(binary);
+    command_for_resolved_path(&resolved)
 }
 
 async fn probe_binary(binary_name: &str, version_args: &[&str]) -> RuntimeBinaryStatus {
@@ -364,8 +448,8 @@ async fn probe_binary(binary_name: &str, version_args: &[&str]) -> RuntimeBinary
     };
 
     let version = match tokio::time::timeout(
-        Duration::from_secs(2),
-        Command::new(&path).args(version_args).output(),
+        Duration::from_secs(5),
+        command_for_resolved_path(&path).args(version_args).stdin(Stdio::null()).output(),
     )
     .await
     {
@@ -383,23 +467,49 @@ async fn probe_binary(binary_name: &str, version_args: &[&str]) -> RuntimeBinary
     RuntimeBinaryStatus { available: true, path: Some(path), version }
 }
 
+#[cfg(windows)]
+fn binary_pathext_candidates(name: &str) -> Vec<String> {
+    let pathext = std::env::var("PATHEXT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+    let mut preferred_exts: Vec<String> = Vec::new();
+    let mut other_exts: Vec<String> = Vec::new();
+    for raw_ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let norm = if raw_ext.starts_with('.') {
+            raw_ext.to_ascii_lowercase()
+        } else {
+            format!(".{}", raw_ext.to_ascii_lowercase())
+        };
+        if matches!(norm.as_str(), ".exe" | ".com" | ".cmd" | ".bat") {
+            if !preferred_exts.contains(&norm) {
+                preferred_exts.push(norm);
+            }
+        } else if !other_exts.contains(&norm) {
+            other_exts.push(norm);
+        }
+    }
+    for fallback in [".exe", ".com", ".cmd", ".bat"] {
+        if !preferred_exts.iter().any(|e| e == fallback) {
+            preferred_exts.push(fallback.to_string());
+        }
+    }
+    preferred_exts
+        .into_iter()
+        .chain(other_exts)
+        .map(|ext| format!("{name}{ext}"))
+        .collect()
+}
+
+#[allow(dead_code)]
 fn binary_candidates(name: &str) -> Vec<String> {
     #[cfg(windows)]
     {
         if Path::new(name).extension().is_some() {
             return vec![name.to_string()];
         }
-        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-        let mut out = vec![name.to_string()];
-        for ext in pathext.split(';').filter(|e| !e.is_empty()) {
-            let norm = if ext.starts_with('.') {
-                ext.to_ascii_lowercase()
-            } else {
-                format!(".{}", ext.to_ascii_lowercase())
-            };
-            out.push(format!("{name}{norm}"));
-            out.push(format!("{name}{}", norm.to_ascii_uppercase()));
-        }
+        let mut out = binary_pathext_candidates(name);
+        out.push(name.to_string());
         out
     }
     #[cfg(not(windows))]
@@ -638,14 +748,30 @@ pub(crate) async fn run_streaming_cli_child(
     cancellations: &CancelRegistry,
     append_deltas: bool,
     emit_exit_failure: bool,
+    stdin_payload: Option<String>,
     parse_line: fn(&str, &str) -> Option<AdapterEvent>,
 ) -> LokiroResult<CliStreamOutcome> {
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| LokiroError::Runtime(format!("failed to spawn '{bin_name}': {err}")))?;
+
+    let stdin_writer = match (stdin_payload, child.stdin.take()) {
+        (Some(payload), Some(mut pipe)) => Some(tokio::spawn(async move {
+            let _ = pipe.write_all(payload.as_bytes()).await;
+            let _ = pipe.flush().await;
+            let _ = pipe.shutdown().await;
+            drop(pipe);
+        })),
+        _ => None,
+    };
 
     let (_guard, mut cancel_rx) = cancellations.register(&ctx.step_id);
     let stdout = child
@@ -674,6 +800,9 @@ pub(crate) async fn run_streaming_cli_child(
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
+                if let Some(handle) = stdin_writer {
+                    handle.abort();
+                }
                 let _ = child.kill().await;
                 return Err(LokiroError::Runtime(format!("step {} cancelled", ctx.step_id)));
             }
@@ -707,9 +836,18 @@ pub(crate) async fn run_streaming_cli_child(
                     sink.send(evt).await;
                 },
                 Ok(None) => break,
-                Err(err) => return Err(LokiroError::Runtime(format!("error reading {label} stdout: {err}"))),
+                Err(err) => {
+                    if let Some(handle) = stdin_writer {
+                        handle.abort();
+                    }
+                    return Err(LokiroError::Runtime(format!("error reading {label} stdout: {err}")));
+                }
             }
         }
+    }
+
+    if let Some(handle) = stdin_writer {
+        let _ = handle.await;
     }
 
     let status = child
