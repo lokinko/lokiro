@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, lokiroApi } from "../api/client";
 import { LokiroEventStream, type WsConnectionState } from "../api/ws";
 import {
-  MAX_CHILDREN_PER_PARENT, type AgentInfo, type AntigravityProjectInfo, type ApprovalAiSummary, type ApprovalRequest, type AuditEvent, type CompileOptions, type CompiledPlan, type ConnectorProfile, type ConnectorsStatusResponse, type ConsoleTab, type ContextPatchProposal, type CreateConnectorProfileRequest, type CreateContextDocRequest,
+  MAX_CHILDREN_PER_PARENT, type AgentInfo, type AntigravityModelsResponse, type AntigravityProjectInfo, type ApprovalAiSummary, type ApprovalRequest, type AuditEvent, type CompileOptions, type CompiledPlan, type ConnectorProfile, type ConnectorsStatusResponse, type ConsoleTab, type ContextPatchProposal, type CreateConnectorProfileRequest, type CreateContextDocRequest,
   type CreateEdgeRequest,
   type CreateSubtaskRequest,
   type CreateTaskByPathRequest,
@@ -62,6 +62,7 @@ import {
 import { collectCascadeDeleteTaskIds } from "../utils/taskHierarchy";
 import { compactLocalTaskTitle, mergePreservedTaskDescription } from "../utils/taskTitle";
 import { normalizeRunMode } from "../utils/runMode";
+import { applyAntigravityModelsToPresets } from "../utils/modelPresets";
 import { applyAuditEventToRunSteps, applyAuditEventToTasks, applyOfflineResumeRunState, deriveTaskActivities, sumRecoveryReportActions } from "./taskActivity";
 import {
   computeWorkspaceSummary, createWorkspaceSwitchResetState, DEFAULT_MAX_CACHED_AUDIT_EVENTS, mergeWorkspaceAuditEvents, persistActiveWorkspaceId, pruneWorkspaceSummaries, readPersistedWorkspaceId, readTabFromSearch, readTaskIdFromSearch, readWorkspaceIdFromSearch, resolveInitialWorkspaceId, syncNavigationStateToUrl, syncWorkspaceIdToUrl, WorkspaceSwitchCoordinator, type WorkspaceSummary,
@@ -161,7 +162,8 @@ export function accumulateWsEventRefresh(
       ? ev.payload.channel_id.trim()
       : "";
   const shouldRefreshContext = et.startsWith("context.");
-  const shouldRefreshConnectors = et.startsWith("connector_profile.");
+  const shouldRefreshConnectors =
+    et.startsWith("connector_profile.") || et === "connectors.models_refreshed";
   const shouldRefreshDashboard =
     options.activeTab === "dashboard" && DASHBOARD_REFRESH_EVENTS.has(et);
 
@@ -238,6 +240,143 @@ export function shouldResyncOnWsStatusTransition(
   nextState: WsConnectionState
 ): boolean {
   return prevState === "reconnecting" && nextState === "connected";
+}
+
+export const ANTIGRAVITY_MODELS_REFRESH_COOLDOWN_MS = 15_000;
+export const ANTIGRAVITY_MODELS_POLL_INTERVAL_MS = 60_000;
+
+export function isAntigravityModelsEndpointUnsupported(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    (err.status === 404 || err.status === 405 || err.status === 501)
+  );
+}
+
+export interface RefreshAntigravityModelsOptions {
+  silent?: boolean;
+  force?: boolean;
+  refresh?: boolean;
+}
+
+export interface AntigravityModelsRefreshOutcome {
+  skipped?: boolean;
+  source: "endpoint" | "connectors_fallback" | "skipped";
+  models?: AntigravityModelsResponse;
+  connectors?: ConnectorsStatusResponse;
+}
+
+export async function fetchAntigravityModelsWithFallback(params: {
+  refresh: boolean;
+  workspaceId?: string | null;
+  listModels?: (p: { refresh?: boolean }) => Promise<AntigravityModelsResponse>;
+  getConnectorsStatus?: (wsId: string, p: { refresh?: boolean }) => Promise<ConnectorsStatusResponse>;
+}): Promise<AntigravityModelsRefreshOutcome> {
+  const listModels = params.listModels ?? lokiroApi.listAntigravityModels;
+  const getConnectorsStatus = params.getConnectorsStatus ?? lokiroApi.getConnectorsStatus;
+  try {
+    const models = await listModels({ refresh: params.refresh });
+    return { source: "endpoint", models };
+  } catch (err) {
+    if (isAntigravityModelsEndpointUnsupported(err)) {
+      const wsId = params.workspaceId?.trim();
+      if (wsId) {
+        const connectors = await getConnectorsStatus(wsId, { refresh: true });
+        return { source: "connectors_fallback", connectors };
+      }
+      return { skipped: true, source: "skipped" };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Single-flight coalescing + cooldown throttling controller for Antigravity model catalog refreshes.
+ * Silent auto-triggers honor `cooldownMs` (~15s); `force: true` (or non-silent manual refresh)
+ * bypasses cooldown and upgrades/queues behind any in-flight non-forced request.
+ */
+export class AntigravityModelsRefreshCoordinator {
+  private readonly cooldownMs: number;
+  private readonly now: () => number;
+  private lastCompletedAt = 0;
+  private inFlight: Promise<AntigravityModelsRefreshOutcome> | null = null;
+  private inFlightForced = false;
+  private pendingForcePromise: Promise<AntigravityModelsRefreshOutcome> | null = null;
+
+  constructor(options: { cooldownMs?: number; now?: () => number } = {}) {
+    this.cooldownMs = options.cooldownMs ?? ANTIGRAVITY_MODELS_REFRESH_COOLDOWN_MS;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  reset(): void {
+    this.lastCompletedAt = 0;
+    this.pendingForcePromise = null;
+  }
+
+  isCoolingDown(nowTs = this.now()): boolean {
+    return this.lastCompletedAt > 0 && nowTs - this.lastCompletedAt < this.cooldownMs;
+  }
+
+  markRefreshed(nowTs = this.now()): void {
+    this.lastCompletedAt = nowTs;
+  }
+
+  run(
+    opts: { silent?: boolean; force?: boolean },
+    executor: (effectiveRefresh: boolean) => Promise<AntigravityModelsRefreshOutcome>
+  ): Promise<AntigravityModelsRefreshOutcome> {
+    const silent = Boolean(opts.silent);
+    const force = Boolean(opts.force);
+    const bypassCooldown = force || !silent;
+
+    if (this.inFlight) {
+      if (bypassCooldown && !this.inFlightForced) {
+        if (!this.pendingForcePromise) {
+          this.pendingForcePromise = this.inFlight
+            .catch(() => ({ skipped: true as const, source: "skipped" as const }))
+            .then(() => {
+              this.pendingForcePromise = null;
+              return this.start(true, () => executor(true));
+            });
+        }
+        return this.pendingForcePromise;
+      }
+      return this.inFlight;
+    }
+
+    if (!bypassCooldown && this.isCoolingDown()) {
+      return Promise.resolve({ skipped: true, source: "skipped" });
+    }
+
+    return this.start(bypassCooldown, () => executor(bypassCooldown));
+  }
+
+  private start(
+    forced: boolean,
+    fn: () => Promise<AntigravityModelsRefreshOutcome>
+  ): Promise<AntigravityModelsRefreshOutcome> {
+    this.inFlightForced = forced;
+    let raw: Promise<AntigravityModelsRefreshOutcome>;
+    try {
+      raw = Promise.resolve(fn());
+    } catch (err) {
+      raw = Promise.reject(err);
+    }
+    const p = raw
+      .then((res) => {
+        if (!res.skipped) {
+          this.lastCompletedAt = this.now();
+        }
+        return res;
+      })
+      .finally(() => {
+        if (this.inFlight === p) {
+          this.inFlight = null;
+          this.inFlightForced = false;
+        }
+      });
+    this.inFlight = p;
+    return p;
+  }
 }
 
 /**
@@ -328,6 +467,7 @@ export function useLokiroStore() {
     Record<string, WorkspaceAntigravityBinding>
   >({});
   const [antigravityProjectsLoading, setAntigravityProjectsLoading] = useState(false);
+  const [antigravityModelsRefreshing, setAntigravityModelsRefreshing] = useState(false);
 
   // Dashboard / Telemetry & KV-Cache observability state
   const [demoUsageRecords, setDemoUsageRecords] = useState<LlmUsageRecord[]>([]);
@@ -396,6 +536,10 @@ export function useLokiroStore() {
   const pendingWsRefreshRef = useRef<PendingWsRefreshBatch>(createEmptyPendingWsRefreshBatch());
   const wsRefreshQueueRef = useRef<SingleFlightRefreshQueue>(new SingleFlightRefreshQueue());
   const prevWsStateRef = useRef<WsConnectionState>("offline");
+  const agModelsRefreshCoordRef = useRef<AntigravityModelsRefreshCoordinator>(
+    new AntigravityModelsRefreshCoordinator()
+  );
+  const agModelsInFlightCountRef = useRef<number>(0);
 
   const cancelPendingWsRefresh = useCallback(() => {
     if (wsRefreshTimerRef.current !== null) { window.clearTimeout(wsRefreshTimerRef.current); wsRefreshTimerRef.current = null; }
@@ -762,6 +906,7 @@ export function useLokiroStore() {
     backendModeRef.current = "connecting";
     setBackendMode("connecting");
     setHydratedWorkspaceId("");
+    agModelsRefreshCoordRef.current.reset();
     cancelPendingWsRefresh();
     wsRef.current?.disconnect();
     wsRef.current = null;
@@ -779,6 +924,7 @@ export function useLokiroStore() {
       beginWorkspaceSwitch(targetId, { syncPersistence: true, preserveTaskId: urlTaskId });
       if (wsList.length > 1) { void refreshWorkspaceSummaries({ targetWorkspaces: wsList, skipWorkspaceId: targetId }); }
       await loadWorkspaceData(targetId);
+      void refreshAntigravityModelsRef.current({ silent: true });
       void lokiroApi
         .listAntigravityProjects()
         .then((res) => {
@@ -968,7 +1114,10 @@ export function useLokiroStore() {
             if (snap.connectors) {
               queue.schedule("connectors", async () => {
                 const status = await lokiroApi.getConnectorsStatus(reqWsId);
-                if (isCurrentWs()) setConnectors(status);
+                if (isCurrentWs()) {
+                  setConnectors(status);
+                  agModelsRefreshCoordRef.current.markRefreshed();
+                }
               });
             }
             if (snap.channels) {
@@ -1073,6 +1222,7 @@ export function useLokiroStore() {
               if (isCurrentWs() && activeRunIdRef.current === d.run.id) { setRunSteps(d.steps); }
             });
           }
+          void refreshAntigravityModelsRef.current({ silent: true });
         }
       },
     });
@@ -1227,6 +1377,111 @@ export function useLokiroStore() {
     },
     [backendMode, beginWorkspaceSwitch, emptyDemoSlice, hydrateDemoSliceById, loadWorkspaceData, notify, refreshWorkspaceSessions, snapshotActiveDemoSlice, workspaces]
   );
+
+  const refreshAntigravityModels = useCallback(
+    async (opts: RefreshAntigravityModelsOptions = {}): Promise<AntigravityModelsRefreshOutcome> => {
+      if (backendModeRef.current !== "live") {
+        return { skipped: true, source: "skipped" };
+      }
+      const silent = Boolean(opts.silent);
+      const force = Boolean(opts.force);
+      const explicitRefresh = opts.refresh;
+
+      try {
+        return await agModelsRefreshCoordRef.current.run(
+          { silent, force },
+          async (effectiveRefresh) => {
+            const reqWsId = activeWorkspaceIdRef.current;
+            const reqSwitchGen = wsSyncRef.current.switchGen;
+            const isCurrentWs = () =>
+              Boolean(reqWsId) && wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
+
+            agModelsInFlightCountRef.current += 1;
+            setAntigravityModelsRefreshing(true);
+            try {
+              const outcome = await fetchAntigravityModelsWithFallback({
+                refresh: explicitRefresh ?? effectiveRefresh,
+                workspaceId: reqWsId,
+              });
+              if (outcome.source === "endpoint" && outcome.models) {
+                const res = outcome.models;
+                setConnectors((prev) => {
+                  if (!prev) {
+                    return {
+                      mcp_http_url: "http://127.0.0.1:7420/mcp",
+                      antigravity_configured: false,
+                      runtimes: [],
+                      provider_presets: applyAntigravityModelsToPresets(undefined, res),
+                    };
+                  }
+                  return {
+                    ...prev,
+                    provider_presets: applyAntigravityModelsToPresets(prev.provider_presets, res),
+                  };
+                });
+              } else if (outcome.source === "connectors_fallback" && outcome.connectors) {
+                if (isCurrentWs()) {
+                  setConnectors(outcome.connectors);
+                }
+              }
+              return outcome;
+            } finally {
+              agModelsInFlightCountRef.current = Math.max(0, agModelsInFlightCountRef.current - 1);
+              if (agModelsInFlightCountRef.current === 0) {
+                setAntigravityModelsRefreshing(false);
+              }
+            }
+          }
+        );
+      } catch (err) {
+        if (!silent) {
+          notify(
+            "error",
+            err instanceof Error
+              ? err.message
+              : tr("刷新 Antigravity 模型列表失败。", "Failed to refresh Antigravity models.")
+          );
+        }
+        return { skipped: true, source: "skipped" };
+      }
+    },
+    [notify]
+  );
+
+  const refreshAntigravityModelsRef = useRef(refreshAntigravityModels);
+  refreshAntigravityModelsRef.current = refreshAntigravityModels;
+
+  // Auto-refresh live Antigravity model catalog on window focus / tab visibility return
+  useEffect(() => {
+    if (backendMode !== "live" || !activeWorkspaceId) return;
+    const onFocus = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        void refreshAntigravityModels({ silent: true });
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshAntigravityModels({ silent: true });
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [backendMode, activeWorkspaceId, refreshAntigravityModels]);
+
+  // Periodic 60s background refresh of Antigravity models while tab is visible in live mode
+  useEffect(() => {
+    if (backendMode !== "live" || !activeWorkspaceId) return;
+    const timer = window.setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        void refreshAntigravityModels({ silent: true });
+      }
+    }, ANTIGRAVITY_MODELS_POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [backendMode, activeWorkspaceId, refreshAntigravityModels]);
 
   const refreshAntigravityProjects = useCallback(
     async (opts: { silent?: boolean; refresh?: boolean } = {}) => {
@@ -3386,6 +3641,7 @@ export function useLokiroStore() {
     dashboardLoading, dashboardError, dashboardRange, setDashboardRange, dashboardDateFilter, setDashboardDateFilter, dashboardSettings, updateDashboardSettings, refreshDashboard,
     workspaces, workspaceSummaries, summariesRefreshing, refreshWorkspaceSummaries, isWorkspaceLoading, activeWorkspace, activeWorkspaceId, selectWorkspace, createWorkspace,
     updateWorkspace, antigravityProjects, hostAntigravityProjectId, hostWorkspaceRoot, antigravityProjectsAvailable, antigravityWorkspaceBindings, antigravityProjectsLoading,
+    antigravityModelsRefreshing, refreshAntigravityModels,
     refreshAntigravityProjects, resolveWorkspaceAntigravityProject, resolveOrCreateWorkspaceByPath, createTaskByWorkingPath, workspaceSessionGroups, workspaceSessionsLoading,
     refreshWorkspaceSessions, loadTaskSession, postTaskSessionMessage, tasks, edges, docs, revisionsByDoc, proposals, runs, activeRun, activeRunId, selectRun, runSteps, agents, leases,
     channels, messagesByChannel, focusedChannelId, setFocusedChannelId, approvals, worktreeConflicts, pendingApprovalsCount, pendingProposalsCount, auditEvents, taskActivityById, runTaskActivityByKey, decomposingTaskIds,
