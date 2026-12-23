@@ -2,11 +2,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Play, Plus, Shield } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
-import { MAX_CHILDREN_PER_PARENT, type TaskNode, type TaskStatus } from "../../types";
+import { MAX_CHILDREN_PER_PARENT, type PriorityLevel, type TaskNode, type TaskStatus } from "../../types";
 import { buildTaskMap, shortId } from "../../utils/format";
+import { compareTasksByPriority, matchesPriorityFilter } from "../../utils/taskPriority";
+import { extractTaskSchedule } from "../../utils/taskSchedule";
 import { resolveReadableTaskTitle } from "../../utils/taskTitle";
+import { PriorityBadge } from "../shared/PriorityBadge";
 import { TASK_STATUS_META, TaskPhasePill, type TaskPhasePillKind } from "../shared/StatusBadges";
 import { TaskConversationBadge, type LiveActivityView } from "../shared/TaskConversationBadge";
+import { ScheduleBadge } from "../shared/TaskScheduleEditor";
 import { matchesTaskSearch, resolveParentPhase } from "./TaskTreeView";
 
 interface KanbanColumnDef {
@@ -38,10 +42,11 @@ const STAGE_RING: Partial<Record<TaskPhasePillKind, string>> = {
 interface KanbanBoardProps {
   store: LokiroStore;
   searchQuery?: string;
+  priorityFilter?: readonly PriorityLevel[];
   onCreateQuickTask: (status: TaskStatus) => void;
 }
 
-export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: KanbanBoardProps) {
+export function KanbanBoard({ store, searchQuery = "", priorityFilter = [], onCreateQuickTask }: KanbanBoardProps) {
   const { t, authorLabel, taskStatusLabel } = useI18n();
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<string | null>(null);
@@ -97,8 +102,13 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
     <div className="flex h-full gap-4 overflow-x-auto p-5">
       {KANBAN_COLUMNS.map((col) => {
         const colTasks = store.tasks
-          .filter((item) => col.matchStatuses.includes(item.status) && matchesTaskSearch(item, normalizedQuery))
-          .sort((a, b) => b.priority - a.priority || a.title.localeCompare(b.title));
+          .filter(
+            (item) =>
+              col.matchStatuses.includes(item.status) &&
+              matchesTaskSearch(item, normalizedQuery) &&
+              matchesPriorityFilter(item, priorityFilter)
+          )
+          .sort(compareTasksByPriority);
         const isOver = dragOverCol === col.id;
         const canDropHere = isOver && Boolean(draggingTask && !col.matchStatuses.includes(draggingTask.status));
         const colTitle = t(col.zh, col.en);
@@ -159,6 +169,7 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
                 const isUpdating = updatingTaskId === task.id;
                 const isResumeState = task.status === "failed" || task.status === "running" || task.status === "claimed";
                 const resolved = resolveReadableTaskTitle(task);
+                const taskSchedule = extractTaskSchedule(task, store.schedulesByTaskId);
                 const metaSummary = [
                   `${authorLabel(task.created_by_type)}${isHuman ? ` ${childCount}/${MAX_CHILDREN_PER_PARENT}` : ""}`,
                   task.preferred_provider ? `${task.preferred_provider[0].toUpperCase()}${task.preferred_provider.slice(1)}` : null,
@@ -215,12 +226,13 @@ export function KanbanBoard({ store, searchQuery = "", onCreateQuickTask }: Kanb
                             {taskStatusLabel(task.status, true)}
                           </span>
                         )}
-                        {task.priority > 0 && <span className="font-mono text-[10px] text-zinc-400">P{task.priority}</span>}
+                        <PriorityBadge task={task} compact />
                       </div>
                     </div>
 
-                    {(parentStage || childCount > 0) && (
+                    {(parentStage || childCount > 0 || taskSchedule) && (
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        {taskSchedule && <ScheduleBadge schedule={taskSchedule} compact />}
                         {parentStage && <TaskPhasePill kind={parentStage} progress={mergeProgress} compact />}
                         {childCount > 0 && (
                           <span className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">

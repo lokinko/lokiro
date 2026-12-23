@@ -22,6 +22,71 @@ export type RunStatus = "pending" | "running" | "paused" | "waiting_approval" | 
 
 export type RunMode = "default" | "turbo";
 
+export type PriorityLevel = "P0" | "P1" | "P2" | "P3";
+
+export type ScheduleKind = "once" | "interval" | "cron";
+
+export type ScheduleRunStatus = "idle" | "triggered" | "skipped_busy" | "completed" | "failed";
+
+export type ScheduleDispatchMode = "live" | "mock";
+
+export interface TaskScheduleConfig {
+  enabled: boolean;
+  kind: ScheduleKind;
+  cron_expr?: string | null;
+  interval_seconds?: number | null;
+  run_at?: string | null;
+  timezone?: string;
+  run_mode?: RunMode;
+  dispatch_mode?: ScheduleDispatchMode;
+  next_run_at?: string | null;
+  last_run_at?: string | null;
+  last_run_id?: string | null;
+  last_status?: ScheduleRunStatus;
+  last_error?: string | null;
+  run_count?: number;
+  max_runs?: number | null;
+}
+
+export interface TaskScheduleView {
+  task_id: string;
+  workspace_id: string;
+  task_title?: string;
+  task_status?: TaskStatus;
+  priority?: number;
+  priority_level?: PriorityLevel;
+  schedule: TaskScheduleConfig;
+  updated_at?: string;
+}
+
+export interface ValidateScheduleRequest {
+  kind: ScheduleKind;
+  cron_expr?: string | null;
+  interval_seconds?: number | null;
+  run_at?: string | null;
+  timezone?: string;
+  preview_count?: number;
+}
+
+export interface ValidateScheduleResponse {
+  valid: boolean;
+  error?: string | null;
+  next_runs: string[];
+  next_run_at?: string | null;
+  summary?: string | null;
+}
+
+export interface TriggerScheduleResponse {
+  task_id: string;
+  triggered: boolean;
+  skipped?: boolean;
+  reason?: string | null;
+  run_id?: string | null;
+  run?: WorkflowRun | null;
+  schedule?: TaskScheduleConfig | null;
+  status?: ScheduleRunStatus;
+}
+
 export type AgentProvider = "antigravity" | "codex" | "gemini" | "claude" | "custom" | "mock";
 
 export type AgentTransport = | "mcp_streamable_http"
@@ -81,6 +146,7 @@ export interface DiscoveryPolicy { mode: DiscoveryMode; allowed_peer_ids: string
 export interface TaskMetadata { acceptance_criteria?: string; role_tag?: string; runtime_hint?: string; model?: string; effort?: ReasoningEffort;
   connector_profile_id?: string; group_id?: string; allowed_roles?: string[]; original_title?: string; conversation_generated_title?: string;
   conversation_generated_title_source?: string; title_manually_edited?: boolean; title_auto_compacted?: boolean;
+  priority_level?: PriorityLevel; schedule?: TaskScheduleConfig | null;
   subagent_assist?: boolean; subagent_max_parallel?: number; subagent_allow_write?: boolean; subagent_model?: string;
   subagent_policy?: { enabled?: boolean; max_parallel_subagents?: number; allow_write_delegation?: boolean; preferred_model?: string | null };
   [key: string]: unknown; }
@@ -303,12 +369,12 @@ export interface UpdateContextDocRequest { title?: string; content?: string; pin
 
 export interface ResolvePatchProposalRequest { decision: "approved" | "rejected"; reviewed_by?: string; review_comment?: string; }
 
-export interface CreateTaskRequest { title: string; description?: string; status?: TaskStatus; priority?: number; isolation_mode?: IsolationMode;
+export interface CreateTaskRequest { title: string; description?: string; status?: TaskStatus; priority?: number; priority_level?: PriorityLevel; schedule?: TaskScheduleConfig | null; isolation_mode?: IsolationMode;
   approval_policy?: ApprovalPolicy; discovery_policy?: DiscoveryPolicy; write_scope?: string[]; read_scope?: string[]; context_doc_ids?: string[];
   preferred_provider?: AgentProvider | null; kanban_column?: string; position_x?: number; position_y?: number; metadata?: TaskMetadata; created_by_type?: TaskAuthorType;
   created_by_id?: string; parent_task_id?: string | null; }
 
-export interface CreateSubtaskRequest { title: string; description?: string; created_by_type?: TaskAuthorType; created_by_id?: string; priority?: number;
+export interface CreateSubtaskRequest { title: string; description?: string; created_by_type?: TaskAuthorType; created_by_id?: string; priority?: number; priority_level?: PriorityLevel; schedule?: TaskScheduleConfig | null;
   isolation_mode?: IsolationMode; approval_policy?: ApprovalPolicy; write_scope?: string[]; read_scope?: string[]; preferred_provider?: AgentProvider | null;
   edge_kind?: EdgeKind; metadata?: TaskMetadata; }
 
@@ -326,7 +392,7 @@ export interface DecomposeBatchItemOutcome { task_id: string; ok: boolean; outco
 
 export interface DecomposeBatchResponse { workspace_id: string; total_requested: number; succeeded: number; failed: number; results: DecomposeBatchItemOutcome[]; }
 
-export interface UpdateTaskRequest { title?: string; description?: string; status?: TaskStatus; priority?: number; isolation_mode?: IsolationMode;
+export interface UpdateTaskRequest { title?: string; description?: string; status?: TaskStatus; priority?: number; priority_level?: PriorityLevel; schedule?: TaskScheduleConfig | null; isolation_mode?: IsolationMode;
   approval_policy?: ApprovalPolicy; discovery_policy?: DiscoveryPolicy; write_scope?: string[]; read_scope?: string[]; context_doc_ids?: string[];
   assigned_agent_id?: string | null; preferred_provider?: AgentProvider | null; kanban_column?: string; position_x?: number; position_y?: number; metadata?: TaskMetadata;
   expected_version: number; }
@@ -377,9 +443,14 @@ export interface ProviderModelOption {
   label: string;
   description?: string | null;
   tier?: string | null;
+  mapped_tier?: string | null;
   maps_to?: string | null;
   resolved_model?: string | null;
   kind?: "tier" | "model" | string | null;
+  default_effort?: ReasoningEffort | null;
+  is_default?: boolean | null;
+  deprecated?: boolean | null;
+  source?: string | null;
   // Optional compatibility fields for backend serialization variants
   value?: string | null;
   model?: string | null;
@@ -390,8 +461,35 @@ export interface ProviderModelOption {
   note?: string | null;
 }
 
-export interface ProviderModelPreset { provider: AgentProvider; label: string; default_transport: AgentTransport; supported_transports: AgentTransport[];
-  models: string[]; model_options?: ProviderModelOption[]; efforts: ReasoningEffort[]; default_model: string; default_effort?: ReasoningEffort | null; }
+export interface ProviderModelPreset {
+  provider: AgentProvider;
+  label: string;
+  default_transport: AgentTransport;
+  supported_transports: AgentTransport[];
+  models: string[];
+  model_options?: ProviderModelOption[];
+  efforts: ReasoningEffort[];
+  effort_tier_map?: Record<string, string> | null;
+  default_model: string;
+  default_effort?: ReasoningEffort | null;
+  models_source?: string | null;
+  models_refreshed_at?: string | null;
+  models_fingerprint?: string | null;
+}
+
+export interface AntigravityModelsResponse {
+  available: boolean;
+  source: string;
+  refreshed_at: string;
+  fingerprint?: string | null;
+  default_model: string;
+  default_effort?: ReasoningEffort | null;
+  models: string[];
+  model_options: ProviderModelOption[];
+  efforts: ReasoningEffort[];
+  effort_tier_map?: Record<string, string> | null;
+  preset?: ProviderModelPreset | null;
+}
 
 export interface CreateConnectorProfileRequest { name: string; provider: AgentProvider; transport: AgentTransport; model?: string | null; effort?: ReasoningEffort | null;
   roles?: string[]; mcp_server_name?: string; custom_mcp_url?: string | null; extra_config?: Record<string, unknown>; enabled?: boolean; }
@@ -484,3 +582,184 @@ export interface TaskLiveActivity { taskId: string; runId?: string; phase: TaskA
   requestedModel?: string; effectiveModel?: string; actualModel?: string; fallbackUsed?: boolean; fallbackFrom?: string; fallbackReason?: string; conversationId?: string;
   conversationState?: ConversationRunState; summary?: string; message?: string; createdSubtasks?: number; sharedConversation?: boolean; sharedParentTaskId?: string;
   sharedSiblingCount?: number; inheritedFromParent?: boolean; error?: string; updatedAt?: string; }
+
+// To-Do List & Workspace Binding Contracts
+
+export type TodoStatus = "pending" | "queued" | "running" | "completed" | "failed" | "cancelled";
+
+export type TodoPriority = "p0" | "p1" | "p2" | "p3";
+
+export type TodoWorkspaceFilterMode = "all" | "active_workspace" | "workspace" | "unbound";
+
+export interface TodoWorkspaceFilter {
+  mode: TodoWorkspaceFilterMode;
+  workspaceId?: string | null;
+}
+
+export interface TodoWorkspaceBinding {
+  workspace_id: string;
+  workspace_name: string;
+  root_path: string;
+  normalized_root_path: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+  host_antigravity_project_id?: string | null;
+  host_workspace_root?: string | null;
+  matched_project_id?: string | null;
+  matched_project_name?: string | null;
+  project_binding_status?: WorkspaceProjectBindingStatus;
+  project_binding_warning?: string | null;
+}
+
+export interface TodoItem {
+  id: string;
+  workspace_id?: string | null;
+  title: string;
+  description: string;
+  status: TodoStatus;
+  priority: TodoPriority;
+  source?: string | null;
+  tags?: string[];
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  isolation_mode?: IsolationMode | null;
+  cron_expr?: string | null;
+  scheduled_at?: string | null;
+  due_at?: string | null;
+  linked_task_id?: string | null;
+  linked_run_id?: string | null;
+  result_summary?: string | null;
+  result_payload?: Record<string, unknown>;
+  error_message?: string | null;
+  last_error?: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  started_at?: string | null;
+  executed_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface TodoItemWithWorkspace extends TodoItem {
+  workspace?: Workspace | null;
+  workspace_binding?: TodoWorkspaceBinding | null;
+}
+
+export interface ListTodosQuery {
+  workspace_id?: string | null;
+  unbound_only?: boolean;
+  status?: TodoStatus;
+  priority?: TodoPriority;
+  q?: string;
+  limit?: number;
+}
+
+export interface CreateTodoRequest {
+  title: string;
+  description?: string;
+  status?: TodoStatus;
+  priority?: TodoPriority;
+  workspace_id?: string | null;
+  working_path?: string;
+  workspace_name?: string;
+  workspace_description?: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+  source?: string | null;
+  tags?: string[];
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  isolation_mode?: IsolationMode | null;
+  cron_expr?: string | null;
+  scheduled_at?: string | null;
+  due_at?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface UpdateTodoRequest {
+  title?: string;
+  description?: string;
+  status?: TodoStatus;
+  priority?: TodoPriority;
+  workspace_id?: string | null;
+  working_path?: string;
+  workspace_name?: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+  source?: string | null;
+  tags?: string[];
+  preferred_provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  isolation_mode?: IsolationMode | null;
+  cron_expr?: string | null;
+  scheduled_at?: string | null;
+  due_at?: string | null;
+  result_summary?: string | null;
+  result_payload?: Record<string, unknown>;
+  error_message?: string | null;
+  last_error?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface BindTodoWorkspaceRequest {
+  workspace_id?: string | null;
+  working_path?: string;
+  workspace_name?: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+}
+
+export interface BindTodoWorkspaceResponse {
+  todo: TodoItemWithWorkspace;
+  workspace?: Workspace | null;
+  workspace_binding?: TodoWorkspaceBinding | null;
+  workspace_created?: boolean;
+  normalized_root_path?: string | null;
+}
+
+export interface ExecuteTodoRequest {
+  use_mock?: boolean;
+  provider?: AgentProvider | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  workspace_id?: string | null;
+  working_path?: string;
+  workspace_name?: string;
+  default_isolation?: IsolationMode;
+  default_run_mode?: RunMode;
+  antigravity_project_id?: string | null;
+  refresh?: boolean;
+}
+
+export interface TodoExecResult {
+  todo_id: string;
+  workspace_id?: string | null;
+  workspace_created: boolean;
+  normalized_root_path?: string | null;
+  antigravity_project_id?: string | null;
+  conversation_id?: string | null;
+  provider: AgentProvider;
+  transport: AgentTransport;
+  model?: string | null;
+  summary: string;
+  raw_output?: Record<string, unknown> | null;
+  duration_ms: number;
+  succeeded: boolean;
+  error?: string | null;
+}
+
+export interface ExecuteTodoResponse {
+  todo: TodoItemWithWorkspace;
+  workspace?: Workspace | null;
+  workspace_binding?: TodoWorkspaceBinding | null;
+  workspace_created: boolean;
+  normalized_root_path?: string | null;
+  execution: TodoExecResult;
+}

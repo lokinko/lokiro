@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowRight, ChevronDown, Layers, Loader2, Lock, Play, Plus, RefreshCw, RotateCcw, Save, Sparkles, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowRight, ChevronDown, Clock, Layers, Loader2, Lock, Play, Plus, RefreshCw, RotateCcw, Save, Sparkles, Trash2, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import {
-  MAX_CHILDREN_PER_PARENT, type AgentProvider, type ApprovalPolicy, type DiscoveryMode, type IsolationMode, type ReasoningEffort, type TaskContextPacketPreview, type TaskNode, type TaskStatus,
+  MAX_CHILDREN_PER_PARENT, type AgentProvider, type ApprovalPolicy, type DiscoveryMode, type IsolationMode, type PriorityLevel, type ReasoningEffort, type TaskContextPacketPreview, type TaskNode, type TaskStatus,
 } from "../../types";
 import { findProviderPreset, mergeProviderPresets } from "../../utils/modelPresets";
 import { countCascadeDescendants } from "../../utils/taskHierarchy";
@@ -11,10 +11,14 @@ import {
   MAX_SUBAGENT_MAX_PARALLEL, MIN_SUBAGENT_MAX_PARALLEL, clampSubagentMaxParallel, isTaskFormDirty,
   normalizeSubagentAssist, normalizeSubagentMaxParallel, taskNodeToFormDraft, type TaskFormDraft,
 } from "../../utils/taskInteraction";
+import { priorityLevelToWeight, resolveTaskPriorityLevel } from "../../utils/taskPriority";
+import { extractTaskSchedule } from "../../utils/taskSchedule";
 import { isOverlyLongTaskTitle, resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { ModelSelector, ModelTierCorrespondenceHint } from "../shared/ModelSelector";
+import { PriorityBadge, PrioritySelector } from "../shared/PriorityBadge";
 import { AuthorBadge, TaskPhasePill, TaskStatusPill, type TaskPhasePillKind } from "../shared/StatusBadges";
 import { TaskConversationBadge, type LiveActivityView } from "../shared/TaskConversationBadge";
+import { ScheduleBadge, TaskScheduleEditor } from "../shared/TaskScheduleEditor";
 
 interface TaskInspectorDrawerProps { store: LokiroStore; task: TaskNode; onClose: () => void; }
 
@@ -40,6 +44,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   );
   const [status, setStatus] = useState<TaskStatus>(task.status);
   const [priority, setPriority] = useState<number>(task.priority);
+  const [priorityLevel, setPriorityLevel] = useState<PriorityLevel>(() => resolveTaskPriorityLevel(task));
   const [isolationMode, setIsolationMode] = useState<IsolationMode>(task.isolation_mode);
   const [approvalPolicy, setApprovalPolicy] = useState<ApprovalPolicy>(task.approval_policy);
   const [preferredProvider, setPreferredProvider] = useState<AgentProvider | "">(task.preferred_provider ?? "");
@@ -64,6 +69,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
   const [showAcceptanceCriteria, setShowAcceptanceCriteria] = useState(
     () => Boolean(String(task.metadata?.acceptance_criteria ?? "").trim())
   );
+  const activeSchedule = extractTaskSchedule(task, store.schedulesByTaskId);
+  const [showScheduleSection, setShowScheduleSection] = useState<boolean>(() => Boolean(activeSchedule));
   const [showDiscovery, setShowDiscovery] = useState(false);
   const [showContextPreview, setShowContextPreview] = useState(false);
   const [previewBudget, setPreviewBudget] = useState<number>(8192);
@@ -103,6 +110,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     setEffortOverride(base.effortOverride);
     setStatus(base.status);
     setPriority(base.priority);
+    setPriorityLevel(base.priorityLevel);
     setIsolationMode(base.isolationMode);
     setApprovalPolicy(base.approvalPolicy);
     setPreferredProvider(base.preferredProvider);
@@ -151,6 +159,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     setContextPreviewError(null);
     setPendingNav(null);
     setShowAcceptanceCriteria(Boolean(String(task.metadata?.acceptance_criteria ?? "").trim()));
+    setShowScheduleSection(Boolean(extractTaskSchedule(task, store.schedulesByTaskId)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.id]);
 
@@ -178,6 +187,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
       effortOverride,
       status,
       priority,
+      priorityLevel,
+      schedule: extractTaskSchedule(task),
       isolationMode,
       approvalPolicy,
       preferredProvider,
@@ -203,6 +214,8 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
       effortOverride,
       status,
       priority,
+      priorityLevel,
+      task,
       isolationMode,
       approvalPolicy,
       preferredProvider,
@@ -235,6 +248,15 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
     () => mergeProviderPresets(store.connectors?.provider_presets),
     [store.connectors?.provider_presets]
   );
+  const antigravityPreset = useMemo(
+    () => findProviderPreset(presets, "antigravity"),
+    [presets]
+  );
+
+  useEffect(() => {
+    if (drawerTab !== "settings" || store.backendMode !== "live") return;
+    void store.refreshAntigravityModels({ silent: true });
+  }, [drawerTab, store.backendMode, store.refreshAntigravityModels]);
   const childTaskIds = Array.from(
     new Set([...store.tasks .filter((item) => item.parent_task_id === task.id && item.status !== "cancelled") .map((item) => item.id), ...outgoingEdges .map((e) => e.to_task_id) .filter((tid) => { const ct = taskMap.get(tid); return ct && ct.status !== "cancelled"; })])
   );
@@ -300,11 +322,12 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
       );
       const nextTitle = title.trim() || task.title;
       const titleWasEdited = nextTitle !== task.title;
+      const nextPriorityWeight = priorityLevelToWeight(priorityLevel);
       await store.updateTask(task.id, {
-        title: nextTitle, description, status, kanban_column: status, priority: Number(priority) || 0, isolation_mode: isolationMode, approval_policy: approvalPolicy, preferred_provider: preferredProvider ? preferredProvider : null, write_scope: writeScope, read_scope: readScope, context_doc_ids: contextDocIds,
+        title: nextTitle, description, status, kanban_column: status, priority: nextPriorityWeight, priority_level: priorityLevel, isolation_mode: isolationMode, approval_policy: approvalPolicy, preferred_provider: preferredProvider ? preferredProvider : null, write_scope: writeScope, read_scope: readScope, context_doc_ids: contextDocIds,
         discovery_policy: { ...task.discovery_policy, mode: discMode, allowed_channels: allowedChannels, max_messages_per_run: Number(maxMessages) || 20, allow_direct_peer_messaging: allowDirectPeer },
         metadata: {
-          ...task.metadata, acceptance_criteria: acceptanceCriteria, role_tag: roleTag.trim() || undefined, runtime_hint: runtimeHint.trim() || undefined, connector_profile_id: connectorProfileId || undefined, model: modelOverride.trim() || undefined, effort: effortOverride || undefined, group_id: groupId.trim() || undefined,
+          ...task.metadata, priority_level: priorityLevel, acceptance_criteria: acceptanceCriteria, role_tag: roleTag.trim() || undefined, runtime_hint: runtimeHint.trim() || undefined, connector_profile_id: connectorProfileId || undefined, model: modelOverride.trim() || undefined, effort: effortOverride || undefined, group_id: groupId.trim() || undefined,
           allowed_roles: allowedRoles, subagent_assist: subagentAssist, subagent_max_parallel: clampSubagentMaxParallel(subagentMaxParallel), ...(titleWasEdited ? { title_manually_edited: true } : {}),
         },
         expected_version: task.version,
@@ -316,7 +339,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
       return false;
     } finally { setSaving(false); }
   }, [
-    acceptanceCriteria, allowDirectPeer, allowedRoles, approvalPolicy, connectorProfileId, contextDocIds, description, discMode, effortOverride, groupId, isolationMode, maxMessages, modelOverride, preferredProvider, priority, readScope, roleTag, runtimeHint, saving, status, store, t, task, title, writeScope,
+    acceptanceCriteria, allowDirectPeer, allowedRoles, approvalPolicy, connectorProfileId, contextDocIds, description, discMode, effortOverride, groupId, isolationMode, maxMessages, modelOverride, preferredProvider, priorityLevel, readScope, roleTag, runtimeHint, saving, status, store, subagentAssist, subagentMaxParallel, t, task, title, writeScope,
   ]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -427,8 +450,10 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
       <aside className="fixed inset-y-0 right-0 z-40 flex h-full w-full max-w-[420px] flex-col border-l border-zinc-200/80 bg-white shadow-2xl md:static md:z-auto md:w-[400px] md:shrink-0 md:shadow-none dark:border-zinc-800/80 dark:bg-zinc-900">
       {/* Clean Header */}
       <div className="flex items-center justify-between gap-2 border-b border-zinc-200/80 px-4 py-3 dark:border-zinc-800/80">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <PriorityBadge level={priorityLevel} compact />
           <TaskStatusPill status={task.status} />
+          {activeSchedule && <ScheduleBadge schedule={activeSchedule} compact />}
           <AuthorBadge authorType={task.created_by_type} />
           <span title={`${task.id} · v${task.version}`} className="truncate font-mono text-[10px] text-zinc-400">v{task.version}</span>
           {isDirty && (
@@ -582,7 +607,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                 <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t("补充任务目标与背景...", "Describe the goal and context...")} className={fieldCls} />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-3">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("状态", "Status")}</label>
                   <select value={status} onChange={(e) => setStatus(e.target.value as TaskStatus)} className={fieldCls}>
@@ -596,9 +621,56 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                   </select>
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("优先级", "Priority")}</label>
-                  <input type="number" value={priority} onChange={(e) => setPriority(Number(e.target.value))} className={fieldCls} />
+                  <div className="mb-1 flex items-center justify-between">
+                    <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">{t("优先级", "Priority")}</label>
+                    <span className="font-mono text-[10px] text-zinc-400">{t("权重", "Weight")} {priorityLevelToWeight(priorityLevel)}</span>
+                  </div>
+                  <PrioritySelector
+                    value={priorityLevel}
+                    onChange={(lvl) => {
+                      setPriorityLevel(lvl);
+                      setPriority(priorityLevelToWeight(lvl));
+                    }}
+                  />
                 </div>
+              </div>
+
+              {/* Collapsible Scheduled Execution Section */}
+              <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/50 dark:border-zinc-800 dark:bg-zinc-950/40">
+                <button
+                  type="button"
+                  aria-expanded={showScheduleSection}
+                  onClick={() => setShowScheduleSection((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-[11px] font-semibold text-zinc-700 dark:text-zinc-200"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <Clock className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                    <span>{t("定时执行", "Scheduled Execution")}</span>
+                    {activeSchedule ? (
+                      <ScheduleBadge schedule={activeSchedule} compact />
+                    ) : (
+                      <span className="font-normal text-zinc-400">{t("未配置", "Not set")}</span>
+                    )}
+                  </span>
+                  <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform ${showScheduleSection ? "rotate-180" : ""}`} />
+                </button>
+                {showScheduleSection && (
+                  <div className="border-t border-zinc-200/80 p-3 dark:border-zinc-800">
+                    <TaskScheduleEditor
+                      schedule={activeSchedule}
+                      onSave={async (cfg) => {
+                        await store.upsertTaskSchedule(task.id, cfg);
+                      }}
+                      onDelete={async () => {
+                        await store.deleteTaskSchedule(task.id);
+                      }}
+                      onTriggerNow={async () => {
+                        await store.triggerTaskSchedule(task.id);
+                      }}
+                      onValidate={store.validateSchedule}
+                    />
+                  </div>
+                )}
               </div>
 
               {showAcceptanceCriteria || acceptanceCriteria.trim() ? (
@@ -760,7 +832,7 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                             onClick={async () => {
                               setSubCreating(true);
                               try {
-                                await store.createSubtask(task.id, { title: subTitle.trim(), description: subDesc.trim(), created_by_type: "human", created_by_id: "human_director", approval_policy: "on_complete", write_scope: subScope .split(",") .map((s) => s.trim()) .filter(Boolean) });
+                                await store.createSubtask(task.id, { title: subTitle.trim(), description: subDesc.trim(), created_by_type: "human", created_by_id: "human_director", priority: priorityLevelToWeight(priorityLevel), priority_level: priorityLevel, metadata: { priority_level: priorityLevel }, approval_policy: "on_complete", write_scope: subScope .split(",") .map((s) => s.trim()) .filter(Boolean) });
                                 setSubTitle("");
                                 setSubDesc("");
                                 setSubScope("");
@@ -903,8 +975,17 @@ export function TaskInspectorDrawer({ store, task, onClose }: TaskInspectorDrawe
                     emptyLabel={t("默认（跟随提供方/配置）", "Default (follow provider / profile)")}
                     placeholder={t("选择预设或输入模型 ID...", "Select preset or custom model...")}
                     dropdownClassName="w-full"
+                    onRefreshModels={store.refreshAntigravityModels}
+                    refreshingModels={store.antigravityModelsRefreshing}
+                    autoRefreshOnOpen
                   />
-                  <ModelTierCorrespondenceHint provider={preferredProvider} selectedModel={modelOverride} onSelectModel={setModelOverride} compact />
+                  <ModelTierCorrespondenceHint
+                    provider={preferredProvider}
+                    selectedModel={modelOverride}
+                    onSelectModel={setModelOverride}
+                    preset={antigravityPreset}
+                    compact
+                  />
                 </div>
 
                 {/* In-Task Subagent Parallel Assistance (Default On) */}

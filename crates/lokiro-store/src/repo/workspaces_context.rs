@@ -172,6 +172,7 @@ impl Store {
             "master_context_revisions", "context_patch_proposals", "tasks", "workflow_runs", "agents",
             "file_leases", "discussion_messages", "approvals", "audit_events", "connector_profiles",
             "llm_usage_records", "run_runtime_state", "runtime_jobs", "worktree_merge_conflicts",
+            "todo_items",
         ];
 
         in_tx!(self, conn, {

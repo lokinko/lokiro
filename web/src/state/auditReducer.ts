@@ -34,6 +34,12 @@ export interface ReplayStateSnapshot {
     reviewer?: string;
     reason?: string;
   };
+  lastScheduleEvent?: {
+    eventType: "task.schedule_updated" | "task.schedule_triggered" | "task.schedule_skipped" | "task.schedule_failed";
+    taskId?: string;
+    runId?: string;
+    reason?: string;
+  };
   tasks: Record<string, ReplayTaskSnapshot>;
   activeLeases: Record<
     string,
@@ -220,6 +226,39 @@ export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEv
         next.tasks[taskId] = { ...cur, ...mergeModelFields(cur), status: "failed", assigned_agent_id: null, last_progress: String(payload.reason ?? payload.error ?? "Failed") };
       }
       break;
+    case "task.schedule_updated":
+    case "task.schedule_triggered":
+    case "task.schedule_skipped":
+    case "task.schedule_failed": {
+      const reason = readStr(payload.reason) ?? readStr(payload.error) ?? readStr(payload.summary);
+      const triggeredRunId = ev.run_id ?? readStr(payload.run_id);
+      next.lastScheduleEvent = {
+        eventType: ev.event_type,
+        taskId: taskId ?? undefined,
+        runId: triggeredRunId,
+        reason,
+      };
+      if (taskId && next.tasks[taskId]) {
+        const msg =
+          ev.event_type === "task.schedule_updated"
+            ? payload.schedule === null
+              ? "Schedule removed"
+              : "Schedule updated"
+            : ev.event_type === "task.schedule_triggered"
+              ? triggeredRunId
+                ? `Schedule triggered run #${triggeredRunId.slice(0, 8)}`
+                : "Schedule triggered"
+              : ev.event_type === "task.schedule_skipped"
+                ? reason
+                  ? `Schedule skipped: ${reason}`
+                  : "Schedule skipped (busy)"
+                : reason
+                  ? `Schedule failed: ${reason}`
+                  : "Schedule failed";
+        next.tasks[taskId] = { ...next.tasks[taskId], last_progress: msg };
+      }
+      break;
+    }
     case "lease.acquired": {
       const leaseId = String(payload.lease_id ?? ev.id);
       next.activeLeases[leaseId] = {

@@ -16,7 +16,8 @@ pub use adapter::{
     AdapterEvent, ApprovalBridge, ApprovalCallback, ApprovalDecision, BoxFuture, ConversationTurn,
     ExecutionContext, ExecutionOutcome, PendingApprovalPrompt, RuntimeAdapter,
     RuntimeApprovalRequest, RuntimeBinaryStatus, RuntimeHealth, SessionContinuation,
-    StepExecutionContext, detect_local_runtimes, find_binary_in_path,
+    StepExecutionContext, build_resolved_command, command_for_resolved_path, detect_local_runtimes,
+    detect_local_runtimes_with_refresh, find_binary_in_path, resolve_binary_path,
 };
 pub use antigravity::{
     ANTIGRAVITY_MODEL_PRESETS, ANTIGRAVITY_STANDALONE_PROJECT_ID, ANTIGRAVITY_SUPPORTED_EFFORTS,
@@ -42,8 +43,13 @@ pub use api_clients::{
     compact_gemini_conversation_history, normalize_prompt_cache_key,
 };
 pub use codex_cli::{
-    CodexAppServerAdapter, CodexExecAdapter, JsonRpcFrame, format_codex_approval_response,
-    parse_codex_approval_request, parse_codex_notification, parse_jsonrpc_frame,
+    CodexAppServerAdapter, CodexDiscoveredModel, CodexDiscoverySnapshot, CodexExecAdapter,
+    CodexModelServiceTier, CodexReasoningEffortOption, CodexSubscriptionStatus, JsonRpcFrame,
+    discover_codex_models, format_codex_approval_response,
+    format_codex_approval_response_for_request, parse_codex_account_response,
+    parse_codex_approval_request, parse_codex_login_status, parse_codex_model_list_response,
+    parse_codex_notification, parse_codex_reasoning_effort, parse_jsonrpc_frame,
+    probe_codex_discovery, probe_codex_discovery_with_bin, probe_codex_subscription,
 };
 pub use leases::{
     DEFAULT_LEASE_TTL_SECONDS, LeaseAcquireRequest, LeaseEvaluator, LeaseManager,
