@@ -34,18 +34,19 @@ pub const PRIORITY_LEVEL_METADATA_KEY: &str = "priority_level";
 
 /// Canonical four-tier priority level for tasks and To-Do items.
 ///
+/// - `P0`: Urgent / 紧急 (canonical weight `100`, bucket `priority >= 90`)
+/// - `P1`: High / 高 (canonical weight `70`, bucket `60..=89`)
+/// - `P2`: Medium / 中, UI default (canonical weight `40`, bucket `30..=59`)
+/// - `P3`: Low / 低 (canonical weight `10`, bucket `< 30`; legacy default `0` maps to `P3`)
+///
 /// Ordering reflects execution urgency (`P0 > P1 > P2 > P3`), matching numeric weight order
 /// (`100 > 70 > 40 > 10`).
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq, Hash, Default)]
 pub enum PriorityLevel {
-    /// Urgent / 紧急 (canonical weight `100`, bucket `priority >= 90`).
     P0,
-    /// High / 高 (canonical weight `70`, bucket `60..=89`).
     P1,
-    /// Medium / 中, UI default (canonical weight `40`, bucket `30..=59`).
     #[default]
     P2,
-    /// Low / 低 (canonical weight `10`, bucket `< 30`; legacy default `0` maps to `P3`).
     P3,
 }
 
