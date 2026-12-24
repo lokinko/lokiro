@@ -5,6 +5,7 @@ import type {
   ConnectorProfile,
   DiagnosticSeverity,
   DiscoveryMode,
+  ExecutionMode,
   IsolationMode,
   MasterContextDoc,
   PriorityLevel,
@@ -18,7 +19,7 @@ import type {
   Workspace,
 } from "../types";
 import { DEFAULT_PROVIDER_PRESETS, findProviderPreset, readStr } from "./modelPresets";
-import { normalizeRunMode } from "./runMode";
+import { normalizeExecutionMode, normalizeRunMode } from "./runMode";
 import { normalizeSubagentAssist, normalizeSubagentMaxParallel } from "./taskInteraction";
 import { resolveTaskPriorityLevel } from "./taskPriority";
 import { resolveReadableTaskTitle } from "./taskTitle";
@@ -39,6 +40,7 @@ export interface WorkspacePreviewMeta {
   rootPath: string;
   defaultIsolation: IsolationMode;
   defaultRunMode: RunMode;
+  defaultExecutionMode: ExecutionMode;
 }
 
 export interface RunModePreviewMeta {
@@ -46,6 +48,15 @@ export interface RunModePreviewMeta {
   badgeLabel: string;
   summaryHint: string;
   autoApproveAndMerge: boolean;
+}
+
+export interface ExecutionModePreviewMeta {
+  mode: ExecutionMode;
+  isSequentialSingleWindow: boolean;
+  badgeLabel: string;
+  summaryHint: string;
+  queueOrder: TaskRefSummary[];
+  queuePreview: string;
 }
 
 export interface OrchestratorOverrideInput {
@@ -86,6 +97,7 @@ export interface FormattedChannelLabel {
 
 export interface TaskPreviewItem {
   orderIndex: number;
+  sequentialPosition: number | null;
   taskId: string;
   title: string;
   shortId: string;
@@ -214,12 +226,14 @@ export interface CompiledPlanPreviewInput {
   resetDoneTasks: boolean;
   orchestratorOverride?: OrchestratorOverrideInput;
   runMode?: RunMode;
+  executionMode?: ExecutionMode;
   locale?: PreviewLocale;
 }
 
 export interface CompiledPlanPreviewModel {
   workspace: WorkspacePreviewMeta;
   runMode: RunModePreviewMeta;
+  executionMode: ExecutionModePreviewMeta;
   entryTasks: TaskRefSummary[];
   kpis: PlanKpiSummary;
   resettableTasksCount: number;
@@ -796,6 +810,7 @@ export function buildCompiledPlanPreview(
     resetDoneTasks,
     orchestratorOverride,
     runMode: explicitRunMode,
+    executionMode: explicitExecutionMode,
     locale = "zh",
   } = input;
 
@@ -810,6 +825,8 @@ export function buildCompiledPlanPreview(
 
   const workspaceDefaultRunMode = normalizeRunMode(matchedWorkspace?.default_run_mode);
   const effectiveRunMode = normalizeRunMode(explicitRunMode ?? workspaceDefaultRunMode);
+  const workspaceDefaultExecutionMode = normalizeExecutionMode(matchedWorkspace?.default_execution_mode);
+  const effectiveExecutionMode = normalizeExecutionMode(explicitExecutionMode ?? workspaceDefaultExecutionMode);
 
   const workspace: WorkspacePreviewMeta = {
     id: matchedWorkspace?.id ?? plan.workspace_id,
@@ -817,6 +834,7 @@ export function buildCompiledPlanPreview(
     rootPath: matchedWorkspace?.root_path ?? "",
     defaultIsolation: matchedWorkspace?.default_isolation ?? "git_worktree",
     defaultRunMode: workspaceDefaultRunMode,
+    defaultExecutionMode: workspaceDefaultExecutionMode,
   };
 
   const runModeMeta: RunModePreviewMeta =
@@ -1008,6 +1026,7 @@ export function buildCompiledPlanPreview(
     const writeScope = pt.write_scope ?? [];
     return {
       orderIndex: idx,
+      sequentialPosition: null,
       taskId: pt.task_id,
       title: formatTaskDisplayLabel(pt.task_id, taskMap, false),
       shortId: shortTaskId(pt.task_id),
@@ -1105,9 +1124,54 @@ export function buildCompiledPlanPreview(
 
   const executeCount = Math.max(0, taskItems.length - skipDoneCount);
 
+  let seqCounter = 0;
+  for (const item of taskItems) {
+    if (item.action !== "skip_done") {
+      seqCounter += 1;
+      item.sequentialPosition = seqCounter;
+    } else {
+      item.sequentialPosition = null;
+    }
+  }
+
+  const queueItems = taskItems.filter((item) => item.action !== "skip_done");
+  const queueOrder: TaskRefSummary[] = (queueItems.length > 0 ? queueItems : taskItems).map((item, idx) => ({
+    id: item.taskId,
+    title: item.title,
+    shortId: item.shortId,
+    orderIndex: idx,
+  }));
+  const queuePreview = queueOrder.map((ref, idx) => `#${idx + 1} ${ref.title}`).join(" → ");
+
+  const executionModeMeta: ExecutionModePreviewMeta =
+    effectiveExecutionMode === "parallel"
+      ? {
+          mode: "parallel",
+          isSequentialSingleWindow: false,
+          badgeLabel: locale === "zh" ? "并行多窗执行" : "Parallel Multi-Window",
+          summaryHint:
+            locale === "zh"
+              ? "并行模式：无依赖关系的叶子任务将按隔离策略并发执行，各自维护独立对话窗口。"
+              : "Parallel mode: independent leaf tasks run concurrently across separate sessions according to their isolation strategy.",
+          queueOrder,
+          queuePreview,
+        }
+      : {
+          mode: "sequential_single_window",
+          isSequentialSingleWindow: true,
+          badgeLabel: locale === "zh" ? "顺序单窗（默认）" : "Sequential Single-Window (Default)",
+          summaryHint:
+            locale === "zh"
+              ? "所有任务将在同一对话窗口内串行沟通，自动研判反问并增量调整下步内容。"
+              : "All tasks will communicate sequentially in one shared conversation window, automatically triaging follow-up questions and incrementally adjusting subsequent steps.",
+          queueOrder,
+          queuePreview,
+        };
+
   return {
     workspace,
     runMode: runModeMeta,
+    executionMode: executionModeMeta,
     entryTasks: (plan.entry_task_ids ?? []).map(toTaskRef),
     kpis: {
       totalTasks: includedIds.length,

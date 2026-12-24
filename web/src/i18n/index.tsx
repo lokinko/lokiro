@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import type {
-  ApprovalKind, ApprovalPolicy, DiscoveryMode, EdgeKind, IsolationMode, PriorityLevel, RunMode, RunStatus,
+  ApprovalKind, ApprovalPolicy, DialogueTriageAction, DiscoveryMode, EdgeKind, ExecutionMode, IsolationMode, PriorityLevel, RunMode, RunStatus,
   ScheduleKind, ScheduleRunStatus, TaskAuthorType, TaskStatus,
 } from "../types";
 import { detectInitialLocale, getCurrentLocale, setActiveLocale, tFor, type Locale } from "./locale";
@@ -18,6 +18,10 @@ interface I18nContextValue {
   runStatusLabel: (status: RunStatus) => string;
   runModeLabel: (mode?: RunMode | null) => string;
   runModeDescription: (mode?: RunMode | null) => string;
+  executionModeLabel: (mode?: ExecutionMode | null) => string;
+  executionModeDescription: (mode?: ExecutionMode | null) => string;
+  dialogueActionLabel: (action?: DialogueTriageAction | null) => string;
+  auditEventLabel: (eventType: string) => string;
   priorityLabel: (level: PriorityLevel, includeCode?: boolean) => string;
   scheduleKindLabel: (kind: ScheduleKind) => string;
   scheduleStatusLabel: (status?: ScheduleRunStatus | null) => string;
@@ -85,6 +89,58 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       ? t("模型自动同意评审并整体合并", "AI auto-reviews, approves & merges branches")
       : t("用户自行评审确认", "Human review before merging");
 
+  const executionModeLabel = (mode?: ExecutionMode | null): string =>
+    mode === "parallel" ? t("并行模式", "Parallel") : t("顺序单窗", "Sequential Single-Window");
+
+  const executionModeDescription = (mode?: ExecutionMode | null): string =>
+    mode === "parallel"
+      ? t("无依赖任务可并发执行于独立会话", "Independent tasks run concurrently in separate sessions")
+      : t(
+          "所有任务在同一对话窗口内串行沟通，自动研判反问并增量调整下步内容",
+          "All tasks execute sequentially in one shared conversation window, auto-triaging questions and incrementally adjusting next steps"
+        );
+
+  const dialogueActionLabel = (action?: DialogueTriageAction | null): string => {
+    const norm = typeof action === "string" ? action.trim().toLowerCase() : "";
+    switch (norm) {
+      case "reply_in_window":
+      case "reply_clarification":
+        return t("同窗自动答复", "Auto-Reply in Window");
+      case "append_context":
+      case "append_context_next":
+      case "append_next_context":
+        return t("增量补充至下步", "Append Context to Next");
+      case "adjust_next_task":
+      case "adjust_task":
+      case "adjust_content":
+        return t("调整下步任务内容", "Adjust Next Task");
+      case "escalate_human":
+      case "escalate":
+        return t("升级人工澄清", "Escalate to Human");
+      case "continue":
+      case "continue_next":
+      case "proceed":
+      case "none":
+        return t("直接推进下步", "Proceed to Next");
+      default:
+        return action ? String(action) : t("对话研判", "Dialogue Triage");
+    }
+  };
+
+  const auditEventLabel = (eventType: string): string => {
+    const map: Record<string, [string, string]> = {
+      "run.execution_mode_changed": ["执行策略切换", "Execution Mode Changed"],
+      "run.mode_changed": ["评审模式切换", "Run Mode Changed"],
+      "dialogue.triage_evaluated": ["对话研判评估", "Dialogue Triage Evaluated"],
+      "dialogue.clarification_replied": ["同窗反问已答复", "Clarification Replied"],
+      "dialogue.context_appended": ["增量上下文补充", "Incremental Context Appended"],
+      "dialogue.task_adjusted": ["下步任务内容调整", "Next Task Adjusted"],
+      "dialogue.escalated": ["反问升级人工澄清", "Clarification Escalated"],
+    };
+    const pair = map[eventType];
+    return pair ? (locale === "zh" ? pair[0] : pair[1]) : eventType;
+  };
+
   const priorityLabel = (level: PriorityLevel, includeCode = false): string => {
     const map: Record<PriorityLevel, [string, string]> = {
       P0: ["紧急", "Urgent"],
@@ -147,7 +203,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const wsStateLabel = (state: string): string => { if (state === "connected") return t("实时", "Live"); if (state === "connecting") return t("连接中...", "Connecting..."); if (state === "reconnecting") return t("重连中...", "Reconnecting..."); return t("已断开", "Disconnected"); };
 
-  return (<I18nContext.Provider value={{ locale, setLocale, toggleLocale, t, tr: t, taskStatusLabel, taskPhaseLabel, runStatusLabel, runModeLabel, runModeDescription, priorityLabel, scheduleKindLabel, scheduleStatusLabel, isolationLabel, edgeKindLabel, discoveryModeLabel, approvalPolicyLabel, approvalKindLabel, authorLabel, wsStateLabel, }} > {children} </I18nContext.Provider>);
+  return (<I18nContext.Provider value={{ locale, setLocale, toggleLocale, t, tr: t, taskStatusLabel, taskPhaseLabel, runStatusLabel, runModeLabel, runModeDescription, executionModeLabel, executionModeDescription, dialogueActionLabel, auditEventLabel, priorityLabel, scheduleKindLabel, scheduleStatusLabel, isolationLabel, edgeKindLabel, discoveryModeLabel, approvalPolicyLabel, approvalKindLabel, authorLabel, wsStateLabel, }} > {children} </I18nContext.Provider>);
 }
 
 export function useI18n(): I18nContextValue {

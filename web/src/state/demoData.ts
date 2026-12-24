@@ -80,8 +80,8 @@ export function createDemoSnapshot(): DemoSnapshot {
   const ws2Id = "ws-atlas-payments";
 
   const workspaces: Workspace[] = [
-    { id: wsId, name: "lokiro-core-workspace", root_path: "D:/workspace/lokiro", description: "Multi-agent collaborative working space (Rust + rmcp + Axum + SQLite WAL + React DAG Console)", default_isolation: "git_worktree", default_run_mode: "default", created_at: iso(-7200), updated_at: iso(-120) },
-    { id: ws2Id, name: "atlas-payments", root_path: "D:/workspace/atlas-payments", description: "Payments settlement microservice & checkout SDK isolated in its own working directory", default_isolation: "git_worktree", default_run_mode: "default", created_at: iso(-5400), updated_at: iso(-60) },
+    { id: wsId, name: "lokiro-core-workspace", root_path: "D:/workspace/lokiro", description: "Multi-agent collaborative working space (Rust + rmcp + Axum + SQLite WAL + React DAG Console)", default_isolation: "git_worktree", default_run_mode: "default", default_execution_mode: "sequential_single_window", created_at: iso(-7200), updated_at: iso(-120) },
+    { id: ws2Id, name: "atlas-payments", root_path: "D:/workspace/atlas-payments", description: "Payments settlement microservice & checkout SDK isolated in its own working directory", default_isolation: "git_worktree", default_run_mode: "default", default_execution_mode: "sequential_single_window", created_at: iso(-5400), updated_at: iso(-60) },
   ];
 
   const docs: MasterContextDoc[] = [
@@ -109,8 +109,41 @@ export function createDemoSnapshot(): DemoSnapshot {
   const tasks = mkTasks(wsId, [
     ["t-core-dto", "Core DTOs & DAG Compiler", "Freeze shared models and implement deterministic Bottom-Up DAG compiler with cycle extraction.", "done", 10, "shared_lock", "none", "up_down_only", [], 20, false, ["crates/lokiro-core/**"], ["docs/specs/**"], ["doc-arch-invariants"], "agent-antigravity", "antigravity", 60, 160, 4, { acceptance_criteria: "All compiler tests pass including cycle path & scope conflict checks.", role_tag: "rust-architect", runtime_hint: "antigravity-mcp" }, -5400, -2400],
     ["t-sqlite-store", "SQLite WAL Store & Leases", "Implement 14-table migrations, atomic task claim transaction, and audit event broadcaster.", "ready", 9, "git_worktree", "none", "channel_scoped", ["group:core-infra"], 20, true, ["crates/lokiro-store/**"], ["crates/lokiro-core/**"], ["doc-arch-invariants", "doc-api-contracts"], null, "codex", 370, 60, 2, { acceptance_criteria: "Concurrent claim_task_atomic race test passes with 1 winner.", role_tag: "storage-engineer", runtime_hint: "codex-app-server" }, -4800, -1500],
-    ["t-runtime-adapters", "Worktree & Compliant Adapters", "Implement GitWorktreeManager, CodexAppServer JSON-RPC approval bridge, and Antigravity connector.", "running", 8, "git_worktree", "on_complete", "channel_scoped", ["group:core-infra"], 25, true, ["crates/lokiro-runtime/**"], ["crates/lokiro-core/**"], ["doc-arch-invariants"], "agent-codex-app", "codex", 370, 260, 3, { acceptance_criteria: "Real git init worktree edit -> diff capture -> merge test passes.", role_tag: "runtime-engineer", runtime_hint: "codex-app-server" }, -4500, -400],
-    ["t-mcp-tools", "rmcp 3.12 MCP Server Tools", "Expose 17 MCP tools and 3 lokiro:// resources over Streamable HTTP and stdio.", "ready", 7, "shared_lock", "on_context_write", "up_down_only", [], 15, false, ["crates/lokiro-mcp/**", "crates/lokiro-server/src/mcp_mount.rs"], ["crates/lokiro-store/**"], ["doc-api-contracts"], null, "antigravity", 700, 60, 1, { acceptance_criteria: "All 17 MCP tools enforce bounded discovery and lease checks.", role_tag: "mcp-engineer", runtime_hint: "antigravity-mcp" }, -4000, -1000],
+    ["t-runtime-adapters", "Worktree & Compliant Adapters", "Implement GitWorktreeManager, CodexAppServer JSON-RPC approval bridge, and Antigravity connector.", "running", 8, "git_worktree", "on_complete", "channel_scoped", ["group:core-infra"], 25, true, ["crates/lokiro-runtime/**"], ["crates/lokiro-core/**"], ["doc-arch-invariants"], "agent-codex-app", "codex", 370, 260, 3, { acceptance_criteria: "Real git init worktree edit -> diff capture -> merge test passes.", role_tag: "runtime-engineer", runtime_hint: "codex-app-server", single_window_conversation_id: "conv-sw-demo-01", dialogue_clarification_rounds: 1 }, -4500, -400],
+    ["t-mcp-tools", "rmcp 3.12 MCP Server Tools", "Expose 17 MCP tools and 3 lokiro:// resources over Streamable HTTP and stdio. Preserve single-window conversation_id across sequential handoffs and surface structured dialogue clarification notes.", "ready", 7, "shared_lock", "on_context_write", "up_down_only", [], 15, false, ["crates/lokiro-mcp/**", "crates/lokiro-server/src/mcp_mount.rs"], ["crates/lokiro-store/**"], ["doc-api-contracts"], null, "antigravity", 700, 60, 1, {
+      acceptance_criteria: "All 17 MCP tools enforce bounded discovery and lease checks.",
+      role_tag: "mcp-engineer",
+      runtime_hint: "antigravity-mcp",
+      single_window_conversation_id: "conv-sw-demo-01",
+      original_description: "Expose 17 MCP tools and 3 lokiro:// resources over Streamable HTTP and stdio.",
+      incremental_dialogue_notes: [
+        {
+          id: "note-demo-1",
+          source_task_id: "t-runtime-adapters",
+          source_task_title: "Worktree & Compliant Adapters",
+          target_task_id: "t-mcp-tools",
+          conversation_id: "conv-sw-demo-01",
+          content: "Runtime adapter now returns structured waiting_for_user clarification prompts without probing undocumented endpoints; MCP tool responses should preserve conversation_id.",
+          reason: "Propagate single-window resume contract discovered during runtime adapter implementation.",
+          created_at: iso(-170),
+          actor: "system:dialogue_triage",
+        },
+      ],
+      dialogue_adjustments: [
+        {
+          id: "adj-demo-1",
+          source_task_id: "t-runtime-adapters",
+          source_task_title: "Worktree & Compliant Adapters",
+          target_task_id: "t-mcp-tools",
+          conversation_id: "conv-sw-demo-01",
+          previous_description: "Expose 17 MCP tools and 3 lokiro:// resources over Streamable HTTP and stdio.",
+          adjusted_description: "Expose 17 MCP tools and 3 lokiro:// resources over Streamable HTTP and stdio. Preserve single-window conversation_id across sequential handoffs and surface structured dialogue clarification notes.",
+          reason: "Upstream model clarified that single-window session continuity requires passing conversation_id through handoff metadata.",
+          created_at: iso(-165),
+          actor: "system:dialogue_triage",
+        },
+      ],
+    }, -4000, -1000],
     ["t-server-api", "Axum Control Plane & WS Stream", "Build /api/v1/* endpoints, /ws/events catchup stream, and static console serving.", "in_review", 7, "shared_lock", "on_complete", "channel_scoped", ["group:backend-api"], 20, true, ["crates/lokiro-server/**"], ["crates/lokiro-core/**", "crates/lokiro-store/**"], ["doc-api-contracts"], "agent-codex-app", "codex", 700, 260, 5, { acceptance_criteria: "WebSocket stream delivers after_seq catchup without gaps.", role_tag: "api-engineer", runtime_hint: "codex-app-server", group_id: "backend-api", allowed_roles: ["mcp-engineer", "security-reviewer"] }, -3600, -200],
     ["t-e2e-audit", "Security & E2E Smoke Audit", "Verify ToS compliance, zero leaked OAuth tokens, and full E2E mock workflow execution.", "backlog", 5, "read_only", "always", "workspace_wide", ["workspace:run"], 10, false, [], ["crates/**", "web/**"], ["doc-arch-invariants", "doc-ui-guidelines"], null, "gemini", 1020, 160, 1, { acceptance_criteria: "Zero compliance violations; E2E smoke test green.", role_tag: "security-reviewer", runtime_hint: "gemini-api" }, -3000, -3000],
   ]);
@@ -129,8 +162,8 @@ export function createDemoSnapshot(): DemoSnapshot {
   const runId = "run-demo-01";
   const historyRunId = "run-demo-00";
   const runs: WorkflowRun[] = [
-    { id: runId, workspace_id: wsId, plan_hash: initialPlan.plan_hash, compiled_plan: initialPlan, status: "running", run_mode: "default", triggered_by: "human_director", started_at: iso(-600), finished_at: null, created_at: iso(-610) },
-    { id: historyRunId, workspace_id: wsId, plan_hash: historyPlan.plan_hash, compiled_plan: historyPlan, status: "completed", run_mode: "default", triggered_by: "human_director", started_at: iso(-5350), finished_at: iso(-2400), created_at: iso(-5380) },
+    { id: runId, workspace_id: wsId, plan_hash: initialPlan.plan_hash, compiled_plan: initialPlan, status: "running", run_mode: "default", execution_mode: "sequential_single_window", single_window_conversation_id: "conv-sw-demo-01", triggered_by: "human_director", started_at: iso(-600), finished_at: null, created_at: iso(-610) },
+    { id: historyRunId, workspace_id: wsId, plan_hash: historyPlan.plan_hash, compiled_plan: historyPlan, status: "completed", run_mode: "default", execution_mode: "sequential_single_window", triggered_by: "human_director", started_at: iso(-5350), finished_at: iso(-2400), created_at: iso(-5380) },
   ];
 
   const runSteps: Record<string, RunStep[]> = {
@@ -170,6 +203,7 @@ export function createDemoSnapshot(): DemoSnapshot {
     { id: "app-cmd-1", workspace_id: wsId, run_id: runId, task_id: "t-runtime-adapters", agent_id: "agent-codex-app", kind: "command_execution", title: "Codex App-Server: Run git worktree integration test", description: "codex app-server requested approval for item/commandExecution/requestApproval inside worktree.", payload: { rpc_id: 99, method: "item/commandExecution/requestApproval", command: ["cargo", "test", "-p", "lokiro-runtime", "--", "worktree"], cwd: "D:/workspace/lokiro/.lokiro/worktrees/run-demo/t-runtim", reason: "Verify real temp git repository worktree create, edit, diff, and cleanup." }, status: "pending", created_at: iso(-120) },
     { id: "app-patch-1", workspace_id: wsId, run_id: runId, task_id: "t-server-api", agent_id: "agent-codex-app", kind: "context_patch", title: "Patch Master Context: api-contracts (v2 -> v3)", description: "Document dispatch_mock_agents option on POST /api/v1/workspaces/:id/runs", payload: { proposal_id: "prop-1", doc_id: "doc-api-contracts", base_version: 2, diff_summary: "Add dispatch_mock_agents field documentation" }, status: "pending", created_at: iso(-295) },
     { id: "app-handoff-1", workspace_id: wsId, run_id: runId, task_id: "t-server-api", agent_id: "agent-codex-app", kind: "task_completion", title: "Handoff Review: Axum Control Plane & WS Stream", description: "Task policy is OnComplete. Review diff summary before unlocking downstream audit task.", payload: { diff_summary: "crates/lokiro-server/src/routes.rs | 214 +++\ncrates/lokiro-server/src/ws.rs | 98 +++", handoff_summary: "Implemented all /api/v1/* endpoints and /ws/events catchup broadcaster.", worktree_branch: "lokiro/run-demo/t-server" }, status: "pending", created_at: iso(-90) },
+    { id: "app-dialogue-1", workspace_id: wsId, run_id: runId, task_id: "t-runtime-adapters", agent_id: "agent-codex-app", kind: "custom", title: "Single-Window Clarification Needed: Worktree & Compliant Adapters", description: "Model asked for confirmation on timeout policy and retry budget before resuming the shared conversation window.", payload: { source: "dialogue_triage", event_type: "dialogue.escalated", dialogue_escalated: true, single_window_conversation_id: "conv-sw-demo-01", clarification_round: 1, context_summary: "Sequential single-window execution paused on t-runtime-adapters after Codex App-Server asked two policy questions affecting downstream MCP timeout handling.", reason: "Policy decision requires Human Director confirmation rather than autonomous assumption.", questions: ["Should single-window clarification timeout default to 300s or inherit the step heartbeat timeout?", "When a user switches a running sequential workflow to parallel, should in-flight steps finish first?"], suggested_reply: "1) Inherit step heartbeat timeout with a 300s floor; 2) Let the active in-flight step finish cleanly before dispatching queued tasks in parallel." }, status: "pending", created_at: iso(-60) },
   ];
 
   const auditEvents: AuditEvent[] = ([
@@ -178,9 +212,9 @@ export function createDemoSnapshot(): DemoSnapshot {
     [3, "evt-hist-3", historyRunId, "task.conversation_state", "agent:agent-antigravity", -2410, { phase: "executing", conversation_id: "conv-agy-9f1a2b", provider: "antigravity", model: "pro", requested_model: "gemini-4-hydrogen-high", effective_model: "pro", actual_model: "gemini-2.5-pro", fallback_from: "gemini-4-hydrogen-high", fallback_used: true, fallback_reason: "Requested model unavailable in ConversationService; fell back to pro tier", run_state: "RUN_STATE_IDLE", summary: "Core DTOs & DAG compiler completed and verified." }, "t-core-dto", "agent-antigravity"],
     [4, "evt-hist-4", historyRunId, "run.step_completed", "agent:agent-antigravity", -2400, { task_status: "done", actual_model: "gemini-2.5-pro", effective_model: "pro", requested_model: "gemini-4-hydrogen-high", fallback_from: "gemini-4-hydrogen-high", fallback_used: true, handoff_summary: "Core DTOs & DAG compiler completed with full unit test coverage." }, "t-core-dto", "agent-antigravity"],
     [5, "evt-1", runId, "run.compiled", "human_director", -610, { plan_hash: initialPlan.plan_hash, tasks: initialPlan.tasks.length }],
-    [6, "evt-2", runId, "run.started", "human_director", -600, { entry_task_ids: ["t-sqlite-store", "t-runtime-adapters"] }],
+    [6, "evt-2", runId, "run.started", "human_director", -600, { entry_task_ids: ["t-sqlite-store", "t-runtime-adapters"], run_mode: "default", execution_mode: "sequential_single_window", single_window_conversation_id: "conv-sw-demo-01" }],
     [7, "evt-4", runId, "worktree.created", "agent:agent-codex-app", -420, { branch: "lokiro/run-demo/t-runtim", path: ".lokiro/worktrees/run-demo/t-runtim" }, "t-runtime-adapters", "agent-codex-app"],
-    [8, "evt-5", runId, "orchestrator.step_dispatched", "system", -410, { provider: "codex", transport: "codex_app_server", model: "codex/gpt-6.2-sol", requested_model: "codex/gpt-6.2-sol", effort: "high", agent_id: "agent-codex-app" }, "t-runtime-adapters", "agent-codex-app"],
+    [8, "evt-5", runId, "orchestrator.step_dispatched", "system", -410, { provider: "codex", transport: "codex_app_server", model: "codex/gpt-6.2-sol", requested_model: "codex/gpt-6.2-sol", effort: "high", agent_id: "agent-codex-app", execution_mode: "sequential_single_window", conversation_id: "conv-sw-demo-01", single_window_conversation_id: "conv-sw-demo-01", shared_conversation: true }, "t-runtime-adapters", "agent-codex-app"],
     [9, "evt-5b", runId, "task.claimed", "agent:agent-codex-app", -400, { task_id: "t-runtime-adapters", status: "claimed" }, "t-runtime-adapters", "agent-codex-app"],
     [10, "evt-6", runId, "discussion.message_posted", "agent:agent-codex-app", -380, { channel: "group:core-infra", message_id: "msg-1" }, "t-runtime-adapters", "agent-codex-app"],
     [11, "evt-7", runId, "lease.acquired", "agent:agent-codex-app", -350, { lease_id: "lease-1", glob_pattern: "crates/lokiro-server/**", exclusive: true }, "t-server-api", "agent-codex-app"],
@@ -188,6 +222,10 @@ export function createDemoSnapshot(): DemoSnapshot {
     [13, "evt-9", runId, "discussion.message_posted", "human_director", -290, { channel: "group:core-infra", sender_type: "human_director", message_id: "msg-2" }],
     [14, "evt-10", runId, "task.progress", "agent:agent-codex-app", -180, { percent: 65, message: "CodexAppServer JSON-RPC bridge & WorktreeManager implemented" }, "t-runtime-adapters", "agent-codex-app"],
     [15, "evt-11", runId, "approval.requested", "agent:agent-codex-app", -120, { approval_id: "app-cmd-1", kind: "command_execution", title: "Run git worktree integration test" }, "t-runtime-adapters", "agent-codex-app"],
+    [16, "evt-12", runId, "dialogue.triage_evaluated", "system:dialogue_triage", -175, { action: "append_context", conversation_id: "conv-sw-demo-01", single_window_conversation_id: "conv-sw-demo-01", source_task_id: "t-runtime-adapters", target_task_id: "t-mcp-tools", reason: "Model surfaced single-window resume details needed by downstream MCP task." }, "t-runtime-adapters", "agent-codex-app"],
+    [17, "evt-13", runId, "dialogue.context_appended", "system:dialogue_triage", -170, { conversation_id: "conv-sw-demo-01", single_window_conversation_id: "conv-sw-demo-01", source_task_id: "t-runtime-adapters", source_task_title: "Worktree & Compliant Adapters", target_task_id: "t-mcp-tools", note: "Runtime adapter now returns structured waiting_for_user clarification prompts without probing undocumented endpoints; MCP tool responses should preserve conversation_id.", reason: "Propagate single-window resume contract discovered during runtime adapter implementation." }, "t-mcp-tools", "agent-codex-app"],
+    [18, "evt-14", runId, "dialogue.task_adjusted", "system:dialogue_triage", -165, { conversation_id: "conv-sw-demo-01", single_window_conversation_id: "conv-sw-demo-01", source_task_id: "t-runtime-adapters", source_task_title: "Worktree & Compliant Adapters", target_task_id: "t-mcp-tools", previous_description: "Expose 17 MCP tools and 3 lokiro:// resources over Streamable HTTP and stdio.", adjusted_description: "Expose 17 MCP tools and 3 lokiro:// resources over Streamable HTTP and stdio. Preserve single-window conversation_id across sequential handoffs and surface structured dialogue clarification notes.", reason: "Upstream model clarified that single-window session continuity requires passing conversation_id through handoff metadata." }, "t-mcp-tools", "agent-codex-app"],
+    [19, "evt-15", runId, "dialogue.escalated", "system:dialogue_triage", -60, { approval_id: "app-dialogue-1", conversation_id: "conv-sw-demo-01", single_window_conversation_id: "conv-sw-demo-01", reason: "Policy decision requires Human Director confirmation rather than autonomous assumption.", summary: "Sequential single-window execution paused on t-runtime-adapters after Codex App-Server asked two policy questions.", questions: ["Should single-window clarification timeout default to 300s or inherit the step heartbeat timeout?", "When a user switches a running sequential workflow to parallel, should in-flight steps finish first?"], clarification_round: 1 }, "t-runtime-adapters", "agent-codex-app"],
   ] as Parameters<typeof mkAudit>[1][]).map(r => mkAudit(wsId, r));
 
   const connectors: ConnectorsStatusResponse = {
@@ -250,7 +288,7 @@ export function createDemoSnapshot(): DemoSnapshot {
 
   const ws2Plan = compilePlanLocally(ws2Id, ws2Tasks, ws2Edges, ws2Docs, { entry_task_ids: ["t-atlas-ledger"], include_pinned_context: true });
   const ws2RunId = "run-atlas-01";
-  const ws2Runs: WorkflowRun[] = [{ id: ws2RunId, workspace_id: ws2Id, plan_hash: ws2Plan.plan_hash, compiled_plan: ws2Plan, status: "running", run_mode: "default", triggered_by: "human_director", started_at: iso(-420), finished_at: null, created_at: iso(-430) }];
+  const ws2Runs: WorkflowRun[] = [{ id: ws2RunId, workspace_id: ws2Id, plan_hash: ws2Plan.plan_hash, compiled_plan: ws2Plan, status: "running", run_mode: "default", execution_mode: "sequential_single_window", single_window_conversation_id: "conv-atlas-ledger-01", triggered_by: "human_director", started_at: iso(-420), finished_at: null, created_at: iso(-430) }];
   const ws2Channels: DiscussionChannel[] = [{ id: "ch-atlas-ledger", workspace_id: ws2Id, run_id: ws2RunId, name: "task:t-atlas-ledger", topic: "Session channel for Idempotent Ledger Settlement Pipeline", participant_task_ids: ["t-atlas-ledger", "t-atlas-webhook"], message_budget: 50, created_at: iso(-400) }];
   const ws2Messages: Record<string, DiscussionMessage[]> = {
     "ch-atlas-ledger": [

@@ -18,6 +18,7 @@ import {
   type DiscussionMessage,
   type ExecuteTodoRequest,
   type ExecuteTodoResponse,
+  type ExecutionMode,
   type FileLease,
   type GenerateTaskTitleRequest,
   type GenerateTaskTitleResponse,
@@ -74,11 +75,18 @@ import {
 } from "../utils/workspacePath";
 import { collectCascadeDeleteTaskIds } from "../utils/taskHierarchy";
 import { compactLocalTaskTitle, mergePreservedTaskDescription } from "../utils/taskTitle";
-import { normalizeRunMode } from "../utils/runMode";
+import { extractDialogueEscalationInfo, normalizeExecutionMode, normalizeRunMode } from "../utils/runMode";
 import { priorityLevelToWeight } from "../utils/taskPriority";
 import { isScheduleConfigLike, normalizeScheduleConfig, validateScheduleLocal } from "../utils/taskSchedule";
 import { applyAntigravityModelsToPresets } from "../utils/modelPresets";
-import { applyAuditEventToRunSteps, applyAuditEventToTasks, applyOfflineResumeRunState, deriveTaskActivities, sumRecoveryReportActions } from "./taskActivity";
+import {
+  applyAuditEventToRunSteps,
+  applyAuditEventToTasks,
+  applyOfflineResumeRunState,
+  applyOfflineUpdateRunExecutionMode,
+  deriveTaskActivities,
+  sumRecoveryReportActions,
+} from "./taskActivity";
 import {
   computeWorkspaceSummary, createWorkspaceSwitchResetState, DEFAULT_MAX_CACHED_AUDIT_EVENTS, mergeWorkspaceAuditEvents, persistActiveWorkspaceId, pruneWorkspaceSummaries, readPersistedWorkspaceId, readTabFromSearch, readTaskIdFromSearch, readWorkspaceIdFromSearch, resolveInitialWorkspaceId, syncNavigationStateToUrl, syncWorkspaceIdToUrl, WorkspaceSwitchCoordinator, type WorkspaceSummary,
 } from "./workspaceSync";
@@ -128,10 +136,10 @@ function upsertById<T extends { id: string }>(prev: T[], incoming: readonly T[])
 
 const TASK_REFRESH_EVENTS = new Set([
   "orchestrator.step_dispatched", "task.created", "task.subtask_created", "task.updated", "task.deleted", "task.edge_deleted", "task.claimed", "task.handoff", "task.completed", "task.released", "task.failed", "task.decompose_completed", "task.decompose_failed", "task.schedule_updated", "task.schedule_triggered", "task.schedule_skipped", "task.schedule_failed", "approval.requested", "approval.resolved",
-  "approval.summarized", "approval.continued", "turbo.review_started", "turbo.review_decided", "turbo.review_escalated", "worktree.merge_started", "worktree.merged", "worktree.merge_conflict", "worktree.merge_conflict_resolved", "worktree.merge_conflict_escalated", "worktree.merge_failed", "worktree.removed",
+  "approval.summarized", "approval.continued", "turbo.review_started", "turbo.review_decided", "turbo.review_escalated", "run.execution_mode_changed", "dialogue.triage_evaluated", "dialogue.clarification_replied", "dialogue.context_appended", "dialogue.task_adjusted", "dialogue.escalated", "worktree.merge_started", "worktree.merged", "worktree.merge_conflict", "worktree.merge_conflict_resolved", "worktree.merge_conflict_escalated", "worktree.merge_failed", "worktree.removed",
 ]);
 const SCHEDULE_REFRESH_EVENTS = new Set(["task.schedule_updated", "task.schedule_triggered", "task.schedule_skipped", "task.schedule_failed", "task.deleted"]);
-const APPROVAL_REFRESH_EVENTS = new Set(["worktree.merge_conflict_escalated", "worktree.merge_conflict_resolved", "task.updated", "task.deleted", "run.started", "run.mode_changed", "run.cancelled", "run.failed", "turbo.review_started", "turbo.review_decided", "turbo.review_escalated"]);
+const APPROVAL_REFRESH_EVENTS = new Set(["worktree.merge_conflict_escalated", "worktree.merge_conflict_resolved", "task.updated", "task.deleted", "run.started", "run.mode_changed", "run.execution_mode_changed", "run.cancelled", "run.failed", "turbo.review_started", "turbo.review_decided", "turbo.review_escalated", "dialogue.escalated", "dialogue.clarification_replied"]);
 const LEASE_AGENT_REFRESH_EVENTS = new Set(["task.claimed", "task.handoff", "task.completed", "task.released", "task.failed", "task.updated", "task.deleted", "run.step_recovered", "run.started", "run.cancelled", "run.failed", "run.completed"]);
 const DASHBOARD_REFRESH_EVENTS = new Set(["telemetry.usage_recorded", "run.completed", "task.handoff", "task.completed"]);
 
@@ -178,7 +186,7 @@ export function accumulateWsEventRefresh(
   const progressTransitioned =
     et === "task.progress" &&
     (ev.payload?.transitioned_to_running === true || ev.payload?.status === "running");
-  const shouldRefreshTasks = et.startsWith("run.") || TASK_REFRESH_EVENTS.has(et) || progressTransitioned;
+  const shouldRefreshTasks = et.startsWith("run.") || et.startsWith("dialogue.") || TASK_REFRESH_EVENTS.has(et) || progressTransitioned;
   const shouldRefreshSchedules = SCHEDULE_REFRESH_EVENTS.has(et);
   const shouldRefreshApprovals = et.startsWith("approval.") || APPROVAL_REFRESH_EVENTS.has(et);
   const shouldRefreshLeases = et.startsWith("lease.") || LEASE_AGENT_REFRESH_EVENTS.has(et);
@@ -1082,6 +1090,43 @@ export function useLokiroStore() {
             ? tr(`运行 #${ev.run_id.slice(0, 8)} 已切换为 Turbo 自动评审合并模式。`, `Run #${ev.run_id.slice(0, 8)} switched to Turbo auto-review & merge mode.`)
             : tr(`运行 #${ev.run_id.slice(0, 8)} 已切回默认人工评审模式。`, `Run #${ev.run_id.slice(0, 8)} switched to Default human-review mode.`)
         );
+      } else if (et === "run.execution_mode_changed" && ev.run_id) {
+        const nextExecMode = normalizeExecutionMode(ev.payload?.execution_mode);
+        setRuns((prev) => prev.map((r) => (r.id === ev.run_id ? { ...r, execution_mode: nextExecMode } : r)));
+        notify(
+          "info",
+          nextExecMode === "sequential_single_window"
+            ? tr(`运行 #${ev.run_id.slice(0, 8)} 已切换为顺序单窗串行模式。`, `Run #${ev.run_id.slice(0, 8)} switched to Sequential Single-Window mode.`)
+            : tr(`运行 #${ev.run_id.slice(0, 8)} 已切换为并行多窗模式。`, `Run #${ev.run_id.slice(0, 8)} switched to Parallel mode.`)
+        );
+      } else if (et === "dialogue.escalated") {
+        const reason = typeof ev.payload?.reason === "string" ? ev.payload.reason : typeof ev.payload?.summary === "string" ? ev.payload.summary : "";
+        notify(
+          "error",
+          tr(
+            `单窗对话反问已升级为人工澄清${reason ? `：${reason.slice(0, 80)}` : "，请前往审批队列答复并继续同窗执行。"}`,
+            `Single-window clarification escalated to human${reason ? `: ${reason.slice(0, 80)}` : " — reply in Approvals to continue."}`
+          )
+        );
+      } else if (et === "dialogue.task_adjusted") {
+        const reason = typeof ev.payload?.reason === "string" ? ev.payload.reason : "";
+        notify(
+          "info",
+          tr(
+            `已根据单窗对话自动调整下步任务内容${reason ? `：${reason.slice(0, 60)}` : "。"}`,
+            `Next task content auto-adjusted from dialogue${reason ? `: ${reason.slice(0, 60)}` : "."}`
+          )
+        );
+      } else if (et === "dialogue.context_appended") {
+        notify(
+          "info",
+          tr("已将本步对话细节增量补充至下步任务。", "Incremental dialogue context appended to next task.")
+        );
+      } else if (et === "dialogue.clarification_replied") {
+        notify(
+          "info",
+          tr("已在同一对话窗口内自动答复模型反问。", "Model follow-up question answered in the same window.")
+        );
       } else if (et === "turbo.review_decided") {
         const decision = typeof ev.payload?.decision === "string" ? ev.payload.decision : "approve";
         const conclusion = typeof ev.payload?.conclusion === "string" ? ev.payload.conclusion : "";
@@ -1563,7 +1608,7 @@ export function useLokiroStore() {
       const nowIso = new Date().toISOString();
       const ws: Workspace = {
         id: makeId("ws"), name: req.name.trim() || deriveWorkspaceNameFromPath(normalized), root_path: normalized || req.root_path.trim(), description: req.description ?? null,
-        default_isolation: req.default_isolation ?? "git_worktree", default_run_mode: normalizeRunMode(req.default_run_mode), antigravity_project_id: normalizedProjectId, created_at: nowIso, updated_at: nowIso,
+        default_isolation: req.default_isolation ?? "git_worktree", default_run_mode: normalizeRunMode(req.default_run_mode), default_execution_mode: normalizeExecutionMode(req.default_execution_mode), antigravity_project_id: normalizedProjectId, created_at: nowIso, updated_at: nowIso,
       };
       const nextSlices = { ...demoSlicesRef.current, [ws.id]: emptyDemoSlice() };
       demoSlicesRef.current = nextSlices;
@@ -1757,6 +1802,7 @@ export function useLokiroStore() {
       const updated: Workspace = {
         ...target, name: payload.name !== undefined ? payload.name.trim() || target.name : target.name, root_path: normalizedRoot ?? target.root_path, description: payload.description !== undefined ? payload.description : target.description, default_isolation: payload.default_isolation ?? target.default_isolation,
         default_run_mode: payload.default_run_mode !== undefined ? normalizeRunMode(payload.default_run_mode) : normalizeRunMode(target.default_run_mode),
+        default_execution_mode: payload.default_execution_mode !== undefined ? normalizeExecutionMode(payload.default_execution_mode) : normalizeExecutionMode(target.default_execution_mode),
         antigravity_project_id: nextProjectId, updated_at: new Date().toISOString(),
       };
       setWorkspaces((prev) => prev.map((w) => (w.id === id ? updated : w)));
@@ -2424,6 +2470,7 @@ export function useLokiroStore() {
               description: req.description,
               default_isolation: req.default_isolation ?? "git_worktree",
               default_run_mode: req.default_run_mode,
+              default_execution_mode: req.default_execution_mode,
               antigravity_project_id: normalizedProjectId,
               resolve_existing: true,
             });
@@ -2468,6 +2515,7 @@ export function useLokiroStore() {
         description: req.description ?? null,
         default_isolation: req.default_isolation ?? "git_worktree",
         default_run_mode: normalizeRunMode(req.default_run_mode),
+        default_execution_mode: normalizeExecutionMode(req.default_execution_mode),
         antigravity_project_id: normalizedProjectId,
         created_at: nowIso,
         updated_at: nowIso,
@@ -3011,6 +3059,11 @@ export function useLokiroStore() {
 
       const activeWsObj = workspaces.find((w) => w.id === activeWorkspaceId);
       const effectiveRunMode: RunMode = normalizeRunMode(req.run_mode ?? activeWsObj?.default_run_mode);
+      const effectiveExecutionMode: ExecutionMode = normalizeExecutionMode(
+        req.execution_mode ?? activeWsObj?.default_execution_mode
+      );
+      const singleWindowConvId =
+        effectiveExecutionMode === "sequential_single_window" ? makeId("conv-sw") : null;
 
       const newRun: WorkflowRun = {
         id: runId,
@@ -3019,6 +3072,8 @@ export function useLokiroStore() {
         compiled_plan: plan,
         status: "running",
         run_mode: effectiveRunMode,
+        execution_mode: effectiveExecutionMode,
+        single_window_conversation_id: singleWindowConvId,
         triggered_by: req.triggered_by ?? "human_director",
         started_at: nowIso,
         created_at: nowIso,
@@ -3070,7 +3125,14 @@ export function useLokiroStore() {
       appendLocalAudit(
         "run.started",
         "human_director",
-        { entry_task_ids: req.entry_task_ids, plan_hash: plan.plan_hash, run_mode: effectiveRunMode, superseded_run_ids: supersededRunIds },
+        {
+          entry_task_ids: req.entry_task_ids,
+          plan_hash: plan.plan_hash,
+          run_mode: effectiveRunMode,
+          execution_mode: effectiveExecutionMode,
+          ...(singleWindowConvId ? { single_window_conversation_id: singleWindowConvId } : {}),
+          superseded_run_ids: supersededRunIds,
+        },
         { run_id: runId }
       );
 
@@ -3203,9 +3265,11 @@ export function useLokiroStore() {
         };
 
         const scheduleReadyBatch = (batchIndex: number) => {
-          const readyBatch = plannedTasks.filter(
+          const allReady = plannedTasks.filter(
             (pt) => simPending.has(pt.task_id) && isDepsSatisfied(pt, simDone)
           );
+          const readyBatch =
+            effectiveExecutionMode === "sequential_single_window" ? allReady.slice(0, 1) : allReady;
           if (readyBatch.length === 0) {
             finishRun();
             return;
@@ -3230,11 +3294,33 @@ export function useLokiroStore() {
                 setTasks((prev) =>
                   prev.map((t) =>
                     t.id === pt.task_id
-                      ? { ...t, status: "running", kanban_column: "running", assigned_agent_id: "agent-mock-1" }
+                      ? {
+                          ...t,
+                          status: "running",
+                          kanban_column: "running",
+                          assigned_agent_id: "agent-mock-1",
+                          ...(singleWindowConvId
+                            ? { metadata: { ...(t.metadata ?? {}), single_window_conversation_id: singleWindowConvId } }
+                            : {}),
+                        }
                       : t
                   )
                 );
-                const evMeta = { phase: stepPhase, step_role: stepRole, provider, requested_model: model, model };
+                const evMeta = {
+                  phase: stepPhase,
+                  step_role: stepRole,
+                  provider,
+                  requested_model: model,
+                  model,
+                  execution_mode: effectiveExecutionMode,
+                  ...(singleWindowConvId
+                    ? {
+                        conversation_id: singleWindowConvId,
+                        single_window_conversation_id: singleWindowConvId,
+                        shared_conversation: true,
+                      }
+                    : {}),
+                };
                 appendLocalAudit("orchestrator.step_dispatched", "system", { ...evMeta, child_task_ids: childIds }, { run_id: runId, task_id: pt.task_id, agent_id: "agent-mock-1" });
                 appendLocalAudit("run.step_started", "agent:agent-mock-1", evMeta, { run_id: runId, task_id: pt.task_id, agent_id: "agent-mock-1" });
               }
@@ -3619,6 +3705,82 @@ export function useLokiroStore() {
       }
     },
     [activeRunId, activeWorkspaceId, runs, updateRunMode, updateWorkspace]
+  );
+
+  const updateRunExecutionMode = useCallback(
+    async (runId: string, executionMode: ExecutionMode): Promise<WorkflowRun> => {
+      const normalized = normalizeExecutionMode(executionMode);
+      if (backendMode === "live") {
+        const reqWsId = activeWorkspaceId;
+        const reqSwitchGen = wsSyncRef.current.switchGen;
+        const isCurrentWs = () => wsSyncRef.current.isWorkspaceCurrent(reqWsId, reqSwitchGen);
+        const updated = await lokiroApi.updateRunExecutionMode(runId, {
+          execution_mode: normalized,
+          actor: "human_director",
+        });
+        if (!isCurrentWs()) return updated;
+        setRuns((prev) => prev.map((r) => (r.id === runId ? updated : r)));
+        notify(
+          "success",
+          normalized === "sequential_single_window"
+            ? tr("已切换为顺序单窗执行模式（串行同窗沟通）。", "Switched to Sequential Single-Window mode.")
+            : tr("已切换为并行执行模式。", "Switched to Parallel execution mode.")
+        );
+        return updated;
+      }
+
+      const targetRun = runs.find((r) => r.id === runId);
+      if (!targetRun) {
+        throw new ApiError(tr("未找到目标工作流运行。", "Workflow run not found."), 404, "NOT_FOUND");
+      }
+      if (targetRun.status === "completed" || targetRun.status === "failed" || targetRun.status === "cancelled") {
+        throw new ApiError(tr("已结束的运行无法修改执行策略。", "Cannot change execution mode on a finished run."), 409, "CONFLICT");
+      }
+
+      const res = applyOfflineUpdateRunExecutionMode(runId, normalized, runs);
+      setRuns(res.runs);
+      appendLocalAudit(
+        "run.execution_mode_changed",
+        "human_director",
+        {
+          execution_mode: res.nextMode,
+          previous_execution_mode: res.previousMode,
+          ...(res.updatedRun.single_window_conversation_id
+            ? { single_window_conversation_id: res.updatedRun.single_window_conversation_id }
+            : {}),
+        },
+        { run_id: runId }
+      );
+      notify(
+        "success",
+        normalized === "sequential_single_window"
+          ? tr("演示运行已切换为顺序单窗执行模式。", "Demo run switched to Sequential Single-Window mode.")
+          : tr("演示运行已切换为并行执行模式。", "Demo run switched to Parallel execution mode.")
+      );
+      return res.updatedRun;
+    },
+    [activeWorkspaceId, appendLocalAudit, backendMode, notify, runs]
+  );
+
+  const setWorkspaceExecutionMode = useCallback(
+    async (executionMode: ExecutionMode, options: { syncActiveRun?: boolean } = {}) => {
+      const normalized = normalizeExecutionMode(executionMode);
+      if (!activeWorkspaceId) return;
+      await updateWorkspace(activeWorkspaceId, { default_execution_mode: normalized });
+      if (options.syncActiveRun !== false) {
+        const isControllable = (status: string) =>
+          status === "running" || status === "waiting_approval" || status === "paused";
+        const currentRun = activeRunId ? runs.find((r) => r.id === activeRunId) ?? null : null;
+        const targetRun =
+          currentRun && isControllable(currentRun.status)
+            ? currentRun
+            : runs.find((r) => isControllable(r.status)) ?? null;
+        if (targetRun && normalizeExecutionMode(targetRun.execution_mode) !== normalized) {
+          await updateRunExecutionMode(targetRun.id, normalized);
+        }
+      }
+    },
+    [activeRunId, activeWorkspaceId, runs, updateRunExecutionMode, updateWorkspace]
   );
 
   const controlRun = useCallback(
@@ -4076,17 +4238,43 @@ export function useLokiroStore() {
       const nextApprovalStatus: ApprovalRequest["status"] = req.decision === "continue" ? "rejected" : req.decision;
       const targetApp = approvals.find((a) => a.id === approvalId);
       if (!targetApp) { throw new ApiError(`Approval ${approvalId} not found`, 404); }
+      const escalationInfo = extractDialogueEscalationInfo(targetApp);
       const resolved: ApprovalRequest = {
         ...targetApp, status: nextApprovalStatus, decided_by: req.decided_by ?? "human_director", decision_note: supplementText || null, decided_at: nowIso, payload: isContinue ? {...(targetApp.payload ?? {}), resolution_action: "continue_with_supplement", supplement: supplementText } : targetApp.payload,
       };
       setApprovals((prev) => prev.map((a) => (a.id === approvalId ? resolved : a)));
       let resolvedTaskStatus: TaskNode["status"] | undefined;
-      if (resolved.task_id && resolved.kind === "task_completion") {
+      if (resolved.task_id && (resolved.kind === "task_completion" || escalationInfo.isDialogueEscalation)) {
         const tid = resolved.task_id;
-        const nextTaskStatus = req.decision === "approved" ? "done" : isContinue ? "ready" : "blocked";
+        const nextTaskStatus = escalationInfo.isDialogueEscalation
+          ? req.decision === "rejected"
+            ? "blocked"
+            : "ready"
+          : req.decision === "approved"
+          ? "done"
+          : isContinue
+          ? "ready"
+          : "blocked";
         resolvedTaskStatus = nextTaskStatus;
         setTasks((prev) =>
-          prev.map((t) => t.id === tid ? {...t, status: nextTaskStatus, kanban_column: nextTaskStatus, assigned_agent_id: nextTaskStatus === "done" ? t.assigned_agent_id : null } : t)
+          prev.map((t) => {
+            if (t.id !== tid) return t;
+            const prevRounds = typeof t.metadata?.dialogue_clarification_rounds === "number" ? t.metadata.dialogue_clarification_rounds : 0;
+            const nextMeta = escalationInfo.isDialogueEscalation && req.decision !== "rejected"
+              ? {
+                  ...(t.metadata ?? {}),
+                  ...(escalationInfo.conversationId ? { single_window_conversation_id: escalationInfo.conversationId } : {}),
+                  dialogue_clarification_rounds: prevRounds + 1,
+                }
+              : t.metadata;
+            return {
+              ...t,
+              status: nextTaskStatus,
+              kanban_column: nextTaskStatus,
+              assigned_agent_id: nextTaskStatus === "done" ? t.assigned_agent_id : null,
+              metadata: nextMeta,
+            };
+          })
         );
         if (resolved.run_id) {
           setRunSteps((prev) =>
@@ -4098,6 +4286,21 @@ export function useLokiroStore() {
             setRuns((prev) => prev.map((r) => r.id === resolved.run_id && r.status === "waiting_approval" ? { ...r, status: "running" } : r));
           }
         }
+      }
+      if (escalationInfo.isDialogueEscalation && req.decision !== "rejected" && supplementText) {
+        appendLocalAudit(
+          "dialogue.clarification_replied",
+          "human_director",
+          {
+            approval_id: approvalId,
+            conversation_id: escalationInfo.conversationId,
+            single_window_conversation_id: escalationInfo.conversationId,
+            reply: supplementText,
+            summary: tr("人工已补充澄清，继续同一对话窗口执行", "Human clarification supplied; resuming in same window"),
+            clarification_round: (escalationInfo.clarificationRound ?? 0) + 1,
+          },
+          { run_id: resolved.run_id, task_id: resolved.task_id, agent_id: resolved.agent_id }
+        );
       }
       appendLocalAudit("approval.resolved", "human_director", { approval_id: approvalId, kind: resolved.kind, status: nextApprovalStatus, task_status: resolvedTaskStatus, action: isContinue ? "continue_with_supplement" : undefined }, { run_id: resolved.run_id, task_id: resolved.task_id, agent_id: resolved.agent_id });
       notify(
@@ -4496,7 +4699,7 @@ export function useLokiroStore() {
 
   const pendingProposalsCount = useMemo(() => proposals.filter((p) => p.status === "pending").length, [proposals]);
 
-  const { taskActivityById, runTaskActivityByKey } = useMemo(
+  const { taskActivityById, runTaskActivityByKey, singleWindowConversationByRunId } = useMemo(
     () => deriveTaskActivities(auditEvents, decomposingTaskIds, tasks, runs, worktreeConflicts),
     [auditEvents, decomposingTaskIds, runs, tasks, worktreeConflicts]
   );
@@ -4570,9 +4773,9 @@ export function useLokiroStore() {
     refreshAntigravityProjects, resolveWorkspaceAntigravityProject, resolveOrCreateWorkspaceByPath, createTaskByWorkingPath,
     todos, todosLoading, activeTodosCount, todoWorkspaceFilter, setTodoWorkspaceFilter, refreshTodos, createTodo, updateTodo, deleteTodo, bindTodoWorkspace, executeTodo, runTodo, cancelTodo,
     tasks, schedulesByTaskId, refreshSchedules, upsertTaskSchedule, deleteTaskSchedule, triggerTaskSchedule, validateSchedule, edges, docs, revisionsByDoc, proposals, runs, activeRun, activeRunId, selectRun, runSteps, agents, leases,
-    channels, messagesByChannel, focusedChannelId, setFocusedChannelId, approvals, worktreeConflicts, pendingApprovalsCount, pendingProposalsCount, auditEvents, taskActivityById, runTaskActivityByKey, decomposingTaskIds,
+    channels, messagesByChannel, focusedChannelId, setFocusedChannelId, approvals, worktreeConflicts, pendingApprovalsCount, pendingProposalsCount, auditEvents, taskActivityById, runTaskActivityByKey, singleWindowConversationByRunId, decomposingTaskIds,
     connectors, selectedTaskId, setSelectedTaskId, navigateToTask, openDiscussionChannel, compileModalEntryIds, setCompileModalEntryIds, lastCompiledPlan, connectOrRetry, createTask, createSubtask, generateTaskTitle,
-    decomposeTask, decomposeTasksBatch, updateTask, deleteTask, createEdge, deleteEdge, compileWorkflow, startWorkflowRun, controlRun, updateRunMode, setWorkspaceRunMode, recoverRun, createContextDoc, updateContextDoc,
+    decomposeTask, decomposeTasksBatch, updateTask, deleteTask, createEdge, deleteEdge, compileWorkflow, startWorkflowRun, controlRun, updateRunMode, setWorkspaceRunMode, updateRunExecutionMode, setWorkspaceExecutionMode, recoverRun, createContextDoc, updateContextDoc,
     loadDocRevisions, loadWorkspaceArchMap, loadTaskContextPacket, resolveProposal, loadChannelMessages, postHumanDirective, resolveApproval, summarizeApproval, summarizePendingApprovals, summarizingApprovalIds, summarizingAllApprovals, retryWorktreeConflict, releaseLease, initConnectors, createConnectorProfile, updateConnectorProfile, deleteConnectorProfile,
   };
 }

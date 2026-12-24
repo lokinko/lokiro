@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, History, Layers, Link2, ListTodo, MessageSquare, Moon, MoreHorizontal, Pause, Play, Plug, Plus, RefreshCw, Settings2, ShieldCheck, Square, Sun, Zap,
+  AlertTriangle, BarChart3, BookOpen, Check, CheckSquare, ChevronDown, Folder, FolderKanban, GitBranch, GitFork, History, Layers, Link2, ListOrdered, ListTodo, MessageSquare, Moon, MoreHorizontal, Pause, Play, Plug, Plus, RefreshCw, Settings2, ShieldCheck, Square, Sun, Zap,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import { formatWorkspacePathSummary, getWorkspaceAccent } from "../../state/workspaceSync";
-import type { ConsoleTab, RunMode, Workspace } from "../../types";
-import { normalizeRunMode } from "../../utils/runMode";
+import type { ConsoleTab, ExecutionMode, RunMode, Workspace } from "../../types";
+import { normalizeExecutionMode, normalizeRunMode } from "../../utils/runMode";
 import { deriveWorkspaceAntigravityBinding, normalizeWorkingPath, type DerivedWorkspaceAntigravityBinding } from "../../utils/workspacePath";
 import { WorkspaceCreateModal, WorkspaceSettingsModal } from "../shared/WorkspaceModals";
 
@@ -21,6 +21,7 @@ export function Header({ store }: HeaderProps) {
   const [showNewWs, setShowNewWs] = useState(false);
   const [editingWsId, setEditingWsId] = useState<string | null>(null);
   const [switchingRunMode, setSwitchingRunMode] = useState(false);
+  const [switchingExecMode, setSwitchingExecMode] = useState(false);
 
   const activeAccent = getWorkspaceAccent(store.activeWorkspace?.id ?? store.activeWorkspaceId);
   const activePathSummary = formatWorkspacePathSummary(store.activeWorkspace?.root_path, 2);
@@ -142,6 +143,10 @@ export function Header({ store }: HeaderProps) {
     ? normalizeRunMode(liveOrPausedRun.run_mode ?? store.activeWorkspace?.default_run_mode)
     : normalizeRunMode(store.activeWorkspace?.default_run_mode);
 
+  const effectiveExecutionMode: ExecutionMode = liveOrPausedRun
+    ? normalizeExecutionMode(liveOrPausedRun.execution_mode ?? store.activeWorkspace?.default_execution_mode)
+    : normalizeExecutionMode(store.activeWorkspace?.default_execution_mode);
+
   const handleSelectRunMode = async (mode: RunMode) => {
     if (switchingRunMode || !store.activeWorkspace || effectiveRunMode === mode) return;
     setSwitchingRunMode(true);
@@ -154,6 +159,21 @@ export function Header({ store }: HeaderProps) {
       );
     } finally {
       setSwitchingRunMode(false);
+    }
+  };
+
+  const handleSelectExecutionMode = async (mode: ExecutionMode) => {
+    if (switchingExecMode || !store.activeWorkspace || effectiveExecutionMode === mode) return;
+    setSwitchingExecMode(true);
+    try {
+      await store.setWorkspaceExecutionMode(mode, { syncActiveRun: true });
+    } catch (err) {
+      store.notify(
+        "error",
+        err instanceof Error ? err.message : t("切换执行策略失败", "Failed to switch execution strategy")
+      );
+    } finally {
+      setSwitchingExecMode(false);
     }
   };
 
@@ -457,8 +477,53 @@ export function Header({ store }: HeaderProps) {
             </div>
           </nav>
 
-          {/* Right: Run mode toggle, active run, connection, language & theme */}
+          {/* Right: Execution strategy, run mode toggle, active run, connection, language & theme */}
           <div className="order-2 flex shrink-0 items-center gap-1.5 lg:order-3">
+            {store.activeWorkspace && (
+              <div
+                role="group"
+                aria-label={t("执行策略切换", "Execution strategy switcher")}
+                className="inline-flex items-center rounded-lg border border-zinc-200/80 bg-zinc-100/80 p-0.5 text-[11px] dark:border-zinc-800 dark:bg-zinc-900/90"
+              >
+                <button
+                  type="button"
+                  disabled={switchingExecMode}
+                  aria-pressed={effectiveExecutionMode === "sequential_single_window"}
+                  onClick={() => void handleSelectExecutionMode("sequential_single_window")}
+                  title={t(
+                    "顺序单窗（默认）：所有任务在同一对话窗口内串行沟通，自动研判反问并增量调整下步内容",
+                    "Sequential Single-Window (Default): all tasks run sequentially in one shared window with automatic follow-up triage"
+                  )}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition disabled:opacity-60 ${
+                    effectiveExecutionMode === "sequential_single_window"
+                      ? "bg-indigo-600 text-white shadow-2xs dark:bg-indigo-500 dark:text-white"
+                      : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  <ListOrdered className="h-3 w-3 shrink-0" />
+                  <span className="hidden md:inline">{t("顺序单窗", "Sequential")}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={switchingExecMode}
+                  aria-pressed={effectiveExecutionMode === "parallel"}
+                  onClick={() => void handleSelectExecutionMode("parallel")}
+                  title={t(
+                    "并行模式：允许无依赖关系的任务按隔离策略并发执行",
+                    "Parallel mode: run independent tasks concurrently across separate sessions"
+                  )}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition disabled:opacity-60 ${
+                    effectiveExecutionMode === "parallel"
+                      ? "bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100"
+                      : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  <GitFork className="h-3 w-3 shrink-0" />
+                  <span className="hidden md:inline">{t("并行", "Parallel")}</span>
+                </button>
+              </div>
+            )}
+
             {store.activeWorkspace && (
               <div
                 role="group"

@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCheck, CheckCircle2, FileDiff, GitBranch, GitPullRequest, Loader2, MessageSquare, RefreshCw, Send, ShieldAlert, ShieldCheck, Sparkles, Terminal, X, Zap } from "lucide-react";
+import { AlertTriangle, Check, CheckCheck, CheckCircle2, FileDiff, GitBranch, GitPullRequest, HelpCircle, Link2, Loader2, MessageSquare, RefreshCw, Send, ShieldAlert, ShieldCheck, Sparkles, Terminal, X, Zap } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider, ApprovalAiSummary, ApprovalKind, ApprovalRequest, RunMode } from "../../types";
 import { formatRelativeTime } from "../../utils/diff";
 import { getAntigravityDefaultModel, mergeProviderPresets, normalizeModelOptions } from "../../utils/modelPresets";
-import { isTurboReviewer, normalizeRunMode, parseTurboReviewerLabel } from "../../utils/runMode";
+import { extractDialogueEscalationInfo, isTurboReviewer, normalizeRunMode, parseTurboReviewerLabel } from "../../utils/runMode";
 import { resolveReadableTaskTitle } from "../../utils/taskTitle";
 import { DiffViewer } from "../shared/DiffViewer";
 
@@ -42,7 +42,7 @@ function recommendationBadge(
   }
 }
 
-type ApprovalKindFilter = "all" | "task_completion" | "command_execution" | "context_patch" | "file_conflict_override";
+type ApprovalKindFilter = "all" | "dialogue_clarification" | "task_completion" | "command_execution" | "context_patch" | "file_conflict_override";
 
 export function ApprovalsView({ store }: ApprovalsViewProps) {
   const { t } = useI18n();
@@ -126,6 +126,8 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
     () =>
       kindFilter === "all"
         ? statusFilteredItems
+        : kindFilter === "dialogue_clarification"
+        ? statusFilteredItems.filter((a) => extractDialogueEscalationInfo(a).isDialogueEscalation)
         : statusFilteredItems.filter((a) => a.kind === kindFilter),
     [kindFilter, statusFilteredItems]
   );
@@ -352,6 +354,7 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
           {(
             [
               { id: "all", zh: "全部类型", en: "All Kinds" },
+              { id: "dialogue_clarification", zh: "反问澄清", en: "Clarification" },
               { id: "task_completion", zh: "完成验收", en: "Completion" },
               { id: "command_execution", zh: "命令审批", en: "Command" },
               { id: "context_patch", zh: "上下文提案", en: "Context Patch" },
@@ -361,6 +364,8 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
             const count =
               opt.id === "all"
                 ? statusFilteredItems.length
+                : opt.id === "dialogue_clarification"
+                ? statusFilteredItems.filter((a) => extractDialogueEscalationInfo(a).isDialogueEscalation).length
                 : statusFilteredItems.filter((a) => a.kind === opt.id).length;
             const active = kindFilter === opt.id;
             return (
@@ -451,6 +456,7 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
             const isContinued = payload.resolution_action === "continue_with_supplement";
             const turboReviewed = isTurboReviewer(app.decided_by);
             const turboReviewerLabel = parseTurboReviewerLabel(app.decided_by);
+            const dialogueEscalation = extractDialogueEscalationInfo(app);
 
             const descTrimmed = app.description?.trim() ?? "";
             const handoffTrimmed = typeof payload.handoff_summary === "string" ? payload.handoff_summary.trim() : "";
@@ -459,12 +465,40 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
             const hasDifferentExtra = Boolean(descTrimmed) && Boolean(handoffTrimmed) && descTrimmed !== handoffTrimmed;
 
             return (
-              <div key={app.id} className="rounded-2xl border border-zinc-200/80 bg-white p-4 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
+              <div
+                key={app.id}
+                className={`rounded-2xl border p-4 shadow-2xs ${
+                  dialogueEscalation.isDialogueEscalation && app.status === "pending"
+                    ? "border-amber-300/90 bg-white ring-1 ring-amber-400/25 dark:border-amber-500/45 dark:bg-zinc-900"
+                    : "border-zinc-200/80 bg-white dark:border-zinc-800 dark:bg-zinc-900"
+                }`}
+              >
                 {/* Top Metadata + Title */}
                 <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${meta.cls}`}><Icon className="h-3 w-3" /> {t(meta.zh, meta.en)}</span>
+                      {dialogueEscalation.isDialogueEscalation ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-500/20 dark:text-amber-200">
+                          <HelpCircle className="h-3 w-3" />
+                          {t("反问澄清升级", "Dialogue Clarification")}
+                        </span>
+                      ) : (
+                        <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${meta.cls}`}><Icon className="h-3 w-3" /> {t(meta.zh, meta.en)}</span>
+                      )}
+                      {dialogueEscalation.conversationId && (
+                        <span
+                          title={dialogueEscalation.conversationId}
+                          className="inline-flex items-center gap-1 rounded-full border border-indigo-300/70 bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-700 dark:border-indigo-500/40 dark:text-indigo-300"
+                        >
+                          <Link2 className="h-2.5 w-2.5" />
+                          {t("同窗", "1-Win")} #{dialogueEscalation.conversationId.slice(0, 8)}
+                        </span>
+                      )}
+                      {dialogueEscalation.clarificationRound !== null && (
+                        <span className="rounded-full bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                          {t(`第 ${dialogueEscalation.clarificationRound} 轮`, `Round ${dialogueEscalation.clarificationRound}`)}
+                        </span>
+                      )}
                       {app.status !== "pending" && (
                         <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${ app.status === "approved" ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-300" : isContinued ? "bg-indigo-500/10 text-indigo-600 dark:text-indigo-300" : "bg-rose-500/10 text-rose-600 dark:text-rose-300" }`}>
                           {app.status === "approved" ? t("已批准", "Approved") : isContinued ? t("已补充继续推进", "Continued with Feedback") : app.status === "expired" ? t("已过期", "Expired") : t("已拒绝", "Rejected")}
@@ -591,6 +625,86 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                   primaryText && (<p className="mb-3 line-clamp-2 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400"> {primaryText} </p>)
                 )}
 
+                {/* Dialogue Escalation Clarification Card */}
+                {dialogueEscalation.isDialogueEscalation && (
+                  <div className="mb-3 space-y-2.5 rounded-xl border border-amber-300/80 bg-amber-50/70 p-3 text-xs dark:border-amber-500/35 dark:bg-amber-950/25">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+                        <MessageSquare className="h-3.5 w-3.5 text-amber-600 dark:text-amber-300" />
+                        {t("模型反问清单与上下文摘要", "Model Questions & Dialogue Context")}
+                      </span>
+                      {app.status === "pending" && (dialogueEscalation.suggestedReply || dialogueEscalation.questions.length > 0) && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {dialogueEscalation.suggestedReply && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNotes((prev) => ({ ...prev, [app.id]: dialogueEscalation.suggestedReply! }));
+                                inputRefs.current[app.id]?.focus();
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-indigo-300/80 bg-white px-2 py-0.5 text-[10px] font-medium text-indigo-700 transition hover:bg-indigo-50 dark:border-indigo-500/40 dark:bg-zinc-900 dark:text-indigo-300"
+                            >
+                              <Sparkles className="h-2.5 w-2.5" />
+                              {t("填入建议答复", "Use Suggested Reply")}
+                            </button>
+                          )}
+                          {dialogueEscalation.questions.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const replyPrefix = t("答复：", "Reply: ");
+                                const template = dialogueEscalation.questions
+                                  .map((q, idx) => `${idx + 1}. [${q}]\n${replyPrefix}`)
+                                  .join("\n");
+                                setNotes((prev) => ({ ...prev, [app.id]: prev[app.id]?.trim() ? prev[app.id] : template }));
+                                inputRefs.current[app.id]?.focus();
+                              }}
+                              className="rounded-md border border-amber-400/60 bg-white/85 px-2 py-0.5 text-[10px] font-medium text-amber-800 transition hover:bg-white dark:border-amber-500/40 dark:bg-zinc-900 dark:text-amber-200"
+                            >
+                              {t("插入逐项答复模板", "Insert Reply Template")}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {dialogueEscalation.contextSummary && (
+                      <div className="rounded-lg bg-white/80 px-2.5 py-2 text-[11px] leading-relaxed text-zinc-700 dark:bg-zinc-900/75 dark:text-zinc-200">
+                        <span className="font-semibold text-zinc-800 dark:text-zinc-100">{t("上下文摘要：", "Context: ")}</span>
+                        {dialogueEscalation.contextSummary}
+                      </div>
+                    )}
+
+                    {dialogueEscalation.reason && (
+                      <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                        <span className="font-semibold">{t("升级原因：", "Escalation Reason: ")}</span>
+                        {dialogueEscalation.reason}
+                      </p>
+                    )}
+
+                    {dialogueEscalation.questions.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+                          {t(`模型反问 (${dialogueEscalation.questions.length})`, `Model Questions (${dialogueEscalation.questions.length})`)}
+                        </div>
+                        <ol className="space-y-1.5">
+                          {dialogueEscalation.questions.map((q, idx) => (
+                            <li
+                              key={idx}
+                              className="flex items-start gap-2 rounded-lg border border-amber-200/80 bg-white/90 px-2.5 py-1.5 text-[11px] leading-relaxed text-zinc-800 dark:border-amber-500/25 dark:bg-zinc-900/80 dark:text-zinc-100"
+                            >
+                              <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-500/15 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-200">
+                                {idx + 1}
+                              </span>
+                              <span className="min-w-0 flex-1">{q}</span>
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Specific Previews */}
                 {app.kind === "file_conflict_override" && (
                   <div className="mb-3 space-y-2 rounded-xl border border-rose-400/35 bg-rose-500/5 p-3 text-xs">
@@ -681,18 +795,33 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                         if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
                           if (busyId === app.id || batchApproving) return;
                           e.preventDefault();
-                          void handleResolve(app, e.shiftKey ? "continue" : "approved");
+                          const defaultAction =
+                            dialogueEscalation.isDialogueEscalation && (notes[app.id]?.trim().length ?? 0) > 0
+                              ? "continue"
+                              : e.shiftKey
+                              ? "continue"
+                              : "approved";
+                          void handleResolve(app, defaultAction);
                         }
                       }}
-                      placeholder={t(
-                        "输入审批备注；若需继续修改，在此填写补充要求并点击「补充内容继续推进」...",
-                        "Optional note, or enter supplemental instructions to continue..."
-                      )}
+                      placeholder={
+                        dialogueEscalation.isDialogueEscalation
+                          ? t(
+                              "输入对以上模型反问的澄清答复，点击「补充并继续同窗执行」将增量送回同一对话窗口...",
+                              "Enter your clarification reply to resume execution in the same conversation window..."
+                            )
+                          : t(
+                              "输入审批备注；若需继续修改，在此填写补充要求并点击「补充内容继续推进」...",
+                              "Optional note, or enter supplemental instructions to continue..."
+                            )
+                      }
                       className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[10px] text-zinc-400">
-                        {t("Ctrl/⌘+Enter 快捷批准 · Ctrl/⌘+Shift+Enter 补充推进", "Ctrl/⌘+Enter approve · Ctrl/⌘+Shift+Enter continue")}
+                        {dialogueEscalation.isDialogueEscalation
+                          ? t("填写答复后按 Ctrl/⌘+Enter 补充并继续同窗执行", "Press Ctrl/⌘+Enter after replying to resume in the same window")
+                          : t("Ctrl/⌘+Enter 快捷批准 · Ctrl/⌘+Shift+Enter 补充推进", "Ctrl/⌘+Enter approve · Ctrl/⌘+Shift+Enter continue")}
                       </span>
                       <div className="flex flex-wrap items-center justify-end gap-2">
                         <button
@@ -708,16 +837,31 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                           type="button"
                           disabled={busyId === app.id || batchApproving}
                           onClick={() => void handleResolve(app, "continue")}
-                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-500/20 disabled:opacity-50 dark:border-indigo-500/40 dark:text-indigo-300"
+                          className={
+                            dialogueEscalation.isDialogueEscalation
+                              ? "inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-50"
+                              : "inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-500/20 disabled:opacity-50 dark:border-indigo-500/40 dark:text-indigo-300"
+                          }
                         >
                           {busyId === app.id ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
                           ) : (
                             <Send className="h-3.5 w-3.5" />
                           )}
-                          {t("补充内容继续推进", "Supplement & Continue")}
+                          {dialogueEscalation.isDialogueEscalation
+                            ? t("补充并继续同窗执行", "Reply & Continue in Same Window")
+                            : t("补充内容继续推进", "Supplement & Continue")}
                         </button>
-                        <button type="button" disabled={busyId === app.id || batchApproving} onClick={() => void handleResolve(app, "approved")} className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50">
+                        <button
+                          type="button"
+                          disabled={busyId === app.id || batchApproving}
+                          onClick={() => void handleResolve(app, "approved")}
+                          className={
+                            dialogueEscalation.isDialogueEscalation
+                              ? "inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:border-emerald-500/40 dark:text-emerald-300"
+                              : "inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                          }
+                        >
                           <Check className="h-3.5 w-3.5" />
                           {t("批准", "Approve")}
                         </button>

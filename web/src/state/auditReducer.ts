@@ -1,6 +1,27 @@
-import type { AgentStatus, ApprovalStatus, AuditEvent, RunMode, RunStatus, TaskActivityPhase, TaskMergeStage, TaskStatus } from "../types";
+import type {
+  AgentStatus,
+  ApprovalStatus,
+  AuditEvent,
+  DialogueAdjustmentRecord,
+  DialogueTriageEventSummary,
+  ExecutionMode,
+  IncrementalDialogueNote,
+  RunMode,
+  RunStatus,
+  TaskActivityPhase,
+  TaskMergeStage,
+  TaskStatus,
+} from "../types";
 import { extractModelTelemetryFromEvent, mergeTelemetryFields, readStr } from "../utils/modelPresets";
-import { normalizeRunMode } from "../utils/runMode";
+import {
+  DEFAULT_EXECUTION_MODE,
+  mergeDialogueAdjustments,
+  mergeIncrementalDialogueNotes,
+  normalizeExecutionMode,
+  normalizeRunMode,
+  parseDialogueEventSummary,
+  readDialogueStringList,
+} from "../utils/runMode";
 
 export interface ReplayTaskSnapshot {
   id: string;
@@ -20,6 +41,23 @@ export interface ReplayTaskSnapshot {
   fallbackFrom?: string;
   fallbackReason?: string;
   conversationId?: string;
+  singleWindowConversationId?: string;
+  incrementalDialogueNotes?: IncrementalDialogueNote[];
+  dialogueAdjustments?: DialogueAdjustmentRecord[];
+  dialogueClarificationRounds?: number;
+  pendingClarificationQuestions?: string[];
+  pendingClarificationSummary?: string;
+  originalDescription?: string;
+  adjustedDescription?: string;
+}
+
+export interface ReplayDialogueEscalation {
+  approvalId?: string;
+  taskId?: string;
+  conversationId?: string;
+  questions: string[];
+  reason?: string;
+  summary?: string;
 }
 
 export interface ReplayStateSnapshot {
@@ -27,6 +65,11 @@ export interface ReplayStateSnapshot {
   timestamp: string;
   runStatus: RunStatus;
   runMode?: RunMode;
+  executionMode: ExecutionMode;
+  singleWindowConversationId?: string;
+  dialogueEvents: DialogueTriageEventSummary[];
+  lastDialogueEvent?: DialogueTriageEventSummary;
+  pendingDialogueEscalation?: ReplayDialogueEscalation;
   lastTurboReview?: {
     stage: "started" | "decided" | "escalated";
     approvalId?: string;
@@ -61,13 +104,34 @@ export function createInitialReplaySnapshot(
   const tasks: Record<string, ReplayTaskSnapshot> = {};
   for (const t of taskSeed) { tasks[t.id] = { id: t.id, title: t.title, status: t.status ?? "backlog" }; }
   return {
-    seq: 0, timestamp: "", runStatus: "pending", runMode: "default", tasks, activeLeases: {}, pendingApprovals: {}, agents: {}, discussionCount: 0, contextVersion: {}, recentEventTypes: [],
+    seq: 0,
+    timestamp: "",
+    runStatus: "pending",
+    runMode: "default",
+    executionMode: DEFAULT_EXECUTION_MODE,
+    dialogueEvents: [],
+    tasks,
+    activeLeases: {},
+    pendingApprovals: {},
+    agents: {},
+    discussionCount: 0,
+    contextVersion: {},
+    recentEventTypes: [],
   };
 }
 
 export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEvent): ReplayStateSnapshot {
   const next: ReplayStateSnapshot = {
-    ...prev, seq: ev.seq, timestamp: ev.created_at, tasks: { ...prev.tasks }, activeLeases: { ...prev.activeLeases }, pendingApprovals: { ...prev.pendingApprovals }, agents: { ...prev.agents }, contextVersion: { ...prev.contextVersion }, recentEventTypes: [...prev.recentEventTypes.slice(-5), ev.event_type],
+    ...prev,
+    seq: ev.seq,
+    timestamp: ev.created_at,
+    dialogueEvents: [...prev.dialogueEvents],
+    tasks: { ...prev.tasks },
+    activeLeases: { ...prev.activeLeases },
+    pendingApprovals: { ...prev.pendingApprovals },
+    agents: { ...prev.agents },
+    contextVersion: { ...prev.contextVersion },
+    recentEventTypes: [...prev.recentEventTypes.slice(-5), ev.event_type],
   };
 
   const payload = ev.payload ?? {};
@@ -110,9 +174,22 @@ export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEv
       if (payload.run_mode !== undefined) {
         next.runMode = normalizeRunMode(payload.run_mode);
       }
+      if (payload.execution_mode !== undefined) {
+        next.executionMode = normalizeExecutionMode(payload.execution_mode);
+      }
+      if (readStr(payload.single_window_conversation_id) ?? readStr(payload.conversation_id)) {
+        next.singleWindowConversationId =
+          readStr(payload.single_window_conversation_id) ?? readStr(payload.conversation_id);
+      }
       break;
     case "run.mode_changed":
       next.runMode = normalizeRunMode(payload.run_mode);
+      break;
+    case "run.execution_mode_changed":
+      next.executionMode = normalizeExecutionMode(payload.execution_mode);
+      if (readStr(payload.single_window_conversation_id)) {
+        next.singleWindowConversationId = readStr(payload.single_window_conversation_id);
+      }
       break;
     case "run.resumed": next.runStatus = "running";
       break;
@@ -177,9 +254,19 @@ export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEv
         const requestedModel = tel.requestedModel;
         const rawPhase = readStr(payload.phase);
         const stepPhase: TaskActivityPhase = ev.event_type === "task.decompose_dispatched" ? "decomposing" : rawPhase === "optimizing" || readStr(payload.step_role) === "parent_rollup" ? "optimizing" : "executing";
+        const singleWinConv =
+          readStr(payload.single_window_conversation_id) ??
+          (next.executionMode === "sequential_single_window"
+            ? tel.conversationId ?? next.singleWindowConversationId
+            : undefined);
+        if (singleWinConv) {
+          next.singleWindowConversationId = singleWinConv;
+        }
         next.tasks[taskId] = {
           ...cur, status: ev.event_type === "orchestrator.step_dispatched" ? "running" : cur.status, phase: stepPhase, assigned_agent_id: ev.agent_id ?? (payload.agent_id as string | undefined) ?? cur.assigned_agent_id, provider: tel.provider ?? cur.provider,
-          transport: tel.transport ?? cur.transport, requestedModel, effectiveModel: tel.effectiveModel, actualModel: tel.actualModel, model: tel.displayModel ?? requestedModel, fallbackUsed: tel.fallbackUsed, fallbackFrom: tel.fallbackFrom, fallbackReason: tel.fallbackReason, conversationId: undefined,
+          transport: tel.transport ?? cur.transport, requestedModel, effectiveModel: tel.effectiveModel, actualModel: tel.actualModel, model: tel.displayModel ?? requestedModel, fallbackUsed: tel.fallbackUsed, fallbackFrom: tel.fallbackFrom, fallbackReason: tel.fallbackReason,
+          conversationId: tel.conversationId ?? singleWinConv,
+          singleWindowConversationId: singleWinConv ?? cur.singleWindowConversationId,
         };
       }
       break;
@@ -193,7 +280,18 @@ export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEv
       if (taskId) {
         const cur = next.tasks[taskId] ?? { id: taskId, title: taskId, status: "running" };
         const summary = readStr(payload.summary);
-        next.tasks[taskId] = { ...cur, ...mergeModelFields(cur), last_progress: summary ?? cur.last_progress };
+        const singleWinConv =
+          readStr(payload.single_window_conversation_id) ??
+          (next.executionMode === "sequential_single_window" ? tel.conversationId : undefined);
+        if (singleWinConv) {
+          next.singleWindowConversationId = singleWinConv;
+        }
+        next.tasks[taskId] = {
+          ...cur,
+          ...mergeModelFields(cur),
+          singleWindowConversationId: singleWinConv ?? cur.singleWindowConversationId,
+          last_progress: summary ?? cur.last_progress,
+        };
       }
       break;
     case "task.decompose_completed": case "task.decompose_failed":
@@ -280,13 +378,171 @@ export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEv
       const appId = String(payload.approval_id ?? "");
       const existingPending = appId ? next.pendingApprovals[appId] : undefined;
       if (appId) delete next.pendingApprovals[appId];
+      if (
+        next.pendingDialogueEscalation &&
+        ((appId && next.pendingDialogueEscalation.approvalId === appId) ||
+          (taskId && next.pendingDialogueEscalation.taskId === taskId))
+      ) {
+        next.pendingDialogueEscalation = undefined;
+      }
       const decision = payload.status as ApprovalStatus | undefined;
       const kind = readStr(payload.kind) ?? existingPending?.kind;
       const explicitTaskStatus = payload.task_status as TaskStatus | undefined;
       const isSupplement = payload.action === "continue_with_supplement";
-      if (taskId && next.tasks[taskId] && (explicitTaskStatus || kind === "task_completion")) {
-        const resolvedStatus = explicitTaskStatus ?? (isSupplement ? "ready" : decision === "rejected" ? "blocked" : "done");
-        next.tasks[taskId] = { ...next.tasks[taskId], status: resolvedStatus, assigned_agent_id: resolvedStatus === "done" ? next.tasks[taskId].assigned_agent_id : null };
+      if (taskId && next.tasks[taskId]) {
+        const clearedEscalation = {
+          pendingClarificationQuestions: undefined,
+          pendingClarificationSummary: undefined,
+        };
+        if (explicitTaskStatus || kind === "task_completion") {
+          const resolvedStatus = explicitTaskStatus ?? (isSupplement ? "ready" : decision === "rejected" ? "blocked" : "done");
+          next.tasks[taskId] = {
+            ...next.tasks[taskId],
+            ...clearedEscalation,
+            status: resolvedStatus,
+            assigned_agent_id: resolvedStatus === "done" ? next.tasks[taskId].assigned_agent_id : null,
+          };
+        } else if (next.tasks[taskId].pendingClarificationQuestions?.length || next.tasks[taskId].pendingClarificationSummary) {
+          next.tasks[taskId] = { ...next.tasks[taskId], ...clearedEscalation };
+        }
+      }
+      break;
+    }
+    case "dialogue.triage_evaluated":
+    case "dialogue.clarification_replied":
+    case "dialogue.context_appended":
+    case "dialogue.task_adjusted":
+    case "dialogue.escalated": {
+      const dlg = parseDialogueEventSummary(ev);
+      if (!dlg) break;
+      const convId = dlg.conversation_id ?? next.singleWindowConversationId;
+      if (convId) next.singleWindowConversationId = convId;
+      next.dialogueEvents.push(dlg);
+      next.lastDialogueEvent = dlg;
+
+      const ensureTask = (tid: string): ReplayTaskSnapshot =>
+        next.tasks[tid] ?? { id: tid, title: tid, status: "ready" };
+
+      if (ev.event_type === "dialogue.triage_evaluated") {
+        const tid = dlg.task_id ?? dlg.source_task_id;
+        if (tid) {
+          const cur = ensureTask(tid);
+          const msg = dlg.reason ?? dlg.summary ?? `Dialogue triage: ${dlg.action ?? "evaluated"}`;
+          next.tasks[tid] = {
+            ...cur,
+            conversationId: convId ?? cur.conversationId,
+            singleWindowConversationId: convId ?? cur.singleWindowConversationId,
+            last_progress: msg,
+          };
+        }
+      } else if (ev.event_type === "dialogue.clarification_replied") {
+        const tid = dlg.task_id ?? dlg.source_task_id;
+        if (
+          next.pendingDialogueEscalation &&
+          (!tid || next.pendingDialogueEscalation.taskId === tid)
+        ) {
+          next.pendingDialogueEscalation = undefined;
+        }
+        if (tid) {
+          const cur = ensureTask(tid);
+          const nextRounds =
+            typeof dlg.clarification_round === "number"
+              ? Math.max(dlg.clarification_round, cur.dialogueClarificationRounds ?? 0)
+              : (cur.dialogueClarificationRounds ?? 0) + 1;
+          next.tasks[tid] = {
+            ...cur,
+            conversationId: convId ?? cur.conversationId,
+            singleWindowConversationId: convId ?? cur.singleWindowConversationId,
+            dialogueClarificationRounds: nextRounds,
+            pendingClarificationQuestions: undefined,
+            pendingClarificationSummary: undefined,
+            last_progress: dlg.reply ?? dlg.summary ?? dlg.reason ?? "Clarification replied in shared window",
+          };
+        }
+      } else if (ev.event_type === "dialogue.context_appended") {
+        const targetId = dlg.target_task_id ?? dlg.task_id ?? dlg.source_task_id;
+        const content = dlg.note ?? dlg.summary ?? dlg.reason ?? "";
+        if (targetId && content) {
+          const cur = ensureTask(targetId);
+          const note: IncrementalDialogueNote = {
+            id: ev.id,
+            source_task_id: dlg.source_task_id,
+            source_task_title: readStr(payload.source_task_title) ?? null,
+            target_task_id: targetId,
+            conversation_id: convId ?? null,
+            content,
+            reason: dlg.reason,
+            summary: dlg.summary,
+            questions: dlg.questions,
+            created_at: ev.created_at,
+            actor: ev.actor,
+          };
+          next.tasks[targetId] = {
+            ...cur,
+            conversationId: convId ?? cur.conversationId,
+            singleWindowConversationId: convId ?? cur.singleWindowConversationId,
+            incrementalDialogueNotes: mergeIncrementalDialogueNotes(cur.incrementalDialogueNotes, [note]),
+            last_progress: `Incremental context appended: ${content.slice(0, 120)}`,
+          };
+        }
+      } else if (ev.event_type === "dialogue.task_adjusted") {
+        const targetId = dlg.target_task_id ?? dlg.task_id ?? dlg.source_task_id;
+        if (targetId) {
+          const cur = ensureTask(targetId);
+          const nextTitle = readStr(payload.adjusted_title) ?? readStr(payload.new_title);
+          const rec: DialogueAdjustmentRecord = {
+            id: ev.id,
+            source_task_id: dlg.source_task_id,
+            source_task_title: readStr(payload.source_task_title) ?? null,
+            target_task_id: targetId,
+            conversation_id: convId ?? null,
+            previous_title: readStr(payload.previous_title) ?? readStr(payload.original_title) ?? null,
+            adjusted_title: nextTitle ?? null,
+            previous_description: dlg.previous_description,
+            adjusted_description: dlg.adjusted_description,
+            original_description: dlg.previous_description,
+            new_description: dlg.adjusted_description,
+            reason: dlg.reason,
+            rationale: dlg.reason,
+            summary: dlg.summary,
+            adjusted_fields: readDialogueStringList(payload.adjusted_fields),
+            created_at: ev.created_at,
+            actor: ev.actor,
+          };
+          next.tasks[targetId] = {
+            ...cur,
+            title: nextTitle ?? cur.title,
+            conversationId: convId ?? cur.conversationId,
+            singleWindowConversationId: convId ?? cur.singleWindowConversationId,
+            originalDescription: cur.originalDescription ?? dlg.previous_description ?? undefined,
+            adjustedDescription: dlg.adjusted_description ?? cur.adjustedDescription,
+            dialogueAdjustments: mergeDialogueAdjustments(cur.dialogueAdjustments, [rec]),
+            last_progress: dlg.reason ?? dlg.summary ?? "Task content adjusted from dialogue",
+          };
+        }
+      } else if (ev.event_type === "dialogue.escalated") {
+        const tid = dlg.task_id ?? dlg.source_task_id;
+        const questions = dlg.questions ?? [];
+        const summary = dlg.summary ?? dlg.reason ?? "Escalated for human clarification";
+        next.pendingDialogueEscalation = {
+          approvalId: dlg.approval_id ?? undefined,
+          taskId: tid ?? undefined,
+          conversationId: convId ?? undefined,
+          questions,
+          reason: dlg.reason ?? undefined,
+          summary,
+        };
+        if (tid) {
+          const cur = ensureTask(tid);
+          next.tasks[tid] = {
+            ...cur,
+            conversationId: convId ?? cur.conversationId,
+            singleWindowConversationId: convId ?? cur.singleWindowConversationId,
+            pendingClarificationQuestions: questions,
+            pendingClarificationSummary: summary,
+            last_progress: summary,
+          };
+        }
       }
       break;
     }

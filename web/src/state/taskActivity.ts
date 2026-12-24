@@ -1,8 +1,36 @@
-import type { AuditEvent, ConversationRunState, RunStep, TaskLiveActivity, TaskNode, TaskScheduleConfig, TaskStatus, WorkflowRun, WorktreeMergeConflict } from "../types";
+import type {
+  AuditEvent,
+  ConversationRunState,
+  DialogueAdjustmentRecord,
+  ExecutionMode,
+  IncrementalDialogueNote,
+  RunStep,
+  TaskLiveActivity,
+  TaskMetadata,
+  TaskNode,
+  TaskScheduleConfig,
+  TaskStatus,
+  WorkflowRun,
+  Workspace,
+  WorktreeMergeConflict,
+} from "../types";
 import { applyAuditEventToActivity, readStr } from "../utils/modelPresets";
+import {
+  mergeDialogueAdjustments,
+  mergeIncrementalDialogueNotes,
+  normalizeExecutionMode,
+  parseDialogueEventSummary,
+  parseTaskDialogueAdjustments,
+  parseTaskIncrementalDialogueNotes,
+  readDialogueStringList,
+} from "../utils/runMode";
 import { isScheduleConfigLike } from "../utils/taskSchedule";
 
-export interface DerivedTaskActivities { taskActivityById: Record<string, TaskLiveActivity>; runTaskActivityByKey: Record<string, TaskLiveActivity>; }
+export interface DerivedTaskActivities {
+  taskActivityById: Record<string, TaskLiveActivity>;
+  runTaskActivityByKey: Record<string, TaskLiveActivity>;
+  singleWindowConversationByRunId: Record<string, string>;
+}
 
 const VALID_TASK_STATUSES = new Set<TaskStatus>(["backlog", "ready", "claimed", "running", "in_review", "done", "blocked", "failed", "cancelled"]);
 
@@ -21,7 +49,11 @@ const WORKTREE_MERGE_EVENT_TYPES = new Set(["worktree.merge_started", "worktree.
  */
 export function applyAuditEventToTasks(tasks: TaskNode[], ev: AuditEvent): TaskNode[] {
   const payload = (ev.payload ?? {}) as Record<string, unknown>;
-  const taskId = ev.task_id ?? readStr(payload.task_id);
+  const targetTaskId =
+    ev.event_type === "dialogue.context_appended" || ev.event_type === "dialogue.task_adjusted"
+      ? readStr(payload.target_task_id) ?? readStr(payload.next_task_id) ?? ev.task_id ?? readStr(payload.task_id)
+      : ev.task_id ?? readStr(payload.task_id);
+  const taskId = targetTaskId;
   if (!taskId) return tasks;
 
   const idx = tasks.findIndex((t) => t.id === taskId);
@@ -136,6 +168,105 @@ export function applyAuditEventToTasks(tasks: TaskNode[], ev: AuditEvent): TaskN
       };
       return patchTask({
         metadata: { ...(cur.metadata ?? {}), schedule: nextSchedule },
+        updated_at: ev.created_at,
+      });
+    }
+    case "dialogue.clarification_replied": {
+      const dlg = parseDialogueEventSummary(ev);
+      if (!dlg) return tasks;
+      const curRounds = typeof cur.metadata?.dialogue_clarification_rounds === "number" ? cur.metadata.dialogue_clarification_rounds : 0;
+      const nextRounds =
+        typeof dlg.clarification_round === "number"
+          ? Math.max(dlg.clarification_round, curRounds)
+          : curRounds + 1;
+      return patchTask({
+        metadata: {
+          ...(cur.metadata ?? {}),
+          ...(dlg.conversation_id ? { single_window_conversation_id: dlg.conversation_id } : {}),
+          dialogue_clarification_rounds: nextRounds,
+        },
+        updated_at: ev.created_at,
+      });
+    }
+    case "dialogue.context_appended": {
+      const dlg = parseDialogueEventSummary(ev);
+      if (!dlg) return tasks;
+      const content = dlg.note ?? dlg.summary ?? dlg.reason ?? "";
+      if (!content) return tasks;
+      const existingNotes = parseTaskIncrementalDialogueNotes(cur.metadata);
+      const note: IncrementalDialogueNote = {
+        id: ev.id,
+        source_task_id: dlg.source_task_id,
+        source_task_title: readStr(payload.source_task_title) ?? null,
+        target_task_id: cur.id,
+        conversation_id: dlg.conversation_id ?? cur.metadata?.single_window_conversation_id ?? null,
+        content,
+        reason: dlg.reason,
+        summary: dlg.summary,
+        questions: dlg.questions,
+        created_at: ev.created_at,
+        actor: ev.actor,
+      };
+      const mergedNotes = mergeIncrementalDialogueNotes(existingNotes, [note]);
+      return patchTask({
+        metadata: {
+          ...(cur.metadata ?? {}),
+          ...(dlg.conversation_id ? { single_window_conversation_id: dlg.conversation_id } : {}),
+          incremental_dialogue_notes: mergedNotes,
+        },
+        updated_at: ev.created_at,
+      });
+    }
+    case "dialogue.task_adjusted": {
+      const dlg = parseDialogueEventSummary(ev);
+      if (!dlg) return tasks;
+      const nextTitle = readStr(payload.adjusted_title) ?? readStr(payload.new_title);
+      const nextDesc =
+        typeof payload.adjusted_description === "string"
+          ? payload.adjusted_description
+          : typeof payload.new_description === "string"
+          ? payload.new_description
+          : typeof payload.after_description === "string"
+          ? payload.after_description
+          : typeof payload.description === "string"
+          ? payload.description
+          : undefined;
+      const originalDesc =
+        (typeof cur.metadata?.original_description === "string" && cur.metadata.original_description.trim().length > 0
+          ? cur.metadata.original_description
+          : undefined) ??
+        dlg.previous_description ??
+        cur.description;
+      const existingAdj = parseTaskDialogueAdjustments(cur.metadata);
+      const rec: DialogueAdjustmentRecord = {
+        id: ev.id,
+        source_task_id: dlg.source_task_id,
+        source_task_title: readStr(payload.source_task_title) ?? null,
+        target_task_id: cur.id,
+        conversation_id: dlg.conversation_id ?? cur.metadata?.single_window_conversation_id ?? null,
+        previous_title: readStr(payload.previous_title) ?? readStr(payload.original_title) ?? (nextTitle ? cur.title : null),
+        adjusted_title: nextTitle ?? null,
+        previous_description: dlg.previous_description ?? cur.description,
+        adjusted_description: nextDesc ?? dlg.adjusted_description ?? null,
+        original_description: originalDesc,
+        new_description: nextDesc ?? dlg.adjusted_description ?? null,
+        reason: dlg.reason,
+        rationale: dlg.reason,
+        summary: dlg.summary,
+        adjusted_fields: readDialogueStringList(payload.adjusted_fields),
+        created_at: ev.created_at,
+        actor: ev.actor,
+      };
+      const mergedAdj = mergeDialogueAdjustments(existingAdj, [rec]);
+      return patchTask({
+        ...(nextTitle ? { title: nextTitle } : {}),
+        ...(nextDesc !== undefined ? { description: nextDesc } : {}),
+        metadata: {
+          ...(cur.metadata ?? {}),
+          ...(dlg.conversation_id ? { single_window_conversation_id: dlg.conversation_id } : {}),
+          original_description: originalDesc,
+          dialogue_adjustments: mergedAdj,
+        },
         updated_at: ev.created_at,
       });
     }
@@ -267,12 +398,22 @@ export function reconcileTaskActivity(
 export function deriveTaskActivities(
   auditEvents: AuditEvent[],
   decomposingTaskIds: Record<string, boolean>,
-  tasks: Array<Pick<TaskNode, "id" | "status"> & { parent_task_id?: string | null }>,
-  runs: Array<Pick<WorkflowRun, "id" | "status">>,
+  tasks: Array<Pick<TaskNode, "id" | "status"> & { parent_task_id?: string | null; metadata?: TaskMetadata }>,
+  runs: Array<Pick<WorkflowRun, "id" | "status"> & { execution_mode?: ExecutionMode; single_window_conversation_id?: string | null }>,
   worktreeConflicts: WorktreeMergeConflict[] = []
 ): DerivedTaskActivities {
   const map: Record<string, TaskLiveActivity> = {};
   const runMap: Record<string, TaskLiveActivity> = {};
+  const singleWindowConversationByRunId: Record<string, string> = {};
+  const runExecutionModeById = new Map<string, ExecutionMode>();
+  for (const r of runs) {
+    if (r.execution_mode) {
+      runExecutionModeById.set(r.id, normalizeExecutionMode(r.execution_mode));
+    }
+    if (typeof r.single_window_conversation_id === "string" && r.single_window_conversation_id.trim()) {
+      singleWindowConversationByRunId[r.id] = r.single_window_conversation_id.trim();
+    }
+  }
   const ordered = [...auditEvents].sort((a, b) => a.seq - b.seq);
 
   const taskById = new Map(tasks.map((t) => [t.id, t]));
@@ -283,6 +424,21 @@ export function deriveTaskActivities(
   const isParentTask = (tid: string) => (childCountByParent.get(tid) ?? 0) > 0;
 
   for (const ev of ordered) {
+    const payload = (ev.payload ?? {}) as Record<string, unknown>;
+    if (ev.run_id) {
+      if (ev.event_type === "run.started" && payload.execution_mode !== undefined) {
+        runExecutionModeById.set(ev.run_id, normalizeExecutionMode(payload.execution_mode));
+      } else if (ev.event_type === "run.execution_mode_changed") {
+        runExecutionModeById.set(ev.run_id, normalizeExecutionMode(payload.execution_mode));
+      }
+      const evSingleWinConv =
+        readStr(payload.single_window_conversation_id) ??
+        (runExecutionModeById.get(ev.run_id) === "sequential_single_window" ? readStr(payload.conversation_id) : undefined);
+      if (evSingleWinConv) {
+        singleWindowConversationByRunId[ev.run_id] = evSingleWinConv;
+      }
+    }
+
     if (ev.event_type === "run.decomposing_completed" && ev.run_id) {
       for (const [tid, act] of Object.entries(map)) {
         if (act.runId === ev.run_id && act.active && act.phase === "decomposing") {
@@ -318,25 +474,61 @@ export function deriveTaskActivities(
       continue;
     }
 
-    const taskId = ev.task_id;
-    if (taskId) {
-      const nextTaskAct = applyAuditEventToActivity(map[taskId], ev, { isParentTask: isParentTask(taskId), fallbackTotalChildCount: childCountByParent.get(taskId) });
-      if (nextTaskAct) { map[taskId] = nextTaskAct; }
+    const dialogueTargetId =
+      ev.event_type === "dialogue.context_appended" || ev.event_type === "dialogue.task_adjusted"
+        ? readStr(payload.target_task_id) ?? readStr(payload.next_task_id)
+        : undefined;
+    const primaryTaskId = dialogueTargetId ?? ev.task_id ?? readStr(payload.task_id);
+    if (primaryTaskId) {
+      const nextTaskAct = applyAuditEventToActivity(map[primaryTaskId], ev, {
+        isParentTask: isParentTask(primaryTaskId),
+        targetTaskId: primaryTaskId,
+        fallbackTotalChildCount: childCountByParent.get(primaryTaskId),
+      });
+      if (nextTaskAct) {
+        const runSingleConv = ev.run_id ? singleWindowConversationByRunId[ev.run_id] : undefined;
+        const enrichedAct =
+          runSingleConv && !nextTaskAct.singleWindowConversationId && runExecutionModeById.get(ev.run_id!) === "sequential_single_window"
+            ? {
+                ...nextTaskAct,
+                singleWindowMode: true,
+                singleWindowConversationId: runSingleConv,
+                conversationId: nextTaskAct.conversationId ?? runSingleConv,
+                sharedConversation: true,
+              }
+            : nextTaskAct;
+        map[primaryTaskId] = enrichedAct;
+      }
 
       if (ev.run_id) {
-        const key = `${ev.run_id}:${taskId}`;
-        const nextRunAct = applyAuditEventToActivity(runMap[key], ev, { isParentTask: isParentTask(taskId), fallbackTotalChildCount: childCountByParent.get(taskId) });
-        if (nextRunAct) { runMap[key] = nextRunAct; }
+        const key = `${ev.run_id}:${primaryTaskId}`;
+        const nextRunAct = applyAuditEventToActivity(runMap[key], ev, {
+          isParentTask: isParentTask(primaryTaskId),
+          targetTaskId: primaryTaskId,
+          fallbackTotalChildCount: childCountByParent.get(primaryTaskId),
+        });
+        if (nextRunAct) {
+          const runSingleConv = singleWindowConversationByRunId[ev.run_id];
+          runMap[key] =
+            runSingleConv && !nextRunAct.singleWindowConversationId && runExecutionModeById.get(ev.run_id) === "sequential_single_window"
+              ? {
+                  ...nextRunAct,
+                  singleWindowMode: true,
+                  singleWindowConversationId: runSingleConv,
+                  conversationId: nextRunAct.conversationId ?? runSingleConv,
+                  sharedConversation: true,
+                }
+              : nextRunAct;
+        }
       }
     }
 
     // Project child worktree merge lifecycle events onto parent task activity
     if (WORKTREE_MERGE_EVENT_TYPES.has(ev.event_type)) {
-      const payload = (ev.payload ?? {}) as Record<string, unknown>;
-      const sourceChildId = taskId ?? readStr(payload.incoming_task_id);
+      const sourceChildId = ev.task_id ?? readStr(payload.incoming_task_id);
       const parentTaskId = readStr(payload.parent_task_id) ?? (sourceChildId ? taskById.get(sourceChildId)?.parent_task_id ?? undefined : undefined);
 
-      if (parentTaskId && parentTaskId !== taskId) {
+      if (parentTaskId && parentTaskId !== ev.task_id) {
         const parentTotal = childCountByParent.get(parentTaskId);
         const nextParentAct = applyAuditEventToActivity(map[parentTaskId], ev, { isParentTask: true, targetTaskId: parentTaskId, fallbackTotalChildCount: parentTotal });
         if (nextParentAct) { map[parentTaskId] = nextParentAct; }
@@ -397,12 +589,64 @@ export function deriveTaskActivities(
     }
   }
 
+  // Hydrate persistent single-window conversation & dialogue triage metadata from TaskNode.metadata
+  // so page reloads / truncated audit tails retain shared session, notes, and adjustment badges.
+  for (const t of tasks) {
+    const meta = t.metadata;
+    if (!meta) continue;
+    const metaConvId = readStr(meta.single_window_conversation_id);
+    const metaNotes = parseTaskIncrementalDialogueNotes(meta);
+    const metaAdjustments = parseTaskDialogueAdjustments(meta);
+    const metaRounds = typeof meta.dialogue_clarification_rounds === "number" && meta.dialogue_clarification_rounds > 0
+      ? meta.dialogue_clarification_rounds
+      : undefined;
+    if (!metaConvId && metaNotes.length === 0 && metaAdjustments.length === 0 && !metaRounds) {
+      continue;
+    }
+    const existing = map[t.id];
+    const mergedNotes = mergeIncrementalDialogueNotes(metaNotes, existing?.dialogueIncrementalNotes);
+    const mergedAdj = mergeDialogueAdjustments(metaAdjustments, existing?.dialogueAdjustments);
+    const mergedRounds = Math.max(metaRounds ?? 0, existing?.dialogueClarificationRounds ?? 0) || undefined;
+    const convId = existing?.singleWindowConversationId ?? existing?.conversationId ?? metaConvId;
+    if (existing) {
+      map[t.id] = {
+        ...existing,
+        conversationId: existing.conversationId ?? convId,
+        singleWindowMode: existing.singleWindowMode ?? Boolean(metaConvId),
+        singleWindowConversationId: existing.singleWindowConversationId ?? metaConvId,
+        sharedConversation: existing.sharedConversation ?? Boolean(metaConvId),
+        dialogueIncrementalNotes: mergedNotes.length > 0 ? mergedNotes : existing.dialogueIncrementalNotes,
+        dialogueAdjustments: mergedAdj.length > 0 ? mergedAdj : existing.dialogueAdjustments,
+        dialogueClarificationRounds: mergedRounds,
+      };
+    } else {
+      map[t.id] = {
+        taskId: t.id,
+        phase: isParentTask(t.id) ? "optimizing" : "executing",
+        active: t.status === "running" || t.status === "claimed",
+        conversationId: convId,
+        conversationState:
+          t.status === "running" || t.status === "claimed"
+            ? "RUN_STATE_RUNNING"
+            : t.status === "failed"
+            ? "failed"
+            : "RUN_STATE_IDLE",
+        sharedConversation: Boolean(metaConvId),
+        singleWindowMode: Boolean(metaConvId),
+        singleWindowConversationId: metaConvId,
+        dialogueIncrementalNotes: mergedNotes.length > 0 ? mergedNotes : undefined,
+        dialogueAdjustments: mergedAdj.length > 0 ? mergedAdj : undefined,
+        dialogueClarificationRounds: mergedRounds,
+      };
+    }
+  }
+
   const runById = new Map(runs.map((r) => [r.id, r]));
 
   for (const [tid, act] of Object.entries(map)) { map[tid] = reconcileTaskActivity(act, taskById, runById, decomposingTaskIds); }
   for (const [key, act] of Object.entries(runMap)) { runMap[key] = reconcileTaskActivity(act, taskById, runById, decomposingTaskIds); }
 
-  return { taskActivityById: map, runTaskActivityByKey: runMap };
+  return { taskActivityById: map, runTaskActivityByKey: runMap, singleWindowConversationByRunId };
 }
 
 /**
@@ -481,4 +725,70 @@ export function applyOfflineResumeRunState(
   });
 
   return { runs: nextRuns, runSteps: nextRunSteps, tasks: nextTasks };
+}
+
+export interface OfflineExecutionModeResult {
+  runs: WorkflowRun[];
+  updatedRun: WorkflowRun;
+  previousMode: ExecutionMode;
+  nextMode: ExecutionMode;
+}
+
+/**
+ * Pure offline-demo state transition for updating a run's execution mode
+ * (`sequential_single_window` <-> `parallel`). Throws on missing or terminal runs.
+ */
+export function applyOfflineUpdateRunExecutionMode(
+  runId: string,
+  executionMode: ExecutionMode,
+  runs: WorkflowRun[]
+): OfflineExecutionModeResult {
+  const normalized = normalizeExecutionMode(executionMode);
+  const targetRun = runs.find((r) => r.id === runId);
+  if (!targetRun) {
+    throw new Error(`Workflow run ${runId} not found`);
+  }
+  if (targetRun.status === "completed" || targetRun.status === "failed" || targetRun.status === "cancelled") {
+    throw new Error("Cannot change execution mode on a finished run");
+  }
+  const previousMode = normalizeExecutionMode(targetRun.execution_mode);
+  const updatedRun: WorkflowRun = { ...targetRun, execution_mode: normalized };
+  const nextRuns = runs.map((r) => (r.id === runId ? updatedRun : r));
+  return { runs: nextRuns, updatedRun, previousMode, nextMode: normalized };
+}
+
+/**
+ * Pure offline-demo state transition for updating a workspace's default execution mode
+ * and optionally syncing the active controllable workflow run.
+ */
+export function applyOfflineSetWorkspaceExecutionMode(
+  workspaceId: string,
+  executionMode: ExecutionMode,
+  workspaces: Workspace[],
+  runs: WorkflowRun[],
+  options: { activeRunId?: string | null; syncActiveRun?: boolean; nowIso?: string } = {}
+): {
+  workspaces: Workspace[];
+  runs: WorkflowRun[];
+  syncedRunChange: OfflineExecutionModeResult | null;
+} {
+  const normalized = normalizeExecutionMode(executionMode);
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const nextWorkspaces = workspaces.map((w) =>
+    w.id === workspaceId ? { ...w, default_execution_mode: normalized, updated_at: nowIso } : w
+  );
+  if (options.syncActiveRun === false) {
+    return { workspaces: nextWorkspaces, runs, syncedRunChange: null };
+  }
+  const isControllable = (st: string) => st === "running" || st === "waiting_approval" || st === "paused";
+  const currentRun = options.activeRunId ? runs.find((r) => r.id === options.activeRunId && r.workspace_id === workspaceId) ?? null : null;
+  const targetRun =
+    currentRun && isControllable(currentRun.status)
+      ? currentRun
+      : runs.find((r) => r.workspace_id === workspaceId && isControllable(r.status)) ?? null;
+  if (!targetRun || normalizeExecutionMode(targetRun.execution_mode) === normalized) {
+    return { workspaces: nextWorkspaces, runs, syncedRunChange: null };
+  }
+  const syncedRunChange = applyOfflineUpdateRunExecutionMode(targetRun.id, normalized, runs);
+  return { workspaces: nextWorkspaces, runs: syncedRunChange.runs, syncedRunChange };
 }
