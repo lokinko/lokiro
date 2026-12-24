@@ -132,7 +132,13 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
     [kindFilter, statusFilteredItems]
   );
   const pendingCompletionItems = useMemo(
-    () => items.filter((a) => a.status === "pending" && a.kind === "task_completion"),
+    () =>
+      items.filter(
+        (a) =>
+          a.status === "pending" &&
+          a.kind === "task_completion" &&
+          !extractDialogueEscalationInfo(a).isDialogueEscalation
+      ),
     [items]
   );
 
@@ -796,7 +802,7 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                           if (busyId === app.id || batchApproving) return;
                           e.preventDefault();
                           const defaultAction =
-                            dialogueEscalation.isDialogueEscalation && (notes[app.id]?.trim().length ?? 0) > 0
+                            dialogueEscalation.isDialogueEscalation
                               ? "continue"
                               : e.shiftKey
                               ? "continue"
@@ -852,19 +858,17 @@ export function ApprovalsView({ store }: ApprovalsViewProps) {
                             ? t("补充并继续同窗执行", "Reply & Continue in Same Window")
                             : t("补充内容继续推进", "Supplement & Continue")}
                         </button>
-                        <button
-                          type="button"
-                          disabled={busyId === app.id || batchApproving}
-                          onClick={() => void handleResolve(app, "approved")}
-                          className={
-                            dialogueEscalation.isDialogueEscalation
-                              ? "inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:border-emerald-500/40 dark:text-emerald-300"
-                              : "inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
-                          }
-                        >
-                          <Check className="h-3.5 w-3.5" />
-                          {t("批准", "Approve")}
-                        </button>
+                        {!dialogueEscalation.isDialogueEscalation && (
+                          <button
+                            type="button"
+                            disabled={busyId === app.id || batchApproving}
+                            onClick={() => void handleResolve(app, "approved")}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                            {t("批准", "Approve")}
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>

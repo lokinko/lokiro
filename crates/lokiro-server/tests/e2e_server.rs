@@ -2197,7 +2197,7 @@ async fn restart_recovers_interrupted_decomposition_reattaches_conversation_and_
         let store = Store::connect_path(&db_path).await.unwrap();
         let now = Utc::now();
         store.create_workspace(Workspace {
-                id: ws_id.to_string(), name: "Recover Decomp".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+                id: ws_id.to_string(), name: "Recover Decomp".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: lokiro_core::ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
             }).await.unwrap();
         let mut parent = mk_task_node(parent_id, ws_id, "Parent Goal", TaskStatus::Ready, IsolationMode::SharedLock);
         parent.description = "Decompose cleanly".into(); parent.approval_policy = lokiro_core::ApprovalPolicy::None;
@@ -2271,7 +2271,7 @@ async fn restart_preserves_pending_worktree_merge_across_approval() {
         let now = Utc::now();
         store.create_workspace(Workspace {
                 id: ws_id.to_string(), name: "Recover Worktree".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None,
-                default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+                default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: lokiro_core::ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
             }).await.unwrap();
         store.register_agent(mk_agent_info("ag-wt-1", ws_id, "Worker", AgentProvider::Mock, AgentTransport::InProcess)).await.unwrap();
         let mut task = mk_task_node(task_id, ws_id, "WT Task", TaskStatus::Ready, IsolationMode::GitWorktree);
@@ -2339,7 +2339,7 @@ async fn restart_recovers_interrupted_step_and_respects_retry_cap() {
     let task_id = "task-cap-1";
     let now = Utc::now();
     srv.state.store.create_workspace(Workspace {
-            id: ws_id.to_string(), name: "Recover Step Cap".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+            id: ws_id.to_string(), name: "Recover Step Cap".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: lokiro_core::ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
         }).await.unwrap();
     srv.state.store.register_agent(mk_agent_info("ag-cap-1", ws_id, "MCP Worker", AgentProvider::Claude, AgentTransport::McpStreamableHttp)).await.unwrap();
     let mut task = mk_task_node(task_id, ws_id, "Interrupted Step", TaskStatus::Ready, IsolationMode::SharedLock);
@@ -3221,7 +3221,7 @@ async fn delete_parent_task_cascades_children_and_cleans_runtime_resources() {
     let now = Utc::now();
     let ws_id = "ws-e2e-cascade";
     store.create_workspace(Workspace {
-            id: ws_id.to_string(), name: "Cascade Delete E2E".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+            id: ws_id.to_string(), name: "Cascade Delete E2E".to_string(), root_path: repo_dir.to_string_lossy().to_string(), description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: lokiro_core::ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
         }).await.unwrap();
     store.register_agent(mk_agent_info("ag-e2e-child", ws_id, "Child Worker", AgentProvider::Codex, AgentTransport::McpStreamableHttp)).await.unwrap();
     let make_node = |id: &str, parent_task_id: Option<&str>, scope: &[&str]| {

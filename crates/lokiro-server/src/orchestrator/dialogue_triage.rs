@@ -1,11 +1,10 @@
-//! Sequential single-window execution mode bridge and post-turn dialogue triage engine.
+//! Sequential single-window execution mode persistence helpers and post-turn dialogue triage engine.
 //!
 //! Responsibilities:
-//! 1. **Execution Mode Bridge** (`sequential_single_window` default | `parallel`):
-//!    Provides durable workspace/run execution mode resolution backed by `AppState` caches,
-//!    `shared_sessions` metadata records, and `audit_events` so `lokiro-server` compiles and
-//!    operates independently before sibling task `8ae21052` merges `lokiro-core`/`lokiro-store`
-//!    schema columns. Every swap point is tagged with `PARENT_ROLLUP_SWAP`.
+//! 1. **Execution Mode Resolution & Persistence** (`sequential_single_window` default | `parallel`):
+//!    Reads and updates authoritative `workspaces.default_execution_mode` and
+//!    `workflow_runs.execution_mode` columns via `lokiro-store` (migration `0015`) while keeping
+//!    `AppState` caches synchronized.
 //! 2. **Dialogue Signal Extraction & Triage Engine**:
 //!    After a live step executes (and before `reconcile_task_outcome`), inspects `outcome.summary`,
 //!    `raw_output["assistant_text"]`, `raw_output["waiting_for_user"]`, and `diff_summary` to
@@ -19,97 +18,53 @@
 
 use super::*;
 
-/// Maximum number of automatic same-window clarification replies per task before escalating to human.
-pub const MAX_CLARIFICATION_ROUNDS: usize = 2;
+pub use lokiro_core::DialogueTriageAction;
 
-const EXEC_MODE_META_PARENT_KEY: &str = "__execution_mode__";
+/// Maximum number of automatic same-window clarification replies per task before escalating to human.
+pub const MAX_CLARIFICATION_ROUNDS: usize = lokiro_core::MAX_CLARIFICATION_ROUNDS as usize;
+
 const MAX_EXTRACTED_SIGNALS: usize = 6;
 const MAX_SIGNAL_CHARS: usize = 280;
 const MAX_PENDING_INCREMENTAL_NOTES: usize = 16;
 
 // =============================================================================
-// Execution Mode Resolution & Durable Persistence Bridge
+// Execution Mode Resolution & Durable Store Persistence
 // =============================================================================
 
-fn workspace_exec_mode_scope(workspace_id: &str) -> String {
-    format!("meta:ws:{workspace_id}")
-}
-
-fn run_exec_mode_scope(run_id: &str) -> String {
-    format!("meta:run:{run_id}")
-}
-
-async fn save_mode_bridge_record(store: &lokiro_store::Store, scope_key: &str, mode: ExecutionMode) {
-    let _ = store
-        .upsert_shared_session(SharedSessionRecord {
-            scope_key: scope_key.to_string(),
-            parent_task_id: EXEC_MODE_META_PARENT_KEY.to_string(),
-            conversation_id: mode.as_str().to_string(),
-            provider: AgentProvider::Custom,
-            transport: AgentTransport::InProcess,
-            model: None,
-            turns_json: json!({ "execution_mode": mode.as_str() }),
-            updated_at: Utc::now(),
-        })
-        .await;
-}
-
-async fn load_mode_bridge_record(store: &lokiro_store::Store, scope_key: &str) -> Option<ExecutionMode> {
-    let rec = store
-        .get_shared_session(scope_key, EXEC_MODE_META_PARENT_KEY)
-        .await
-        .ok()
-        .flatten()?;
-    rec.turns_json
-        .get("execution_mode")
-        .and_then(Value::as_str)
-        .or(Some(rec.conversation_id.as_str()))
-        .and_then(|s| s.parse::<ExecutionMode>().ok())
-}
-
-/// Resolves the default [`ExecutionMode`] configured for `workspace_id`.
-///
-/// Defaults to [`ExecutionMode::SequentialSingleWindow`] when unset.
-///
-/// PARENT_ROLLUP_SWAP: Read `store.get_workspace(workspace_id)?.default_execution_mode` once `8ae21052` merges.
+/// Resolves the default [`ExecutionMode`] configured for `workspace_id` from SQLite
+/// (`workspaces.default_execution_mode`), defaulting to [`ExecutionMode::SequentialSingleWindow`].
 pub async fn resolve_workspace_execution_mode(state: &AppState, workspace_id: &str) -> ExecutionMode {
-    if let Some(cached) = state.get_workspace_execution_mode_cached(workspace_id).await {
-        return cached;
+    if let Ok(ws) = state.store.get_workspace(workspace_id).await {
+        state.set_workspace_execution_mode(workspace_id, ws.default_execution_mode).await;
+        return ws.default_execution_mode;
     }
-    if let Some(persisted) = load_mode_bridge_record(&state.store, &workspace_exec_mode_scope(workspace_id)).await {
-        state.set_workspace_execution_mode(workspace_id, persisted).await;
-        return persisted;
-    }
-    if let Ok(events) = state
-        .store
-        .list_latest_timeline(workspace_id, None, None, Some("workspace.execution_mode_changed"), Some(10))
+    state
+        .get_workspace_execution_mode_cached(workspace_id)
         .await
-        && let Some(mode) = events.iter().rev().find_map(|ev| {
-            ev.payload
-                .get("default_execution_mode")
-                .or_else(|| ev.payload.get("execution_mode"))
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<ExecutionMode>().ok())
-        })
-    {
-        state.set_workspace_execution_mode(workspace_id, mode).await;
-        return mode;
-    }
-    ExecutionMode::SequentialSingleWindow
+        .unwrap_or(ExecutionMode::SequentialSingleWindow)
 }
 
-/// Persists a workspace's default [`ExecutionMode`] in memory and durable bridge storage.
-///
-/// PARENT_ROLLUP_SWAP: Persist directly on `workspaces.default_execution_mode` once `8ae21052` merges.
+/// Persists a workspace's default [`ExecutionMode`] on `workspaces.default_execution_mode`,
+/// updates the in-memory cache, and optionally appends a `workspace.execution_mode_changed` audit event.
 pub async fn persist_workspace_execution_mode(
     state: &AppState,
     workspace_id: &str,
     mode: ExecutionMode,
     actor: Option<&str>,
-) {
+) -> Option<lokiro_core::Workspace> {
     let prev = resolve_workspace_execution_mode(state, workspace_id).await;
+    let updated = state
+        .store
+        .update_workspace(
+            workspace_id,
+            lokiro_store::WorkspaceUpdatePatch {
+                default_execution_mode: Some(mode),
+                ..Default::default()
+            },
+        )
+        .await
+        .ok();
     state.set_workspace_execution_mode(workspace_id, mode).await;
-    save_mode_bridge_record(&state.store, &workspace_exec_mode_scope(workspace_id), mode).await;
     if let Some(actor_name) = actor
         && prev != mode
     {
@@ -129,100 +84,52 @@ pub async fn persist_workspace_execution_mode(
             )
             .await;
     }
+    updated
 }
 
-/// Initializes a newly started run's [`ExecutionMode`] in memory and durable bridge storage.
-///
-/// PARENT_ROLLUP_SWAP: Pass `execution_mode` inside `StartRunOptions` once `8ae21052` merges.
+/// Synchronizes a newly started run's [`ExecutionMode`] into the in-memory cache
+/// (the durable column `workflow_runs.execution_mode` is written atomically by `start_run_with_options`).
 pub async fn initialize_run_execution_mode(
     state: &AppState,
-    workspace_id: &str,
+    _workspace_id: &str,
     run_id: &str,
     mode: ExecutionMode,
 ) {
-    let _ = workspace_id;
     state.set_run_execution_mode(run_id, mode).await;
-    save_mode_bridge_record(&state.store, &run_exec_mode_scope(run_id), mode).await;
 }
 
-/// Resolves the effective [`ExecutionMode`] for `run_id`, falling back to the workspace default
-/// and finally [`ExecutionMode::SequentialSingleWindow`].
-///
-/// PARENT_ROLLUP_SWAP: Read `run.execution_mode` directly from `workflow_runs` once `8ae21052` merges.
+/// Resolves the effective [`ExecutionMode`] for `run_id` directly from SQLite
+/// (`workflow_runs.execution_mode`), falling back to cache or workspace default.
 pub async fn resolve_run_execution_mode(
     state: &AppState,
     workspace_id: &str,
     run_id: &str,
 ) -> ExecutionMode {
+    if let Ok(run) = state.store.get_run(run_id).await {
+        state.set_run_execution_mode(run_id, run.execution_mode).await;
+        return run.execution_mode;
+    }
     if let Some(cached) = state.get_run_execution_mode_cached(run_id).await {
         return cached;
-    }
-    if let Some(persisted) = load_mode_bridge_record(&state.store, &run_exec_mode_scope(run_id)).await {
-        state.set_run_execution_mode(run_id, persisted).await;
-        return persisted;
-    }
-    if let Ok(events) = state
-        .store
-        .list_latest_timeline(workspace_id, Some(run_id), None, Some("run.execution_mode_changed"), Some(10))
-        .await
-        && let Some(mode) = events.iter().rev().find_map(|ev| {
-            ev.payload
-                .get("execution_mode")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<ExecutionMode>().ok())
-        })
-    {
-        state.set_run_execution_mode(run_id, mode).await;
-        return mode;
     }
     resolve_workspace_execution_mode(state, workspace_id).await
 }
 
-/// Updates an active run's [`ExecutionMode`], persists it durably, and emits
-/// `run.execution_mode_changed` (which streams immediately to WebSocket subscribers).
-///
-/// PARENT_ROLLUP_SWAP: Delegate to `store.update_run_execution_mode` once `8ae21052` merges.
+/// Updates an active run's [`ExecutionMode`] durably via [`lokiro_store::Store::update_run_execution_mode`]
+/// (which enforces 409 Conflict on terminal runs and emits `run.execution_mode_changed`) and
+/// synchronizes the in-memory cache.
 pub async fn update_run_execution_mode_persisted(
     state: &AppState,
     run_id: &str,
     execution_mode: ExecutionMode,
     actor: &str,
 ) -> LokiroResult<(lokiro_core::WorkflowRun, ExecutionMode)> {
-    let run = state.store.get_run(run_id).await?;
-    if matches!(
-        run.status,
-        lokiro_core::RunStatus::Completed
-            | lokiro_core::RunStatus::Failed
-            | lokiro_core::RunStatus::Cancelled
-    ) {
-        return Err(LokiroError::Conflict(format!(
-            "workflow run '{run_id}' is already {:?} and its execution_mode cannot be changed",
-            run.status
-        )));
-    }
-    let previous = resolve_run_execution_mode(state, &run.workspace_id, run_id).await;
-    state.set_run_execution_mode(run_id, execution_mode).await;
-    save_mode_bridge_record(&state.store, &run_exec_mode_scope(run_id), execution_mode).await;
-
-    if previous != execution_mode {
-        let _ = state
-            .store
-            .append_audit_event(
-                &run.workspace_id,
-                Some(run_id),
-                None,
-                None,
-                "run.execution_mode_changed",
-                actor,
-                json!({
-                    "execution_mode": execution_mode,
-                    "previous_execution_mode": previous,
-                }),
-            )
-            .await?;
-    }
-
-    Ok((run, execution_mode))
+    let updated = state
+        .store
+        .update_run_execution_mode(run_id, execution_mode, actor)
+        .await?;
+    state.set_run_execution_mode(run_id, updated.execution_mode).await;
+    Ok((updated, execution_mode))
 }
 
 /// Returns `true` if `approval` is a structured HITL dialogue escalation created by [`escalate_step_dialogue_to_human`].
@@ -304,34 +211,7 @@ impl DialogueSignalExtraction {
     }
 }
 
-/// Five structured post-turn dialogue triage actions.
-///
-/// PARENT_ROLLUP_SWAP: Replace with `lokiro_core::DialogueTriageAction` once `8ae21052` merges.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DialogueTriageAction {
-    ProceedAsIs,
-    AnswerInSameWindow,
-    AppendIncrementalContext,
-    AdjustNextTaskContent,
-    EscalateToHuman,
-}
-
-impl DialogueTriageAction {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ProceedAsIs => "proceed_as_is",
-            Self::AnswerInSameWindow => "answer_in_same_window",
-            Self::AppendIncrementalContext => "append_incremental_context",
-            Self::AdjustNextTaskContent => "adjust_next_task_content",
-            Self::EscalateToHuman => "escalate_to_human",
-        }
-    }
-}
-
 /// Structured output returned by [`evaluate_step_dialogue_triage`].
-///
-/// PARENT_ROLLUP_SWAP: Align with `lokiro_core::DialogueTriageDecision` once `8ae21052` merges.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DialogueTriageDecision {
     pub action: DialogueTriageAction,
@@ -584,6 +464,7 @@ pub fn extract_dialogue_signals(
         .and_then(|v| {
             v.get("run_state")
                 .and_then(Value::as_str)
+                .or_else(|| v.get("waiting_run_state").and_then(Value::as_str))
                 .or_else(|| {
                     v.get("conversation")
                         .and_then(|c| c.get("state"))
@@ -1750,10 +1631,14 @@ pub(super) async fn apply_incremental_context_notes(
             json!({
                 "source_task_id": source_task.id,
                 "source_task_title": source_task.title,
+                "target_task_id": next_task.map(|t| t.id.as_str()),
                 "target_next_task_id": next_task.map(|t| t.id.as_str()),
                 "conversation_id": conversation_id,
+                "single_window_conversation_id": conversation_id,
+                "note": new_notes.iter().map(|n| n.note.as_str()).collect::<Vec<_>>().join("; "),
                 "notes": new_notes,
                 "rationale": decision.rationale,
+                "reason": decision.rationale,
                 "evaluated_by": decision.evaluated_by,
             }),
         )
@@ -1843,6 +1728,7 @@ pub(super) async fn apply_next_task_content_adjustment(
         "conversation_id": conversation_id,
         "evaluated_by": decision.evaluated_by,
         "adjusted_at": now_str,
+        "created_at": now_str,
     });
     adjustments.push(adjustment_entry.clone());
     map.insert("dialogue_adjustments".to_string(), Value::Array(adjustments));
@@ -1985,11 +1871,18 @@ pub(super) async fn escalate_step_dialogue_to_human(
         title: format!("Dialogue Clarification Required: '{}'", compact_readable_title(&task.title, 36)),
         description: description.clone(),
         payload: json!({
+            "source": "dialogue_triage",
+            "event_type": "dialogue.escalated",
             "dialogue_escalation": true,
+            "dialogue_escalated": true,
             "questions": decision.detected_questions,
             "supplemental_details": decision.supplemental_details,
             "escalation_reason": reason,
+            "reason": reason,
+            "context_summary": outcome_summary,
             "conversation_id": conversation_id,
+            "single_window_conversation_id": conversation_id,
+            "clarification_round": clarification_rounds,
             "clarification_rounds": clarification_rounds,
             "max_clarification_rounds": MAX_CLARIFICATION_ROUNDS,
             "handoff_summary": outcome_summary,
@@ -2070,8 +1963,11 @@ pub(super) async fn escalate_step_dialogue_to_human(
                 "task_id": task.id,
                 "task_title": task.title,
                 "conversation_id": conversation_id,
+                "single_window_conversation_id": conversation_id,
                 "questions": decision.detected_questions,
                 "reason": reason,
+                "summary": outcome_summary,
+                "clarification_round": clarification_rounds,
                 "clarification_rounds": clarification_rounds,
                 "max_clarification_rounds": MAX_CLARIFICATION_ROUNDS,
                 "evaluated_by": decision.evaluated_by,

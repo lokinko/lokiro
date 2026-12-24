@@ -3494,6 +3494,7 @@ fn find_binary_in_path_caches_and_invalidates_on_path_change() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn windows_pathext_precedence_resolved_command_and_codex_v2_discovery_parsers() {
     use lokiro_runtime::find_binary_in_path;
 

@@ -118,11 +118,13 @@ export function parseTaskDialogueAdjustments(metadata?: TaskMetadata | null): Di
     const obj = raw as Record<string, unknown>;
     const prevDesc =
       readTrimmedStr(obj.previous_description) ??
+      readTrimmedStr(obj.previous_content) ??
       readTrimmedStr(obj.original_description) ??
       readTrimmedStr(obj.before_description) ??
       null;
     const nextDesc =
       readTrimmedStr(obj.adjusted_description) ??
+      readTrimmedStr(obj.adjusted_content) ??
       readTrimmedStr(obj.new_description) ??
       readTrimmedStr(obj.after_description) ??
       readTrimmedStr(obj.description) ??
@@ -149,7 +151,7 @@ export function parseTaskDialogueAdjustments(metadata?: TaskMetadata | null): Di
       rationale: readTrimmedStr(obj.rationale) ?? reason,
       summary,
       ...(adjustedFields.length > 0 ? { adjusted_fields: adjustedFields } : {}),
-      created_at: readTrimmedStr(obj.created_at),
+      created_at: readTrimmedStr(obj.created_at) ?? readTrimmedStr(obj.adjusted_at),
       actor: readTrimmedStr(obj.actor) ?? null,
     });
   }
@@ -222,6 +224,7 @@ export function extractDialogueEscalationInfo(
   );
 
   const isExplicitDialogue =
+    payload.dialogue_escalation === true ||
     payload.dialogue_escalated === true ||
     eventType === "dialogue.escalated" ||
     source === "dialogue_triage" ||
@@ -237,7 +240,7 @@ export function extractDialogueEscalationInfo(
     readTrimmedStr(payload.dialogue_summary) ??
     readTrimmedStr(payload.conversation_summary) ??
     readTrimmedStr(payload.summary) ??
-    (isExplicitDialogue ? readTrimmedStr(app.description) : undefined) ??
+    (isExplicitDialogue ? readTrimmedStr(payload.handoff_summary) ?? readTrimmedStr(app.description) : undefined) ??
     null;
 
   const conversationId =
@@ -254,6 +257,8 @@ export function extractDialogueEscalationInfo(
   const clarificationRound =
     typeof payload.clarification_round === "number"
       ? payload.clarification_round
+      : typeof payload.clarification_rounds === "number"
+      ? payload.clarification_rounds
       : typeof payload.round === "number"
       ? payload.round
       : null;
@@ -284,6 +289,7 @@ export function parseDialogueEventSummary(ev: AuditEvent): DialogueTriageEventSu
   const sourceTaskId = readTrimmedStr(payload.source_task_id) ?? ev.task_id ?? readTrimmedStr(payload.task_id) ?? null;
   const targetTaskId =
     readTrimmedStr(payload.target_task_id) ??
+    readTrimmedStr(payload.target_next_task_id) ??
     readTrimmedStr(payload.next_task_id) ??
     ev.task_id ??
     readTrimmedStr(payload.task_id) ??
@@ -303,12 +309,31 @@ export function parseDialogueEventSummary(ev: AuditEvent): DialogueTriageEventSu
   const reason = readTrimmedStr(payload.reason) ?? readTrimmedStr(payload.rationale) ?? null;
   const summary = readTrimmedStr(payload.summary) ?? readTrimmedStr(payload.context_summary) ?? readTrimmedStr(payload.message) ?? null;
   const reply = readTrimmedStr(payload.reply) ?? readTrimmedStr(payload.answer) ?? readTrimmedStr(payload.clarification_reply) ?? null;
+  const arrayNotesText = Array.isArray(payload.notes)
+    ? payload.notes
+        .map((item) => {
+          if (typeof item === "string") return item.trim();
+          if (item && typeof item === "object") {
+            const obj = item as Record<string, unknown>;
+            return (
+              readTrimmedStr(obj.note) ??
+              readTrimmedStr(obj.content) ??
+              readTrimmedStr(obj.text) ??
+              readTrimmedStr(obj.summary) ??
+              ""
+            );
+          }
+          return "";
+        })
+        .filter((s) => s.length > 0)
+        .join("; ")
+    : "";
   const note =
     readTrimmedStr(payload.note) ??
     readTrimmedStr(payload.content) ??
     readTrimmedStr(payload.incremental_context) ??
     readTrimmedStr(payload.context) ??
-    null;
+    (arrayNotesText.length > 0 ? arrayNotesText : null);
   const previousDescription =
     readTrimmedStr(payload.original_description) ??
     readTrimmedStr(payload.previous_description) ??
@@ -324,6 +349,8 @@ export function parseDialogueEventSummary(ev: AuditEvent): DialogueTriageEventSu
   const clarificationRound =
     typeof payload.clarification_round === "number"
       ? payload.clarification_round
+      : typeof payload.clarification_rounds === "number"
+      ? payload.clarification_rounds
       : typeof payload.round === "number"
       ? payload.round
       : null;
@@ -349,4 +376,82 @@ export function parseDialogueEventSummary(ev: AuditEvent): DialogueTriageEventSu
     actor: ev.actor,
     created_at: ev.created_at,
   };
+}
+
+export function parseDialogueEventNotes(
+  ev: AuditEvent,
+  dlg: DialogueTriageEventSummary,
+  fallbackTargetTaskId?: string | null,
+  fallbackConversationId?: string | null
+): IncrementalDialogueNote[] {
+  const payload = (ev.payload ?? {}) as Record<string, unknown>;
+  const targetTaskId = fallbackTargetTaskId ?? dlg.target_task_id ?? null;
+  const convId = dlg.conversation_id ?? fallbackConversationId ?? null;
+  const sourceTitle = readTrimmedStr(payload.source_task_title) ?? null;
+
+  if (Array.isArray(payload.notes) && payload.notes.length > 0) {
+    const parsed: IncrementalDialogueNote[] = [];
+    for (const raw of payload.notes as unknown[]) {
+      if (typeof raw === "string") {
+        const content = raw.trim();
+        if (content) {
+          parsed.push({
+            id: `${ev.id}:${parsed.length}`,
+            source_task_id: dlg.source_task_id,
+            source_task_title: sourceTitle,
+            target_task_id: targetTaskId,
+            conversation_id: convId,
+            content,
+            reason: dlg.reason,
+            summary: dlg.summary,
+            questions: dlg.questions,
+            created_at: ev.created_at,
+            actor: ev.actor,
+          });
+        }
+        continue;
+      }
+      if (!raw || typeof raw !== "object") continue;
+      const obj = raw as Record<string, unknown>;
+      const content =
+        readTrimmedStr(obj.content) ??
+        readTrimmedStr(obj.note) ??
+        readTrimmedStr(obj.incremental_context) ??
+        readTrimmedStr(obj.text) ??
+        readTrimmedStr(obj.summary);
+      if (!content) continue;
+      parsed.push({
+        id: readTrimmedStr(obj.id) ?? `${ev.id}:${parsed.length}`,
+        source_task_id: readTrimmedStr(obj.source_task_id) ?? dlg.source_task_id,
+        source_task_title: readTrimmedStr(obj.source_task_title) ?? sourceTitle,
+        target_task_id: readTrimmedStr(obj.target_task_id) ?? targetTaskId,
+        conversation_id: readTrimmedStr(obj.conversation_id) ?? convId,
+        content,
+        reason: readTrimmedStr(obj.reason) ?? readTrimmedStr(obj.rationale) ?? dlg.reason,
+        summary: readTrimmedStr(obj.summary) ?? dlg.summary,
+        questions: dlg.questions,
+        created_at: readTrimmedStr(obj.created_at) ?? ev.created_at,
+        actor: readTrimmedStr(obj.actor) ?? ev.actor,
+      });
+    }
+    if (parsed.length > 0) return parsed;
+  }
+
+  const content = dlg.note ?? dlg.summary ?? dlg.reason ?? "";
+  if (!content) return [];
+  return [
+    {
+      id: ev.id,
+      source_task_id: dlg.source_task_id,
+      source_task_title: sourceTitle,
+      target_task_id: targetTaskId,
+      conversation_id: convId,
+      content,
+      reason: dlg.reason,
+      summary: dlg.summary,
+      questions: dlg.questions,
+      created_at: ev.created_at,
+      actor: ev.actor,
+    },
+  ];
 }

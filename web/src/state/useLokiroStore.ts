@@ -1090,6 +1090,15 @@ export function useLokiroStore() {
             ? tr(`运行 #${ev.run_id.slice(0, 8)} 已切换为 Turbo 自动评审合并模式。`, `Run #${ev.run_id.slice(0, 8)} switched to Turbo auto-review & merge mode.`)
             : tr(`运行 #${ev.run_id.slice(0, 8)} 已切回默认人工评审模式。`, `Run #${ev.run_id.slice(0, 8)} switched to Default human-review mode.`)
         );
+      } else if (et === "workspace.execution_mode_changed" && ev.workspace_id) {
+        const nextWsExecMode = normalizeExecutionMode(
+          ev.payload?.default_execution_mode ?? ev.payload?.execution_mode
+        );
+        setWorkspaces((prev) =>
+          prev.map((w) =>
+            w.id === ev.workspace_id ? { ...w, default_execution_mode: nextWsExecMode } : w
+          )
+        );
       } else if (et === "run.execution_mode_changed" && ev.run_id) {
         const nextExecMode = normalizeExecutionMode(ev.payload?.execution_mode);
         setRuns((prev) => prev.map((r) => (r.id === ev.run_id ? { ...r, execution_mode: nextExecMode } : r)));
@@ -1109,7 +1118,12 @@ export function useLokiroStore() {
           )
         );
       } else if (et === "dialogue.task_adjusted") {
-        const reason = typeof ev.payload?.reason === "string" ? ev.payload.reason : "";
+        const reason =
+          typeof ev.payload?.reason === "string"
+            ? ev.payload.reason
+            : typeof ev.payload?.rationale === "string"
+            ? ev.payload.rationale
+            : "";
         notify(
           "info",
           tr(

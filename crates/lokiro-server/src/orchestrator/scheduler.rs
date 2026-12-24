@@ -1400,6 +1400,7 @@ async fn start_scheduled_workflow_run(
     }
 
     let run_mode = schedule.run_mode.unwrap_or(prepared.workspace.default_run_mode);
+    let execution_mode = prepared.workspace.default_execution_mode;
     let started = state
         .store
         .start_run_with_options(
@@ -1410,6 +1411,7 @@ async fn start_scheduled_workflow_run(
                 resume_from_checkpoint: false,
                 supersede_active_runs: false,
                 run_mode,
+                execution_mode,
             },
         )
         .await?;
@@ -1417,6 +1419,7 @@ async fn start_scheduled_workflow_run(
 
     let is_turbo = run.run_mode == RunMode::Turbo;
     state.set_run_turbo_mode(&run.id, is_turbo).await;
+    state.set_run_execution_mode(&run.id, run.execution_mode).await;
     state.reconcile_workspace_leases(&task.workspace_id).await;
 
     // Persist RunRuntimeState with `RunDispatchMode::None` initially so `task.updated` audit events

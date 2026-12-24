@@ -1720,10 +1720,28 @@ async fn execute_live_step_with_session_and_binding(
         let mut exec_metadata = task.metadata.clone();
         let resolved_ws_root =
             enrich_workspace_exec_metadata(state, &mut exec_metadata, workspace_id, workspace_root).await;
+        let previous_working_dir = if is_sequential
+            && let Some(prev_tid) = compatible_session
+                .as_ref()
+                .and_then(|s| s.window_task_sequence.last())
+                .filter(|prev| prev.as_str() != task_id)
+            && let Ok(steps) = state.store.list_run_steps(run_id).await
+        {
+            steps
+                .into_iter()
+                .find(|s| s.task_id == *prev_tid)
+                .and_then(|s| s.worktree_path)
+                .filter(|p| !p.trim().is_empty() && Path::new(p) != working_dir.as_path())
+        } else {
+            None
+        };
         if let Some(obj) = exec_metadata.as_object_mut() {
             obj.insert("fallback_full_prompt".to_string(), json!(prompt_bundle.fallback_full_prompt));
             if is_sequential && binding.transport == AgentTransport::AntigravityConversation {
-                obj.insert("capture_waiting_for_user".to_string(), json!(true));
+                obj.insert(lokiro_core::METADATA_CAPTURE_WAITING_FOR_USER.to_string(), json!(true));
+            }
+            if let Some(ref prev_dir) = previous_working_dir {
+                obj.insert(lokiro_core::METADATA_PREVIOUS_WORKING_DIR.to_string(), json!(prev_dir));
             }
             if let Some(ref sess) = compatible_session {
                 obj.insert("single_window_conversation_id".to_string(), json!(sess.conversation_id));
@@ -1743,9 +1761,22 @@ async fn execute_live_step_with_session_and_binding(
             TelemetryRelayContext { transport: binding.transport, shared: runtime_telemetry.clone(), sync_agent_metadata: true, job_ids: vec![step_job.id.clone()] }, inherited_from_parent, events_rx,
         );
 
+        let same_task_owns_session = |sid: &str| {
+            !is_sequential
+                || session_strategy == "task_resume"
+                || compatible_session
+                    .as_ref()
+                    .is_some_and(|s| s.window_task_sequence.last().map(String::as_str) == Some(task_id))
+                || task
+                    .metadata
+                    .get("single_window_conversation_id")
+                    .and_then(Value::as_str)
+                    == Some(sid)
+        };
         let reattach_ag_conv = if is_first_turn
             && binding.transport == AgentTransport::AntigravityConversation
             && let Some(SessionContinuation::Resume { ref session_id }) = session_continuation
+            && same_task_owns_session(session_id)
             && let Some(ag) = resolve_antigravity_adapter_for_recovery(state).await
             && let Ok(conv) = ag.get_conversation(session_id).await
             && extract_conversation_state_and_summary(&conv).0 == "RUN_STATE_RUNNING"
@@ -1771,7 +1802,7 @@ async fn execute_live_step_with_session_and_binding(
 
         let exec_result = if let Some((ag, prior_cid)) = reattach_ag_conv {
             let _ = state.store.report_task_progress(workspace_id, Some(run_id), task_id, &agent_id, Some(20), &format!("Re-attaching to running Antigravity conversation {prior_cid}")).await;
-            ag.attach_and_wait(turn_step_id.clone(), task_id.to_string(), prior_cid, binding.telemetry.effective_model.clone(), events_tx).await
+            ag.attach_and_wait_with_options(turn_step_id.clone(), task_id.to_string(), prior_cid, binding.telemetry.effective_model.clone(), is_sequential, events_tx).await
         } else {
             adapter.execute(ctx, events_tx).await
         };

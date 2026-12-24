@@ -25,6 +25,11 @@ export type RunMode = "default" | "turbo";
 export type ExecutionMode = "sequential_single_window" | "parallel";
 
 export type DialogueTriageAction =
+  | "proceed_as_is"
+  | "answer_in_same_window"
+  | "append_incremental_context"
+  | "adjust_next_task_content"
+  | "escalate_to_human"
   | "continue"
   | "reply_in_window"
   | "append_context"

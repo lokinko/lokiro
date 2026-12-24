@@ -583,7 +583,10 @@ pub(super) async fn build_live_task_prompt_parts(
                         .and_then(Value::as_str)
                         .unwrap_or("previous turn")
                         .to_string();
-                    let txt = obj.get("note").and_then(Value::as_str);
+                    let txt = obj
+                        .get("note")
+                        .or_else(|| obj.get("content"))
+                        .and_then(Value::as_str);
                     (nid, src, txt)
                 }
                 _ => (None, String::new(), None),
@@ -1039,6 +1042,7 @@ mod tests {
             description: None,
             default_isolation: IsolationMode::GitWorktree,
             default_run_mode: lokiro_core::RunMode::Default,
+            default_execution_mode: lokiro_core::ExecutionMode::default(),
             antigravity_project_id: None,
             created_at: now,
             updated_at: now,
@@ -1101,6 +1105,7 @@ mod tests {
             description: None,
             default_isolation: IsolationMode::GitWorktree,
             default_run_mode: lokiro_core::RunMode::Default,
+            default_execution_mode: lokiro_core::ExecutionMode::default(),
             antigravity_project_id: None,
             created_at: now,
             updated_at: now,

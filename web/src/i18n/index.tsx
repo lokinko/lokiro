@@ -103,20 +103,25 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const dialogueActionLabel = (action?: DialogueTriageAction | null): string => {
     const norm = typeof action === "string" ? action.trim().toLowerCase() : "";
     switch (norm) {
+      case "answer_in_same_window":
       case "reply_in_window":
       case "reply_clarification":
         return t("同窗自动答复", "Auto-Reply in Window");
+      case "append_incremental_context":
       case "append_context":
       case "append_context_next":
       case "append_next_context":
         return t("增量补充至下步", "Append Context to Next");
+      case "adjust_next_task_content":
       case "adjust_next_task":
       case "adjust_task":
       case "adjust_content":
         return t("调整下步任务内容", "Adjust Next Task");
+      case "escalate_to_human":
       case "escalate_human":
       case "escalate":
         return t("升级人工澄清", "Escalate to Human");
+      case "proceed_as_is":
       case "continue":
       case "continue_next":
       case "proceed":

@@ -528,14 +528,14 @@ async fn probe_codex_via_app_server(
         };
         match frame {
             JsonRpcFrame::Response { id, result, error } => {
-                if id == Value::from(account_req_id) {
+                if id == account_req_id {
                     if error.is_none()
                         && let Some(ref res) = result
                     {
                         subscription = Some(parse_codex_account_response(res));
                     }
                     account_done = true;
-                } else if id == Value::from(models_req_id) {
+                } else if id == models_req_id {
                     if error.is_none()
                         && let Some(ref res) = result
                     {

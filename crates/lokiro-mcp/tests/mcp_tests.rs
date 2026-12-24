@@ -37,7 +37,7 @@ async fn setup_workspace(store: &Store, root_path: &str) -> Workspace {
     let now = Utc::now();
     let ws = Workspace {
         id: format!("ws-{}", Uuid::new_v4()), name: "Lokiro Test Workspace".to_string(), root_path: root_path.to_string(), description: Some("Test workspace".to_string()),
-        default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+        default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: lokiro_core::ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
     };
     store.create_workspace(ws).await.expect("create workspace")
 }

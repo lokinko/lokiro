@@ -633,3 +633,96 @@ test("offline demo snapshot & execution mode switching helpers update workspace 
     /finished run/i
   );
 });
+
+test("cross-stack backend payload contracts: dialogue_escalation, clarification_rounds, target_next_task_id, notes[], adjusted_at", () => {
+  // 1. Exact legacy/canonical backend approval payload from dialogue_triage.rs (kind=task_completion, dialogue_escalation=true, clarification_rounds plural)
+  const esc = extractDialogueEscalationInfo({
+    kind: "task_completion",
+    title: "Dialogue Clarification Required: 'Backend API'",
+    description: "Model requested clarification...",
+    payload: {
+      dialogue_escalation: true,
+      questions: ["Should migration 0015 keep strict CHECK constraint?"],
+      supplemental_details: ["Default is sequential_single_window"],
+      escalation_reason: "Requires policy confirmation",
+      conversation_id: "resp-123",
+      clarification_rounds: 2,
+      max_clarification_rounds: 2,
+      handoff_summary: "Paused waiting for schema decision",
+      evaluated_by: "deterministic_circuit_breaker",
+    },
+  });
+  assert.equal(esc.isDialogueEscalation, true);
+  assert.equal(esc.conversationId, "resp-123");
+  assert.equal(esc.clarificationRound, 2);
+  assert.equal(esc.reason, "Requires policy confirmation");
+  assert.equal(esc.contextSummary, "Paused waiting for schema decision");
+  assert.deepEqual(esc.questions, ["Should migration 0015 keep strict CHECK constraint?"]);
+
+  // 2. Backend dialogue_adjustments metadata uses `adjusted_at` timestamp
+  const adj = parseTaskDialogueAdjustments({
+    dialogue_adjustments: [
+      {
+        source_task_id: "t-1",
+        source_task_title: "Step 1",
+        previous_description: "Old desc",
+        adjusted_description: "New desc with /execution-mode",
+        rationale: "Updated endpoint contract",
+        adjusted_at: "2026-12-23T12:34:56Z",
+      },
+    ],
+  });
+  assert.equal(adj.length, 1);
+  assert.equal(adj[0].created_at, "2026-12-23T12:34:56Z");
+  assert.equal(adj[0].reason, "Updated endpoint contract");
+
+  // 3. Backend dialogue.context_appended uses `target_next_task_id` and `notes: [{ id, source_task_id, note, created_at }]`
+  const t1 = makeTask("t-src", { title: "Step 1" });
+  const t2 = makeTask("t-dst", { title: "Step 2" });
+  const ctxEv = makeEvent(10, "dialogue.context_appended", {
+    task_id: "t-src",
+    payload: {
+      source_task_id: "t-src",
+      source_task_title: "Step 1",
+      target_next_task_id: "t-dst",
+      conversation_id: "resp-123",
+      notes: [
+        { id: "n-a", source_task_id: "t-src", source_task_title: "Step 1", note: "Keep snake_case JSON", created_at: "2026-12-23T10:00:10Z" },
+        { id: "n-b", source_task_id: "t-src", source_task_title: "Step 1", note: "Use migration 0015 columns", created_at: "2026-12-23T10:00:10Z" },
+      ],
+      rationale: "Propagate backend findings",
+    },
+  });
+  const escEv = makeEvent(11, "dialogue.escalated", {
+    task_id: "t-src",
+    payload: {
+      approval_id: "app-esc-1",
+      task_id: "t-src",
+      conversation_id: "resp-123",
+      questions: ["Confirm schema constraint?"],
+      reason: "Policy decision",
+      clarification_rounds: 2,
+    },
+  });
+
+  const patched = applyAuditEventToTasks([t1, t2], ctxEv);
+  const dstTask = patched.find((t) => t.id === "t-dst");
+  const srcTask = patched.find((t) => t.id === "t-src");
+  assert.equal(parseTaskIncrementalDialogueNotes(srcTask?.metadata).length, 0, "notes must attach to target_next_task_id, not source task");
+  const dstNotes = parseTaskIncrementalDialogueNotes(dstTask?.metadata);
+  assert.equal(dstNotes.length, 2);
+  assert.equal(dstNotes[0].content, "Keep snake_case JSON");
+  assert.equal(dstNotes[1].content, "Use migration 0015 columns");
+
+  const derived = deriveTaskActivities([ctxEv, escEv], {}, [t1, t2], [{ id: "run-sw-1", status: "running", execution_mode: "sequential_single_window" }]);
+  assert.equal(derived.taskActivityById["t-dst"]?.dialogueIncrementalNotes?.length, 2);
+  assert.equal(derived.taskActivityById["t-src"]?.lastDialogueEvent?.clarification_round, 2);
+
+  const snap = replayAuditEvents(
+    [{ id: "t-src", title: "Step 1" }, { id: "t-dst", title: "Step 2" }],
+    [ctxEv, escEv],
+    1
+  );
+  assert.equal(snap.tasks["t-dst"].incrementalDialogueNotes?.length, 2);
+  assert.equal(snap.lastDialogueEvent?.clarification_round, 2);
+});

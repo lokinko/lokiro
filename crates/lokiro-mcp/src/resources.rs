@@ -161,7 +161,7 @@ struct MasterContextResourcePayload<'a> {
 
 #[derive(Serialize)]
 struct RunPlanResourcePayload {
-    run_id: String, workspace_id: String, workspace_name: String, workspace_root_path: String, status: RunStatus, plan_hash: String, compiled_plan: lokiro_core::CompiledPlan, steps: Vec<lokiro_core::RunStep>,
+    run_id: String, workspace_id: String, workspace_name: String, workspace_root_path: String, status: RunStatus, run_mode: lokiro_core::RunMode, execution_mode: lokiro_core::ExecutionMode, plan_hash: String, compiled_plan: lokiro_core::CompiledPlan, steps: Vec<lokiro_core::RunStep>,
 }
 
 /// Reads and serializes one of the 3 Lokiro MCP resources as `application/json`.
@@ -182,7 +182,7 @@ pub async fn read_resource(store: &Store, uri: &str) -> Result<ReadResourceResul
             let ws = store.get_workspace(&run.workspace_id).await.map_err(map_err)?;
             let steps = store.list_run_steps(run_id).await.map_err(map_err)?;
             let payload = RunPlanResourcePayload {
-                run_id: run.id, workspace_id: run.workspace_id, workspace_name: ws.name, workspace_root_path: ws.root_path, status: run.status, plan_hash: run.plan_hash, compiled_plan: run.compiled_plan, steps,
+                run_id: run.id, workspace_id: run.workspace_id, workspace_name: ws.name, workspace_root_path: ws.root_path, status: run.status, run_mode: run.run_mode, execution_mode: run.execution_mode, plan_hash: run.plan_hash, compiled_plan: run.compiled_plan, steps,
             };
             serde_json::to_string_pretty(&payload).map_err(ser_err)?
         }
@@ -305,7 +305,10 @@ pub async fn assemble_context_packet(store: &Store, workspace_id: &str, task_id:
     }
 
     let read_nonempty_meta = |key: &str| -> Option<String> { task.metadata.get(key).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string) };
-    let mut shared_conversation_id = read_nonempty_meta("shared_conversation_id").or_else(|| read_nonempty_meta("parent_conversation_id")).or_else(|| { ancestors_rev.last().and_then(|p| p.shared_conversation_id.clone()) });
+    let mut shared_conversation_id = read_nonempty_meta("single_window_conversation_id")
+        .or_else(|| read_nonempty_meta("shared_conversation_id"))
+        .or_else(|| read_nonempty_meta("parent_conversation_id"))
+        .or_else(|| { ancestors_rev.last().and_then(|p| p.shared_conversation_id.clone()) });
     let shared_context_group =
         read_nonempty_meta("shared_context_group").or_else(|| task.parent_task_id.clone());
 
@@ -314,7 +317,11 @@ pub async fn assemble_context_packet(store: &Store, workspace_id: &str, task_id:
         if let Some(rid) = run_id { scope_candidates.push(format!("ws:{workspace_id}:run:{rid}")); scope_candidates.push(rid.to_string()); }
         scope_candidates.push(format!("ws:{workspace_id}"));
 
-        let mut parent_candidates = Vec::new();
+        let run_window_key = run_id.map(|rid| format!("window:run:{rid}"));
+        let ws_window_key = format!("window:ws:{workspace_id}");
+        let mut parent_candidates: Vec<&str> = Vec::new();
+        if let Some(ref rw) = run_window_key { parent_candidates.push(rw.as_str()); }
+        parent_candidates.push(ws_window_key.as_str());
         if let Some(ref group_id) = shared_context_group { parent_candidates.push(group_id.as_str()); }
         parent_candidates.push(task.id.as_str());
 

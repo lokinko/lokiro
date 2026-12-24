@@ -3,7 +3,6 @@ import type {
   ConversationRunState,
   DialogueAdjustmentRecord,
   ExecutionMode,
-  IncrementalDialogueNote,
   RunStep,
   TaskLiveActivity,
   TaskMetadata,
@@ -19,6 +18,7 @@ import {
   mergeDialogueAdjustments,
   mergeIncrementalDialogueNotes,
   normalizeExecutionMode,
+  parseDialogueEventNotes,
   parseDialogueEventSummary,
   parseTaskDialogueAdjustments,
   parseTaskIncrementalDialogueNotes,
@@ -51,7 +51,7 @@ export function applyAuditEventToTasks(tasks: TaskNode[], ev: AuditEvent): TaskN
   const payload = (ev.payload ?? {}) as Record<string, unknown>;
   const targetTaskId =
     ev.event_type === "dialogue.context_appended" || ev.event_type === "dialogue.task_adjusted"
-      ? readStr(payload.target_task_id) ?? readStr(payload.next_task_id) ?? ev.task_id ?? readStr(payload.task_id)
+      ? readStr(payload.target_task_id) ?? readStr(payload.target_next_task_id) ?? readStr(payload.next_task_id) ?? ev.task_id ?? readStr(payload.task_id)
       : ev.task_id ?? readStr(payload.task_id);
   const taskId = targetTaskId;
   if (!taskId) return tasks;
@@ -191,23 +191,15 @@ export function applyAuditEventToTasks(tasks: TaskNode[], ev: AuditEvent): TaskN
     case "dialogue.context_appended": {
       const dlg = parseDialogueEventSummary(ev);
       if (!dlg) return tasks;
-      const content = dlg.note ?? dlg.summary ?? dlg.reason ?? "";
-      if (!content) return tasks;
+      const incomingNotes = parseDialogueEventNotes(
+        ev,
+        dlg,
+        cur.id,
+        cur.metadata?.single_window_conversation_id ?? null
+      );
+      if (incomingNotes.length === 0) return tasks;
       const existingNotes = parseTaskIncrementalDialogueNotes(cur.metadata);
-      const note: IncrementalDialogueNote = {
-        id: ev.id,
-        source_task_id: dlg.source_task_id,
-        source_task_title: readStr(payload.source_task_title) ?? null,
-        target_task_id: cur.id,
-        conversation_id: dlg.conversation_id ?? cur.metadata?.single_window_conversation_id ?? null,
-        content,
-        reason: dlg.reason,
-        summary: dlg.summary,
-        questions: dlg.questions,
-        created_at: ev.created_at,
-        actor: ev.actor,
-      };
-      const mergedNotes = mergeIncrementalDialogueNotes(existingNotes, [note]);
+      const mergedNotes = mergeIncrementalDialogueNotes(existingNotes, incomingNotes);
       return patchTask({
         metadata: {
           ...(cur.metadata ?? {}),
@@ -476,7 +468,7 @@ export function deriveTaskActivities(
 
     const dialogueTargetId =
       ev.event_type === "dialogue.context_appended" || ev.event_type === "dialogue.task_adjusted"
-        ? readStr(payload.target_task_id) ?? readStr(payload.next_task_id)
+        ? readStr(payload.target_task_id) ?? readStr(payload.target_next_task_id) ?? readStr(payload.next_task_id)
         : undefined;
     const primaryTaskId = dialogueTargetId ?? ev.task_id ?? readStr(payload.task_id);
     if (primaryTaskId) {
