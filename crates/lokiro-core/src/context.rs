@@ -402,12 +402,14 @@ fn estimate_channel_tokens(ch: &CompiledChannelSpec) -> usize { estimate_tokens(
 
 const VOLATILE_METADATA_KEYS: &[&str] = &[
     "decomposition_summary", "inherited_parent_title", "inherited_parent_description", "human_supplements",
-    "latest_human_supplement", "shared_conversation_id", "parent_conversation_id", "decomposition_conversation_id",
-    "shared_conversation_provider", "shared_conversation_transport", "shared_context_group", "sibling_task_ids",
-    "fallback_full_prompt", "model", "effort", "connector_profile_id", "runtime_hint", "decomposed_by",
-    "case_index", "shared_conversation", "shared_conversation_mode", "conversation_title", "conversation_tags",
-    "subagent_assist", "subagent_max_parallel", "subagent_allow_write", "subagent_model", "subagent_policy",
-    "priority_level", "schedule",
+    "latest_human_supplement", "shared_conversation_id", "single_window_conversation_id", "parent_conversation_id",
+    "decomposition_conversation_id", "shared_conversation_provider", "shared_conversation_transport",
+    "shared_context_group", "sibling_task_ids", "fallback_full_prompt", "model", "effort", "connector_profile_id",
+    "runtime_hint", "decomposed_by", "case_index", "shared_conversation", "shared_conversation_mode",
+    "conversation_title", "conversation_tags", "subagent_assist", "subagent_max_parallel", "subagent_allow_write",
+    "subagent_model", "subagent_policy", "priority_level", "schedule", "capture_waiting_for_user",
+    "dialogue_clarification_rounds", "dialogue_clarification_history", "dialogue_escalation",
+    "dialogue_escalation_resolved", "previous_working_dir",
 ];
 
 fn semantic_metadata_text(metadata: &serde_json::Value) -> String {

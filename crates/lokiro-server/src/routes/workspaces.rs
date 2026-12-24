@@ -4,24 +4,6 @@ use super::*;
 // Workspaces & Antigravity Project Binding
 // =============================================================================
 
-// PARENT_ROLLUP_SWAP: Once `Workspace.default_execution_mode` lands in `lokiro-core`/`lokiro-store`,
-// remove `WorkspaceWithExecutionMode` and serialize `Workspace` directly.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct WorkspaceWithExecutionMode {
-    #[serde(flatten)]
-    pub(super) workspace: Workspace,
-    #[serde(default)]
-    pub(super) default_execution_mode: ExecutionMode,
-}
-
-pub(super) async fn attach_workspace_execution_mode(
-    state: &AppState,
-    workspace: Workspace,
-) -> WorkspaceWithExecutionMode {
-    let default_execution_mode = orchestrator::resolve_workspace_execution_mode(state, &workspace.id).await;
-    WorkspaceWithExecutionMode { workspace, default_execution_mode }
-}
-
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateWorkspaceRequest {
     name: String, root_path: String, description: Option<String>, default_isolation: Option<IsolationMode>,
@@ -69,12 +51,12 @@ pub(super) struct ResolveWorkspaceProjectRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ResolveWorkspaceProjectResponse {
-    workspace: WorkspaceWithExecutionMode, binding: WorkspaceAntigravityBinding, resolved: bool, created_project: bool, source: String,
+    workspace: Workspace, binding: WorkspaceAntigravityBinding, resolved: bool, created_project: bool, source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct ResolveWorkspaceResponse { workspace: WorkspaceWithExecutionMode, created: bool, normalized_root_path: String }
+pub(super) struct ResolveWorkspaceResponse { workspace: Workspace, created: bool, normalized_root_path: String }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateTaskByPathRequest {
@@ -89,7 +71,7 @@ pub(super) struct CreateTaskByPathRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct CreateTaskByPathResponse { pub(super) workspace: WorkspaceWithExecutionMode, pub(super) workspace_created: bool, pub(super) normalized_root_path: String, pub(super) task: TaskNode }
+pub(super) struct CreateTaskByPathResponse { pub(super) workspace: Workspace, pub(super) workspace_created: bool, pub(super) normalized_root_path: String, pub(super) task: TaskNode }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct AntigravitySessionInfo {
@@ -401,20 +383,19 @@ pub(super) async fn create_antigravity_project_in_ls(session: &AntigravitySessio
     }
 }
 
-pub(super) async fn list_workspaces(State(state): State<AppState>) -> ApiResult<Json<Vec<WorkspaceWithExecutionMode>>> {
+pub(super) async fn list_workspaces(State(state): State<AppState>) -> ApiResult<Json<Vec<Workspace>>> {
     let list = state.store.list_workspaces().await?;
-    let mut out = Vec::with_capacity(list.len());
-    for ws in list {
-        out.push(attach_workspace_execution_mode(&state, ws).await);
+    for ws in &list {
+        state.set_workspace_execution_mode(&ws.id, ws.default_execution_mode).await;
     }
-    Ok(Json(out))
+    Ok(Json(list))
 }
 
 pub(super) async fn list_workspace_summaries(State(state): State<AppState>) -> ApiResult<Json<Vec<WorkspaceSummary>>> {
     Ok(Json(state.store.list_workspace_summaries().await?))
 }
 
-pub(super) async fn create_workspace(State(state): State<AppState>, Json(req): Json<CreateWorkspaceRequest>) -> ApiResult<(StatusCode, Json<WorkspaceWithExecutionMode>)> {
+pub(super) async fn create_workspace(State(state): State<AppState>, Json(req): Json<CreateWorkspaceRequest>) -> ApiResult<(StatusCode, Json<Workspace>)> {
     if req.name.trim().is_empty() { return Err(LokiroError::Validation("workspace name must not be empty".into()).into()); }
     if req.root_path.trim().is_empty() { return Err(LokiroError::Validation("workspace root_path must not be empty".into()).into()); }
     let normalized = resolve_local_workspace_root_path(&req.root_path);
@@ -422,7 +403,7 @@ pub(super) async fn create_workspace(State(state): State<AppState>, Json(req): J
     let clean_pid = normalize_antigravity_project_id(req.antigravity_project_id.as_deref());
     if let Some(existing) = find_workspace_by_path_key(&state.store, &target_key).await? {
         if req.resolve_existing {
-            let final_ws = if existing.antigravity_project_id.is_none()
+            let mut final_ws = if existing.antigravity_project_id.is_none()
                 && let Some(ref pid) = clean_pid
                 && let Ok(updated) = state.store.set_workspace_antigravity_project_id(&existing.id, Some(pid)).await
             {
@@ -430,46 +411,50 @@ pub(super) async fn create_workspace(State(state): State<AppState>, Json(req): J
             } else {
                 existing
             };
-            if let Some(mode) = req.default_execution_mode {
-                orchestrator::persist_workspace_execution_mode(&state, &final_ws.id, mode, Some("human_director")).await;
+            if let Some(mode) = req.default_execution_mode
+                && let Some(updated) = orchestrator::persist_workspace_execution_mode(&state, &final_ws.id, mode, Some("human_director")).await
+            {
+                final_ws = updated;
+            } else {
+                state.set_workspace_execution_mode(&final_ws.id, final_ws.default_execution_mode).await;
             }
-            return Ok((StatusCode::OK, Json(attach_workspace_execution_mode(&state, final_ws).await)));
+            return Ok((StatusCode::OK, Json(final_ws)));
         }
         return Err(LokiroError::Conflict(format!("workspace already exists for root_path '{normalized}' (existing id '{}')", existing.id)).into());
     }
     let now = Utc::now();
+    let default_execution_mode = req.default_execution_mode.unwrap_or_default();
     let ws = Workspace {
         id: Uuid::new_v4().to_string(), name: req.name.trim().to_string(), root_path: normalized, description: req.description,
         default_isolation: req.default_isolation.unwrap_or(IsolationMode::GitWorktree), default_run_mode: req.default_run_mode.unwrap_or_default(),
-        antigravity_project_id: clean_pid, created_at: now, updated_at: now,
+        default_execution_mode, antigravity_project_id: clean_pid, created_at: now, updated_at: now,
     };
     let created = state.store.create_workspace(ws).await?;
-    let default_execution_mode = req.default_execution_mode.unwrap_or_default();
-    if req.default_execution_mode.is_some() {
-        orchestrator::persist_workspace_execution_mode(&state, &created.id, default_execution_mode, Some("human_director")).await;
-    } else {
-        state.set_workspace_execution_mode(&created.id, default_execution_mode).await;
-    }
-    Ok((StatusCode::CREATED, Json(WorkspaceWithExecutionMode { workspace: created, default_execution_mode })))
+    state.set_workspace_execution_mode(&created.id, created.default_execution_mode).await;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 pub(super) async fn resolve_workspace(State(state): State<AppState>, Json(req): Json<ResolveWorkspaceRequest>) -> ApiResult<(StatusCode, Json<ResolveWorkspaceResponse>)> {
     if req.root_path.trim().is_empty() { return Err(LokiroError::Validation("workspace root_path must not be empty".into()).into()); }
-    let (workspace, created, normalized_root_path) = resolve_or_create_workspace_in_store(&state.store, &req.root_path, req.name.as_deref(), req.description.as_deref(), req.default_isolation, req.default_run_mode, req.antigravity_project_id.as_deref()).await?;
-    if let Some(mode) = req.default_execution_mode {
-        orchestrator::persist_workspace_execution_mode(&state, &workspace.id, mode, Some("human_director")).await;
+    let (mut workspace, created, normalized_root_path) = resolve_or_create_workspace_in_store(&state.store, &req.root_path, req.name.as_deref(), req.description.as_deref(), req.default_isolation, req.default_run_mode, req.antigravity_project_id.as_deref()).await?;
+    if let Some(mode) = req.default_execution_mode
+        && let Some(updated) = orchestrator::persist_workspace_execution_mode(&state, &workspace.id, mode, Some("human_director")).await
+    {
+        workspace = updated;
+    } else {
+        state.set_workspace_execution_mode(&workspace.id, workspace.default_execution_mode).await;
     }
-    let workspace = attach_workspace_execution_mode(&state, workspace).await;
     let status = if created { StatusCode::CREATED } else { StatusCode::OK };
     Ok((status, Json(ResolveWorkspaceResponse { workspace, created, normalized_root_path })))
 }
 
-pub(super) async fn get_workspace(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<WorkspaceWithExecutionMode>> {
+pub(super) async fn get_workspace(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> ApiResult<Json<Workspace>> {
     let ws = state.store.get_workspace(&id).await?;
-    Ok(Json(attach_workspace_execution_mode(&state, ws).await))
+    state.set_workspace_execution_mode(&ws.id, ws.default_execution_mode).await;
+    Ok(Json(ws))
 }
 
-pub(super) async fn update_workspace(State(state): State<AppState>, AxumPath(id): AxumPath<String>, Json(req): Json<UpdateWorkspaceRequest>) -> ApiResult<Json<WorkspaceWithExecutionMode>> {
+pub(super) async fn update_workspace(State(state): State<AppState>, AxumPath(id): AxumPath<String>, Json(req): Json<UpdateWorkspaceRequest>) -> ApiResult<Json<Workspace>> {
     let existing = state.store.get_workspace(&id).await?;
     let resolved_root = req.root_path.as_deref().map(resolve_local_workspace_root_path);
     let old_key = workspace_path_key(&resolve_local_workspace_root_path(&existing.root_path));
@@ -492,15 +477,21 @@ pub(super) async fn update_workspace(State(state): State<AppState>, AxumPath(id)
         },
         None => None,
     };
-    let updated = state.store.update_workspace(&id, WorkspaceUpdatePatch { name: req.name, root_path: resolved_root, description: req.description, default_isolation: req.default_isolation, default_run_mode: req.default_run_mode, antigravity_project_id: next_antigravity_project_id.clone() }).await?;
-    if let Some(mode) = req.default_execution_mode {
-        orchestrator::persist_workspace_execution_mode(&state, &id, mode, Some("human_director")).await;
+    let updated = state.store.update_workspace(&id, WorkspaceUpdatePatch { name: req.name, root_path: resolved_root, description: req.description, default_isolation: req.default_isolation, default_run_mode: req.default_run_mode, default_execution_mode: req.default_execution_mode, antigravity_project_id: next_antigravity_project_id.clone() }).await?;
+    state.set_workspace_execution_mode(&id, updated.default_execution_mode).await;
+    if let Some(mode) = req.default_execution_mode
+        && existing.default_execution_mode != mode
+    {
+        let _ = state.store.append_audit_event(
+            &id, None, None, None, "workspace.execution_mode_changed", "human_director",
+            json!({ "default_execution_mode": mode, "previous_default_execution_mode": existing.default_execution_mode }),
+        ).await;
     }
     if next_antigravity_project_id.is_some() {
         let session = resolve_antigravity_session_info(&state).await;
         invalidate_antigravity_projects_cache(Some(&session)).await;
     }
-    Ok(Json(attach_workspace_execution_mode(&state, updated).await))
+    Ok(Json(updated))
 }
 
 pub(super) async fn list_antigravity_projects(
@@ -543,8 +534,7 @@ pub(super) async fn resolve_workspace_antigravity_project(
                 (true, "codex_explicit_binding".to_string(), Some(format!("Bound workspace '{}' to Codex project '{pid}'.", updated.name)))
             } else { (true, "explicit_binding".to_string(), Some(format!("Bound workspace '{}' to Antigravity project '{pid}'.", updated.name))) }
         } else { (false, "cleared".to_string(), Some(format!("Cleared Antigravity project binding on workspace '{}'.", updated.name))) };
-        let workspace = attach_workspace_execution_mode(&state, updated).await;
-        return Ok(Json(ResolveWorkspaceProjectResponse { workspace, binding, resolved, created_project: false, source, message }));
+        return Ok(Json(ResolveWorkspaceProjectResponse { workspace: updated, binding, resolved, created_project: false, source, message }));
     }
 
     // 2. Auto-match against discovered Antigravity projects via strict exact canonical path key.
@@ -566,9 +556,8 @@ pub(super) async fn resolve_workspace_antigravity_project(
         };
         let updated = state.store.set_workspace_antigravity_project_id(&id, Some(&matched_id)).await?;
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
-        let workspace = attach_workspace_execution_mode(&state, updated).await;
         return Ok(Json(ResolveWorkspaceProjectResponse {
-            workspace, binding, resolved: true, created_project: false, source, message: Some(format!("Matched and bound Antigravity project '{matched_name}' ({matched_id}) for '{normalized_root}'.")),
+            workspace: updated, binding, resolved: true, created_project: false, source, message: Some(format!("Matched and bound Antigravity project '{matched_name}' ({matched_id}) for '{normalized_root}'.")),
         }));
     }
 
@@ -584,9 +573,8 @@ pub(super) async fn resolve_workspace_antigravity_project(
         let updated = state.store.set_workspace_antigravity_project_id(&id, Some(&created_id)).await?;
         invalidate_antigravity_projects_cache(Some(&session)).await;
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
-        let workspace = attach_workspace_execution_mode(&state, updated).await;
         return Ok(Json(ResolveWorkspaceProjectResponse {
-            workspace, binding, resolved: true, created_project: true, source: "ls_project_created".to_string(), message: Some(format!("Created and bound Antigravity project '{created_name}' ({created_id}) for '{normalized_root}'.")),
+            workspace: updated, binding, resolved: true, created_project: true, source: "ls_project_created".to_string(), message: Some(format!("Created and bound Antigravity project '{created_name}' ({created_id}) for '{normalized_root}'.")),
         }));
     }
 
@@ -595,9 +583,8 @@ pub(super) async fn resolve_workspace_antigravity_project(
     if host_matches && let Some(ref host_pid) = session.host_project_id {
         let updated = state.store.set_workspace_antigravity_project_id(&id, Some(host_pid)).await?;
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
-        let workspace = attach_workspace_execution_mode(&state, updated).await;
         return Ok(Json(ResolveWorkspaceProjectResponse {
-            workspace, binding, resolved: true, created_project: false, source: "host_env_matched".to_string(), message: Some(format!("Workspace '{normalized_root}' matches active host Antigravity project '{host_pid}'.")),
+            workspace: updated, binding, resolved: true, created_project: false, source: "host_env_matched".to_string(), message: Some(format!("Workspace '{normalized_root}' matches active host Antigravity project '{host_pid}'.")),
         }));
     }
 
@@ -614,9 +601,8 @@ pub(super) async fn resolve_workspace_antigravity_project(
         let matched_name = matched.name.clone();
         let updated = state.store.set_workspace_antigravity_project_id(&id, Some(&matched_id)).await?;
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
-        let workspace = attach_workspace_execution_mode(&state, updated).await;
         return Ok(Json(ResolveWorkspaceProjectResponse {
-            workspace,
+            workspace: updated,
             binding,
             resolved: true,
             created_project: false,
@@ -630,9 +616,8 @@ pub(super) async fn resolve_workspace_antigravity_project(
     if ls_available && req.create_if_missing.unwrap_or(true) && !host_matches {
         let updated = state.store.set_workspace_antigravity_project_id(&id, Some(ANTIGRAVITY_STANDALONE_PROJECT_ID)).await?;
         let binding = evaluate_workspace_antigravity_binding(&updated, &projects, session.host_project_id.as_deref(), session.host_workspace_root.as_deref());
-        let workspace = attach_workspace_execution_mode(&state, updated).await;
         return Ok(Json(ResolveWorkspaceProjectResponse {
-            workspace, binding, resolved: true, created_project: false, source: "standalone_outside_project".to_string(),
+            workspace: updated, binding, resolved: true, created_project: false, source: "standalone_outside_project".to_string(),
             message: Some(format!("No separate Antigravity project exists for '{normalized_root}'; bound standalone conversation mode ({ANTIGRAVITY_STANDALONE_PROJECT_ID}) so tasks run isolated from the host project.")),
         }));
     }
@@ -644,6 +629,5 @@ pub(super) async fn resolve_workspace_antigravity_project(
             "No active Antigravity Language Server connection detected (ANTIGRAVITY_LS_ADDRESS/ANTIGRAVITY_CSRF_TOKEN unset) to auto-discover a project for '{normalized_root}'. You can enter `antigravity_project_id` manually (or `{ANTIGRAVITY_STANDALONE_PROJECT_ID}`)."
         )
     } else { format!("No Antigravity project matched '{normalized_root}'. Open this folder in Antigravity, use standalone mode (`{ANTIGRAVITY_STANDALONE_PROJECT_ID}`), or bind `antigravity_project_id` manually.") };
-    let workspace = attach_workspace_execution_mode(&state, ws).await;
-    Ok(Json(ResolveWorkspaceProjectResponse { workspace, binding, resolved: false, created_project: false, source: "unresolved".to_string(), message: Some(msg) }))
+    Ok(Json(ResolveWorkspaceProjectResponse { workspace: ws, binding, resolved: false, created_project: false, source: "unresolved".to_string(), message: Some(msg) }))
 }

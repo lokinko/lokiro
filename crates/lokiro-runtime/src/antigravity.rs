@@ -1140,6 +1140,12 @@ impl AntigravityConversationAdapter {
     pub async fn attach_and_wait(
         &self, step_id: String, task_id: String, conversation_id: String, model_hint: Option<String>, events: mpsc::Sender<AdapterEvent>,
     ) -> LokiroResult<ExecutionOutcome> {
+        self.attach_and_wait_with_options(step_id, task_id, conversation_id, model_hint, false, events).await
+    }
+
+    pub async fn attach_and_wait_with_options(
+        &self, step_id: String, task_id: String, conversation_id: String, model_hint: Option<String>, capture_waiting_for_user: bool, events: mpsc::Sender<AdapterEvent>,
+    ) -> LokiroResult<ExecutionOutcome> {
         let started_at = Instant::now();
         let initial_resp = self.get_conversation(&conversation_id).await?;
         let mut resolved_model = match Self::extract_conversation_model(&initial_resp) { Some(m) => Some(m), None => read_transcript_actual_model_async(self.brain_dir.clone(), conversation_id.clone(), None).await.and_then(|(m, _)| m) };
@@ -1152,7 +1158,7 @@ impl AntigravityConversationAdapter {
         let initial_run_state = initial_state.and_then(|s| s.get("runState")).and_then(Value::as_str).unwrap_or("RUN_STATE_IDLE");
         let initial_summary = initial_state.and_then(|s| read_nonempty_json_str(s, "summary"));
 
-        let final_conv = if matches!(initial_run_state, "RUN_STATE_CANCELLING" | "RUN_STATE_CANCELLED" | "RUN_STATE_ERROR" | "RUN_STATE_FAILED") {
+        let (final_conv, waiting_run_state) = if matches!(initial_run_state, "RUN_STATE_CANCELLING" | "RUN_STATE_CANCELLED" | "RUN_STATE_ERROR" | "RUN_STATE_FAILED") {
             let _ = events.send(AdapterEvent::ConversationState {
                     step_id: step_id.clone(), conversation_id: conversation_id.clone(), provider: AgentProvider::Antigravity, model: Some(effective_model), run_state: initial_run_state.to_string(), summary: initial_summary.clone(),
                 }).await;
@@ -1161,12 +1167,15 @@ impl AntigravityConversationAdapter {
             }
             let detail = extract_state_error_detail(initial_state, initial_summary.as_deref());
             return Err(LokiroError::Runtime(format!("Antigravity conversation {conversation_id} failed ({initial_run_state}){detail}")));
-        } else if initial_run_state == "RUN_STATE_IDLE" { initial_conv } else {
+        } else if initial_run_state == "RUN_STATE_IDLE" {
+            (initial_conv, None)
+        } else {
             let _ = events.send(AdapterEvent::ConversationState {
                     step_id: step_id.clone(), conversation_id: conversation_id.clone(), provider: AgentProvider::Antigravity, model: Some(effective_model.clone()), run_state: initial_run_state.to_string(), summary: initial_summary.clone(),
                 }).await;
-            match self.poll_conversation_until_done(&step_id, &conversation_id, &requested_model, &mut effective_model, &mut resolved_model, None, initial_summary, true, false, &events).await? {
-                PollConversationOutcome::Completed(c) | PollConversationOutcome::WaitingForUser { conversation: c, .. } => c,
+            match self.poll_conversation_until_done(&step_id, &conversation_id, &requested_model, &mut effective_model, &mut resolved_model, None, initial_summary, true, capture_waiting_for_user, &events).await? {
+                PollConversationOutcome::Completed(c) => (c, None),
+                PollConversationOutcome::WaitingForUser { conversation, run_state } => (conversation, Some(run_state)),
             }
         };
 
@@ -1175,7 +1184,7 @@ impl AntigravityConversationAdapter {
             configured_model: fallback_hint, requested_model, effective_model, resolved_model, fallback_tier: None, fallback_used: false, prompt_for_estimate: "",
             project_id: returned_project_id.clone(), project_resolution_source: None, returned_project_id, project_mismatch: false, workspace_root: None,
             host_workspace_root: self.host_workspace_root.as_deref().map(|p| normalize_antigravity_project_path(&p.to_string_lossy())),
-            subagent_policy: None, waiting_run_state: None,
+            subagent_policy: None, waiting_run_state,
         };
         Ok(self.finalize_conversation_outcome(step_id, &task_id, conversation_id, final_conv, meta, started_at, &events).await)
     }

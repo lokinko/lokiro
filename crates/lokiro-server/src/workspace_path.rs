@@ -311,6 +311,7 @@ pub async fn resolve_or_create_workspace_in_store(
             .map(ToString::to_string),
         default_isolation: default_isolation.unwrap_or(IsolationMode::GitWorktree),
         default_run_mode: default_run_mode.unwrap_or_default(),
+        default_execution_mode: lokiro_core::ExecutionMode::default(),
         antigravity_project_id: clean_pid,
         created_at: now,
         updated_at: now,

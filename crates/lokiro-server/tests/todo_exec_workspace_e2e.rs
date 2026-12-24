@@ -39,6 +39,7 @@ fn mk_workspace(
         description: None,
         default_isolation,
         default_run_mode,
+        default_execution_mode: lokiro_core::ExecutionMode::default(),
         antigravity_project_id: antigravity_project_id.map(ToString::to_string),
         created_at: now,
         updated_at: now,

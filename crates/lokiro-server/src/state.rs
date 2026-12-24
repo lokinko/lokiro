@@ -13,63 +13,15 @@ use lokiro_runtime::{ AntigravityConversationAdapter, ApprovalDecision, Conversa
 use lokiro_store::Store;
 use serde::{Deserialize, Serialize};
 
-/// Workflow & workspace execution concurrency and conversation window mode.
-///
-/// PARENT_ROLLUP_SWAP: Replace with `lokiro_core::ExecutionMode` once sibling task `8ae21052`
-/// merges into the parent branch.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionMode {
-    /// Strict single-slot sequential execution sharing one conversation window across all tasks.
-    #[default]
-    SequentialSingleWindow,
-    /// Legacy concurrent multi-window execution (`max_parallel_steps`, parallel decompose/fork/batch).
-    Parallel,
-}
-
-impl ExecutionMode {
-    /// Returns the canonical `snake_case` string representation.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SequentialSingleWindow => "sequential_single_window",
-            Self::Parallel => "parallel",
-        }
-    }
-
-    /// Returns `true` when strict single-window sequential execution is active.
-    pub const fn is_sequential_single_window(self) -> bool {
-        matches!(self, Self::SequentialSingleWindow)
-    }
-}
-
-impl std::fmt::Display for ExecutionMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ExecutionMode {
-    type Err = lokiro_core::LokiroError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "sequential_single_window" => Ok(Self::SequentialSingleWindow),
-            "parallel" => Ok(Self::Parallel),
-            other => Err(lokiro_core::LokiroError::Validation(format!(
-                "invalid execution_mode '{other}'; expected 'sequential_single_window' or 'parallel'"
-            ))),
-        }
-    }
-}
+pub use lokiro_core::ExecutionMode;
 
 /// Incremental context note carried forward across turns in a shared single-window conversation.
-///
-/// PARENT_ROLLUP_SWAP: Align with `lokiro_core` dialogue DTOs once `8ae21052` merges.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IncrementalDialogueNote {
     pub id: String,
     pub source_task_id: String,
     pub source_task_title: String,
+    #[serde(alias = "content")]
     pub note: String,
     pub created_at: String,
 }
@@ -268,11 +220,9 @@ pub struct AppState {
     pub in_flight_todos: Arc<Mutex<HashMap<String, AbortHandle>>>,
     pub git_repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     pub run_lifecycle_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    /// Workspace-level default execution mode cache (`sequential_single_window` default | `parallel`).
-    /// PARENT_ROLLUP_SWAP: Back directly by `workspaces.default_execution_mode` once `8ae21052` merges.
+    /// Workspace-level default execution mode cache (backed durably by `workspaces.default_execution_mode`).
     pub workspace_execution_modes: Arc<RwLock<HashMap<String, ExecutionMode>>>,
-    /// Run-level execution mode cache (`sequential_single_window` default | `parallel`).
-    /// PARENT_ROLLUP_SWAP: Back directly by `workflow_runs.execution_mode` once `8ae21052` merges.
+    /// Run-level execution mode cache (backed durably by `workflow_runs.execution_mode`).
     pub run_execution_modes: Arc<RwLock<HashMap<String, ExecutionMode>>>,
     /// Per-workspace mutex serializing single-window To-Do / sequential executions in the same workspace.
     pub workspace_window_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,

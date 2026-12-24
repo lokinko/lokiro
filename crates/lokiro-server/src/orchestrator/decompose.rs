@@ -572,9 +572,6 @@ pub(super) async fn decompose_task_top_down_inner(
         enrich_workspace_exec_metadata(state, &mut decompose_meta, workspace_id, workspace_root).await;
     if let Some(obj) = decompose_meta.as_object_mut() {
         obj.insert("fallback_full_prompt".to_string(), json!(full_prompt));
-        if is_sequential && binding.transport == AgentTransport::AntigravityConversation {
-            obj.insert("capture_waiting_for_user".to_string(), json!(true));
-        }
     }
     let ctx = ExecutionContext {
         workspace_id: workspace_id.to_string(), run_id: run_id.map(ToString::to_string), step_id: step_id_for_usage.clone(), agent_id: agent_id.clone(), task: parent.clone(),

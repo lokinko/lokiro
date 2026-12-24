@@ -19,6 +19,7 @@ import {
   mergeIncrementalDialogueNotes,
   normalizeExecutionMode,
   normalizeRunMode,
+  parseDialogueEventNotes,
   parseDialogueEventSummary,
   readDialogueStringList,
 } from "../utils/runMode";
@@ -461,28 +462,16 @@ export function applyAuditEventToSnapshot(prev: ReplayStateSnapshot, ev: AuditEv
         }
       } else if (ev.event_type === "dialogue.context_appended") {
         const targetId = dlg.target_task_id ?? dlg.task_id ?? dlg.source_task_id;
-        const content = dlg.note ?? dlg.summary ?? dlg.reason ?? "";
-        if (targetId && content) {
+        const incomingNotes = parseDialogueEventNotes(ev, dlg, targetId, convId ?? null);
+        if (targetId && incomingNotes.length > 0) {
           const cur = ensureTask(targetId);
-          const note: IncrementalDialogueNote = {
-            id: ev.id,
-            source_task_id: dlg.source_task_id,
-            source_task_title: readStr(payload.source_task_title) ?? null,
-            target_task_id: targetId,
-            conversation_id: convId ?? null,
-            content,
-            reason: dlg.reason,
-            summary: dlg.summary,
-            questions: dlg.questions,
-            created_at: ev.created_at,
-            actor: ev.actor,
-          };
+          const summaryText = incomingNotes.map((n) => n.content).join("; ");
           next.tasks[targetId] = {
             ...cur,
             conversationId: convId ?? cur.conversationId,
             singleWindowConversationId: convId ?? cur.singleWindowConversationId,
-            incrementalDialogueNotes: mergeIncrementalDialogueNotes(cur.incrementalDialogueNotes, [note]),
-            last_progress: `Incremental context appended: ${content.slice(0, 120)}`,
+            incrementalDialogueNotes: mergeIncrementalDialogueNotes(cur.incrementalDialogueNotes, incomingNotes),
+            last_progress: `Incremental context appended: ${summaryText.slice(0, 120)}`,
           };
         }
       } else if (ev.event_type === "dialogue.task_adjusted") {

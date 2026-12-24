@@ -117,7 +117,7 @@ fn earlier() -> Result<(), ()> {
         let store = lokiro_store::Store::in_memory().await.unwrap();
         let now = Utc::now();
         store.create_workspace(Workspace {
-                id: "ws-tl".to_string(), name: "Timeline WS".to_string(), root_path: "/tmp/ws-tl".to_string(), description: None, default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+                id: "ws-tl".to_string(), name: "Timeline WS".to_string(), root_path: "/tmp/ws-tl".to_string(), description: None, default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
             }).await.unwrap();
 
         let t_old = store.create_task(sample_task_node("t-old", "ws-tl", "Old Task")).await.unwrap();
@@ -162,7 +162,7 @@ fn earlier() -> Result<(), ()> {
 
         let now = Utc::now();
         state.store.create_workspace(Workspace {
-                id: "ws-rec".to_string(), name: "Recovery WS".to_string(), root_path: "/tmp/ws-rec".to_string(), description: None, default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+                id: "ws-rec".to_string(), name: "Recovery WS".to_string(), root_path: "/tmp/ws-rec".to_string(), description: None, default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
             }).await.unwrap();
         let task = state.store.create_task(sample_task_node("t-rec", "ws-rec", "Conflict Task")).await.unwrap();
         let plan = compile_workflow(std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id), &CompileOptions { entry_task_ids: vec![task.id.clone()], include_pinned_context: true }).unwrap();
@@ -218,7 +218,7 @@ fn earlier() -> Result<(), ()> {
         let now = Utc::now();
         store.create_workspace(Workspace {
                 id: "ws-shared-relay".to_string(), name: "Shared Relay WS".to_string(), root_path: "/tmp/ws-shared-relay".to_string(), description: None,
-                default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+                default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
             }).await.unwrap();
 
         let make_node = |id: &str, status: TaskStatus, parent: Option<&str>| TaskNode {
@@ -279,7 +279,7 @@ fn earlier() -> Result<(), ()> {
         let now = Utc::now();
         state.store.create_workspace(Workspace {
                 id: "ws-beluga".to_string(), name: "beluga-claw".to_string(), root_path: r"D:\Users\Desktop\home\code\coding_space".to_string(), description: None,
-                default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+                default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
             }).await.unwrap();
 
         // Connector profile fallback when workspace.antigravity_project_id is None
@@ -349,7 +349,7 @@ fn earlier() -> Result<(), ()> {
 
         state.store.create_workspace(Workspace {
             id: "ws-defer".into(), name: "Defer WS".into(), root_path: "/tmp/defer-ws".into(),
-            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None,
             created_at: now, updated_at: now,
         }).await.unwrap();
 
@@ -432,7 +432,7 @@ fn earlier() -> Result<(), ()> {
 
         state.store.create_workspace(Workspace {
             id: "ws-cmd-res".into(), name: "Cmd Resume WS".into(), root_path: "/tmp/cmd-res-ws".into(),
-            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None,
             created_at: now, updated_at: now,
         }).await.unwrap();
 
@@ -534,7 +534,7 @@ fn earlier() -> Result<(), ()> {
         let now = Utc::now();
         state.store.create_workspace(Workspace {
             id: "ws-resp".into(), name: "Resp WS".into(), root_path: "/tmp/resp-ws".into(),
-            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None,
             created_at: now, updated_at: now,
         }).await.unwrap();
 
@@ -571,7 +571,7 @@ fn earlier() -> Result<(), ()> {
         let now = Utc::now();
         store.create_workspace(Workspace {
             id: "ws-relay".into(), name: "Relay WS".into(), root_path: "/tmp/relay-ws".into(),
-            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None,
             created_at: now, updated_at: now,
         }).await.unwrap();
 
@@ -685,7 +685,7 @@ fn earlier() -> Result<(), ()> {
 
         state.store.create_workspace(Workspace {
             id: "ws-cap".into(), name: "Cap WS".into(), root_path: "/tmp/cap-ws".into(),
-            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None,
             created_at: now, updated_at: now,
         }).await.unwrap();
 
@@ -802,7 +802,7 @@ fn earlier() -> Result<(), ()> {
 
         state.store.create_workspace(Workspace {
             id: ws_id.to_string(), name: "Rollup WS".to_string(), root_path: "/tmp/rollup-ws".to_string(),
-            description: None, default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+            description: None, default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
         }).await.unwrap();
 
         let parent = state.store.create_task(sample_task_node("parent-rollup", ws_id, "Parent Rollup")).await.unwrap();
@@ -857,7 +857,7 @@ fn earlier() -> Result<(), ()> {
 
         state.store.create_workspace(Workspace {
             id: ws_id.to_string(), name: "Cache Key WS".to_string(), root_path: "/tmp/cache-ws".to_string(),
-            description: None, default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+            description: None, default_isolation: IsolationMode::GitWorktree, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None, created_at: now, updated_at: now,
         }).await.unwrap();
 
         // 1. Verify giant pinned doc & deep ancestor are bounded in Layer 0 / Layer 1 static prefix
@@ -1000,7 +1000,7 @@ fn earlier() -> Result<(), ()> {
 
         state.store.create_workspace(Workspace {
             id: "ws-par".into(), name: "Parallel WS".into(), root_path: "/tmp/par-ws".into(),
-            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None,
             created_at: now, updated_at: now,
         }).await.unwrap();
 
@@ -1066,7 +1066,7 @@ fn earlier() -> Result<(), ()> {
         );
 
         // Switch explicitly to Parallel mode -> branch B must dispatch immediately while branch A merges!
-        state.set_run_execution_mode(&run.id, ExecutionMode::Parallel).await;
+        let _ = update_run_execution_mode_persisted(&state, &run.id, ExecutionMode::Parallel, "test").await.unwrap();
         coalesced_advance_and_dispatch(&state, &run.id, true, Some("ws-par".into()), "test_merge_nonblocking").await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1110,7 +1110,7 @@ fn earlier() -> Result<(), ()> {
 
         state.store.create_workspace(Workspace {
             id: "ws-live-prio".into(), name: "Live Priority WS".into(), root_path: "/tmp/live-prio-ws".into(),
-            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None,
             created_at: now, updated_at: now,
         }).await.unwrap();
 
@@ -1184,7 +1184,7 @@ fn earlier() -> Result<(), ()> {
 
         state.store.create_workspace(Workspace {
             id: "ws-busy-run".into(), name: "Busy Run WS".into(), root_path: "/tmp/busy-run-ws".into(),
-            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, antigravity_project_id: None,
+            description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default, default_execution_mode: ExecutionMode::default(), antigravity_project_id: None,
             created_at: now, updated_at: now,
         }).await.unwrap();
 
@@ -1246,6 +1246,7 @@ fn earlier() -> Result<(), ()> {
         state.store.create_workspace(Workspace {
             id: ws_id.into(), name: "Single Window Unit".into(), root_path: "/tmp/sw-unit".into(),
             description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default,
+            default_execution_mode: ExecutionMode::default(),
             antigravity_project_id: None, created_at: now, updated_at: now,
         }).await.unwrap();
 
@@ -1367,6 +1368,7 @@ fn earlier() -> Result<(), ()> {
         state.store.create_workspace(Workspace {
             id: ws_id.into(), name: "Single Slot WS".into(), root_path: "/tmp/single-slot".into(),
             description: None, default_isolation: IsolationMode::SharedLock, default_run_mode: lokiro_core::RunMode::Default,
+            default_execution_mode: ExecutionMode::default(),
             antigravity_project_id: None, created_at: now, updated_at: now,
         }).await.unwrap();
 

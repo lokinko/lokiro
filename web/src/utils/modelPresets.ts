@@ -4,7 +4,6 @@ import type {
   AuditEvent,
   ConversationRunState,
   DialogueAdjustmentRecord,
-  IncrementalDialogueNote,
   ProviderModelOption,
   ProviderModelPreset,
   ReasoningEffort,
@@ -13,6 +12,7 @@ import type {
 import {
   mergeDialogueAdjustments,
   mergeIncrementalDialogueNotes,
+  parseDialogueEventNotes,
   parseDialogueEventSummary,
 } from "./runMode";
 
@@ -775,24 +775,8 @@ export function applyAuditEventToActivity(prev: TaskLiveActivity | undefined, ev
       const dlg = parseDialogueEventSummary(ev);
       if (!dlg) return prev;
       const convId = dlg.conversation_id ?? prev?.singleWindowConversationId ?? prev?.conversationId;
-      const content = dlg.note ?? dlg.summary ?? dlg.reason ?? "";
-      const incomingNote: IncrementalDialogueNote[] = content
-        ? [
-            {
-              id: ev.id,
-              source_task_id: dlg.source_task_id,
-              source_task_title: readStr(payload.source_task_title) ?? null,
-              target_task_id: dlg.target_task_id,
-              conversation_id: convId ?? null,
-              content,
-              reason: dlg.reason,
-              summary: dlg.summary,
-              questions: dlg.questions,
-              created_at: ev.created_at,
-              actor: ev.actor,
-            },
-          ]
-        : [];
+      const incomingNote = parseDialogueEventNotes(ev, dlg, dlg.target_task_id, convId ?? null);
+      const summaryText = incomingNote.map((n) => n.content).join("; ");
       const mergedNotes = mergeIncrementalDialogueNotes(prev?.dialogueIncrementalNotes, incomingNote);
       return baseWith(prev?.phase ?? (isParentTask ? "optimizing" : "executing"), prev?.active ?? false, {
         conversationId: convId,
@@ -800,7 +784,7 @@ export function applyAuditEventToActivity(prev: TaskLiveActivity | undefined, ev
         singleWindowConversationId: convId,
         sharedConversation: true,
         dialogueIncrementalNotes: mergedNotes.length > 0 ? mergedNotes : prev?.dialogueIncrementalNotes,
-        message: content || dlg.reason || prev?.message,
+        message: summaryText || dlg.reason || prev?.message,
         lastDialogueEvent: dlg,
       });
     }
