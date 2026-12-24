@@ -1542,6 +1542,20 @@ async fn check_git_user_identity(cwd: &Path) -> (bool, bool) {
     (has_name, has_email)
 }
 
+#[cfg(windows)]
+fn git_binary_is_runnable(path: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn resolve_git_binary() -> &'static Path {
     static GIT_BIN: OnceLock<PathBuf> = OnceLock::new();
     GIT_BIN.get_or_init(|| {
@@ -1552,10 +1566,19 @@ pub fn resolve_git_binary() -> &'static Path {
                     let candidate = dir.join("git.exe");
                     if !candidate.is_file() { continue; }
                     // Git for Windows' `cmd/git.exe` wrapper can intermittently flush empty stdout
-                    // on exit 0; prefer the underlying `mingw64/bin/git.exe` when available.
+                    // on exit 0; prefer the underlying `ucrt64/bin/git.exe` or `mingw64/bin/git.exe`
+                    // when it exists and actually runs (e.g. Git 2.56+ ships ucrt64 DLLs while an
+                    // older leftover mingw64/bin/git.exe may exit 0xC0000135).
                     if dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("cmd"))
                         && let Some(git_root) = dir.parent()
-                    { let mingw_git = git_root.join("mingw64").join("bin").join("git.exe"); if mingw_git.is_file() { return mingw_git; } }
+                    {
+                        for subdir in ["ucrt64", "mingw64"] {
+                            let direct_git = git_root.join(subdir).join("bin").join("git.exe");
+                            if direct_git.is_file() && git_binary_is_runnable(&direct_git) {
+                                return direct_git;
+                            }
+                        }
+                    }
                     return candidate;
                 }
             }

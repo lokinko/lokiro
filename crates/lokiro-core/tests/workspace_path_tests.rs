@@ -1,9 +1,9 @@
 use chrono::Utc;
 use lokiro_core::{
-    AgentProvider, AntigravityProjectDescriptor, IsolationMode, ResolveWorkspaceResult, RunMode,
-    TodoItem, TodoItemWithWorkspace, TodoPriority, TodoScheduleKind, TodoStatus,
-    TodoWorkspaceBinding, WorkflowRun, Workspace, WorkspaceAntigravityBinding,
-    WorkspaceProjectBindingStatus, default_workspace_name_from_path,
+    AgentProvider, AntigravityProjectDescriptor, ExecutionMode, IsolationMode,
+    ResolveWorkspaceResult, RunMode, TodoItem, TodoItemWithWorkspace, TodoPriority,
+    TodoScheduleKind, TodoStatus, TodoWorkspaceBinding, WorkflowRun, Workspace,
+    WorkspaceAntigravityBinding, WorkspaceProjectBindingStatus, default_workspace_name_from_path,
     normalize_workspace_root_path, workspace_path_key,
 };
 use serde_json::json;
@@ -82,7 +82,7 @@ fn todo_item_and_workspace_dtos_roundtrip_json_and_schema() {
     let now = Utc::now();
     let ws = Workspace {
         id: "ws-1".to_string(), name: "lokiro".to_string(), root_path: "D:/workspace/lokiro".to_string(), description: None, default_isolation: IsolationMode::GitWorktree,
-        default_run_mode: RunMode::Default, antigravity_project_id: Some("proj-lokiro".to_string()), created_at: now, updated_at: now,
+        default_run_mode: RunMode::Default, default_execution_mode: ExecutionMode::SequentialSingleWindow, antigravity_project_id: Some("proj-lokiro".to_string()), created_at: now, updated_at: now,
     };
 
     let todo = TodoItem {

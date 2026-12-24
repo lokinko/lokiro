@@ -2,6 +2,7 @@
 
 pub mod compiler;
 pub mod context;
+pub mod dialogue;
 pub mod model;
 pub mod policy;
 pub mod priority;
@@ -16,6 +17,7 @@ pub use context::{
     AncestorContextSlice, ContextPacket, ContextSectionTokens, DEFAULT_CONTEXT_TOKEN_BUDGET, SiblingTaskSlice, UpstreamHandoffSlice, build_context_packet, derive_prompt_cache_key, estimate_tokens, render_layered_context_sections, sanitize_context_summary,
     score_doc_relevance, select_relevant_doc_ids, short_sha256, truncate_text_bounded, truncate_to_token_budget,
 };
+pub use dialogue::*;
 pub use model::*;
 pub use policy::{ allowed_channels, allowed_peers, can_access_channel, can_direct_message, can_discover, can_post_message, remaining_budget, visibility_entry };
 pub use priority::*;

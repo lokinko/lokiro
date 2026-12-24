@@ -176,6 +176,15 @@ impl ExecutionContext {
             _ => SubagentAssistPolicy::from_task_metadata(&self.task.metadata),
         }
     }
+
+    /// Returns `true` when the caller opted in via `metadata["capture_waiting_for_user"] == true`
+    /// to capture waiting-for-user states as structured [`ExecutionOutcome`] payloads.
+    pub fn capture_waiting_for_user(&self) -> bool {
+        self.metadata
+            .get(lokiro_core::METADATA_CAPTURE_WAITING_FOR_USER)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
 }
 
 impl std::fmt::Debug for ExecutionContext {
@@ -569,6 +578,44 @@ pub(crate) fn strip_system_prefix<'a>(system_prompt: Option<&str>, prompt: &'a s
         }
     }
     prompt
+}
+
+/// Prepends a concise working-directory switch header when resuming a shared single-window
+/// conversation across distinct worktrees (signaled via `metadata["previous_working_dir"]`)
+/// and `prompt` does not already mention the new `ctx.working_dir`.
+pub(crate) fn apply_working_dir_switch_context(ctx: &ExecutionContext, prompt: String) -> String {
+    if !matches!(ctx.session_continuation, Some(SessionContinuation::Resume { .. })) {
+        return prompt;
+    }
+    let Some(prev_raw) = lokiro_core::read_nonempty_json_str(
+        &ctx.metadata,
+        lokiro_core::METADATA_PREVIOUS_WORKING_DIR,
+    ) else {
+        return prompt;
+    };
+    let prev_norm = lokiro_core::normalize_workspace_root_path(&prev_raw);
+    let curr_raw = ctx.working_dir.to_string_lossy();
+    let curr_norm = lokiro_core::normalize_workspace_root_path(&curr_raw);
+    if prev_norm.is_empty() || curr_norm.is_empty() {
+        return prompt;
+    }
+    if lokiro_core::workspace_path_key(&prev_norm) == lokiro_core::workspace_path_key(&curr_norm) {
+        return prompt;
+    }
+    let curr_raw_trimmed = curr_raw.trim();
+    if prompt.contains(&curr_norm)
+        || (!curr_raw_trimmed.is_empty() && prompt.contains(curr_raw_trimmed))
+    {
+        return prompt;
+    }
+    let header = format!(
+        "[Working Directory Switched: previous `{prev_norm}` -> current `{curr_norm}`]"
+    );
+    if prompt.trim().is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{prompt}")
+    }
 }
 
 pub(crate) fn extract_json_error_message(val: &Value) -> Option<String> {

@@ -3,8 +3,8 @@ use serde_json::json;
 use sqlx::Row;
 
 use lokiro_core::{
-    AgentProvider, ApprovalPolicy, DiscoveryPolicy, IsolationMode, LokiroError, RunMode,
-    TaskAuthorType, TaskNode, TaskStatus, TodoItem, TodoPriority, TodoStatus, Workspace,
+    AgentProvider, ApprovalPolicy, DiscoveryPolicy, ExecutionMode, IsolationMode, LokiroError,
+    RunMode, TaskAuthorType, TaskNode, TaskStatus, TodoItem, TodoPriority, TodoStatus, Workspace,
 };
 use lokiro_store::{Store, TodoListFilter, TodoUpdatePatch};
 
@@ -17,6 +17,7 @@ fn make_workspace(id: &str, root: &str) -> Workspace {
         description: Some("Todo store test workspace".to_string()),
         default_isolation: IsolationMode::GitWorktree,
         default_run_mode: RunMode::Default,
+        default_execution_mode: ExecutionMode::SequentialSingleWindow,
         antigravity_project_id: None,
         created_at: now,
         updated_at: now,

@@ -53,6 +53,7 @@ fn embedded_migrator() -> Migrator {
             (12, "run modes", include_str!("../migrations/0012_run_modes.sql")),
             (13, "todo items workspace", include_str!("../migrations/0013_todo_items_workspace.sql")),
             (14, "task priority and schedules", include_str!("../migrations/0013_task_priority_and_schedules.sql")),
+            (15, "sequential single window", include_str!("../migrations/0015_sequential_single_window.sql")),
         ];
         RAW.iter().map(|&(v, desc, sql)| Migration::new(v, Cow::Borrowed(desc), MigrationType::Simple, Cow::Borrowed(sql), false)).collect()
     });

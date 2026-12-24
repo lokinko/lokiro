@@ -6,7 +6,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use lokiro_core::{
-    AgentInfo, AgentProvider, AgentStatus, AgentTransport, ApprovalPolicy, ApprovalStatus, CompileOptions, ConnectorProfile, DiscoveryPolicy, EdgeKind, IsolationMode, LokiroError,
+    AgentInfo, AgentProvider, AgentStatus, AgentTransport, ApprovalPolicy, ApprovalStatus, CompileOptions, ConnectorProfile, DialogueAdjustmentRecord, DialogueTriageAction, DialogueTriageDecision, DiscoveryPolicy, EdgeKind, ExecutionMode, IncrementalDialogueNote, IsolationMode, LokiroError,
     MasterContextDoc, PatchStatus, ReasoningEffort, RunMode, RunStatus, TaskAuthorType, TaskEdge, TaskNode, TaskStatus, Workspace, compile_workflow,
 };
 use lokiro_store::{ ConnectorProfilePatch, CreateSubtaskInput, Store, TaskUpdatePatch, WorkspaceUpdatePatch };
@@ -14,7 +14,7 @@ use lokiro_store::{ ConnectorProfilePatch, CreateSubtaskInput, Store, TaskUpdate
 fn make_workspace(id: &str, root: &str) -> Workspace {
     let now = Utc::now();
     Workspace {
-        id: id.to_string(), name: format!("Workspace {id}"), root_path: root.to_string(), description: Some("Test workspace".to_string()), default_isolation: IsolationMode::SharedLock, default_run_mode: RunMode::Default, antigravity_project_id: None, created_at: now, updated_at: now,
+        id: id.to_string(), name: format!("Workspace {id}"), root_path: root.to_string(), description: Some("Test workspace".to_string()), default_isolation: IsolationMode::SharedLock, default_run_mode: RunMode::Default, default_execution_mode: ExecutionMode::SequentialSingleWindow, antigravity_project_id: None, created_at: now, updated_at: now,
     }
 }
 
@@ -2613,7 +2613,7 @@ async fn run_mode_migration_workspace_persistence_and_run_mode_transitions() {
             "ws-rm",
             plan,
             "human_director",
-            StartRunOptions { resume_from_checkpoint: false, supersede_active_runs: true, run_mode: RunMode::Turbo },
+            StartRunOptions { resume_from_checkpoint: false, supersede_active_runs: true, run_mode: RunMode::Turbo, ..Default::default() },
         )
         .await
         .unwrap();
@@ -3200,4 +3200,216 @@ async fn task_schedules_crud_metadata_sync_cascade_delete_and_atomic_claiming() 
     assert_eq!(winners, 1, "BEGIN IMMEDIATE atomic schedule claim must allow strictly 1 winner");
     wal_store.pool().close().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn sequential_single_window_migration_execution_mode_and_dialogue_persistence() {
+    use lokiro_store::{SharedSessionRecord, StartRunOptions};
+
+    let store = Store::in_memory().await.unwrap();
+
+    // 1. Verify migration version 15 is applied.
+    let max_ver: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(max_ver, 15, "migration 0015_sequential_single_window must be version 15");
+
+    // 2. Workspace defaults to sequential_single_window, persists parallel override, and updates via patch.
+    let mut ws = make_workspace("ws-em", "/tmp/ws-em");
+    assert_eq!(ws.default_execution_mode, ExecutionMode::SequentialSingleWindow);
+    ws.default_execution_mode = ExecutionMode::Parallel;
+    let created = store.create_workspace(ws).await.unwrap();
+    assert_eq!(created.default_execution_mode, ExecutionMode::Parallel);
+    assert_eq!(store.get_workspace("ws-em").await.unwrap().default_execution_mode, ExecutionMode::Parallel);
+
+    let patched = store
+        .update_workspace(
+            "ws-em",
+            WorkspaceUpdatePatch {
+                default_execution_mode: Some(ExecutionMode::SequentialSingleWindow),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.default_execution_mode, ExecutionMode::SequentialSingleWindow);
+    assert_eq!(
+        store.get_workspace("ws-em").await.unwrap().default_execution_mode,
+        ExecutionMode::SequentialSingleWindow
+    );
+
+    // 3. resolve_or_create_workspace_by_path_with_modes persists both default_run_mode and default_execution_mode.
+    let (resolved_ws, was_created) = store
+        .resolve_or_create_workspace_by_path_with_modes(
+            "/tmp/ws-em-resolved",
+            Some("EM Resolved"),
+            None,
+            None,
+            Some(RunMode::Turbo),
+            Some(ExecutionMode::Parallel),
+        )
+        .await
+        .unwrap();
+    assert!(was_created);
+    assert_eq!(resolved_ws.default_run_mode, RunMode::Turbo);
+    assert_eq!(resolved_ws.default_execution_mode, ExecutionMode::Parallel);
+    assert_eq!(
+        store.get_workspace(&resolved_ws.id).await.unwrap().default_execution_mode,
+        ExecutionMode::Parallel
+    );
+
+    // 4. start_run defaults to SequentialSingleWindow; start_run_with_options persists explicit mode and audits it.
+    let t1 = make_task("t-em-1", "ws-em", TaskStatus::Ready, IsolationMode::SharedLock, &["src/a.rs"]);
+    let t2 = make_task("t-em-2", "ws-em", TaskStatus::Ready, IsolationMode::SharedLock, &["src/b.rs"]);
+    store.create_task(t1).await.unwrap();
+    store.create_task(t2).await.unwrap();
+    let tasks = store.list_tasks("ws-em", None).await.unwrap();
+    let plan = compile_workflow(&tasks, &[], &["t-em-1".to_string()], &compile_opts(&["t-em-1"])).unwrap();
+
+    let (default_run, _, _) = store.start_run("ws-em", plan.clone(), "human_director").await.unwrap();
+    assert_eq!(default_run.execution_mode, ExecutionMode::SequentialSingleWindow);
+    store.update_run_status(&default_run.id, RunStatus::Cancelled, "human_director").await.unwrap();
+
+    let started = store
+        .start_run_with_options(
+            "ws-em",
+            plan,
+            "human_director",
+            StartRunOptions {
+                resume_from_checkpoint: false,
+                supersede_active_runs: true,
+                run_mode: RunMode::Default,
+                execution_mode: ExecutionMode::Parallel,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.run.execution_mode, ExecutionMode::Parallel);
+    assert_eq!(store.get_run(&started.run.id).await.unwrap().execution_mode, ExecutionMode::Parallel);
+
+    let run_events = store.list_timeline("ws-em", Some(&started.run.id), None, None, Some(50)).await.unwrap();
+    let started_ev = run_events.iter().find(|e| e.event_type == "run.started").expect("run.started event");
+    assert_eq!(started_ev.payload["execution_mode"], "parallel");
+
+    // 5. update_run_execution_mode persists change, emits run.execution_mode_changed, and is idempotent on repeat.
+    let switched = store
+        .update_run_execution_mode(&started.run.id, ExecutionMode::SequentialSingleWindow, "director_1")
+        .await
+        .unwrap();
+    assert_eq!(switched.execution_mode, ExecutionMode::SequentialSingleWindow);
+    assert_eq!(
+        store.get_run(&started.run.id).await.unwrap().execution_mode,
+        ExecutionMode::SequentialSingleWindow
+    );
+
+    // Repeating same mode must not emit a duplicate audit event.
+    let noop = store
+        .update_run_execution_mode(&started.run.id, ExecutionMode::SequentialSingleWindow, "director_1")
+        .await
+        .unwrap();
+    assert_eq!(noop.execution_mode, ExecutionMode::SequentialSingleWindow);
+
+    let mode_events = store
+        .list_timeline("ws-em", Some(&started.run.id), None, Some("run.execution_mode_changed"), Some(10))
+        .await
+        .unwrap();
+    assert_eq!(mode_events.len(), 1);
+    assert_eq!(mode_events[0].actor, "director_1");
+    assert_eq!(mode_events[0].payload["execution_mode"], "sequential_single_window");
+    assert_eq!(mode_events[0].payload["previous_execution_mode"], "parallel");
+
+    // 6. Terminal runs reject update_run_execution_mode with Conflict.
+    store.update_run_status(&started.run.id, RunStatus::Completed, "human_director").await.unwrap();
+    let conflict_err = store
+        .update_run_execution_mode(&started.run.id, ExecutionMode::Parallel, "human_director")
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict_err, LokiroError::Conflict(_)));
+
+    // 7. SQLite CHECK constraints reject invalid execution_mode strings on both tables.
+    let bad_ws = sqlx::query("UPDATE workspaces SET default_execution_mode = 'invalid_mode' WHERE id = 'ws-em'")
+        .execute(store.pool())
+        .await;
+    assert!(bad_ws.is_err(), "CHECK constraint must reject invalid workspaces.default_execution_mode");
+
+    let bad_run = sqlx::query("UPDATE workflow_runs SET execution_mode = 'invalid_mode' WHERE id = ?")
+        .bind(&started.run.id)
+        .execute(store.pool())
+        .await;
+    assert!(bad_run.is_err(), "CHECK constraint must reject invalid workflow_runs.execution_mode");
+
+    // 8. Dialogue incremental notes, adjustment records, and targeted shared_session deletion roundtrip cleanly.
+    let now = Utc::now();
+    let note = IncrementalDialogueNote {
+        id: "note-store-1".to_string(),
+        run_id: Some(started.run.id.clone()),
+        source_task_id: Some("t-em-1".to_string()),
+        target_task_id: Some("t-em-2".to_string()),
+        conversation_id: Some("conv-single-1".to_string()),
+        action: DialogueTriageAction::AppendIncrementalContext,
+        content: "Reuse the shared SQLite connection pool helper".to_string(),
+        rationale: Some("Avoid duplicate pool setup".to_string()),
+        author: "orchestrator".to_string(),
+        applied: false,
+        created_at: now,
+        applied_at: None,
+    };
+    let updated_t2 = store
+        .append_task_incremental_dialogue_note("t-em-2", &note, "orchestrator")
+        .await
+        .unwrap();
+    assert_eq!(updated_t2.version, 2);
+    let saved_notes: Vec<IncrementalDialogueNote> = serde_json::from_value(
+        updated_t2.metadata["incremental_dialogue_notes"].clone(),
+    )
+    .unwrap();
+    assert_eq!(saved_notes, vec![note]);
+
+    let adj = DialogueAdjustmentRecord {
+        id: "adj-store-1".to_string(),
+        workspace_id: "ws-em".to_string(),
+        run_id: Some(started.run.id.clone()),
+        source_task_id: "t-em-1".to_string(),
+        target_task_id: Some("t-em-2".to_string()),
+        conversation_id: Some("conv-single-1".to_string()),
+        round: 1,
+        action: DialogueTriageAction::AdjustNextTaskContent,
+        decision: DialogueTriageDecision {
+            action: DialogueTriageAction::AdjustNextTaskContent,
+            has_supplemental_details: true,
+            rationale: "Propagate migration constraint".to_string(),
+            next_task_id: Some("t-em-2".to_string()),
+            adjusted_next_description: Some("Updated task 2 description".to_string()),
+            clarification_round: 1,
+            ..Default::default()
+        },
+        previous_content: Some("Desc t-em-2".to_string()),
+        adjusted_content: Some("Updated task 2 description".to_string()),
+        applied: true,
+        actor: "orchestrator".to_string(),
+        created_at: now,
+    };
+    store.record_dialogue_adjustment(&adj).await.unwrap();
+    let listed_adj = store
+        .list_dialogue_adjustments("ws-em", Some(&started.run.id), Some(10))
+        .await
+        .unwrap();
+    assert_eq!(listed_adj, vec![adj]);
+
+    let sess = SharedSessionRecord {
+        scope_key: format!("run:{}", started.run.id),
+        parent_task_id: "__single_window__".to_string(),
+        conversation_id: "conv-single-1".to_string(),
+        provider: AgentProvider::Codex,
+        transport: AgentTransport::CodexAppServer,
+        model: Some("gpt-6.3-astra".to_string()),
+        turns_json: json!({ "turns": [] }),
+        updated_at: now,
+    };
+    store.upsert_shared_session(sess.clone()).await.unwrap();
+    assert!(store.has_shared_session(&sess.scope_key, &sess.parent_task_id).await.unwrap());
+    assert!(store.delete_shared_session(&sess.scope_key, &sess.parent_task_id).await.unwrap());
+    assert!(!store.has_shared_session(&sess.scope_key, &sess.parent_task_id).await.unwrap());
+    assert!(!store.delete_shared_session(&sess.scope_key, &sess.parent_task_id).await.unwrap());
 }

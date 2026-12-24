@@ -18,11 +18,20 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use lokiro_core::{
-    AgentProvider, AgentTransport, LokiroError, LokiroResult, ReasoningEffort, SubagentAssistPolicy, TaskNode, default_workspace_name_from_path, estimate_tokens, extract_usage_from_json,
-    normalize_workspace_root_path, read_first_nonempty_json_str, read_nonempty_json_str, truncate_utf8_bytes as core_truncate_utf8_bytes, workspace_path_key,
+    AgentProvider, AgentTransport, IncrementalDialogueNote, LokiroError, LokiroResult,
+    METADATA_INCREMENTAL_DIALOGUE_NOTES, METADATA_PREVIOUS_WORKING_DIR, ReasoningEffort,
+    SubagentAssistPolicy, TaskNode, default_workspace_name_from_path, estimate_tokens,
+    extract_usage_from_json, normalize_workspace_root_path, read_first_nonempty_json_str,
+    read_nonempty_json_str, render_incremental_dialogue_notes, truncate_to_token_budget,
+    truncate_utf8_bytes as core_truncate_utf8_bytes, workspace_path_key,
 };
 
-use crate::adapter::{ AdapterEvent, BoxFuture, ExecutionContext, ExecutionOutcome, RuntimeAdapter, RuntimeHealth, SessionContinuation, detect_local_runtimes, finalize_usage_stats, find_binary_in_path };
+use crate::adapter::{
+    AdapterEvent, BoxFuture, ConversationTurn, ExecutionContext, ExecutionOutcome, RuntimeAdapter,
+    RuntimeHealth, SessionContinuation, detect_local_runtimes, finalize_usage_stats,
+    find_binary_in_path,
+};
+use crate::api_clients::compact_gemini_conversation_history;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AntigravityConnector;
@@ -1156,7 +1165,9 @@ impl AntigravityConversationAdapter {
             let _ = events.send(AdapterEvent::ConversationState {
                     step_id: step_id.clone(), conversation_id: conversation_id.clone(), provider: AgentProvider::Antigravity, model: Some(effective_model.clone()), run_state: initial_run_state.to_string(), summary: initial_summary.clone(),
                 }).await;
-            self.poll_conversation_until_done(&step_id, &conversation_id, &requested_model, &mut effective_model, &mut resolved_model, None, initial_summary, true, &events).await?
+            match self.poll_conversation_until_done(&step_id, &conversation_id, &requested_model, &mut effective_model, &mut resolved_model, None, initial_summary, true, false, &events).await? {
+                PollConversationOutcome::Completed(c) | PollConversationOutcome::WaitingForUser { conversation: c, .. } => c,
+            }
         };
 
         let returned_project_id = Self::extract_conversation_project_id(&final_conv);
@@ -1164,7 +1175,7 @@ impl AntigravityConversationAdapter {
             configured_model: fallback_hint, requested_model, effective_model, resolved_model, fallback_tier: None, fallback_used: false, prompt_for_estimate: "",
             project_id: returned_project_id.clone(), project_resolution_source: None, returned_project_id, project_mismatch: false, workspace_root: None,
             host_workspace_root: self.host_workspace_root.as_deref().map(|p| normalize_antigravity_project_path(&p.to_string_lossy())),
-            subagent_policy: None,
+            subagent_policy: None, waiting_run_state: None,
         };
         Ok(self.finalize_conversation_outcome(step_id, &task_id, conversation_id, final_conv, meta, started_at, &events).await)
     }
@@ -1172,8 +1183,8 @@ impl AntigravityConversationAdapter {
     #[allow(clippy::too_many_arguments)]
     async fn poll_conversation_until_done(
         &self, step_id: &str, conv_id: &str, requested_model: &str, effective_model: &mut String, resolved_model: &mut Option<String>, initial_update_time: Option<String>,
-        initial_summary: Option<String>, mut saw_running: bool, events: &mpsc::Sender<AdapterEvent>,
-    ) -> LokiroResult<Value> {
+        initial_summary: Option<String>, mut saw_running: bool, capture_waiting_for_user: bool, events: &mpsc::Sender<AdapterEvent>,
+    ) -> LokiroResult<PollConversationOutcome> {
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         self.cancellations.lock().await.insert(step_id.to_string(), cancel_tx);
 
@@ -1304,6 +1315,18 @@ impl AntigravityConversationAdapter {
                             }).await;
                         }
                         if waiting_polls >= self.waiting_state_max_polls {
+                            if capture_waiting_for_user && is_capturable_waiting_for_user_state(run_state) {
+                                let captured_state = run_state.to_string();
+                                let _ = events.send(AdapterEvent::Progress {
+                                    step_id: step_id.to_string(),
+                                    percent: Some(90),
+                                    message: format!("Captured Antigravity waiting-for-user state {captured_state} on conversation {conv_id} for dialogue triage"),
+                                }).await;
+                                break Ok(PollConversationOutcome::WaitingForUser {
+                                    conversation: conv,
+                                    run_state: captured_state,
+                                });
+                            }
                             break Err(LokiroError::Runtime(format!("Antigravity conversation {conv_id} stalled in waiting state {run_state} after {waiting_polls} poll(s) waiting for manual user input")));
                         }
                         continue;
@@ -1318,7 +1341,7 @@ impl AntigravityConversationAdapter {
                         if effective_model_changed {
                             let _ = events.send(AdapterEvent::Progress { step_id: step_id.to_string(), percent: Some(90), message: format!("Antigravity conversation {conv_id} resolved model {effective_model} (requested {requested_model})") }).await;
                         }
-                        break Ok(conv);
+                        break Ok(PollConversationOutcome::Completed(conv));
                     }
                     if run_state == "RUN_STATE_IDLE" && effective_model_changed {
                         let _ = events.send(AdapterEvent::Progress { step_id: step_id.to_string(), percent: Some(45), message: format!("Antigravity conversation {conv_id} resolved model {effective_model} (requested {requested_model})") }).await;
@@ -1346,8 +1369,25 @@ impl AntigravityConversationAdapter {
     ) -> ExecutionOutcome {
         let assistant_text = read_transcript_last_assistant_text_async(self.brain_dir.clone(), conv_id.clone()).await;
         let raw_state_summary = final_conv.get("state").and_then(|s| s.get("summary")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-        let conv_summary = match (raw_state_summary, assistant_text.as_deref()) {
-            (Some(s), Some(text)) if is_generic_conversation_summary(s) => text.to_string(), (Some(s), _) => s.to_string(), (None, Some(text)) => text.to_string(), (None, None) => format!("Antigravity conversation {conv_id} completed task {task_id}"),
+        let waiting_assistant_text = meta.waiting_run_state.as_ref().map(|_| {
+            assistant_text
+                .clone()
+                .or_else(|| raw_state_summary.filter(|s| !is_generic_conversation_summary(s)).map(ToString::to_string))
+                .unwrap_or_default()
+        });
+        let conv_summary = if let Some(ref waiting_state) = meta.waiting_run_state {
+            match (assistant_text.as_deref(), raw_state_summary) {
+                (Some(text), _) => text.to_string(),
+                (None, Some(s)) => s.to_string(),
+                (None, None) => format!("Antigravity conversation {conv_id} waiting for user input ({waiting_state})"),
+            }
+        } else {
+            match (raw_state_summary, assistant_text.as_deref()) {
+                (Some(s), Some(text)) if is_generic_conversation_summary(s) => text.to_string(),
+                (Some(s), _) => s.to_string(),
+                (None, Some(text)) => text.to_string(),
+                (None, None) => format!("Antigravity conversation {conv_id} completed task {task_id}"),
+            }
         };
 
         let generated_title = extract_generated_conversation_title(&final_conv);
@@ -1369,7 +1409,13 @@ impl AntigravityConversationAdapter {
         });
         if let Some(obj) = telemetry_output.as_object_mut() {
             if let Some(ref title) = generated_title { obj.insert("generated_title".to_string(), json!(title)); }
-            if let Some(ref text) = assistant_text { obj.insert("assistant_text".to_string(), json!(text)); }
+            if let Some(ref waiting_state) = meta.waiting_run_state {
+                obj.insert("waiting_for_user".to_string(), json!(true));
+                obj.insert("waiting_run_state".to_string(), json!(waiting_state));
+                obj.insert("assistant_text".to_string(), json!(waiting_assistant_text.as_deref().unwrap_or("")));
+            } else if let Some(ref text) = assistant_text {
+                obj.insert("assistant_text".to_string(), json!(text));
+            }
             if let Some(ref policy) = meta.subagent_policy {
                 obj.insert("subagent_assist".to_string(), json!(policy.enabled));
                 obj.insert("subagent_max_parallel".to_string(), json!(policy.max_parallel_subagents));
@@ -1380,9 +1426,10 @@ impl AntigravityConversationAdapter {
             extract_usage_from_json(&telemetry_output).or_else(|| extract_usage_from_json(&final_conv)), &meta.effective_model,
             estimate_tokens(meta.prompt_for_estimate) as u64, estimate_tokens(&conv_summary) as u64, started_at.elapsed().as_millis() as u64, None, None, None,
         );
+        let final_run_state = meta.waiting_run_state.unwrap_or_else(|| "RUN_STATE_IDLE".to_string());
         let _ = events.send(AdapterEvent::Usage { step_id: step_id.clone(), usage: usage.clone() }).await;
         let _ = events.send(AdapterEvent::ConversationState {
-            step_id: step_id.clone(), conversation_id: conv_id, provider: AgentProvider::Antigravity, model: Some(meta.effective_model), run_state: "RUN_STATE_IDLE".to_string(), summary: Some(conv_summary.clone()),
+            step_id: step_id.clone(), conversation_id: conv_id, provider: AgentProvider::Antigravity, model: Some(meta.effective_model), run_state: final_run_state, summary: Some(conv_summary.clone()),
         }).await;
         let _ = events.send(AdapterEvent::Completed { step_id: step_id.clone(), summary: conv_summary.clone(), raw_output: Some(telemetry_output.clone()) }).await;
 
@@ -1422,10 +1469,15 @@ impl AntigravityConversationAdapter {
     }
 }
 
+enum PollConversationOutcome {
+    Completed(Value),
+    WaitingForUser { conversation: Value, run_state: String },
+}
+
 struct ConversationOutcomeMeta<'a> {
     configured_model: Option<String>, requested_model: String, effective_model: String, resolved_model: Option<String>, fallback_tier: Option<String>, fallback_used: bool,
     prompt_for_estimate: &'a str, project_id: Option<String>, project_resolution_source: Option<String>, returned_project_id: Option<String>, project_mismatch: bool, workspace_root: Option<String>, host_workspace_root: Option<String>,
-    subagent_policy: Option<SubagentAssistPolicy>,
+    subagent_policy: Option<SubagentAssistPolicy>, waiting_run_state: Option<String>,
 }
 
 impl RuntimeAdapter for AntigravityConversationAdapter {
@@ -1464,6 +1516,7 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
             let ws_label = read_nonempty_json_str(&ctx.metadata, "workspace_name").or_else(|| ctx.workspace_root.file_name().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty() && *s != "." && *s != "..").map(ToString::to_string)).unwrap_or_else(|| ws_short.clone());
 
             let project_resolution = adapter.resolve_project_for_workspace(&ctx.workspace_root, Some(ws_label.as_str()), &ctx.metadata).await?;
+            let capture_waiting_for_user = ctx.capture_waiting_for_user();
 
             let mut fallback_prompt_enrichment: Option<String> = None;
             if let Some(SessionContinuation::Resume { session_id }) = ctx.session_continuation.as_ref() {
@@ -1507,7 +1560,7 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                                     summary: prior_summary.clone(),
                                 }).await;
 
-                                let final_conv = adapter.poll_conversation_until_done(
+                                let (final_conv, waiting_run_state) = match adapter.poll_conversation_until_done(
                                     &step_id,
                                     prior_conv_id,
                                     &requested_model,
@@ -1516,8 +1569,12 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                                     prior_update_time,
                                     prior_summary,
                                     true,
+                                    capture_waiting_for_user,
                                     &events,
-                                ).await?;
+                                ).await? {
+                                    PollConversationOutcome::Completed(c) => (c, None),
+                                    PollConversationOutcome::WaitingForUser { conversation, run_state } => (conversation, Some(run_state)),
+                                };
 
                                 let returned_project_id = Self::extract_conversation_project_id(&final_conv).or(returned_project_id_initial);
                                 let meta = ConversationOutcomeMeta {
@@ -1535,6 +1592,7 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                                     workspace_root: (!project_resolution.workspace_root.is_empty()).then_some(project_resolution.workspace_root),
                                     host_workspace_root: project_resolution.host_workspace_root,
                                     subagent_policy: Some(subagent_policy.clone()),
+                                    waiting_run_state,
                                 };
                                 return Ok(adapter.finalize_conversation_outcome(step_id, &ctx.task.id, prior_conv_id.to_string(), final_conv, meta, resume_started_at, &events).await);
                             } else {
@@ -1547,6 +1605,9 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                                     adapter.brain_dir.clone(),
                                     prior_conv_id,
                                     prior_summary.as_deref(),
+                                    &ctx.conversation_history,
+                                    &ctx.metadata,
+                                    Some(&ctx.working_dir),
                                 ).await;
                             }
                         }
@@ -1560,6 +1621,9 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                                 adapter.brain_dir.clone(),
                                 prior_conv_id,
                                 None,
+                                &ctx.conversation_history,
+                                &ctx.metadata,
+                                Some(&ctx.working_dir),
                             ).await;
                         }
                     }
@@ -1639,7 +1703,21 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 run_state: if initial_run_state == "RUN_STATE_RUNNING" { "RUN_STATE_RUNNING" } else { "starting" }.to_string(), summary: initial_event_summary,
             }).await;
 
-            let final_conv = adapter.poll_conversation_until_done(&step_id, &conv_id, &requested_model, &mut effective_model, &mut resolved_model, initial_update_time, initial_summary, initial_run_state == "RUN_STATE_RUNNING", &events).await?;
+            let (final_conv, waiting_run_state) = match adapter.poll_conversation_until_done(
+                &step_id,
+                &conv_id,
+                &requested_model,
+                &mut effective_model,
+                &mut resolved_model,
+                initial_update_time,
+                initial_summary,
+                initial_run_state == "RUN_STATE_RUNNING",
+                capture_waiting_for_user,
+                &events,
+            ).await? {
+                PollConversationOutcome::Completed(c) => (c, None),
+                PollConversationOutcome::WaitingForUser { conversation, run_state } => (conversation, Some(run_state)),
+            };
 
             let returned_project_id = Self::extract_conversation_project_id(&final_conv).or(returned_project_id_initial);
             if !project_mismatch
@@ -1658,7 +1736,7 @@ impl RuntimeAdapter for AntigravityConversationAdapter {
                 configured_model: resolution.configured_model, requested_model, effective_model, resolved_model, fallback_tier: Some(fallback_tier), fallback_used, prompt_for_estimate: &effective_prompt,
                 project_id: project_resolution.project_id, project_resolution_source: Some(project_resolution.source), returned_project_id, project_mismatch,
                 workspace_root: (!project_resolution.workspace_root.is_empty()).then_some(project_resolution.workspace_root), host_workspace_root: project_resolution.host_workspace_root,
-                subagent_policy: Some(subagent_policy),
+                subagent_policy: Some(subagent_policy), waiting_run_state,
             };
             Ok(adapter.finalize_conversation_outcome(step_id, &ctx.task.id, conv_id, final_conv, meta, started_at, &events).await)
         })
@@ -1775,26 +1853,183 @@ fn default_stall_timeout_from_env() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_ANTIGRAVITY_STALL_TIMEOUT_SECS))
 }
 
+const DEFAULT_FALLBACK_HISTORY_TOKEN_BUDGET: usize = 1_500;
+const DEFAULT_FALLBACK_INCREMENTAL_TOKEN_BUDGET: usize = 800;
+
+fn extract_incremental_dialogue_context(metadata: &Value, max_tokens: usize) -> Option<String> {
+    if max_tokens == 0 {
+        return None;
+    }
+    let mut blocks: Vec<String> = Vec::new();
+    if let Some(notes_val) = metadata.get(METADATA_INCREMENTAL_DIALOGUE_NOTES) {
+        if let Ok(notes) = serde_json::from_value::<Vec<IncrementalDialogueNote>>(notes_val.clone()) {
+            let rendered = render_incremental_dialogue_notes(&notes, max_tokens);
+            if !rendered.trim().is_empty() {
+                blocks.push(rendered);
+            }
+        } else if let Some(arr) = notes_val.as_array() {
+            let lines: Vec<String> = arr
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| format!("- {t}"))
+                    }
+                    Value::Object(_) => read_first_nonempty_json_str(item, &["content", "note", "text"])
+                        .map(|t| format!("- {t}")),
+                    _ => None,
+                })
+                .collect();
+            if !lines.is_empty() {
+                blocks.push(lines.join("\n"));
+            }
+        } else if let Some(s) = notes_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            blocks.push(format!("- {s}"));
+        }
+    }
+
+    if let Some(inc_val) = metadata.get("incremental_context") {
+        match inc_val {
+            Value::String(s) => {
+                let t = s.trim();
+                if !t.is_empty() && !blocks.iter().any(|b| b.contains(t)) {
+                    blocks.push(t.to_string());
+                }
+            }
+            Value::Array(arr) => {
+                let lines: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(|s| format!("- {s}"))
+                    .collect();
+                if !lines.is_empty() {
+                    blocks.push(lines.join("\n"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if blocks.is_empty() {
+        return None;
+    }
+    let combined = blocks.join("\n");
+    let bounded = truncate_to_token_budget(&combined, max_tokens);
+    (!bounded.trim().is_empty()).then_some(bounded)
+}
+
+/// Formats bounded fallback context when a sequential single-window Antigravity conversation
+/// continues via `CreateConversation`, preserving the prior assistant excerpt, token-capped
+/// `conversation_history` turns, incremental dialogue notes, and worktree switch context.
+pub fn format_prior_conversation_fallback_context(
+    prior_conv_id: &str,
+    prior_excerpt: Option<&str>,
+    conversation_history: &[ConversationTurn],
+    metadata: &Value,
+    current_working_dir: Option<&Path>,
+) -> Option<String> {
+    let history_budget = metadata
+        .get("fallback_history_token_budget")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(64, 8_192))
+        .unwrap_or(DEFAULT_FALLBACK_HISTORY_TOKEN_BUDGET);
+    let incremental_budget = metadata
+        .get("fallback_incremental_token_budget")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(64, 4_096))
+        .unwrap_or(DEFAULT_FALLBACK_INCREMENTAL_TOKEN_BUDGET);
+
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(excerpt) = prior_excerpt.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!(
+            "The prior Antigravity conversation could not be continued in-place. Last assistant update from `{prior_conv_id}`:\n{excerpt}"
+        ));
+    }
+
+    if !conversation_history.is_empty() {
+        let compacted = compact_gemini_conversation_history(conversation_history, history_budget);
+        let turn_lines: Vec<String> = compacted
+            .iter()
+            .filter_map(|t| {
+                let text = t.text.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let role = if t.role.trim().is_empty() { "user" } else { t.role.trim() };
+                Some(format!("- [{role}] {text}"))
+            })
+            .collect();
+        if !turn_lines.is_empty() {
+            let rendered_turns = truncate_to_token_budget(&turn_lines.join("\n"), history_budget);
+            if !rendered_turns.trim().is_empty() {
+                sections.push(format!("### Recent Conversation Turns\n{rendered_turns}"));
+            }
+        }
+    }
+
+    if let Some(inc_block) = extract_incremental_dialogue_context(metadata, incremental_budget) {
+        sections.push(format!("### Incremental Dialogue Context\n{inc_block}"));
+    }
+
+    if let (Some(prev_raw), Some(curr_path)) = (
+        read_nonempty_json_str(metadata, METADATA_PREVIOUS_WORKING_DIR),
+        current_working_dir,
+    ) {
+        let prev_norm = normalize_workspace_root_path(&prev_raw);
+        let curr_norm = normalize_workspace_root_path(&curr_path.to_string_lossy());
+        if !prev_norm.is_empty()
+            && !curr_norm.is_empty()
+            && workspace_path_key(&prev_norm) != workspace_path_key(&curr_norm)
+        {
+            sections.push(format!(
+                "### Working Directory Switch\n- Previous working directory: `{prev_norm}`\n- Current working directory: `{curr_norm}`"
+            ));
+        }
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+
+    Some(format!(
+        "## Prior Conversation Resume Context (`{prior_conv_id}`)\n{}",
+        sections.join("\n\n")
+    ))
+}
+
 async fn build_prior_conversation_fallback_context(
     brain_dir: Option<PathBuf>,
     prior_conv_id: &str,
     prior_state_summary: Option<&str>,
+    conversation_history: &[ConversationTurn],
+    metadata: &Value,
+    current_working_dir: Option<&Path>,
 ) -> Option<String> {
     let transcript_excerpt = read_transcript_last_assistant_text_async(brain_dir, prior_conv_id.to_string()).await;
     let fallback_summary = prior_state_summary
         .map(str::trim)
         .filter(|s| !s.is_empty() && !is_generic_conversation_summary(s))
         .map(ToString::to_string);
-    let excerpt = transcript_excerpt.or(fallback_summary)?;
-    Some(format!(
-        "## Prior Conversation Resume Context (`{prior_conv_id}`)\n\
-         The prior Antigravity conversation could not be continued in-place. Last assistant update from `{prior_conv_id}`:\n\
-         {excerpt}"
-    ))
+    let excerpt = transcript_excerpt.or(fallback_summary);
+    format_prior_conversation_fallback_context(
+        prior_conv_id,
+        excerpt.as_deref(),
+        conversation_history,
+        metadata,
+        current_working_dir,
+    )
+}
+
+fn is_capturable_waiting_for_user_state(run_state: &str) -> bool {
+    matches!(
+        run_state,
+        "RUN_STATE_WAITING_FOR_USER" | "RUN_STATE_AWAITING_INPUT" | "RUN_STATE_INPUT_REQUIRED"
+    )
 }
 
 fn is_waiting_for_user_run_state(run_state: &str) -> bool {
-    matches!(run_state, "RUN_STATE_WAITING_FOR_USER" | "RUN_STATE_WAITING" | "RUN_STATE_PAUSED" | "RUN_STATE_AWAITING_INPUT" | "RUN_STATE_INPUT_REQUIRED")
+    is_capturable_waiting_for_user_state(run_state)
+        || matches!(run_state, "RUN_STATE_WAITING" | "RUN_STATE_PAUSED")
 }
 
 fn extract_state_error_detail(state_obj: Option<&Value>, current_summary: Option<&str>) -> String {
