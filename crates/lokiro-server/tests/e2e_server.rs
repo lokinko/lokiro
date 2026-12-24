@@ -578,10 +578,10 @@ async fn e2e_root_to_two_branches_antigravity_live_dispatch() {
 
     for down in [t1a, t1b] { create_edge(addr, &ws_id, t0, down, "hard_dependency").await; }
 
-    // Start run from top-level task with dispatch_live_agents = true
+    // Start run from top-level task with dispatch_live_agents = true (explicit parallel mode for multi-branch test)
     // Stage 1: visits t0 (2 existing human children -> returns subtasks: []), expands t1a (2 leaves) & t1b (2 leaves)
     // Stage 2: executes Bottom-Up DAG: 4 leaves (human confirm) -> (t1a || t1b) -> t0
-    let start = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [t0], "include_pinned_context": true, "dispatch_live_agents": true }), 201).await;
+    let start = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [t0], "include_pinned_context": true, "dispatch_live_agents": true, "execution_mode": "parallel" }), 201).await;
     let run_id = jid(&start["run"]);
 
     // Wait for 4 Stage-1 Agent leaf cases to finish execution and pause at human confirmation
@@ -1072,7 +1072,7 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
 
     // 1. Start live run with run-level default_provider="antigravity", default_model="flash", default_effort="high"
     let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({
-            "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true, "default_provider": "antigravity", "default_model": "flash", "default_effort": "high"
+            "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true, "default_provider": "antigravity", "default_model": "flash", "default_effort": "high", "execution_mode": "parallel"
         }), 201).await;
     let run_id = jid(&run_res["run"]);
 
@@ -1438,7 +1438,7 @@ async fn e2e_parallel_decompose_and_pipelined_execution() {
     let (root_id, fast_id, slow_id) = (&tids[0], &tids[1], &tids[2]);
     for down in [fast_id, slow_id] { create_edge(addr, &ws_id, root_id, down, "hard_dependency").await; }
 
-    let start = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true }), 201).await;
+    let start = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true, "execution_mode": "parallel" }), 201).await;
     let run_id = jid(&start["run"]);
 
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1615,7 +1615,7 @@ async fn e2e_context_inheritance_and_batch_parallel_decompose() {
 
     // Clear recorded creates from decomposition, then start live run and inspect cache-friendly prompt prefix ordering
     recorded_creates.lock().unwrap().clear();
-    let start = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true }), 201).await;
+    let start = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true, "execution_mode": "parallel" }), 201).await;
     let run_id = jid(&start["run"]);
 
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -2679,7 +2679,7 @@ async fn e2e_mock_worktree_conflict_joint_two_agent_resolution_and_merge() {
             "metadata": { "mock_write_file": { "relative_path": "shared.txt", "content": "base line\nline from task B\n" } }
         })).await["task"]);
 
-    let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "dispatch_mock_agents": true }), 201).await;
+    let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "dispatch_mock_agents": true, "execution_mode": "parallel" }), 201).await;
     let run_id = jid(&run_res["run"]);
 
     // Wait for first TaskCompletion approval, approve it, wait for its merge, then approve the second
@@ -3911,7 +3911,7 @@ async fn e2e_resumable_fork_frozen_prefix_and_compact_revision_delta() {
             "title": "Parent Feature", "description": "Coordinate two leaf modules", "status": "ready", "preferred_provider": "codex", "write_scope": ["src/**"], "metadata": { "connector_profile_id": profile_id, "runtime_hint": "codex_api" }
         })).await;
 
-    let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "include_pinned_context": true, "dispatch_live_agents": true }), 201).await;
+    let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent_id], "include_pinned_context": true, "dispatch_live_agents": true, "execution_mode": "parallel" }), 201).await;
     let run_id = jid(&run_res["run"]);
 
     // Wait for both leaf siblings ("Leaf One" and "Leaf Two") to reach pending approval
@@ -4329,7 +4329,7 @@ async fn e2e_concise_titles_native_generation_backfill_and_generate_endpoint() {
     }
 
     // Run short task + shared group siblings via live dispatch
-    let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [short_task_id, sg_parent_id], "max_parallel": 4 }), 201).await;
+    let run_res = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [short_task_id, sg_parent_id], "max_parallel": 4, "execution_mode": "parallel" }), 201).await;
     let run_id = jid(&run_res["run"]);
 
     let _ = api_post(addr, &format!("/api/v1/runs/{run_id}/dispatch-live"), json!({ "provider": "antigravity" }), 200).await;
@@ -5609,7 +5609,7 @@ async fn e2e_antigravity_explicit_shared_batch_mode_batches_siblings() {
     }
 
     let start = api_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({
-        "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true
+        "entry_task_ids": [root_id], "include_pinned_context": true, "dispatch_live_agents": true, "execution_mode": "parallel"
     }), 201).await;
     let run_id = jid(&start["run"]);
 

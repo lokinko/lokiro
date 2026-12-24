@@ -767,6 +767,7 @@ pub(super) async fn execute_todo(
             workspace_target_override,
             model_override,
             use_mock: req.use_mock,
+            skip_window_lock: false,
         },
     )
     .await?;

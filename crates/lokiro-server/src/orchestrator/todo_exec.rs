@@ -1365,6 +1365,8 @@ pub struct ExecutePersistedTodoOptions {
     pub model_override: Option<OrchestratorModelOverride>,
     /// When `true`, executes via the deterministic in-process mock adapter.
     pub use_mock: bool,
+    /// Internal guard set by `dispatch_todo` when the workspace single-window lock is already held.
+    pub skip_window_lock: bool,
 }
 
 /// Loads a persisted [`lokiro_core::TodoItem`], marks it `running`, executes it inside its
@@ -1408,6 +1410,33 @@ pub async fn execute_persisted_todo(
             .map(TodoWorkspaceTarget::WorkspaceId)
             .unwrap_or(TodoWorkspaceTarget::Unbound)
     });
+
+    // Enforce workspace single-window serialization on direct `execute_persisted_todo` calls too.
+    let _ws_window_guard = if !opts.skip_window_lock {
+        let target_ws_id = match &workspace_target {
+            TodoWorkspaceTarget::WorkspaceId(ws_id) => Some(ws_id.clone()),
+            TodoWorkspaceTarget::WorkingPath { path, .. } => {
+                let norm = crate::workspace_path::resolve_local_workspace_root_path(path);
+                let key = crate::workspace_path::workspace_path_key(&norm);
+                crate::workspace_path::find_workspace_by_path_key(&state.store, &key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|w| w.id)
+            }
+            TodoWorkspaceTarget::Unbound => None,
+        };
+        if let Some(ws_id) = target_ws_id
+            && resolve_workspace_execution_mode(state, &ws_id).await.is_sequential_single_window()
+        {
+            let lock = state.workspace_window_lock(&ws_id).await;
+            Some(lock.lock_owned().await)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let model_override = if opts.use_mock {
         opts.model_override
