@@ -24,10 +24,10 @@ export function EmptyState({
   className?: string;
 }) {
   return (
-    <div className={`flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-200/90 px-6 py-10 text-center dark:border-zinc-800 ${className}`}>
+    <div className={`flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-200 px-6 py-10 text-center dark:border-zinc-800 ${className}`}>
       {icon && <div className="mb-2 text-zinc-400">{icon}</div>}
-      <div className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{title}</div>
-      {description && <div className="mt-1 max-w-md text-[11px] text-zinc-500 dark:text-zinc-400">{description}</div>}
+      <div className="text-xs font-medium lk-tx">{title}</div>
+      {description && <div className="mt-1 max-w-md text-[11px] lk-tx-sub">{description}</div>}
       {action && <div className="mt-3">{action}</div>}
     </div>
   );
@@ -75,7 +75,7 @@ export function StatTile({
           ? "text-amber-600 dark:text-amber-400"
           : tone === "rose"
             ? "text-rose-600 dark:text-rose-400"
-            : "text-zinc-900 dark:text-zinc-100";
+            : "lk-tx-strong";
   return (
     <div className="lk-subcard px-3 py-2">
       <div className="text-[10px] font-medium uppercase tracking-wide text-zinc-500">{label}</div>

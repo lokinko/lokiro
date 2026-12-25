@@ -1,4 +1,4 @@
-import { Database, Sparkles } from "lucide-react";
+import { Cpu as Database, Sparkles } from "lucide-react";
 import { useI18n } from "../../i18n";
 import type { DashboardKpis, DashboardSettings, TokenBreakdownItem } from "../../types";
 import { formatCurrency, formatPct, formatTokens } from "../../utils/dashboardAggregator";
@@ -46,19 +46,19 @@ export function TokenCacheCard({ kpis, breakdown, settings }: { kpis: DashboardK
         <div className="w-full flex-1 space-y-1.5">
           {slices.map((s) => (
             <div key={s.key} className="flex items-center justify-between gap-2 text-xs">
-              <div className="flex min-w-0 items-center gap-2"><span className="h-2.5 w-2.5 shrink-0 rounded-xs" style={{ backgroundColor: s.color }} /><span className="truncate text-zinc-600 dark:text-zinc-300">{s.label}</span></div>
-              <div className="flex shrink-0 items-center gap-2 font-mono text-[11px]"><span className="font-semibold">{formatTokens(s.value)}</span><span className="w-11 text-right text-zinc-400">{s.pct.toFixed(1)}%</span></div>
+              <div className="flex min-w-0 items-center gap-2"><span className="h-2.5 w-2.5 shrink-0 rounded-xs" style={{ backgroundColor: s.color }} /><span className="truncate lk-tx">{s.label}</span></div>
+              <div className="flex shrink-0 items-center gap-2 lk-mono-xs"><span className="font-semibold">{formatTokens(s.value)}</span><span className="w-11 text-right text-zinc-400">{s.pct.toFixed(1)}%</span></div>
             </div>
           ))}
         </div>
       </div>
 
-      <div className="mt-4 grid grid-cols-2 gap-2 border-t border-zinc-100 pt-3 text-[11px] dark:border-zinc-800/80">
-        <div className="rounded-lg bg-emerald-50/70 px-2.5 py-1.5 dark:bg-emerald-950/30">
+      <div className="mt-4 grid grid-cols-2 gap-2 border-t border-zinc-100 pt-3 text-[11px] dark:border-zinc-800">
+        <div className="rounded-lg bg-emerald-50 px-2.5 py-1.5 dark:bg-emerald-500/10">
           <div className="lk-muted">{t("KV-Cache 节省成本", "Cache Cost Saved")}</div>
           <div className="font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-300">{formatCurrency(kpis.cache_savings_usd, settings)} ({kpis.cache_hit_calls}/{kpis.evaluated_cache_calls} {t("次命中", "hits")})</div>
         </div>
-        <div className="rounded-lg bg-zinc-50 px-2.5 py-1.5 dark:bg-zinc-800/60">
+        <div className="rounded-lg bg-zinc-50 px-2.5 py-1.5 dark:bg-zinc-800">
           <div className="lk-muted flex items-center gap-1"><Database className="h-3 w-3" /><span>{t("Master Context 基线", "Master Context Prefix")}</span></div>
           <div className="font-mono text-xs font-semibold">{formatTokens(kpis.pinned_docs_tokens)} / {formatTokens(kpis.master_context_tokens)} <span className="font-normal text-zinc-400">({kpis.master_context_docs_count} docs)</span></div>
         </div>

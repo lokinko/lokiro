@@ -27,7 +27,7 @@ export function DonutChart({ slices, centerValue, centerLabel, size = 148, strok
   return (
     <div className="relative shrink-0 select-none" style={{ width: size, height: size }}>
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="-rotate-90">
-        <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="currentColor" strokeWidth={strokeWidth} className="text-zinc-200/70 dark:text-zinc-800/80"/>
+        <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="currentColor" strokeWidth={strokeWidth} className="text-zinc-200 dark:text-zinc-800"/>
         {segments.map((seg) => {
           const isDimmed = hovered != null && hovered !== seg.key;
           const isActive = hovered === seg.key;
@@ -52,7 +52,7 @@ export function DonutChart({ slices, centerValue, centerLabel, size = 148, strok
         })}
       </svg>
       <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-2">
-        <span className="text-sm font-bold tracking-tight text-zinc-900 dark:text-zinc-100">{centerValue}</span> <span className="mt-0.5 max-w-[84px] truncate text-[10px] font-medium text-zinc-500 dark:text-zinc-400">{centerLabel}</span>
+        <span className="text-sm font-bold tracking-tight lk-tx-strong">{centerValue}</span> <span className="mt-0.5 max-w-[84px] truncate text-[10px] font-medium lk-tx-sub">{centerLabel}</span>
       </div>
     </div>
   );

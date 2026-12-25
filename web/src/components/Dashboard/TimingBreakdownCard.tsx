@@ -23,7 +23,7 @@ export function TimingBreakdownCard({ timing }: { timing: TimingBreakdown }) {
           <h3 className="lk-heading">{t("耗时拆解与生成速率", "Latency & Timing Breakdown")}</h3>
           <p className="lk-muted">{t("首字延迟、流式输出与工具调用占比", "TTFT wait, generation stream & tool execution")}</p>
         </div>
-        <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/10 px-2.5 py-1 font-mono text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
+        <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/10 px-2.5 py-1 lk-mono-xs font-semibold text-indigo-700 dark:text-indigo-300">
           <Activity className="h-3 w-3" /> {timing.avg_output_tps != null ? `${timing.avg_output_tps.toFixed(1)} tok/s` : "—"}
         </span>
       </div>
@@ -34,8 +34,8 @@ export function TimingBreakdownCard({ timing }: { timing: TimingBreakdown }) {
           {timing.items.map((item) => (
             <div key={item.key} className="space-y-1">
               <div className="flex items-center justify-between gap-2 text-xs">
-                <div className="flex min-w-0 items-center gap-2"><span className="h-2.5 w-2.5 shrink-0 rounded-xs" style={{ backgroundColor: item.color }} /><span className="truncate text-zinc-600 dark:text-zinc-300">{labelFor(item.key, item.label)}</span></div>
-                <div className="flex shrink-0 items-center gap-2 font-mono text-[11px]"><span className="font-semibold">{formatDurationHuman(item.sec)}</span><span className="w-10 text-right text-zinc-400">{item.pct.toFixed(1)}%</span></div>
+                <div className="flex min-w-0 items-center gap-2"><span className="h-2.5 w-2.5 shrink-0 rounded-xs" style={{ backgroundColor: item.color }} /><span className="truncate lk-tx">{labelFor(item.key, item.label)}</span></div>
+                <div className="flex shrink-0 items-center gap-2 lk-mono-xs"><span className="font-semibold">{formatDurationHuman(item.sec)}</span><span className="w-10 text-right text-zinc-400">{item.pct.toFixed(1)}%</span></div>
               </div>
               <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
                 <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(100, item.pct)}%`, backgroundColor: item.color }} />
@@ -45,7 +45,7 @@ export function TimingBreakdownCard({ timing }: { timing: TimingBreakdown }) {
         </div>
       </div>
 
-      <div className="mt-4 flex items-center justify-between rounded-lg bg-zinc-50 px-3 py-2 text-[11px] dark:bg-zinc-800/60">
+      <div className="mt-4 flex items-center justify-between rounded-lg bg-zinc-50 px-3 py-2 text-[11px] dark:bg-zinc-800">
         <span className="lk-muted flex items-center gap-1.5"><Clock className="h-3.5 w-3.5 text-amber-500" /> {t("平均首字延迟 (Avg TTFT)", "Average Time-to-First-Token")}</span>
         <span className="font-mono font-semibold">{formatDurationMs(timing.avg_ttft_ms)}</span>
       </div>

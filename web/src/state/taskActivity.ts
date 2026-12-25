@@ -33,551 +33,349 @@ export interface DerivedTaskActivities {
 }
 
 const VALID_TASK_STATUSES = new Set<TaskStatus>(["backlog", "ready", "claimed", "running", "in_review", "done", "blocked", "failed", "cancelled"]);
+const WORKTREE_MERGE_EVENTS = new Set(["worktree.merge_started", "worktree.merged", "worktree.merge_conflict", "worktree.conflict_party_responded", "worktree.merge_conflict_resolved", "worktree.merge_conflict_escalated", "worktree.merge_failed"]);
+const RECOVERY_KEYS = ["aborted_stalled_steps", "finalized_decomposes", "reattached_decomposes", "retried_decomposes", "reattached_steps", "reset_steps", "completed_empty_runs", "expired_approvals"] as const;
 
-function parseTaskStatus(v: unknown): TaskStatus | undefined {
-  const s = readStr(v);
-  if (s && VALID_TASK_STATUSES.has(s as TaskStatus)) { return s as TaskStatus; }
-  return undefined;
+const parseTaskStatus = (v: unknown): TaskStatus | undefined => { const s = readStr(v); return s && VALID_TASK_STATUSES.has(s as TaskStatus) ? (s as TaskStatus) : undefined; };
+const statusToConv = (st?: TaskStatus): ConversationRunState => (st === "failed" ? "failed" : st === "cancelled" ? "RUN_STATE_CANCELLING" : "RUN_STATE_IDLE");
+
+function patchAt<T extends object>(items: T[], idx: number, patch: Partial<T>): T[] {
+  const cur = items[idx] as Record<string, unknown>;
+  if (!Object.entries(patch).some(([k, v]) => cur[k] !== v)) return items;
+  const next = [...items];
+  next[idx] = { ...items[idx], ...patch };
+  return next;
 }
 
-const WORKTREE_MERGE_EVENT_TYPES = new Set(["worktree.merge_started", "worktree.merged", "worktree.merge_conflict", "worktree.conflict_party_responded", "worktree.merge_conflict_resolved", "worktree.merge_conflict_escalated", "worktree.merge_failed"]);
+/** Shared status transition resolver for both TaskNode and RunStep incremental event patches. */
+function resolveEventTransition(ev: AuditEvent, curStatus: TaskStatus, p: Record<string, unknown>): { status: TaskStatus; clearAgent?: boolean; assignAgent?: string | null } | null {
+  switch (ev.event_type) {
+    case "task.handoff": case "run.step_completed": case "task.completed":
+      return { status: parseTaskStatus(p.status) ?? parseTaskStatus(p.task_status) ?? "done" };
+    case "approval.requested":
+      return readStr(p.kind) === "task_completion" ? { status: "in_review" } : null;
+    case "approval.resolved": {
+      const explicit = parseTaskStatus(p.task_status);
+      if (!explicit && readStr(p.kind) !== "task_completion") return null;
+      const status: TaskStatus = explicit ?? (p.action === "continue_with_supplement" ? "ready" : readStr(p.status) === "rejected" ? "blocked" : "done");
+      return { status, clearAgent: status !== "done" };
+    }
+    case "task.claimed":
+      return { status: "claimed", assignAgent: ev.agent_id ?? readStr(p.agent_id) ?? null };
+    case "task.progress":
+      return (p.transitioned_to_running === true || p.status === "running") && (curStatus === "claimed" || curStatus === "ready") ? { status: "running" } : null;
+    case "task.updated": {
+      const status = parseTaskStatus(p.status);
+      return status ? { status, clearAgent: status === "backlog" || status === "ready" || status === "blocked" || status === "cancelled" } : null;
+    }
+    case "task.failed": return { status: "failed", clearAgent: true };
+    case "task.released": case "run.step_recovered": return { status: parseTaskStatus(p.status) ?? "ready", clearAgent: true };
+    case "run.step_stalled": return { status: "ready", clearAgent: true };
+    default: return null;
+  }
+}
 
-/**
- * Pure incremental task state patcher applied immediately on incoming WebSocket audit events
- * so completed/in_review/running/unlocked nodes synchronize in the DAG without waiting for
- * debounced REST polling.
- */
 export function applyAuditEventToTasks(tasks: TaskNode[], ev: AuditEvent): TaskNode[] {
-  const payload = (ev.payload ?? {}) as Record<string, unknown>;
-  const targetTaskId =
+  const p = (ev.payload ?? {}) as Record<string, unknown>;
+  const taskId =
     ev.event_type === "dialogue.context_appended" || ev.event_type === "dialogue.task_adjusted"
-      ? readStr(payload.target_task_id) ?? readStr(payload.target_next_task_id) ?? readStr(payload.next_task_id) ?? ev.task_id ?? readStr(payload.task_id)
-      : ev.task_id ?? readStr(payload.task_id);
-  const taskId = targetTaskId;
-  if (!taskId) return tasks;
-
-  const idx = tasks.findIndex((t) => t.id === taskId);
+      ? readStr(p.target_task_id) ?? readStr(p.target_next_task_id) ?? readStr(p.next_task_id) ?? ev.task_id ?? readStr(p.task_id)
+      : ev.task_id ?? readStr(p.task_id);
+  const idx = taskId ? tasks.findIndex((t) => t.id === taskId) : -1;
   if (idx === -1) return tasks;
   const cur = tasks[idx];
 
-  const patchTask = (patch: Partial<TaskNode>): TaskNode[] => {
-    let changed = false;
-    for (const [k, v] of Object.entries(patch)) { if ((cur as unknown as Record<string, unknown>)[k] !== v) { changed = true; break; } }
-    if (!changed) return tasks;
-    const next = [...tasks];
-    next[idx] = { ...cur, ...patch };
-    return next;
-  };
-
-  switch (ev.event_type) {
-    case "task.handoff": case "run.step_completed":
-    case "task.completed": {
-      const nextStatus = parseTaskStatus(payload.status) ?? parseTaskStatus(payload.task_status) ?? "done";
-      return patchTask({ status: nextStatus, kanban_column: nextStatus, updated_at: ev.created_at });
+  if (ev.event_type === "task.schedule_updated") {
+    if (p.schedule === null) {
+      const nextMeta = { ...(cur.metadata ?? {}) };
+      delete nextMeta.schedule;
+      return patchAt(tasks, idx, { metadata: nextMeta, updated_at: ev.created_at });
     }
-    case "approval.requested": {
-      if (readStr(payload.kind) === "task_completion") { return patchTask({ status: "in_review", kanban_column: "in_review", updated_at: ev.created_at }); }
-      return tasks;
+    if (isScheduleConfigLike(p.schedule)) {
+      return patchAt(tasks, idx, { metadata: { ...(cur.metadata ?? {}), schedule: p.schedule }, updated_at: ev.created_at });
     }
-    case "approval.resolved": {
-      const explicitStatus = parseTaskStatus(payload.task_status);
-      const kind = readStr(payload.kind);
-      if (!explicitStatus && kind !== "task_completion") return tasks;
-      const decision = readStr(payload.status);
-      const isSupplement = payload.action === "continue_with_supplement";
-      const resolvedStatus: TaskStatus = explicitStatus ?? (isSupplement ? "ready" : decision === "rejected" ? "blocked" : "done");
-      return patchTask({ status: resolvedStatus, kanban_column: resolvedStatus, assigned_agent_id: resolvedStatus === "done" ? cur.assigned_agent_id : null, updated_at: ev.created_at });
-    }
-    case "task.claimed": {
-      const assignedAgentId = ev.agent_id ?? readStr(payload.agent_id) ?? cur.assigned_agent_id ?? null;
-      return patchTask({ status: "claimed", kanban_column: "claimed", assigned_agent_id: assignedAgentId, updated_at: ev.created_at });
-    }
-    case "task.progress": {
-      const transitioned = payload.transitioned_to_running === true || payload.status === "running";
-      if (!transitioned) return tasks;
-      if (cur.status !== "claimed" && cur.status !== "ready") return tasks;
-      return patchTask({ status: "running", kanban_column: "running", updated_at: ev.created_at });
-    }
-    case "task.updated": {
-      const nextStatus = parseTaskStatus(payload.status);
-      const nextTitle = readStr(payload.title);
-      const nextDescription = typeof payload.description === "string" ? payload.description : undefined;
-      if (!nextStatus && !nextTitle && nextDescription === undefined) return tasks;
-      const status = nextStatus ?? cur.status;
-      const clearAgent = status === "backlog" ||
-        status === "ready" ||
-        status === "blocked" ||
-        status === "cancelled";
-      return patchTask({
-        title: nextTitle ?? cur.title, ...(nextDescription !== undefined ? { description: nextDescription } : {}), status, kanban_column: status, assigned_agent_id: clearAgent ? null : cur.assigned_agent_id, updated_at: ev.created_at,
-      });
-    }
-    case "task.failed": { return patchTask({ status: "failed", kanban_column: "failed", assigned_agent_id: null, updated_at: ev.created_at }); }
-    case "task.released":
-    case "run.step_recovered": {
-      const nextStatus = parseTaskStatus(payload.status) ?? "ready";
-      return patchTask({ status: nextStatus, kanban_column: nextStatus, assigned_agent_id: null, updated_at: ev.created_at });
-    }
-    case "run.step_stalled": {
-      return patchTask({ status: "ready", kanban_column: "ready", assigned_agent_id: null, updated_at: ev.created_at });
-    }
-    case "task.schedule_updated": {
-      if (payload.schedule === null) {
-        const nextMeta = { ...(cur.metadata ?? {}) };
-        delete nextMeta.schedule;
-        return patchTask({ metadata: nextMeta, updated_at: ev.created_at });
-      }
-      if (isScheduleConfigLike(payload.schedule)) {
-        return patchTask({
-          metadata: { ...(cur.metadata ?? {}), schedule: payload.schedule },
-          updated_at: ev.created_at,
-        });
-      }
-      return tasks;
-    }
-    case "task.schedule_triggered":
-    case "task.schedule_skipped":
-    case "task.schedule_failed": {
-      const existing = isScheduleConfigLike(cur.metadata?.schedule) ? cur.metadata.schedule : null;
-      const incoming = isScheduleConfigLike(payload.schedule) ? payload.schedule : null;
-      if (!existing && !incoming) return tasks;
-      const base: TaskScheduleConfig = incoming ?? existing!;
-      const nextSchedule: TaskScheduleConfig = {
-        ...base,
-        last_status:
-          ev.event_type === "task.schedule_triggered"
-            ? "triggered"
-            : ev.event_type === "task.schedule_skipped"
-              ? "skipped_busy"
-              : "failed",
-        last_run_at: readStr(payload.last_run_at) ?? (ev.event_type === "task.schedule_triggered" ? ev.created_at : base.last_run_at ?? null),
-        last_run_id: ev.run_id ?? readStr(payload.run_id) ?? base.last_run_id ?? null,
-        next_run_at: readStr(payload.next_run_at) ?? base.next_run_at ?? null,
-        last_error:
-          ev.event_type === "task.schedule_failed"
-            ? readStr(payload.error) ?? readStr(payload.reason) ?? base.last_error ?? null
-            : ev.event_type === "task.schedule_triggered"
-              ? null
-              : base.last_error ?? null,
-        run_count:
-          typeof payload.run_count === "number"
-            ? payload.run_count
-            : ev.event_type === "task.schedule_triggered" && !incoming
-              ? (base.run_count ?? 0) + 1
-              : base.run_count ?? 0,
-      };
-      return patchTask({
-        metadata: { ...(cur.metadata ?? {}), schedule: nextSchedule },
-        updated_at: ev.created_at,
-      });
-    }
-    case "dialogue.clarification_replied": {
-      const dlg = parseDialogueEventSummary(ev);
-      if (!dlg) return tasks;
-      const curRounds = typeof cur.metadata?.dialogue_clarification_rounds === "number" ? cur.metadata.dialogue_clarification_rounds : 0;
-      const nextRounds =
-        typeof dlg.clarification_round === "number"
-          ? Math.max(dlg.clarification_round, curRounds)
-          : curRounds + 1;
-      return patchTask({
-        metadata: {
-          ...(cur.metadata ?? {}),
-          ...(dlg.conversation_id ? { single_window_conversation_id: dlg.conversation_id } : {}),
-          dialogue_clarification_rounds: nextRounds,
-        },
-        updated_at: ev.created_at,
-      });
-    }
-    case "dialogue.context_appended": {
-      const dlg = parseDialogueEventSummary(ev);
-      if (!dlg) return tasks;
-      const incomingNotes = parseDialogueEventNotes(
-        ev,
-        dlg,
-        cur.id,
-        cur.metadata?.single_window_conversation_id ?? null
-      );
-      if (incomingNotes.length === 0) return tasks;
-      const existingNotes = parseTaskIncrementalDialogueNotes(cur.metadata);
-      const mergedNotes = mergeIncrementalDialogueNotes(existingNotes, incomingNotes);
-      return patchTask({
-        metadata: {
-          ...(cur.metadata ?? {}),
-          ...(dlg.conversation_id ? { single_window_conversation_id: dlg.conversation_id } : {}),
-          incremental_dialogue_notes: mergedNotes,
-        },
-        updated_at: ev.created_at,
-      });
-    }
-    case "dialogue.task_adjusted": {
-      const dlg = parseDialogueEventSummary(ev);
-      if (!dlg) return tasks;
-      const nextTitle = readStr(payload.adjusted_title) ?? readStr(payload.new_title);
-      const nextDesc =
-        typeof payload.adjusted_description === "string"
-          ? payload.adjusted_description
-          : typeof payload.new_description === "string"
-          ? payload.new_description
-          : typeof payload.after_description === "string"
-          ? payload.after_description
-          : typeof payload.description === "string"
-          ? payload.description
-          : undefined;
-      const originalDesc =
-        (typeof cur.metadata?.original_description === "string" && cur.metadata.original_description.trim().length > 0
-          ? cur.metadata.original_description
-          : undefined) ??
-        dlg.previous_description ??
-        cur.description;
-      const existingAdj = parseTaskDialogueAdjustments(cur.metadata);
-      const rec: DialogueAdjustmentRecord = {
-        id: ev.id,
-        source_task_id: dlg.source_task_id,
-        source_task_title: readStr(payload.source_task_title) ?? null,
-        target_task_id: cur.id,
-        conversation_id: dlg.conversation_id ?? cur.metadata?.single_window_conversation_id ?? null,
-        previous_title: readStr(payload.previous_title) ?? readStr(payload.original_title) ?? (nextTitle ? cur.title : null),
-        adjusted_title: nextTitle ?? null,
-        previous_description: dlg.previous_description ?? cur.description,
-        adjusted_description: nextDesc ?? dlg.adjusted_description ?? null,
-        original_description: originalDesc,
-        new_description: nextDesc ?? dlg.adjusted_description ?? null,
-        reason: dlg.reason,
-        rationale: dlg.reason,
-        summary: dlg.summary,
-        adjusted_fields: readDialogueStringList(payload.adjusted_fields),
-        created_at: ev.created_at,
-        actor: ev.actor,
-      };
-      const mergedAdj = mergeDialogueAdjustments(existingAdj, [rec]);
-      return patchTask({
-        ...(nextTitle ? { title: nextTitle } : {}),
-        ...(nextDesc !== undefined ? { description: nextDesc } : {}),
-        metadata: {
-          ...(cur.metadata ?? {}),
-          ...(dlg.conversation_id ? { single_window_conversation_id: dlg.conversation_id } : {}),
-          original_description: originalDesc,
-          dialogue_adjustments: mergedAdj,
-        },
-        updated_at: ev.created_at,
-      });
-    }
-    default: return tasks;
+    return tasks;
   }
+  if (ev.event_type === "task.schedule_triggered" || ev.event_type === "task.schedule_skipped" || ev.event_type === "task.schedule_failed") {
+    const existing = isScheduleConfigLike(cur.metadata?.schedule) ? cur.metadata.schedule : null;
+    const incoming = isScheduleConfigLike(p.schedule) ? p.schedule : null;
+    if (!existing && !incoming) return tasks;
+    const base: TaskScheduleConfig = incoming ?? existing!;
+    const nextSchedule: TaskScheduleConfig = {
+      ...base,
+      last_status:
+        ev.event_type === "task.schedule_triggered"
+          ? "triggered"
+          : ev.event_type === "task.schedule_skipped"
+            ? "skipped_busy"
+            : "failed",
+      last_run_at: readStr(p.last_run_at) ?? (ev.event_type === "task.schedule_triggered" ? ev.created_at : base.last_run_at ?? null),
+      last_run_id: ev.run_id ?? readStr(p.run_id) ?? base.last_run_id ?? null,
+      next_run_at: readStr(p.next_run_at) ?? base.next_run_at ?? null,
+      last_error:
+        ev.event_type === "task.schedule_failed"
+          ? readStr(p.error) ?? readStr(p.reason) ?? base.last_error ?? null
+          : ev.event_type === "task.schedule_triggered"
+            ? null
+            : base.last_error ?? null,
+      run_count:
+        typeof p.run_count === "number"
+          ? p.run_count
+          : ev.event_type === "task.schedule_triggered" && !incoming
+            ? (base.run_count ?? 0) + 1
+            : base.run_count ?? 0,
+    };
+    return patchAt(tasks, idx, { metadata: { ...(cur.metadata ?? {}), schedule: nextSchedule }, updated_at: ev.created_at });
+  }
+  if (ev.event_type === "dialogue.clarification_replied") {
+    const dlg = parseDialogueEventSummary(ev);
+    if (!dlg) return tasks;
+    const curRounds = typeof cur.metadata?.dialogue_clarification_rounds === "number" ? cur.metadata.dialogue_clarification_rounds : 0;
+    const nextRounds = typeof dlg.clarification_round === "number" ? Math.max(dlg.clarification_round, curRounds) : curRounds + 1;
+    return patchAt(tasks, idx, {
+      metadata: { ...(cur.metadata ?? {}), ...(dlg.conversation_id ? { single_window_conversation_id: dlg.conversation_id } : {}), dialogue_clarification_rounds: nextRounds },
+      updated_at: ev.created_at,
+    });
+  }
+  if (ev.event_type === "dialogue.context_appended") {
+    const dlg = parseDialogueEventSummary(ev);
+    if (!dlg) return tasks;
+    const incomingNotes = parseDialogueEventNotes(
+      ev,
+      dlg,
+      cur.id,
+      cur.metadata?.single_window_conversation_id ?? null
+    );
+    if (incomingNotes.length === 0) return tasks;
+    return patchAt(tasks, idx, {
+      metadata: {
+        ...(cur.metadata ?? {}),
+        ...(dlg.conversation_id ? { single_window_conversation_id: dlg.conversation_id } : {}),
+        incremental_dialogue_notes: mergeIncrementalDialogueNotes(parseTaskIncrementalDialogueNotes(cur.metadata), incomingNotes),
+      },
+      updated_at: ev.created_at,
+    });
+  }
+  if (ev.event_type === "dialogue.task_adjusted") {
+    const dlg = parseDialogueEventSummary(ev);
+    if (!dlg) return tasks;
+    const nextTitle = readStr(p.adjusted_title) ?? readStr(p.new_title);
+    const nextDesc =
+      typeof p.adjusted_description === "string" ? p.adjusted_description
+      : typeof p.new_description === "string" ? p.new_description
+      : typeof p.after_description === "string" ? p.after_description
+      : typeof p.description === "string" ? p.description
+      : undefined;
+    const originalDesc =
+      (typeof cur.metadata?.original_description === "string" && cur.metadata.original_description.trim().length > 0 ? cur.metadata.original_description : undefined)
+      ?? dlg.previous_description ?? cur.description;
+    const rec: DialogueAdjustmentRecord = {
+      id: ev.id, source_task_id: dlg.source_task_id, source_task_title: readStr(p.source_task_title) ?? null, target_task_id: cur.id,
+      conversation_id: dlg.conversation_id ?? cur.metadata?.single_window_conversation_id ?? null,
+      previous_title: readStr(p.previous_title) ?? readStr(p.original_title) ?? (nextTitle ? cur.title : null), adjusted_title: nextTitle ?? null,
+      previous_description: dlg.previous_description ?? cur.description, adjusted_description: nextDesc ?? dlg.adjusted_description ?? null,
+      original_description: originalDesc, new_description: nextDesc ?? dlg.adjusted_description ?? null,
+      reason: dlg.reason, rationale: dlg.reason, summary: dlg.summary, adjusted_fields: readDialogueStringList(p.adjusted_fields), created_at: ev.created_at, actor: ev.actor,
+    };
+    return patchAt(tasks, idx, {
+      ...(nextTitle ? { title: nextTitle } : {}),
+      ...(nextDesc !== undefined ? { description: nextDesc } : {}),
+      metadata: {
+        ...(cur.metadata ?? {}),
+        ...(dlg.conversation_id ? { single_window_conversation_id: dlg.conversation_id } : {}),
+        original_description: originalDesc,
+        dialogue_adjustments: mergeDialogueAdjustments(parseTaskDialogueAdjustments(cur.metadata), [rec]),
+      },
+      updated_at: ev.created_at,
+    });
+  }
+
+  const tr = resolveEventTransition(ev, cur.status, p);
+
+  if (ev.event_type === "task.updated") {
+    const nextTitle = readStr(p.title), nextDesc = typeof p.description === "string" ? p.description : undefined;
+    if (!tr && !nextTitle && nextDesc === undefined) return tasks;
+    const status = tr?.status ?? cur.status;
+    return patchAt(tasks, idx, {
+      title: nextTitle ?? cur.title, ...(nextDesc !== undefined ? { description: nextDesc } : {}),
+      status, kanban_column: status, assigned_agent_id: tr?.clearAgent ? null : cur.assigned_agent_id, updated_at: ev.created_at,
+    });
+  }
+  if (!tr) return tasks;
+  return patchAt(tasks, idx, {
+    status: tr.status, kanban_column: tr.status, updated_at: ev.created_at,
+    assigned_agent_id: tr.clearAgent ? null : tr.assignAgent !== undefined ? (tr.assignAgent ?? cur.assigned_agent_id ?? null) : cur.assigned_agent_id,
+  });
 }
 
-/**
- * Pure incremental run step patcher applied immediately on incoming WebSocket audit events.
- */
 export function applyAuditEventToRunSteps(steps: RunStep[], ev: AuditEvent, activeRunId: string | null): RunStep[] {
-  const payload = (ev.payload ?? {}) as Record<string, unknown>;
-  const taskId = ev.task_id ?? readStr(payload.task_id);
-  if (!taskId) return steps;
-  if (activeRunId && ev.run_id && ev.run_id !== activeRunId) return steps;
-
+  const p = (ev.payload ?? {}) as Record<string, unknown>;
+  const taskId = ev.task_id ?? readStr(p.task_id);
+  if (!taskId || (activeRunId && ev.run_id && ev.run_id !== activeRunId)) return steps;
   const idx = steps.findIndex((s) => s.task_id === taskId && (!ev.run_id || s.run_id === ev.run_id));
   if (idx === -1) return steps;
-  const cur = steps[idx];
+  const cur = steps[idx], tr = resolveEventTransition(ev, cur.status, p);
+  if (!tr) return steps;
 
-  const patchStep = (patch: Partial<RunStep>): RunStep[] => {
-    let changed = false;
-    for (const [k, v] of Object.entries(patch)) { if ((cur as unknown as Record<string, unknown>)[k] !== v) { changed = true; break; } }
-    if (!changed) return steps;
-    const next = [...steps];
-    next[idx] = { ...cur, ...patch };
-    return next;
-  };
-
-  switch (ev.event_type) {
-    case "task.handoff": case "run.step_completed":
-    case "task.completed": {
-      const nextStatus = parseTaskStatus(payload.status) ?? parseTaskStatus(payload.task_status) ?? "done";
-      return patchStep({ status: nextStatus, handoff_summary: readStr(payload.handoff_summary) ?? cur.handoff_summary, diff_summary: readStr(payload.diff_summary) ?? cur.diff_summary, finished_at: nextStatus === "done" ? ev.created_at : cur.finished_at });
-    }
-    case "approval.requested": { if (readStr(payload.kind) === "task_completion") { return patchStep({ status: "in_review" }); } return steps; }
-    case "approval.resolved": {
-      const explicitStatus = parseTaskStatus(payload.task_status);
-      const kind = readStr(payload.kind);
-      if (!explicitStatus && kind !== "task_completion") return steps;
-      const decision = readStr(payload.status);
-      const isSupplement = payload.action === "continue_with_supplement";
-      const resolvedStatus: TaskStatus = explicitStatus ?? (isSupplement ? "ready" : decision === "rejected" ? "blocked" : "done");
-      return patchStep({ status: resolvedStatus, agent_id: resolvedStatus === "done" ? cur.agent_id : null, finished_at: resolvedStatus === "done" ? ev.created_at : null });
-    }
-    case "task.claimed": { return patchStep({ status: "claimed", agent_id: ev.agent_id ?? readStr(payload.agent_id) ?? cur.agent_id }); }
-    case "task.progress": {
-      const transitioned = payload.transitioned_to_running === true || payload.status === "running";
-      if (!transitioned) return steps;
-      if (cur.status !== "claimed" && cur.status !== "ready") return steps;
-      return patchStep({ status: "running", started_at: cur.started_at ?? ev.created_at });
-    }
-    case "task.updated": {
-      const nextStatus = parseTaskStatus(payload.status);
-      if (!nextStatus) return steps;
-      return patchStep({ status: nextStatus, finished_at: nextStatus === "done" || nextStatus === "cancelled" ? cur.finished_at ?? ev.created_at : cur.finished_at });
-    }
-    case "task.failed": {
-      return patchStep({ status: "failed", error_message: readStr(payload.reason) ?? readStr(payload.error) ?? cur.error_message, finished_at: ev.created_at });
-    }
-    case "task.released":
-    case "run.step_recovered": {
-      const nextStatus = parseTaskStatus(payload.status) ?? "ready";
-      return patchStep({ status: nextStatus, agent_id: null, finished_at: null });
-    }
-    case "run.step_stalled": {
-      return patchStep({ status: "ready", agent_id: null, error_message: readStr(payload.reason) ?? cur.error_message, finished_at: null });
-    }
-    default: return steps;
+  const extra: Partial<RunStep> = {};
+  if (ev.event_type === "task.handoff" || ev.event_type === "run.step_completed" || ev.event_type === "task.completed") {
+    extra.handoff_summary = readStr(p.handoff_summary) ?? cur.handoff_summary;
+    extra.diff_summary = readStr(p.diff_summary) ?? cur.diff_summary;
+    extra.finished_at = tr.status === "done" ? ev.created_at : cur.finished_at;
+  } else if (ev.event_type === "approval.resolved") {
+    extra.agent_id = tr.status === "done" ? cur.agent_id : null;
+    extra.finished_at = tr.status === "done" ? ev.created_at : null;
+  } else if (ev.event_type === "task.claimed") {
+    extra.agent_id = tr.assignAgent ?? cur.agent_id;
+  } else if (ev.event_type === "task.progress") {
+    extra.started_at = cur.started_at ?? ev.created_at;
+  } else if (ev.event_type === "task.updated") {
+    extra.finished_at = tr.status === "done" || tr.status === "cancelled" ? cur.finished_at ?? ev.created_at : cur.finished_at;
+  } else if (ev.event_type === "task.failed") {
+    extra.error_message = readStr(p.reason) ?? readStr(p.error) ?? cur.error_message;
+    extra.finished_at = ev.created_at;
+  } else if (ev.event_type === "task.released" || ev.event_type === "run.step_recovered" || ev.event_type === "run.step_stalled") {
+    extra.agent_id = null; extra.finished_at = null;
+    if (ev.event_type === "run.step_stalled") extra.error_message = readStr(p.reason) ?? cur.error_message;
   }
+  return patchAt(steps, idx, { status: tr.status, ...extra });
 }
 
-/**
- * Reconciles a derived `TaskLiveActivity` against authoritative task & run states so stale
- * "Executing / Optimizing / Merging / Decomposing" or falsely-failed sibling badges cannot
- * persist across terminal transitions, run failures, or page reloads.
- */
 export function reconcileTaskActivity(
-  act: TaskLiveActivity,
-  taskById: Map<string, Pick<TaskNode, "id" | "status">>,
-  runById: Map<string, Pick<WorkflowRun, "id" | "status">>,
-  decomposingTaskIds: Record<string, boolean>
+  act: TaskLiveActivity, taskById: Map<string, Pick<TaskNode, "id" | "status">>,
+  runById: Map<string, Pick<WorkflowRun, "id" | "status">>, decomposingTaskIds: Record<string, boolean>
 ): TaskLiveActivity {
-  const task = taskById.get(act.taskId);
-  const isStepExecPhase = act.phase === "executing" || act.phase === "optimizing";
-
+  const task = taskById.get(act.taskId), isStepExec = act.phase === "executing" || act.phase === "optimizing";
   if (!act.active) {
-    if (isStepExecPhase && (act.conversationState === "failed" || Boolean(act.error)) && task && task.status !== "failed") {
-      return { ...act, conversationState: task.status === "cancelled" ? "RUN_STATE_CANCELLING" : "RUN_STATE_IDLE", error: undefined };
-    }
-    return act;
+    return isStepExec && (act.conversationState === "failed" || Boolean(act.error)) && task && task.status !== "failed"
+      ? { ...act, conversationState: task.status === "cancelled" ? "RUN_STATE_CANCELLING" : "RUN_STATE_IDLE", error: undefined } : act;
   }
-
-  if (act.phase === "decomposing" && decomposingTaskIds[act.taskId]) { return act; }
+  if (act.phase === "decomposing" && decomposingTaskIds[act.taskId]) return act;
 
   if (act.runId) {
     const r = runById.get(act.runId);
     if (r && (r.status === "completed" || r.status === "failed" || r.status === "cancelled" || r.status === "paused")) {
-      // Only label a task's conversation as "failed" if the task itself is failed (or unknown during execution).
-      // Cleanly released/completed sibling tasks in a failed or cancelled run settle to IDLE.
-      const nextConvState: ConversationRunState = task?.status === "done" ? "RUN_STATE_IDLE" : task?.status === "failed" ? "failed" : r.status === "cancelled" || task?.status === "cancelled" ? "RUN_STATE_CANCELLING" : r.status === "failed" && !task && isStepExecPhase ? "failed" : act.phase === "merging" &&
-            (act.mergeStatus === "failed" || act.mergeStatus === "escalated") ? "failed" : "RUN_STATE_IDLE";
-      return { ...act, active: false, conversationState: nextConvState, error: nextConvState === "failed" ? act.error : undefined };
+      const nextState: ConversationRunState =
+        task?.status === "done" ? "RUN_STATE_IDLE" : task?.status === "failed" ? "failed" :
+        r.status === "cancelled" || task?.status === "cancelled" ? "RUN_STATE_CANCELLING" :
+        (r.status === "failed" && !task && isStepExec) || (act.phase === "merging" && (act.mergeStatus === "failed" || act.mergeStatus === "escalated")) ? "failed" : "RUN_STATE_IDLE";
+      return { ...act, active: false, conversationState: nextState, error: nextState === "failed" ? act.error : undefined };
     }
   }
 
-  if (act.phase === "decomposing") {
-    if (task && (task.status === "done" || task.status === "cancelled" || task.status === "failed")) {
-      return { ...act, active: false, conversationState: task.status === "failed" ? "failed" : "RUN_STATE_IDLE" };
-    }
+  const isTerminal = task && (task.status === "done" || task.status === "cancelled" || task.status === "failed");
+  if (act.phase === "decomposing" && isTerminal) return { ...act, active: false, conversationState: task.status === "failed" ? "failed" : "RUN_STATE_IDLE" };
+  if (act.phase === "merging" && isTerminal) {
+    const nextState = statusToConv(task.status);
+    const mergeStatus = task.status === "done" ? (act.mergeStatus === "failed" || act.mergeStatus === "escalated" ? act.mergeStatus : "merged") : act.mergeStatus;
+    return { ...act, active: false, mergeStatus, conversationState: nextState, error: nextState === "failed" ? act.error : undefined };
   }
-
-  if (act.phase === "merging") {
-    if (task && (task.status === "done" || task.status === "cancelled" || task.status === "failed")) {
-      const nextConvState: ConversationRunState = task.status === "failed" ? "failed" : task.status === "cancelled" ? "RUN_STATE_CANCELLING" : "RUN_STATE_IDLE";
-      return { ...act, active: false, mergeStatus: task.status === "done" ? act.mergeStatus === "failed" || act.mergeStatus === "escalated" ? act.mergeStatus : "merged" : act.mergeStatus, conversationState: nextConvState, error: nextConvState === "failed" ? act.error : undefined };
-    }
+  if (isStepExec && task && task.status !== "claimed" && task.status !== "running") {
+    return { ...act, active: false, conversationState: statusToConv(task.status), error: task.status === "failed" ? act.error : undefined };
   }
-
-  if (isStepExecPhase) {
-    if (task && task.status !== "claimed" && task.status !== "running") {
-      return { ...act, active: false, conversationState: task.status === "failed" ? "failed" : task.status === "cancelled" ? "RUN_STATE_CANCELLING" : "RUN_STATE_IDLE", error: task.status === "failed" ? act.error : undefined };
-    }
-  }
-
   return act;
 }
 
 export function deriveTaskActivities(
-  auditEvents: AuditEvent[],
-  decomposingTaskIds: Record<string, boolean>,
+  auditEvents: AuditEvent[], decomposingTaskIds: Record<string, boolean>,
   tasks: Array<Pick<TaskNode, "id" | "status"> & { parent_task_id?: string | null; metadata?: TaskMetadata }>,
   runs: Array<Pick<WorkflowRun, "id" | "status"> & { execution_mode?: ExecutionMode; single_window_conversation_id?: string | null }>,
   worktreeConflicts: WorktreeMergeConflict[] = []
 ): DerivedTaskActivities {
-  const map: Record<string, TaskLiveActivity> = {};
-  const runMap: Record<string, TaskLiveActivity> = {};
+  const map: Record<string, TaskLiveActivity> = {}, runMap: Record<string, TaskLiveActivity> = {};
   const singleWindowConversationByRunId: Record<string, string> = {};
   const runExecutionModeById = new Map<string, ExecutionMode>();
   for (const r of runs) {
-    if (r.execution_mode) {
-      runExecutionModeById.set(r.id, normalizeExecutionMode(r.execution_mode));
-    }
-    if (typeof r.single_window_conversation_id === "string" && r.single_window_conversation_id.trim()) {
-      singleWindowConversationByRunId[r.id] = r.single_window_conversation_id.trim();
-    }
+    if (r.execution_mode) runExecutionModeById.set(r.id, normalizeExecutionMode(r.execution_mode));
+    if (typeof r.single_window_conversation_id === "string" && r.single_window_conversation_id.trim()) singleWindowConversationByRunId[r.id] = r.single_window_conversation_id.trim();
   }
-  const ordered = [...auditEvents].sort((a, b) => a.seq - b.seq);
+  const taskById = new Map(tasks.map((t) => [t.id, t])), childCount = new Map<string, number>();
+  for (const t of tasks) if (t.status !== "cancelled" && t.parent_task_id) childCount.set(t.parent_task_id, (childCount.get(t.parent_task_id) ?? 0) + 1);
+  const isParentTask = (tid: string) => (childCount.get(tid) ?? 0) > 0;
 
-  const taskById = new Map(tasks.map((t) => [t.id, t]));
-  const childCountByParent = new Map<string, number>();
-  for (const t of tasks) {
-    if (t.status !== "cancelled" && t.parent_task_id) { childCountByParent.set(t.parent_task_id, (childCountByParent.get(t.parent_task_id) ?? 0) + 1); }
-  }
-  const isParentTask = (tid: string) => (childCountByParent.get(tid) ?? 0) > 0;
-
-  for (const ev of ordered) {
-    const payload = (ev.payload ?? {}) as Record<string, unknown>;
+  const settleRun = (runId: string, createdAt: string, onlyPhase: TaskLiveActivity["phase"] | null, stateFor: (p: TaskLiveActivity["phase"]) => ConversationRunState) => {
+    const prefix = `${runId}:`;
+    for (const [target, byKey] of [[map, false], [runMap, true]] as const) {
+      for (const [k, act] of Object.entries(target)) {
+        if (act.active && (!onlyPhase || act.phase === onlyPhase) && (byKey ? k.startsWith(prefix) : act.runId === runId)) {
+          target[k] = { ...act, active: false, conversationState: stateFor(act.phase), updatedAt: createdAt };
+        }
+      }
+    }
+  };
+  const enrichSingleWin = (act: TaskLiveActivity, runId?: string | null): TaskLiveActivity => {
+    const conv = runId ? singleWindowConversationByRunId[runId] : undefined;
+    return conv && !act.singleWindowConversationId && runExecutionModeById.get(runId!) === "sequential_single_window"
+      ? { ...act, singleWindowMode: true, singleWindowConversationId: conv, conversationId: act.conversationId ?? conv, sharedConversation: true }
+      : act;
+  };
+  const applyBoth = (tid: string, ev: AuditEvent, isParent: boolean, targetTaskId?: string, enrich = false) => {
+    const opts = { isParentTask: isParent, targetTaskId, fallbackTotalChildCount: childCount.get(tid) };
+    const nextAct = applyAuditEventToActivity(map[tid], ev, opts);
+    if (nextAct) map[tid] = enrich ? enrichSingleWin(nextAct, ev.run_id) : nextAct;
     if (ev.run_id) {
-      if (ev.event_type === "run.started" && payload.execution_mode !== undefined) {
-        runExecutionModeById.set(ev.run_id, normalizeExecutionMode(payload.execution_mode));
-      } else if (ev.event_type === "run.execution_mode_changed") {
-        runExecutionModeById.set(ev.run_id, normalizeExecutionMode(payload.execution_mode));
-      }
-      const evSingleWinConv =
-        readStr(payload.single_window_conversation_id) ??
-        (runExecutionModeById.get(ev.run_id) === "sequential_single_window" ? readStr(payload.conversation_id) : undefined);
-      if (evSingleWinConv) {
-        singleWindowConversationByRunId[ev.run_id] = evSingleWinConv;
-      }
+      const k = `${ev.run_id}:${tid}`, rAct = applyAuditEventToActivity(runMap[k], ev, opts);
+      if (rAct) runMap[k] = enrich ? enrichSingleWin(rAct, ev.run_id) : rAct;
     }
+  };
 
-    if (ev.event_type === "run.decomposing_completed" && ev.run_id) {
-      for (const [tid, act] of Object.entries(map)) {
-        if (act.runId === ev.run_id && act.active && act.phase === "decomposing") {
-          map[tid] = { ...act, active: false, conversationState: "RUN_STATE_IDLE", updatedAt: ev.created_at };
-        }
-      }
-      const prefix = `${ev.run_id}:`;
-      for (const [key, act] of Object.entries(runMap)) {
-        if (key.startsWith(prefix) && act.active && act.phase === "decomposing") {
-          runMap[key] = { ...act, active: false, conversationState: "RUN_STATE_IDLE", updatedAt: ev.created_at };
-        }
-      }
-      continue;
+  for (const ev of [...auditEvents].sort((a, b) => a.seq - b.seq)) {
+    const p = (ev.payload ?? {}) as Record<string, unknown>;
+    if (ev.run_id) {
+      if (ev.event_type === "run.started" && p.execution_mode !== undefined) runExecutionModeById.set(ev.run_id, normalizeExecutionMode(p.execution_mode));
+      else if (ev.event_type === "run.execution_mode_changed") runExecutionModeById.set(ev.run_id, normalizeExecutionMode(p.execution_mode));
+      const evSwConv = readStr(p.single_window_conversation_id) ?? (runExecutionModeById.get(ev.run_id) === "sequential_single_window" ? readStr(p.conversation_id) : undefined);
+      if (evSwConv) singleWindowConversationByRunId[ev.run_id] = evSwConv;
     }
-
+    if (ev.event_type === "run.decomposing_completed" && ev.run_id) { settleRun(ev.run_id, ev.created_at, "decomposing", () => "RUN_STATE_IDLE"); continue; }
     if ((ev.event_type === "run.cancelled" || ev.event_type === "run.failed" || ev.event_type === "run.completed") && ev.run_id) {
-      const terminalConvState = (phase: TaskLiveActivity["phase"]): ConversationRunState => {
-        if (ev.event_type === "run.cancelled") return "RUN_STATE_CANCELLING";
-        if (ev.event_type === "run.failed" && (phase === "executing" || phase === "optimizing")) { return "failed"; }
-        return "RUN_STATE_IDLE";
-      };
-      for (const [tid, act] of Object.entries(map)) {
-        if (act.runId === ev.run_id && act.active) {
-          map[tid] = { ...act, active: false, conversationState: terminalConvState(act.phase), updatedAt: ev.created_at };
-        }
-      }
-      const prefix = `${ev.run_id}:`;
-      for (const [key, act] of Object.entries(runMap)) {
-        if (key.startsWith(prefix) && act.active) {
-          runMap[key] = { ...act, active: false, conversationState: terminalConvState(act.phase), updatedAt: ev.created_at };
-        }
-      }
+      settleRun(ev.run_id, ev.created_at, null, (phase) => ev.event_type === "run.cancelled" ? "RUN_STATE_CANCELLING" : ev.event_type === "run.failed" && (phase === "executing" || phase === "optimizing") ? "failed" : "RUN_STATE_IDLE");
       continue;
     }
-
-    const dialogueTargetId =
-      ev.event_type === "dialogue.context_appended" || ev.event_type === "dialogue.task_adjusted"
-        ? readStr(payload.target_task_id) ?? readStr(payload.target_next_task_id) ?? readStr(payload.next_task_id)
-        : undefined;
-    const primaryTaskId = dialogueTargetId ?? ev.task_id ?? readStr(payload.task_id);
-    if (primaryTaskId) {
-      const nextTaskAct = applyAuditEventToActivity(map[primaryTaskId], ev, {
-        isParentTask: isParentTask(primaryTaskId),
-        targetTaskId: primaryTaskId,
-        fallbackTotalChildCount: childCountByParent.get(primaryTaskId),
-      });
-      if (nextTaskAct) {
-        const runSingleConv = ev.run_id ? singleWindowConversationByRunId[ev.run_id] : undefined;
-        const enrichedAct =
-          runSingleConv && !nextTaskAct.singleWindowConversationId && runExecutionModeById.get(ev.run_id!) === "sequential_single_window"
-            ? {
-                ...nextTaskAct,
-                singleWindowMode: true,
-                singleWindowConversationId: runSingleConv,
-                conversationId: nextTaskAct.conversationId ?? runSingleConv,
-                sharedConversation: true,
-              }
-            : nextTaskAct;
-        map[primaryTaskId] = enrichedAct;
-      }
-
-      if (ev.run_id) {
-        const key = `${ev.run_id}:${primaryTaskId}`;
-        const nextRunAct = applyAuditEventToActivity(runMap[key], ev, {
-          isParentTask: isParentTask(primaryTaskId),
-          targetTaskId: primaryTaskId,
-          fallbackTotalChildCount: childCountByParent.get(primaryTaskId),
-        });
-        if (nextRunAct) {
-          const runSingleConv = singleWindowConversationByRunId[ev.run_id];
-          runMap[key] =
-            runSingleConv && !nextRunAct.singleWindowConversationId && runExecutionModeById.get(ev.run_id) === "sequential_single_window"
-              ? {
-                  ...nextRunAct,
-                  singleWindowMode: true,
-                  singleWindowConversationId: runSingleConv,
-                  conversationId: nextRunAct.conversationId ?? runSingleConv,
-                  sharedConversation: true,
-                }
-              : nextRunAct;
-        }
-      }
-    }
-
-    // Project child worktree merge lifecycle events onto parent task activity
-    if (WORKTREE_MERGE_EVENT_TYPES.has(ev.event_type)) {
-      const sourceChildId = ev.task_id ?? readStr(payload.incoming_task_id);
-      const parentTaskId = readStr(payload.parent_task_id) ?? (sourceChildId ? taskById.get(sourceChildId)?.parent_task_id ?? undefined : undefined);
-
-      if (parentTaskId && parentTaskId !== ev.task_id) {
-        const parentTotal = childCountByParent.get(parentTaskId);
-        const nextParentAct = applyAuditEventToActivity(map[parentTaskId], ev, { isParentTask: true, targetTaskId: parentTaskId, fallbackTotalChildCount: parentTotal });
-        if (nextParentAct) { map[parentTaskId] = nextParentAct; }
-        if (ev.run_id) {
-          const pKey = `${ev.run_id}:${parentTaskId}`;
-          const nextParentRunAct = applyAuditEventToActivity(runMap[pKey], ev, { isParentTask: true, targetTaskId: parentTaskId, fallbackTotalChildCount: parentTotal });
-          if (nextParentRunAct) { runMap[pKey] = nextParentRunAct; }
-        }
-      }
+    const dialogueTargetId = ev.event_type === "dialogue.context_appended" || ev.event_type === "dialogue.task_adjusted" ? readStr(p.target_task_id) ?? readStr(p.target_next_task_id) ?? readStr(p.next_task_id) : undefined;
+    const primaryTaskId = dialogueTargetId ?? ev.task_id ?? readStr(p.task_id);
+    if (primaryTaskId) applyBoth(primaryTaskId, ev, isParentTask(primaryTaskId), primaryTaskId, true);
+    if (WORKTREE_MERGE_EVENTS.has(ev.event_type)) {
+      const childId = ev.task_id ?? readStr(p.incoming_task_id);
+      const parentId = readStr(p.parent_task_id) ?? (childId ? taskById.get(childId)?.parent_task_id ?? undefined : undefined);
+      if (parentId && parentId !== ev.task_id) applyBoth(parentId, ev, true, parentId);
     }
   }
 
-  // Overlay live WorktreeMergeConflict records onto incoming child and its parent
-  const applyConflictOverlay = (
-    targetMap: Record<string, TaskLiveActivity>,
-    key: string, targetTaskId: string, conflict: WorktreeMergeConflict, isParentTarget: boolean
-  ) => {
-    if (conflict.status !== "resolving" && conflict.status !== "escalated" && conflict.status !== "failed") { return; }
-    const task = taskById.get(targetTaskId);
-    if (task && (task.status === "done" || task.status === "cancelled")) { return; }
-    const existing = targetMap[key];
-    // Do not downgrade an active parent optimization step back to merging
-    if (existing?.phase === "optimizing" && existing.active) { return; }
-    const prevIds = existing?.activeMergeTaskIds ?? [];
-    const activeMergeTaskIds = conflict.status === "resolving" ? prevIds.includes(conflict.incoming_task_id) ? prevIds : [...prevIds, conflict.incoming_task_id] : prevIds.filter((id) => id !== conflict.incoming_task_id);
-    const mergeStatus = conflict.status === "resolving" ? "conflict_resolving" : conflict.status === "escalated" ? "escalated" : "failed";
-    const isResolving = conflict.status === "resolving";
-    const errText = conflict.last_error ?? (conflict.status === "escalated" ? "Merge conflict escalated for human review" : conflict.status === "failed" ? "Worktree merge failed" : undefined);
-    targetMap[key] = {
-      ...existing, taskId: targetTaskId, runId: conflict.run_id ?? existing?.runId, phase: "merging", active: isResolving, stepRole: isParentTarget ? "parent_rollup" : existing?.stepRole, mergeStatus, mergedChildCount: existing?.mergedChildCount,
-      totalChildCount: existing?.totalChildCount ?? childCountByParent.get(targetTaskId), activeMergeTaskIds: activeMergeTaskIds.length > 0 ? activeMergeTaskIds : undefined, conflictedFiles: conflict.conflicted_files.length > 0 ? conflict.conflicted_files : existing?.conflictedFiles,
-      conversationState: isResolving ? "RUN_STATE_RUNNING" : "failed", message: errText ??
-        (conflict.conflicted_files.length > 0 ? `Resolving merge conflict: ${conflict.conflicted_files.join(", ")}` : "Resolving worktree merge conflict"),
-      error: isResolving ? undefined : errText, updatedAt: conflict.updated_at ?? existing?.updatedAt,
+  const overlayConflict = (target: Record<string, TaskLiveActivity>, key: string, tid: string, c: WorktreeMergeConflict, isParent: boolean) => {
+    if (c.status !== "resolving" && c.status !== "escalated" && c.status !== "failed") return;
+    const task = taskById.get(tid);
+    if (task && (task.status === "done" || task.status === "cancelled")) return;
+    const ex = target[key];
+    if (ex?.phase === "optimizing" && ex.active) return;
+    const prevIds = ex?.activeMergeTaskIds ?? [], isRes = c.status === "resolving";
+    const activeIds = isRes ? (prevIds.includes(c.incoming_task_id) ? prevIds : [...prevIds, c.incoming_task_id]) : prevIds.filter((id) => id !== c.incoming_task_id);
+    const errText = c.last_error ?? (c.status === "escalated" ? "Merge conflict escalated for human review" : c.status === "failed" ? "Worktree merge failed" : undefined);
+    target[key] = {
+      ...ex, taskId: tid, runId: c.run_id ?? ex?.runId, phase: "merging", active: isRes,
+      stepRole: isParent ? "parent_rollup" : ex?.stepRole, mergeStatus: c.status === "resolving" ? "conflict_resolving" : c.status,
+      mergedChildCount: ex?.mergedChildCount, totalChildCount: ex?.totalChildCount ?? childCount.get(tid),
+      activeMergeTaskIds: activeIds.length ? activeIds : undefined, conflictedFiles: c.conflicted_files.length ? c.conflicted_files : ex?.conflictedFiles,
+      conversationState: isRes ? "RUN_STATE_RUNNING" : "failed",
+      message: errText ?? (c.conflicted_files.length ? `Resolving merge conflict: ${c.conflicted_files.join(", ")}` : "Resolving worktree merge conflict"),
+      error: isRes ? undefined : errText, updatedAt: c.updated_at ?? ex?.updatedAt,
     };
   };
 
-  for (const conflict of worktreeConflicts) {
-    applyConflictOverlay(map, conflict.incoming_task_id, conflict.incoming_task_id, conflict, false);
-    if (conflict.run_id) { applyConflictOverlay(runMap, `${conflict.run_id}:${conflict.incoming_task_id}`, conflict.incoming_task_id, conflict, false); }
-    const parentId = taskById.get(conflict.incoming_task_id)?.parent_task_id;
-    if (parentId && parentId !== conflict.incoming_task_id) {
-      applyConflictOverlay(map, parentId, parentId, conflict, true);
-      if (conflict.run_id) { applyConflictOverlay(runMap, `${conflict.run_id}:${parentId}`, parentId, conflict, true); }
+  for (const c of worktreeConflicts) {
+    overlayConflict(map, c.incoming_task_id, c.incoming_task_id, c, false);
+    if (c.run_id) overlayConflict(runMap, `${c.run_id}:${c.incoming_task_id}`, c.incoming_task_id, c, false);
+    const pid = taskById.get(c.incoming_task_id)?.parent_task_id;
+    if (pid && pid !== c.incoming_task_id) {
+      overlayConflict(map, pid, pid, c, true);
+      if (c.run_id) overlayConflict(runMap, `${c.run_id}:${pid}`, pid, c, true);
     }
   }
-
   for (const [taskId, active] of Object.entries(decomposingTaskIds)) {
     if (!active) continue;
-    const existing = map[taskId];
-    if (!existing || !existing.active || existing.phase !== "decomposing") {
-      map[taskId] = {
-        taskId, phase: "decomposing", active: true, provider: existing?.provider, transport: existing?.transport, model: existing?.model, requestedModel: existing?.requestedModel, effectiveModel: existing?.effectiveModel, actualModel: existing?.actualModel, fallbackUsed: existing?.fallbackUsed, fallbackFrom: existing?.fallbackFrom,
-        fallbackReason: existing?.fallbackReason, conversationId: existing?.conversationId, conversationState: existing?.conversationState === "RUN_STATE_RUNNING" ? "RUN_STATE_RUNNING" : "starting",
-        summary: existing?.summary, message: existing?.message, createdSubtasks: existing?.createdSubtasks, sharedConversation: existing?.sharedConversation, sharedParentTaskId: existing?.sharedParentTaskId, sharedSiblingCount: existing?.sharedSiblingCount, inheritedFromParent: existing?.inheritedFromParent, error: undefined,
-        updatedAt: existing?.updatedAt ?? new Date().toISOString(),
-      };
+    const ex = map[taskId];
+    if (!ex || !ex.active || ex.phase !== "decomposing") {
+      map[taskId] = { ...ex, taskId, runId: undefined, phase: "decomposing", active: true, conversationState: ex?.conversationState === "RUN_STATE_RUNNING" ? "RUN_STATE_RUNNING" : "starting", error: undefined, updatedAt: ex?.updatedAt ?? new Date().toISOString() };
     }
   }
 
@@ -634,89 +432,39 @@ export function deriveTaskActivities(
   }
 
   const runById = new Map(runs.map((r) => [r.id, r]));
-
-  for (const [tid, act] of Object.entries(map)) { map[tid] = reconcileTaskActivity(act, taskById, runById, decomposingTaskIds); }
-  for (const [key, act] of Object.entries(runMap)) { runMap[key] = reconcileTaskActivity(act, taskById, runById, decomposingTaskIds); }
-
+  for (const [tid, act] of Object.entries(map)) map[tid] = reconcileTaskActivity(act, taskById, runById, decomposingTaskIds);
+  for (const [key, act] of Object.entries(runMap)) runMap[key] = reconcileTaskActivity(act, taskById, runById, decomposingTaskIds);
   return { taskActivityById: map, runTaskActivityByKey: runMap, singleWindowConversationByRunId };
 }
 
-/**
- * Computes total handled recovery items from a backend RecoveryReport payload,
- * including force-aborted stalled steps.
- */
-export function sumRecoveryReportActions(report: Record<string, number> | null | undefined): number {
-  if (!report) return 0;
-  return (
-    (report.aborted_stalled_steps ?? 0) +
-    (report.finalized_decomposes ?? 0) +
-    (report.reattached_decomposes ?? 0) +
-    (report.retried_decomposes ?? 0) +
-    (report.reattached_steps ?? 0) +
-    (report.reset_steps ?? 0) +
-    (report.completed_empty_runs ?? 0) +
-    (report.expired_approvals ?? 0)
-  );
-}
+export const sumRecoveryReportActions = (report: Record<string, number> | null | undefined): number =>
+  report ? RECOVERY_KEYS.reduce((sum, k) => sum + (report[k] ?? 0), 0) : 0;
 
-/**
- * Pure offline-demo state transition for resuming a paused, failed, or cancelled run:
- * reopens the run to `running` (clearing `finished_at`), preserves `done` and `in_review`
- * steps/tasks, and recomputes incomplete steps to `ready` vs `blocked` from the run's
- * DAG `compiled_plan.tasks` and `depends_on_task_ids`.
- */
 export function applyOfflineResumeRunState(
-  runId: string,
-  runs: WorkflowRun[],
-  runSteps: RunStep[],
-  tasks: TaskNode[]
+  runId: string, runs: WorkflowRun[], runSteps: RunStep[], tasks: TaskNode[]
 ): { runs: WorkflowRun[]; runSteps: RunStep[]; tasks: TaskNode[] } {
-  const targetRun = runs.find((r) => r.id === runId);
-  const targetSteps = runSteps.filter((s) => s.run_id === runId);
-  const plannedTasks = Array.isArray(targetRun?.compiled_plan?.tasks)
-    ? targetRun.compiled_plan.tasks
-    : [];
-  const plannedByTaskId = new Map(plannedTasks.map((pt) => [pt.task_id, pt]));
-  const runTaskIdSet = new Set<string>([
-    ...plannedTasks.map((pt) => pt.task_id),
-    ...targetSteps.map((s) => s.task_id),
-  ]);
-  const doneTaskIds = new Set<string>();
-  for (const s of targetSteps) {
-    if (s.status === "done") doneTaskIds.add(s.task_id);
-  }
-  for (const t of tasks) {
-    if (t.status === "done") doneTaskIds.add(t.id);
-  }
+  const targetRun = runs.find((r) => r.id === runId), targetSteps = runSteps.filter((s) => s.run_id === runId);
+  const planned = Array.isArray(targetRun?.compiled_plan?.tasks) ? targetRun.compiled_plan.tasks : [];
+  const plannedById = new Map(planned.map((pt) => [pt.task_id, pt]));
+  const runTaskIds = new Set([...planned.map((pt) => pt.task_id), ...targetSteps.map((s) => s.task_id)]);
+  const doneIds = new Set<string>([...targetSteps.filter((s) => s.status === "done").map((s) => s.task_id), ...tasks.filter((t) => t.status === "done").map((t) => t.id)]);
+  const depsOk = (tid: string) => (plannedById.get(tid)?.depends_on_task_ids ?? []).every((dep) => doneIds.has(dep) || !runTaskIds.has(dep));
 
-  const isDepsSatisfied = (taskId: string): boolean => {
-    const deps = plannedByTaskId.get(taskId)?.depends_on_task_ids ?? [];
-    return deps.every((depId) => doneTaskIds.has(depId) || !runTaskIdSet.has(depId));
-  };
-
-  const nextRuns = runs.map((r) =>
-    r.id === runId ? { ...r, status: "running" as const, finished_at: undefined } : r
-  );
-
-  const taskStatusOverride = new Map<string, TaskStatus>();
+  const override = new Map<string, TaskStatus>();
   const nextRunSteps = runSteps.map((s) => {
-    if (s.run_id !== runId || s.status === "done" || s.status === "in_review") {
-      return s;
-    }
-    const nextStatus: TaskStatus = isDepsSatisfied(s.task_id) ? "ready" : "blocked";
-    taskStatusOverride.set(s.task_id, nextStatus);
-    return { ...s, status: nextStatus, agent_id: null, finished_at: null, error_message: null };
+    if (s.run_id !== runId || s.status === "done" || s.status === "in_review") return s;
+    const status: TaskStatus = depsOk(s.task_id) ? "ready" : "blocked";
+    override.set(s.task_id, status);
+    return { ...s, status, agent_id: null, finished_at: null, error_message: null };
   });
-
-  const nextTasks = tasks.map((t) => {
-    const nextStatus = taskStatusOverride.get(t.id);
-    if (!nextStatus || t.status === "done" || t.status === "in_review" || t.status === "cancelled") {
-      return t;
-    }
-    return { ...t, status: nextStatus, kanban_column: nextStatus, assigned_agent_id: null };
-  });
-
-  return { runs: nextRuns, runSteps: nextRunSteps, tasks: nextTasks };
+  return {
+    runs: runs.map((r) => (r.id === runId ? { ...r, status: "running" as const, finished_at: undefined } : r)),
+    runSteps: nextRunSteps,
+    tasks: tasks.map((t) => {
+      const status = override.get(t.id);
+      return !status || t.status === "done" || t.status === "in_review" || t.status === "cancelled" ? t : { ...t, status, kanban_column: status, assigned_agent_id: null };
+    }),
+  };
 }
 
 export interface OfflineExecutionModeResult {

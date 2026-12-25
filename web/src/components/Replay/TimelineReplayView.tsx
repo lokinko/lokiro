@@ -4,7 +4,7 @@ import { useI18n } from "../../i18n";
 import { replayAuditEvents } from "../../state/auditReducer";
 import type { LokiroStore } from "../../state/useLokiroStore";
 import type { AgentProvider, AuditEvent } from "../../types";
-import { buildTaskMap, formatClockTime } from "../../utils/format";
+import { formatClockTime } from "../../utils/format";
 import { isEditableElement } from "../../utils/keyboardNav";
 import { extractModelTelemetryFromEvent, resolveModelDisplay } from "../../utils/modelPresets";
 import { isDialogueAuditEvent, normalizeExecutionMode, parseDialogueEventSummary } from "../../utils/runMode";
@@ -14,6 +14,7 @@ import { ModelTelemetryBadges, ProviderBadge, RunStatusPill, TaskStatusPill } fr
 import { EmptyState, StatTile } from "../shared/ui";
 
 interface TimelineReplayViewProps { store: LokiroStore; }
+const hasModelInfo = (m: ReturnType<typeof resolveModelDisplay> | null) => Boolean(m && (m.primaryModel || m.fallbackUsed || m.fallbackReason));
 
 function dialogueEventTone(eventType: string): string {
   switch (eventType) {
@@ -36,88 +37,53 @@ function dialogueEventTone(eventType: string): string {
 
 export function TimelineReplayView({ store }: TimelineReplayViewProps) {
   const { t, executionModeLabel, dialogueActionLabel, auditEventLabel } = useI18n();
-  const [selectedRunId, setSelectedRunId] = useState("all");
-  const [eventFilter, setEventFilter] = useState("");
-  const [cursorIdx, setCursorIdx] = useState(store.auditEvents.length === 0 ? -1 : store.auditEvents.length - 1);
-  const [playing, setPlaying] = useState(false);
-  const [speed, setSpeed] = useState<1 | 2 | 4>(1);
-  const eventRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const [ctrl, setCtrl] = useState({ runId: "all", filter: "", playing: false, speed: 1 as 1 | 2 | 4 });
+  const [cursorIdx, setCursorIdx] = useState(store.auditEvents.length ? store.auditEvents.length - 1 : -1);
+  const rowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const patchCtrl = (p: Partial<typeof ctrl>) => setCtrl((prev) => ({ ...prev, ...p }));
 
-  const taskMap = useMemo(() => buildTaskMap(store.tasks), [store.tasks]);
-  const taskTitleMap = useMemo(() => {
-    const map = new Map<string, { displayTitle: string; fullTitle: string }>();
-    for (const item of store.tasks) {
-      const r = resolveReadableTaskTitle(item);
-      map.set(item.id, { displayTitle: r.displayTitle, fullTitle: r.fullTitle });
-    }
-    return map;
-  }, [store.tasks]);
-
+  const taskLookup = useMemo(() => new Map(store.tasks.map((tk) => { const r = resolveReadableTaskTitle(tk); return [tk.id, { display: r.displayTitle, full: r.fullTitle }] as const; })), [store.tasks]);
   const filteredEvents = useMemo(() => {
-    const q = eventFilter.trim().toLowerCase();
-    return store.auditEvents.filter((ev) => {
-      if (selectedRunId !== "all" && ev.run_id !== selectedRunId) return false;
-      if (!q) return true;
-      const title = ev.task_id ? taskTitleMap.get(ev.task_id)?.fullTitle ?? "" : "";
-      return [ev.event_type, auditEventLabel(ev.event_type), ev.actor, ev.task_id ?? "", title, JSON.stringify(ev.payload ?? {})].some((s) => s.toLowerCase().includes(q));
-    });
-  }, [store.auditEvents, selectedRunId, eventFilter, taskTitleMap, auditEventLabel]);
+    const q = ctrl.filter.trim().toLowerCase();
+    return store.auditEvents.filter((ev) => (ctrl.runId === "all" || ev.run_id === ctrl.runId) && (!q || [ev.event_type, auditEventLabel(ev.event_type), ev.actor, ev.task_id ?? "", ev.task_id ? (taskLookup.get(ev.task_id)?.full ?? "") : "", JSON.stringify(ev.payload ?? {})].some((s) => s.toLowerCase().includes(q))));
+  }, [store.auditEvents, ctrl.runId, ctrl.filter, taskLookup, auditEventLabel]);
 
+  useEffect(() => { setCursorIdx((p) => (!filteredEvents.length ? -1 : p < 0 ? filteredEvents.length - 1 : Math.min(p, filteredEvents.length - 1))); }, [filteredEvents.length]);
+  useEffect(() => { if (cursorIdx >= 0) rowRefs.current.get(cursorIdx)?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, [cursorIdx]);
   useEffect(() => {
-    setCursorIdx((prev) => filteredEvents.length === 0 ? -1 : prev < 0 ? filteredEvents.length - 1 : Math.min(prev, filteredEvents.length - 1));
-  }, [filteredEvents.length]);
-
-  useEffect(() => {
-    if (!playing) return;
-    if (filteredEvents.length === 0 || cursorIdx >= filteredEvents.length - 1) { setPlaying(false); return; }
-    const timer = window.setTimeout(() => setCursorIdx((i) => Math.min(filteredEvents.length - 1, i + 1)), Math.round(900 / speed));
+    if (!ctrl.playing) return;
+    if (!filteredEvents.length || cursorIdx >= filteredEvents.length - 1) { patchCtrl({ playing: false }); return; }
+    const timer = window.setTimeout(() => setCursorIdx((i) => Math.min(filteredEvents.length - 1, i + 1)), Math.round(900 / ctrl.speed));
     return () => window.clearTimeout(timer);
-  }, [playing, cursorIdx, filteredEvents.length, speed]);
+  }, [ctrl.playing, ctrl.speed, cursorIdx, filteredEvents.length]);
 
-  useEffect(() => {
-    if (cursorIdx >= 0) eventRowRefs.current.get(cursorIdx)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }, [cursorIdx]);
-
-  const stepTo = (idx: number) => { setPlaying(false); setCursorIdx(idx); };
-  const togglePlay = () => {
-    if (filteredEvents.length === 0) return;
-    setPlaying((was) => {
-      if (!was && cursorIdx >= filteredEvents.length - 1) { setCursorIdx(0); return filteredEvents.length > 1; }
-      return !was;
-    });
-  };
+  const stepTo = (idx: number) => { patchCtrl({ playing: false }); setCursorIdx(idx); };
+  const togglePlay = () => { if (filteredEvents.length) setCtrl((p) => (!p.playing && cursorIdx >= filteredEvents.length - 1 ? (setCursorIdx(0), { ...p, playing: filteredEvents.length > 1 }) : { ...p, playing: !p.playing })); };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || filteredEvents.length === 0) return;
-      if (isEditableElement(e.target) || document.querySelector('[role="dialog"]')) return;
-      if (e.key === " ") { e.preventDefault(); togglePlay(); }
-      else if (e.key === "ArrowLeft") { e.preventDefault(); stepTo(Math.max(0, cursorIdx - 1)); }
-      else if (e.key === "ArrowRight") { e.preventDefault(); stepTo(Math.min(filteredEvents.length - 1, cursorIdx + 1)); }
-      else if (e.key === "Home") { e.preventDefault(); stepTo(0); }
-      else if (e.key === "End") { e.preventDefault(); stepTo(filteredEvents.length - 1); }
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || !filteredEvents.length || isEditableElement(e.target) || document.querySelector('[role="dialog"]')) return;
+      const max = filteredEvents.length - 1;
+      const actions: Record<string, () => void> = { " ": togglePlay, ArrowLeft: () => stepTo(Math.max(0, cursorIdx - 1)), ArrowRight: () => stepTo(Math.min(max, cursorIdx + 1)), Home: () => stepTo(0), End: () => stepTo(max) };
+      if (actions[e.key]) { e.preventDefault(); actions[e.key](); }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [cursorIdx, filteredEvents.length]);
 
-  const taskSeed = useMemo(() => store.tasks.map((i) => ({ id: i.id, title: i.title, status: "backlog" as const })), [store.tasks]);
-  const snapshot = useMemo(() => replayAuditEvents(taskSeed, filteredEvents, cursorIdx), [taskSeed, filteredEvents, cursorIdx]);
+  const snapshot = useMemo(() => replayAuditEvents(store.tasks.map((i) => ({ id: i.id, title: i.title, status: "backlog" as const })), filteredEvents, cursorIdx), [store.tasks, filteredEvents, cursorIdx]);
   const currentEvent = cursorIdx >= 0 && cursorIdx < filteredEvents.length ? filteredEvents[cursorIdx] : null;
-  const currentEventTelemetry = useMemo(() => (currentEvent ? extractModelTelemetryFromEvent(currentEvent) : null), [currentEvent]);
-  const currentEventModelInfo = useMemo(() => (currentEventTelemetry ? resolveModelDisplay(currentEventTelemetry) : null), [currentEventTelemetry]);
-  const currentDialogueSummary = useMemo(
-    () => (currentEvent ? parseDialogueEventSummary(currentEvent) : null),
-    [currentEvent]
-  );
-
-  const resolveTaskLabel = (taskId?: string | null) => {
-    if (!taskId) return null;
-    const s = taskTitleMap.get(taskId);
-    if (s) return { display: s.displayTitle, full: `${s.fullTitle} (${taskId})` };
-    const snapTitle = snapshot.tasks[taskId]?.title;
-    return snapTitle && snapTitle !== taskId ? { display: snapTitle, full: `${snapTitle} (${taskId})` } : { display: taskId, full: taskId };
+  const currentTelemetry = currentEvent ? extractModelTelemetryFromEvent(currentEvent) : null;
+  const currentModelInfo = currentTelemetry ? resolveModelDisplay(currentTelemetry) : null;
+  const currentDialogueSummary = useMemo(() => (currentEvent ? parseDialogueEventSummary(currentEvent) : null), [currentEvent]);
+  const resolveTaskLabel = (id?: string | null) => {
+    if (!id) return null;
+    const f = taskLookup.get(id);
+    if (f) return { display: f.display, full: `${f.full} (${id})` };
+    const snap = snapshot.tasks[id]?.title;
+    return { display: snap || id, full: snap && snap !== id ? `${snap} (${id})` : id };
   };
+  const empty = filteredEvents.length === 0;
 
   const summarizeSpecialEvent = (ev: AuditEvent): string | null => {
     if (ev.event_type === "run.execution_mode_changed") {
@@ -152,134 +118,90 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
   return (
     <div className="flex h-full flex-col overflow-hidden bg-zinc-50 dark:bg-zinc-950">
       <div className="lk-toolbar">
-        <div className="flex flex-wrap items-center gap-2">
-          <select aria-label={t("按运行筛选", "Filter by Run")} value={selectedRunId} onChange={(e) => { setSelectedRunId(e.target.value); setPlaying(false); }} className="lk-input w-auto font-mono">
+        <div className="lk-row flex-wrap">
+          <select aria-label={t("按运行筛选", "Filter by Run")} value={ctrl.runId} onChange={(e) => patchCtrl({ runId: e.target.value, playing: false })} className="lk-input w-auto font-mono">
             <option value="all">{t("全部运行", "All Runs")}</option>
             {store.runs.map((r) => <option key={r.id} value={r.id}>{r.id}</option>)}
           </select>
-          <input value={eventFilter} onChange={(e) => { setEventFilter(e.target.value); setPlaying(false); }} placeholder={t("筛选事件或任务...", "Filter events or tasks...")} className="lk-input w-48" />
+          <input value={ctrl.filter} onChange={(e) => patchCtrl({ filter: e.target.value, playing: false })} placeholder={t("筛选事件或任务...", "Filter events or tasks...")} className="lk-input w-48" />
         </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="lk-row flex-wrap gap-1.5">
           <span className="mr-1 hidden text-[10px] text-zinc-400 xl:inline">{t("Space 播放 · ←/→ 单步 · Home/End 起止", "Space play · ←/→ step · Home/End bounds")}</span>
-          <button type="button" disabled={filteredEvents.length === 0 || cursorIdx <= 0} onClick={() => stepTo(0)} aria-label={t("重置到起点", "Reset")} title={t("重置到起点 (Home)", "Reset (Home)")} className="lk-icon-btn"><RotateCcw className="h-3.5 w-3.5" /></button>
-          <button type="button" disabled={filteredEvents.length === 0 || cursorIdx <= 0} onClick={() => stepTo(Math.max(0, cursorIdx - 1))} aria-label={t("上一步", "Step Back")} title={t("上一步 (←)", "Step Back (←)")} className="lk-icon-btn"><ChevronLeft className="h-3.5 w-3.5" /></button>
-          <button type="button" disabled={filteredEvents.length === 0} onClick={togglePlay} title={t("播放 / 暂停 (Space)", "Play / Pause (Space)")} className="lk-btn-primary bg-zinc-900 py-1 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white">
-            {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />} {playing ? t("暂停", "Pause") : t("播放", "Play")}
-          </button>
-          <button type="button" disabled={filteredEvents.length === 0 || cursorIdx >= filteredEvents.length - 1} onClick={() => stepTo(Math.min(filteredEvents.length - 1, cursorIdx + 1))} aria-label={t("下一步", "Step Forward")} title={t("下一步 (→)", "Step Forward (→)")} className="lk-icon-btn"><ChevronRight className="h-3.5 w-3.5" /></button>
-          <select aria-label={t("播放速度", "Replay Speed")} value={speed} onChange={(e) => setSpeed(Number(e.target.value) as 1 | 2 | 4)} className="lk-input w-auto font-mono">
-            <option value={1}>1x</option><option value={2}>2x</option><option value={4}>4x</option>
-          </select>
+          <button type="button" disabled={empty || cursorIdx <= 0} onClick={() => stepTo(0)} aria-label={t("重置到起点", "Reset")} title={t("重置到起点 (Home)", "Reset (Home)")} className="lk-icon-btn"><RotateCcw className="h-3.5 w-3.5" /></button>
+          <button type="button" disabled={empty || cursorIdx <= 0} onClick={() => stepTo(Math.max(0, cursorIdx - 1))} aria-label={t("上一步", "Step Back")} title={t("上一步 (←)", "Step Back (←)")} className="lk-icon-btn"><ChevronLeft className="h-3.5 w-3.5" /></button>
+          <button type="button" disabled={empty} onClick={togglePlay} title={t("播放 / 暂停 (Space)", "Play / Pause (Space)")} className="lk-btn-primary bg-zinc-900 py-1 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white">{ctrl.playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}{ctrl.playing ? t("暂停", "Pause") : t("播放", "Play")}</button>
+          <button type="button" disabled={empty || cursorIdx >= filteredEvents.length - 1} onClick={() => stepTo(Math.min(filteredEvents.length - 1, cursorIdx + 1))} aria-label={t("下一步", "Step Forward")} title={t("下一步 (→)", "Step Forward (→)")} className="lk-icon-btn"><ChevronRight className="h-3.5 w-3.5" /></button>
+          <select aria-label={t("播放速度", "Replay Speed")} value={ctrl.speed} onChange={(e) => patchCtrl({ speed: Number(e.target.value) as 1 | 2 | 4 })} className="lk-input w-auto font-mono"><option value={1}>1x</option><option value={2}>2x</option><option value={4}>4x</option></select>
         </div>
       </div>
 
-      <div className="flex items-center gap-4 border-b border-zinc-200/80 bg-zinc-100/50 px-5 py-2 dark:border-zinc-800/80 dark:bg-zinc-900/50">
-        <span className="font-mono text-[11px] font-medium text-indigo-600 dark:text-indigo-400">#{currentEvent?.seq ?? 0}</span>
-        <input type="range" min={0} max={Math.max(0, filteredEvents.length - 1)} value={Math.max(0, cursorIdx)} disabled={filteredEvents.length === 0} onChange={(e) => stepTo(Number(e.target.value))} className="flex-1 accent-indigo-600" />
-        <span className="font-mono text-[11px] text-zinc-400">{filteredEvents.length === 0 ? 0 : cursorIdx + 1} / {filteredEvents.length}</span>
+      <div className="lk-row gap-4 border-b border-zinc-200 bg-zinc-100 px-5 py-2 dark:border-zinc-800 dark:bg-zinc-900">
+        <span className="lk-mono-xs font-medium text-indigo-600 dark:text-indigo-400">#{currentEvent?.seq ?? 0}</span>
+        <input type="range" min={0} max={Math.max(0, filteredEvents.length - 1)} value={Math.max(0, cursorIdx)} disabled={empty} onChange={(e) => stepTo(Number(e.target.value))} className="flex-1 accent-indigo-600" />
+        <span className="lk-muted font-mono">{empty ? 0 : cursorIdx + 1} / {filteredEvents.length}</span>
       </div>
 
       <div className="grid flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_minmax(0,1fr)] overflow-hidden lg:grid-cols-12 lg:grid-rows-1">
-        <div className="min-h-0 overflow-y-auto border-b border-zinc-200/80 bg-white lg:col-span-5 lg:border-b-0 lg:border-r dark:border-zinc-800/80 dark:bg-zinc-900">
-          {filteredEvents.length === 0 && <div className="p-6"><EmptyState title={t("暂无匹配的审计事件。", "No matching audit events.")} /></div>}
-          <div className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
+        <div className="min-h-0 overflow-y-auto border-b border-zinc-200 bg-white lg:col-span-5 lg:border-b-0 lg:border-r dark:border-zinc-800 dark:bg-zinc-900">
+          {empty && <div className="p-6"><EmptyState title={t("暂无匹配的审计事件。", "No matching audit events.")} /></div>}
+          <div className="divide-y divide-zinc-100 dark:divide-zinc-800">
             {filteredEvents.map((ev, idx) => {
-              const active = idx === cursorIdx;
               const evModel = resolveModelDisplay(extractModelTelemetryFromEvent(ev));
-              const taskLabel = resolveTaskLabel(ev.task_id);
+              const lb = resolveTaskLabel(ev.task_id);
               const isSpecial = ev.event_type === "run.execution_mode_changed" || isDialogueAuditEvent(ev.event_type);
               const specialLine = isSpecial ? summarizeSpecialEvent(ev) : null;
               return (
-                <button
-                  key={ev.id}
-                  ref={(el) => { if (el) eventRowRefs.current.set(idx, el); else eventRowRefs.current.delete(idx); }}
-                  type="button"
-                  onClick={() => stepTo(idx)}
-                  className={`flex w-full items-start justify-between gap-2 px-4 py-2.5 text-left text-xs transition ${active ? "bg-indigo-500/12 ring-1 ring-inset ring-indigo-500/25" : idx <= cursorIdx ? "hover:bg-zinc-50 dark:hover:bg-zinc-800/50" : "opacity-45 hover:opacity-80"}`}
-                >
+                <button key={ev.id} ref={(el) => { if (el) rowRefs.current.set(idx, el); else rowRefs.current.delete(idx); }} type="button" onClick={() => stepTo(idx)} className={`flex w-full items-start justify-between gap-2 px-4 py-2.5 text-left text-xs transition ${idx === cursorIdx ? "bg-indigo-500/10 ring-1 ring-inset ring-indigo-500/30" : idx <= cursorIdx ? "hover:bg-zinc-50 dark:hover:bg-zinc-800" : "opacity-45 hover:opacity-80"}`}>
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-[10px] font-semibold text-indigo-500">#{ev.seq}</span>
+                    <div className="lk-row flex-wrap gap-1.5">
+                      <span className="lk-mono-2xs font-semibold text-indigo-500">#{ev.seq}</span>
                       {isSpecial ? (
                         <span className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.25 text-[10px] font-semibold ${dialogueEventTone(ev.event_type)}`}>
-                          {ev.event_type === "run.execution_mode_changed" ? (
-                            <ListOrdered className="h-2.5 w-2.5" />
-                          ) : ev.event_type === "dialogue.escalated" ? (
-                            <HelpCircle className="h-2.5 w-2.5" />
-                          ) : ev.event_type === "dialogue.task_adjusted" ? (
-                            <Pencil className="h-2.5 w-2.5" />
-                          ) : (
-                            <MessageSquare className="h-2.5 w-2.5" />
-                          )}
+                          {ev.event_type === "run.execution_mode_changed" ? <ListOrdered className="h-2.5 w-2.5" /> : ev.event_type === "dialogue.escalated" ? <HelpCircle className="h-2.5 w-2.5" /> : ev.event_type === "dialogue.task_adjusted" ? <Pencil className="h-2.5 w-2.5" /> : <MessageSquare className="h-2.5 w-2.5" />}
                           <span>{auditEventLabel(ev.event_type)}</span>
                         </span>
                       ) : (
-                        <span className="truncate font-mono font-medium text-zinc-900 dark:text-zinc-100">{ev.event_type}</span>
+                        <span className="truncate font-mono font-medium lk-tx-strong">{ev.event_type}</span>
                       )}
                     </div>
-                    {specialLine && (
-                      <p className="mt-1 line-clamp-1 text-[11px] text-zinc-700 dark:text-zinc-200">{specialLine}</p>
-                    )}
-                    <div className="mt-0.5 flex items-center gap-1 truncate text-[10px] text-zinc-400">
-                      <span className="shrink-0 font-mono">{ev.actor}</span>
-                      {taskLabel && <><span>·</span><span title={taskLabel.full} className="truncate text-zinc-600 dark:text-zinc-300">{taskLabel.display}</span></>}
-                    </div>
+                    {specialLine && <p className="mt-1 line-clamp-1 text-[11px] lk-tx">{specialLine}</p>}
+                    <div className="lk-row mt-0.5 gap-1 truncate text-[10px] text-zinc-400"><span className="shrink-0 font-mono">{ev.actor}</span>{lb && <><span>·</span><span title={lb.full} className="truncate lk-tx">{lb.display}</span></>}</div>
                     {(evModel.primaryModel || evModel.fallbackUsed) && <div className="mt-1"><ModelTelemetryBadges info={evModel} compact /></div>}
                   </div>
-                  <span className="shrink-0 font-mono text-[10px] text-zinc-400">{formatClockTime(ev.created_at)}</span>
+                  <span className="shrink-0 lk-mono-2xs text-zinc-400">{formatClockTime(ev.created_at)}</span>
                 </button>
               );
             })}
           </div>
         </div>
-
         <div className="min-h-0 space-y-4 overflow-y-auto p-5 lg:col-span-7">
           <div className="lk-card">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{t(`事件 #${snapshot.seq} 状态快照`, `State at #${snapshot.seq}`)}</h3>
+            <div className="lk-row-between mb-3">
+              <h3 className="lk-heading text-xs">{t(`事件 #${snapshot.seq} 状态快照`, `State at #${snapshot.seq}`)}</h3>
               <div className="flex flex-wrap items-center gap-1.5">
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                    snapshot.executionMode === "sequential_single_window"
-                      ? "border-indigo-300/70 bg-indigo-500/10 text-indigo-700 dark:border-indigo-500/40 dark:text-indigo-300"
-                      : "border-teal-300/70 bg-teal-500/10 text-teal-700 dark:border-teal-500/40 dark:text-teal-300"
-                  }`}
-                >
-                  {snapshot.executionMode === "sequential_single_window" ? (
-                    <ListOrdered className="h-3 w-3" />
-                  ) : (
-                    <GitFork className="h-3 w-3" />
-                  )}
+                <span className={`lk-badge border ${snapshot.executionMode === "sequential_single_window" ? "border-indigo-300/70 bg-indigo-500/10 text-indigo-700 dark:border-indigo-500/40 dark:text-indigo-300" : "border-teal-300/70 bg-teal-500/10 text-teal-700 dark:border-teal-500/40 dark:text-teal-300"}`}>
+                  {snapshot.executionMode === "sequential_single_window" ? <ListOrdered className="h-3 w-3" /> : <GitFork className="h-3 w-3" />}
                   <span>{executionModeLabel(snapshot.executionMode)}</span>
                 </span>
                 {snapshot.singleWindowConversationId && (
-                  <span
-                    title={snapshot.singleWindowConversationId}
-                    className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-white px-2 py-0.5 font-mono text-[10px] text-indigo-700 dark:border-indigo-500/35 dark:bg-zinc-900 dark:text-indigo-300"
-                  >
-                    <Link2 className="h-2.5 w-2.5" />
-                    #{snapshot.singleWindowConversationId.slice(0, 8)}
+                  <span title={snapshot.singleWindowConversationId} className="lk-badge border border-indigo-200 bg-white font-mono text-indigo-700 dark:border-indigo-500/35 dark:bg-zinc-900 dark:text-indigo-300">
+                    <Link2 className="h-2.5 w-2.5" />#{snapshot.singleWindowConversationId.slice(0, 8)}
                   </span>
                 )}
                 <RunStatusPill status={snapshot.runStatus} />
               </div>
             </div>
-
             <div className="mb-4 grid grid-cols-2 gap-2 text-center sm:grid-cols-4">
               <StatTile label={t("文件租约", "Leases")} value={Object.keys(snapshot.activeLeases).length} />
               <StatTile label={t("待审批", "Approvals")} value={Object.keys(snapshot.pendingApprovals).length} tone="amber" />
               <StatTile label={t("讨论消息", "Messages")} value={snapshot.discussionCount} tone="indigo" />
               <StatTile label={t("对话研判", "Dialogue")} value={snapshot.dialogueEvents.length} tone="indigo" />
             </div>
-
             <div className="space-y-1.5">
               {Object.values(snapshot.tasks).map((item) => {
                 const taskModel = resolveModelDisplay(item);
-                const liveTask = taskMap.get(item.id);
-                const resolved = liveTask ? resolveReadableTaskTitle(liveTask) : null;
-                const display = resolved?.displayTitle ?? item.title;
-                const full = resolved?.fullTitle ?? item.title;
+                const live = taskLookup.get(item.id);
+                const [display, full] = [live?.display ?? item.title, live?.full ?? item.title];
                 const notesCount = item.incrementalDialogueNotes?.length ?? 0;
                 const adjCount = item.dialogueAdjustments?.length ?? 0;
                 const rounds = item.dialogueClarificationRounds ?? 0;
@@ -287,15 +209,8 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
                 return (
                   <div key={item.id} className="lk-subcard flex items-start justify-between gap-2 px-3 py-2 text-xs">
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {liveTask ? (
-                          <button type="button" title={t(`点击跳转到任务「${full}」`, `Open task "${full}" in Board`)} onClick={() => store.navigateToTask(item.id, "board")} className="group/jump inline-flex max-w-full items-center gap-1 text-left font-medium text-zinc-900 transition hover:text-indigo-600 dark:text-zinc-100 dark:hover:text-indigo-400">
-                            <span className="truncate">{display}</span>
-                            <ArrowRight className="h-3 w-3 shrink-0 -rotate-45 opacity-0 transition group-hover/jump:opacity-100" />
-                          </button>
-                        ) : (
-                          <span title={full} className="truncate font-medium text-zinc-900 dark:text-zinc-100">{display}</span>
-                        )}
+                      <div className="lk-row flex-wrap gap-1.5">
+                        {live ? <button type="button" title={t(`点击跳转到任务「${full}」`, `Open task "${full}" in Board`)} onClick={() => store.navigateToTask(item.id, "board")} className="group/jump inline-flex max-w-full items-center gap-1 text-left font-medium text-zinc-900 transition hover:text-indigo-600 dark:text-zinc-100 dark:hover:text-indigo-400"><span className="truncate">{display}</span><ArrowRight className="lk-ico-xs -rotate-45 opacity-0 transition group-hover/jump:opacity-100" /></button> : <span title={full} className="truncate font-medium lk-tx-strong">{display}</span>}
                         <ProviderBadge provider={item.provider as AgentProvider | undefined} />
                         {item.singleWindowConversationId && (
                           <span title={item.singleWindowConversationId} className="rounded bg-indigo-500/10 px-1.5 py-0.25 font-mono text-[9px] text-indigo-700 dark:text-indigo-300">
@@ -323,7 +238,7 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
                           </span>
                         )}
                       </div>
-                      {(taskModel.primaryModel || taskModel.fallbackUsed || taskModel.fallbackReason) && <div className="mt-1"><ModelTelemetryBadges info={taskModel} showReason /></div>}
+                      {hasModelInfo(taskModel) && <div className="mt-1"><ModelTelemetryBadges info={taskModel} showReason /></div>}
                       {item.last_progress && <p className="mt-1 truncate text-[10px] text-zinc-400">{item.last_progress}</p>}
                     </div>
                     <TaskStatusPill status={item.status} />
@@ -332,89 +247,46 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
               })}
             </div>
           </div>
-
           {currentEvent && currentEvent.event_type === "run.execution_mode_changed" && (
             <div className="lk-card space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="lk-row-between">
                 <h4 className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
-                  <ListOrdered className="h-3.5 w-3.5" />
-                  {auditEventLabel(currentEvent.event_type)} — #{currentEvent.seq}
+                  <ListOrdered className="h-3.5 w-3.5" />{auditEventLabel(currentEvent.event_type)} — #{currentEvent.seq}
                 </h4>
-                <span className="font-mono text-[10px] text-zinc-400">{currentEvent.actor}</span>
+                <span className="lk-mono-2xs text-zinc-400">{currentEvent.actor}</span>
               </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-700 dark:text-zinc-200">
+              <div className="lk-row flex-wrap text-xs lk-tx">
                 {Boolean(currentEvent.payload?.previous_execution_mode) && (
                   <>
-                    <span className="rounded-md bg-zinc-100 px-2 py-0.5 font-medium dark:bg-zinc-800">
-                      {executionModeLabel(normalizeExecutionMode(currentEvent.payload.previous_execution_mode))}
-                    </span>
+                    <span className="rounded-md bg-zinc-100 px-2 py-0.5 font-medium dark:bg-zinc-800">{executionModeLabel(normalizeExecutionMode(currentEvent.payload.previous_execution_mode))}</span>
                     <ArrowRight className="h-3.5 w-3.5 text-zinc-400" />
                   </>
                 )}
-                <span className="rounded-md bg-indigo-500/15 px-2 py-0.5 font-semibold text-indigo-700 dark:text-indigo-300">
-                  {executionModeLabel(normalizeExecutionMode(currentEvent.payload?.execution_mode))}
-                </span>
+                <span className="rounded-md bg-indigo-500/15 px-2 py-0.5 font-semibold text-indigo-700 dark:text-indigo-300">{executionModeLabel(normalizeExecutionMode(currentEvent.payload?.execution_mode))}</span>
               </div>
             </div>
           )}
 
           {currentEvent && currentDialogueSummary && (
             <div className="lk-card space-y-2.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="lk-row-between">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${dialogueEventTone(currentDialogueSummary.event_type)}`}>
-                    {auditEventLabel(currentDialogueSummary.event_type)}
-                  </span>
-                  {currentDialogueSummary.action && (
-                    <span className="rounded-md bg-zinc-100 px-2 py-0.5 text-[11px] font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
-                      {dialogueActionLabel(currentDialogueSummary.action)}
-                    </span>
-                  )}
+                  <span className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${dialogueEventTone(currentDialogueSummary.event_type)}`}>{auditEventLabel(currentDialogueSummary.event_type)}</span>
+                  {currentDialogueSummary.action && <span className="rounded-md bg-zinc-100 px-2 py-0.5 text-[11px] font-medium lk-tx dark:bg-zinc-800">{dialogueActionLabel(currentDialogueSummary.action)}</span>}
                 </div>
                 {currentDialogueSummary.conversation_id && (
-                  <span className="inline-flex items-center gap-1 font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
-                    <Link2 className="h-3 w-3" />
-                    {currentDialogueSummary.conversation_id}
-                  </span>
+                  <span className="inline-flex items-center gap-1 lk-mono-2xs text-indigo-600 dark:text-indigo-300"><Link2 className="h-3 w-3" />{currentDialogueSummary.conversation_id}</span>
                 )}
               </div>
-
               {(currentDialogueSummary.source_task_id || currentDialogueSummary.target_task_id) && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                  {currentDialogueSummary.source_task_id && (
-                    <span>
-                      {t("来源：", "Source: ")}
-                      <span className="font-medium text-zinc-800 dark:text-zinc-200">
-                        {resolveTaskLabel(currentDialogueSummary.source_task_id)?.display ?? currentDialogueSummary.source_task_id}
-                      </span>
-                    </span>
-                  )}
-                  {currentDialogueSummary.source_task_id &&
-                    currentDialogueSummary.target_task_id &&
-                    currentDialogueSummary.source_task_id !== currentDialogueSummary.target_task_id && (
-                      <ArrowRight className="h-3 w-3 text-zinc-400" />
-                    )}
-                  {currentDialogueSummary.target_task_id &&
-                    currentDialogueSummary.target_task_id !== currentDialogueSummary.source_task_id && (
-                      <span>
-                        {t("目标：", "Target: ")}
-                        <span className="font-medium text-zinc-800 dark:text-zinc-200">
-                          {resolveTaskLabel(currentDialogueSummary.target_task_id)?.display ?? currentDialogueSummary.target_task_id}
-                        </span>
-                      </span>
-                    )}
+                <div className="lk-row flex-wrap gap-1.5 text-[11px] lk-tx-sub">
+                  {currentDialogueSummary.source_task_id && <span>{t("来源：", "Source: ")}<span className="font-medium lk-tx-strong">{resolveTaskLabel(currentDialogueSummary.source_task_id)?.display ?? currentDialogueSummary.source_task_id}</span></span>}
+                  {currentDialogueSummary.source_task_id && currentDialogueSummary.target_task_id && currentDialogueSummary.source_task_id !== currentDialogueSummary.target_task_id && <ArrowRight className="h-3 w-3 text-zinc-400" />}
+                  {currentDialogueSummary.target_task_id && currentDialogueSummary.target_task_id !== currentDialogueSummary.source_task_id && <span>{t("目标：", "Target: ")}<span className="font-medium lk-tx-strong">{resolveTaskLabel(currentDialogueSummary.target_task_id)?.display ?? currentDialogueSummary.target_task_id}</span></span>}
                 </div>
               )}
-
-              {currentDialogueSummary.reason && (
-                <p className="leading-relaxed text-zinc-700 dark:text-zinc-200">
-                  <span className="font-semibold">{t("研判/理由：", "Rationale: ")}</span>
-                  {currentDialogueSummary.reason}
-                </p>
-              )}
-              {currentDialogueSummary.summary && currentDialogueSummary.summary !== currentDialogueSummary.reason && (
-                <p className="leading-relaxed text-zinc-600 dark:text-zinc-300">{currentDialogueSummary.summary}</p>
-              )}
+              {currentDialogueSummary.reason && <p className="leading-relaxed lk-tx"><span className="font-semibold">{t("研判/理由：", "Rationale: ")}</span>{currentDialogueSummary.reason}</p>}
+              {currentDialogueSummary.summary && currentDialogueSummary.summary !== currentDialogueSummary.reason && <p className="leading-relaxed lk-tx-sub">{currentDialogueSummary.summary}</p>}
               {currentDialogueSummary.note && (
                 <div className="rounded-lg border border-teal-200/80 bg-teal-500/8 p-2.5 text-[11px] leading-relaxed text-teal-950 dark:border-teal-500/30 dark:text-teal-100">
                   <div className="mb-1 font-semibold">{t("增量上下文补充", "Appended Incremental Context")}</div>
@@ -430,41 +302,25 @@ export function TimelineReplayView({ store }: TimelineReplayViewProps) {
               {currentDialogueSummary.questions && currentDialogueSummary.questions.length > 0 && (
                 <div className="rounded-lg border border-amber-300/70 bg-amber-50/80 p-2.5 text-[11px] text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/30 dark:text-amber-100">
                   <div className="mb-1 font-semibold">{t("模型反问清单", "Model Questions")}</div>
-                  <ol className="list-decimal space-y-1 pl-4">
-                    {currentDialogueSummary.questions.map((q, idx) => <li key={idx}>{q}</li>)}
-                  </ol>
+                  <ol className="list-decimal space-y-1 pl-4">{currentDialogueSummary.questions.map((q, idx) => <li key={idx}>{q}</li>)}</ol>
                 </div>
               )}
               {currentDialogueSummary.previous_description && currentDialogueSummary.adjusted_description && (
-                <DiffViewer
-                  before={currentDialogueSummary.previous_description}
-                  after={currentDialogueSummary.adjusted_description}
-                  beforeLabel={t("调整前原文", "Original")}
-                  afterLabel={t("调整后内容", "Adjusted")}
-                />
+                <DiffViewer before={currentDialogueSummary.previous_description} after={currentDialogueSummary.adjusted_description} beforeLabel={t("调整前原文", "Original")} afterLabel={t("调整后内容", "Adjusted")} />
               )}
             </div>
           )}
 
-          {currentEvent && currentEventModelInfo && (currentEventModelInfo.primaryModel || currentEventModelInfo.fallbackUsed || currentEventModelInfo.fallbackReason) && (
+          {currentEvent && hasModelInfo(currentModelInfo) && currentModelInfo && (
             <div className="lk-card">
-              <div className="mb-2 lk-row-between">
-                <h4 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{t("当前事件模型与回退信息", "Current Event Model & Fallback")} — #{currentEvent.seq}</h4>
-                <ProviderBadge provider={currentEventTelemetry?.provider as AgentProvider | undefined} />
-              </div>
-              <ModelTelemetryBadges info={currentEventModelInfo} showReason />
+              <div className="lk-row-between mb-2"><h4 className="lk-heading text-xs">{t("当前事件模型与回退信息", "Current Event Model & Fallback")} — #{currentEvent.seq}</h4><ProviderBadge provider={currentTelemetry?.provider as AgentProvider | undefined} /></div>
+              <ModelTelemetryBadges info={currentModelInfo} showReason />
             </div>
           )}
-
           {currentEvent && (
             <details className="lk-card group p-0">
-              <summary className="lk-row-between cursor-pointer list-none px-4 py-3 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100">
-                <span className="font-mono">{t("事件 JSON", "Event JSON")} — #{currentEvent.seq} {currentEvent.event_type}</span>
-                <ChevronDown className="h-3.5 w-3.5 text-zinc-400 transition group-open:rotate-180" />
-              </summary>
-              <div className="border-t border-zinc-200/80 p-3 dark:border-zinc-800">
-                <pre className="overflow-x-auto rounded-xl bg-zinc-950 p-3 font-mono text-[11px] text-zinc-300">{JSON.stringify(currentEvent, null, 2)}</pre>
-              </div>
+              <summary className="lk-row-between cursor-pointer list-none px-4 py-3 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"><span className="font-mono">{t("事件 JSON", "Event JSON")} — #{currentEvent.seq} {currentEvent.event_type}</span><ChevronDown className="h-3.5 w-3.5 text-zinc-400 transition group-open:rotate-180" /></summary>
+              <div className="border-t border-zinc-200 p-3 dark:border-zinc-800"><pre className="overflow-x-auto rounded-xl bg-zinc-950 p-3 lk-mono-xs text-zinc-300">{JSON.stringify(currentEvent, null, 2)}</pre></div>
             </details>
           )}
         </div>

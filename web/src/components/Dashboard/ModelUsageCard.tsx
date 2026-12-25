@@ -31,7 +31,7 @@ export function ModelUsageCard({ models, totalTokens, settings }: { models: Mode
                 key={m.model}
                 onMouseEnter={() => setHoveredModel(m.model)}
                 onMouseLeave={() => setHoveredModel(null)}
-                className={`rounded-xl border p-2.5 transition ${hoveredModel === m.model ? "border-indigo-300 bg-indigo-50/50 dark:border-indigo-500/40 dark:bg-indigo-950/20" : "border-zinc-100 bg-zinc-50/70 dark:border-zinc-800/70 dark:bg-zinc-800/40"}`}
+                className={`rounded-xl border p-2.5 transition ${hoveredModel === m.model ? "border-indigo-300 bg-indigo-50 dark:border-indigo-500/30 dark:bg-indigo-500/10" : "border-zinc-100 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-800"}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
@@ -39,7 +39,7 @@ export function ModelUsageCard({ models, totalTokens, settings }: { models: Mode
                     <div className="min-w-0">
                       <div className="truncate font-mono text-xs font-semibold">{m.model}</div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-500">
-                        <span className="rounded bg-zinc-200/70 px-1.5 uppercase dark:bg-zinc-700/70">{m.provider}</span>
+                        <span className="rounded bg-zinc-200 px-1.5 uppercase dark:bg-zinc-700">{m.provider}</span>
                         <span>{m.call_count} {t("次", "calls")}</span>
                         {m.avg_tps != null && <span className="font-mono text-indigo-600 dark:text-indigo-400">{m.avg_tps.toFixed(0)} tok/s</span>}
                       </div>
@@ -47,7 +47,7 @@ export function ModelUsageCard({ models, totalTokens, settings }: { models: Mode
                   </div>
                   <div className="shrink-0 text-right">
                     <div className="font-mono text-xs font-bold">{formatTokens(m.total_tokens)}</div>
-                    <div className="font-mono text-[10px] text-zinc-500">{m.share_pct.toFixed(1)}% · {m.priced ? formatCurrency(m.cost_usd, settings) : "—"}</div>
+                    <div className="lk-mono-2xs text-zinc-500">{m.share_pct.toFixed(1)}% · {m.priced ? formatCurrency(m.cost_usd, settings) : "—"}</div>
                   </div>
                 </div>
                 <div className="mt-2 flex items-center gap-2 text-[10px]">

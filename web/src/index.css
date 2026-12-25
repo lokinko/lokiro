@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant dark (.dark &);
 
 html,
 body,
@@ -63,7 +63,7 @@ body,
     padding: 1rem;
     box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.04);
   }
-  :where(.dark, .dark *) .lk-card {
+  .dark .lk-card {
     border-color: rgb(39 39 42 / 0.8);
     background: rgb(24 24 27 / 0.6);
   }
@@ -73,7 +73,7 @@ body,
     border: 1px solid rgb(228 228 231 / 0.8);
     background: #fff;
   }
-  :where(.dark, .dark *) .lk-panel {
+  .dark .lk-panel {
     border-color: rgb(39 39 42 / 0.8);
     background: rgb(24 24 27 / 0.7);
   }
@@ -83,7 +83,7 @@ body,
     border: 1px solid rgb(228 228 231 / 0.7);
     background: rgb(250 250 250 / 0.8);
   }
-  :where(.dark, .dark *) .lk-subcard {
+  .dark .lk-subcard {
     border-color: rgb(39 39 42 / 0.7);
     background: rgb(24 24 27 / 0.5);
   }
@@ -99,7 +99,7 @@ body,
     padding: 0.625rem 1.25rem;
     backdrop-filter: blur(4px);
   }
-  :where(.dark, .dark *) .lk-toolbar {
+  .dark .lk-toolbar {
     border-color: rgb(39 39 42 / 0.8);
     background: rgb(9 9 11 / 0.75);
   }
@@ -122,12 +122,12 @@ body,
   .lk-input::placeholder {
     color: rgb(161 161 170);
   }
-  :where(.dark, .dark *) .lk-input {
+  .dark .lk-input {
     border-color: rgb(63 63 70);
     background: rgb(24 24 27);
     color: rgb(244 244 245);
   }
-  :where(.dark, .dark *) .lk-input::placeholder {
+  .dark .lk-input::placeholder {
     color: rgb(113 113 122);
   }
 
@@ -171,12 +171,12 @@ body,
     background: rgb(244 244 245);
     color: rgb(24 24 27);
   }
-  :where(.dark, .dark *) .lk-btn-secondary {
+  .dark .lk-btn-secondary {
     border-color: rgb(63 63 70);
     background: rgb(24 24 27);
     color: rgb(228 228 231);
   }
-  :where(.dark, .dark *) .lk-btn-secondary:hover {
+  .dark .lk-btn-secondary:hover {
     background: rgb(39 39 42);
   }
 
@@ -187,10 +187,10 @@ body,
     background: rgb(244 244 245);
     color: rgb(24 24 27);
   }
-  :where(.dark, .dark *) .lk-btn-ghost {
+  .dark .lk-btn-ghost {
     color: rgb(161 161 170);
   }
-  :where(.dark, .dark *) .lk-btn-ghost:hover {
+  .dark .lk-btn-ghost:hover {
     background: rgb(39 39 42);
     color: rgb(244 244 245);
   }
@@ -203,12 +203,12 @@ body,
   .lk-btn-danger:hover {
     background: rgb(255 228 230);
   }
-  :where(.dark, .dark *) .lk-btn-danger {
+  .dark .lk-btn-danger {
     border-color: rgb(244 63 94 / 0.35);
     background: rgb(244 63 94 / 0.12);
     color: rgb(253 164 175);
   }
-  :where(.dark, .dark *) .lk-btn-danger:hover {
+  .dark .lk-btn-danger:hover {
     background: rgb(244 63 94 / 0.22);
   }
 
@@ -230,10 +230,10 @@ body,
     opacity: 0.35;
     pointer-events: none;
   }
-  :where(.dark, .dark *) .lk-icon-btn {
+  .dark .lk-icon-btn {
     color: rgb(161 161 170);
   }
-  :where(.dark, .dark *) .lk-icon-btn:hover {
+  .dark .lk-icon-btn:hover {
     background: rgb(39 39 42);
     color: rgb(244 244 245);
   }
@@ -263,7 +263,7 @@ body,
     font-weight: 500;
     color: rgb(63 63 70);
   }
-  :where(.dark, .dark *) .lk-pill {
+  .dark .lk-pill {
     border-color: rgb(63 63 70);
     background: rgb(24 24 27);
     color: rgb(212 212 216);
@@ -276,7 +276,7 @@ body,
     font-weight: 500;
     color: rgb(82 82 91);
   }
-  :where(.dark, .dark *) .lk-label {
+  .dark .lk-label {
     color: rgb(161 161 170);
   }
 
@@ -286,7 +286,7 @@ body,
     font-weight: 600;
     color: rgb(24 24 27);
   }
-  :where(.dark, .dark *) .lk-heading {
+  .dark .lk-heading {
     color: rgb(244 244 245);
   }
 
@@ -294,7 +294,7 @@ body,
     font-size: 11px;
     color: rgb(113 113 122);
   }
-  :where(.dark, .dark *) .lk-muted {
+  .dark .lk-muted {
     color: rgb(161 161 170);
   }
 
@@ -311,4 +311,30 @@ body,
     justify-content: space-between;
     gap: 0.5rem;
   }
+
+  .lk-ico { width: 0.875rem; height: 0.875rem; flex-shrink: 0; }
+  .lk-ico-xs { width: 0.75rem; height: 0.75rem; flex-shrink: 0; }
+  .lk-tx { color: rgb(63 63 70); }
+  .dark .lk-tx { color: rgb(212 212 216); }
+  .lk-tx-strong { color: rgb(24 24 27); }
+  .dark .lk-tx-strong { color: rgb(244 244 245); }
+  .lk-tx-sub { color: rgb(113 113 122); }
+  .dark .lk-tx-sub { color: rgb(161 161 170); }
+  .lk-mono-xs { font-size: 11px; font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, monospace; }
+  .lk-mono-2xs { font-size: 10px; font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, monospace; }
+
+  .lk-t-emerald { border-color: rgb(167 243 208); background: rgb(236 253 245); color: rgb(4 120 87); }
+  .dark .lk-t-emerald { border-color: rgb(16 185 129 / 0.3); background: rgb(16 185 129 / 0.12); color: rgb(110 231 183); }
+  .lk-t-indigo { border-color: rgb(199 210 254); background: rgb(238 242 255); color: rgb(67 56 202); }
+  .dark .lk-t-indigo { border-color: rgb(99 102 241 / 0.3); background: rgb(99 102 241 / 0.12); color: rgb(165 180 252); }
+  .lk-t-amber { border-color: rgb(253 230 138); background: rgb(255 251 235); color: rgb(180 83 9); }
+  .dark .lk-t-amber { border-color: rgb(245 158 11 / 0.3); background: rgb(245 158 11 / 0.12); color: rgb(252 211 77); }
+  .lk-t-rose { border-color: rgb(254 205 211); background: rgb(255 241 242); color: rgb(190 18 60); }
+  .dark .lk-t-rose { border-color: rgb(244 63 94 / 0.3); background: rgb(244 63 94 / 0.12); color: rgb(253 164 175); }
+  .lk-t-sky { border-color: rgb(186 230 253); background: rgb(240 249 255); color: rgb(3 105 161); }
+  .dark .lk-t-sky { border-color: rgb(14 165 233 / 0.3); background: rgb(14 165 233 / 0.12); color: rgb(125 211 252); }
+  .lk-t-violet { border-color: rgb(221 214 254); background: rgb(245 243 255); color: rgb(109 40 217); }
+  .dark .lk-t-violet { border-color: rgb(139 92 246 / 0.3); background: rgb(139 92 246 / 0.12); color: rgb(196 181 253); }
+  .lk-t-zinc { border-color: rgb(228 228 231); background: rgb(244 244 245); color: rgb(82 82 91); }
+  .dark .lk-t-zinc { border-color: rgb(63 63 70); background: rgb(39 39 42); color: rgb(212 212 216); }
 }

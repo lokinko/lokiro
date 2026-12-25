@@ -50,10 +50,10 @@ export function ModalShell({ onClose, title, subtitle, icon, maxWidthClass = "ma
     <>
       <div className="mb-4 flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          {icon && <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300">{icon}</span>}
+          {icon && <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-300">{icon}</span>}
           <div className="min-w-0">
             <h2 className="lk-heading">{title}</h2>
-            {subtitle && <p className="truncate font-mono text-[10px] text-zinc-400">{subtitle}</p>}
+            {subtitle && <p className="truncate lk-mono-2xs text-zinc-400">{subtitle}</p>}
           </div>
         </div>
         <button type="button" onClick={onClose} className="lk-icon-btn"><X className="h-4 w-4" /></button>

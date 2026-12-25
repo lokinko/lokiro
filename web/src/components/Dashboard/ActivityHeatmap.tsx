@@ -9,7 +9,7 @@ interface ActivityHeatmapProps {
   onSelectDate: (date: string | null) => void;
 }
 
-const LEVELS = ["bg-zinc-100 dark:bg-zinc-800/70", "bg-emerald-200 dark:bg-emerald-950/90", "bg-emerald-400/80 dark:bg-emerald-800", "bg-emerald-500 dark:bg-emerald-600", "bg-emerald-600 dark:bg-emerald-400"];
+const LEVELS = ["bg-zinc-100 dark:bg-zinc-800", "bg-emerald-200 dark:bg-emerald-500/10", "bg-emerald-400 dark:bg-emerald-800", "bg-emerald-500 dark:bg-emerald-600", "bg-emerald-600 dark:bg-emerald-400"];
 const DAYS = ["S", "M", "T", "W", "T", "F", "S"];
 
 export function ActivityHeatmap({ cells, dateFilter, onSelectDate }: ActivityHeatmapProps) {
@@ -67,10 +67,10 @@ export function ActivityHeatmap({ cells, dateFilter, onSelectDate }: ActivityHea
           </div>
         </div>
 
-        <div className="lk-row-between border-t border-zinc-100 pt-2 text-[11px] dark:border-zinc-800/80">
+        <div className="lk-row-between border-t border-zinc-100 pt-2 text-[11px] dark:border-zinc-800">
           <div className="lk-muted min-h-[16px]">
             {hovered ? (
-              <span><strong className="font-mono text-zinc-900 dark:text-zinc-100">{hovered.date}</strong> · {hovered.calls} {t("次", "calls")} · {formatTokens(hovered.total_tokens)} tok · KV <span className="font-medium text-emerald-600 dark:text-emerald-400">{formatPct(hovered.cache_hit_pct)}</span></span>
+              <span><strong className="font-mono lk-tx-strong">{hovered.date}</strong> · {hovered.calls} {t("次", "calls")} · {formatTokens(hovered.total_tokens)} tok · KV <span className="font-medium text-emerald-600 dark:text-emerald-400">{formatPct(hovered.cache_hit_pct)}</span></span>
             ) : t("悬停查看单日指标", "Hover a cell to inspect day metrics")}
           </div>
           <div className="flex items-center gap-1 text-[10px] text-zinc-400">

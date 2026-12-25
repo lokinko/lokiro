@@ -44,11 +44,11 @@ export function DailyUsageChart({ series, settings, dateFilter, onSelectDate }: 
               const y = pad.top + plotH * (1 - frac), costTick = maxCost * frac;
               return (
                 <g key={idx}>
-                  <line x1={pad.left} y1={y} x2={pad.left + plotW} y2={y} stroke="currentColor" strokeDasharray={frac === 0 ? undefined : "3 3"} className={frac === 0 ? "text-zinc-300 dark:text-zinc-700" : "text-zinc-200/80 dark:text-zinc-800/80"} />
+                  <line x1={pad.left} y1={y} x2={pad.left + plotW} y2={y} stroke="currentColor" strokeDasharray={frac === 0 ? undefined : "3 3"} className={frac === 0 ? "text-zinc-300 dark:text-zinc-700" : "text-zinc-200 dark:text-zinc-800"} />
                   {idx > 0 && (
                     <>
                       <text x={pad.left - 6} y={y + 3} textAnchor="end" className="fill-zinc-400 text-[9px] dark:fill-zinc-500">{formatTokensCompact(maxTokens * frac)}</text>
-                      <text x={pad.left + plotW + 6} y={y + 3} textAnchor="start" className="fill-emerald-600/80 text-[9px] dark:fill-emerald-400/80">{currSymbol}{costTick < 1 ? costTick.toFixed(2) : costTick.toFixed(1)}</text>
+                      <text x={pad.left + plotW + 6} y={y + 3} textAnchor="start" className="fill-emerald-600 text-[9px] dark:fill-emerald-400">{currSymbol}{costTick < 1 ? costTick.toFixed(2) : costTick.toFixed(1)}</text>
                     </>
                   )}
                 </g>
@@ -77,10 +77,10 @@ export function DailyUsageChart({ series, settings, dateFilter, onSelectDate }: 
         {hovered && hoverIdx != null && (
           <div className="lk-panel pointer-events-none absolute top-1 z-10 w-52 p-2.5 text-[11px] shadow-lg backdrop-blur-md" style={hoverIdx > series.length / 2 ? { left: 8 } : { right: 8 }}>
             <div className="mb-1 flex items-center justify-between font-semibold"><span>{hovered.date}</span><span className="text-[10px] font-normal text-zinc-500">{hovered.call_count} {t("次调用", "calls")}</span></div>
-            <div className="space-y-0.5 text-zinc-600 dark:text-zinc-300">
+            <div className="space-y-0.5 lk-tx">
               <div className="flex justify-between"><span>Total Tokens</span><span className="font-mono font-semibold text-blue-600 dark:text-blue-400">{formatTokens(hovered.total_tokens)}</span></div>
               <div className="flex justify-between"><span>KV-Cache Read</span><span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">{formatTokens(hovered.cache_read_tokens)} ({formatPct(hovered.cache_hit_pct)})</span></div>
-              <div className="flex justify-between"><span>{t("预估费用", "Est. Cost")}</span><span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">{formatCurrency(hovered.cost_usd, settings)}</span></div>
+              <div className="flex justify-between"><span>{t("预估费用", "Est. Cost")}</span><span className="font-mono font-semibold lk-tx-strong">{formatCurrency(hovered.cost_usd, settings)}</span></div>
               <div className="flex justify-between"><span>{t("缓存节省", "Cache Saved")}</span><span className="font-mono text-emerald-600 dark:text-emerald-400">{formatCurrency(hovered.cache_savings_usd, settings)}</span></div>
             </div>
           </div>
