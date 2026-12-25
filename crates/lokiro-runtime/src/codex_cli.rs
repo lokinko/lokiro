@@ -1,11 +1,11 @@
 //! 100% ToS-compliant local official Codex CLI adapters (`codex exec` & `codex app-server`).
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -19,11 +19,12 @@ use lokiro_core::{
 };
 
 use crate::adapter::{
-    AdapterEvent, ApprovalDecision, BoxFuture, CancelRegistry, EventSink, ExecutionContext,
-    ExecutionOutcome, RuntimeAdapter, RuntimeApprovalRequest, RuntimeHealth, SessionContinuation,
-    apply_working_dir_switch_context, build_resolved_command, command_for_resolved_path,
-    detect_local_runtimes, extract_json_error_message, finalize_usage_stats, find_binary_in_path,
-    insert_conversation_id, resolve_binary_path, run_streaming_cli_child, strip_system_prefix,
+    AdapterEvent, ApprovalDecision, BoxFuture, CancelRegistry, CliStreamConfig, EventSink,
+    ExecutionContext, ExecutionOutcome, RuntimeAdapter, RuntimeApprovalRequest, RuntimeHealth,
+    SessionContinuation, UsageSpec, apply_working_dir_switch_context, build_resolved_command,
+    command_for_resolved_path, compose_prompt_with_prefix, detect_local_runtimes,
+    extract_json_error_message, find_binary_in_path, finish_execution, insert_conversation_id,
+    resolve_binary_path, run_streaming_cli_child_with_stdin, strip_system_prefix,
 };
 use crate::{TtlCache, non_empty_trimmed};
 
@@ -479,9 +480,8 @@ async fn probe_codex_via_app_server(
     let mut lines = BufReader::new(stdout).lines();
 
     let init_req = build_codex_initialize_request();
-    let initialized_notif = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
-    write_jsonrpc_line(&mut stdin, &init_req).await?;
-    let _ = wait_for_response(&mut lines, &Value::from(1)).await?;
+    let initialized_notif = rpc_msg(None, "initialized", json!({}));
+    let _ = rpc_call(&mut stdin, &mut lines, &init_req, 1).await?;
     write_jsonrpc_line(&mut stdin, &initialized_notif).await?;
 
     let account_req_id: i64 = 2;
@@ -701,126 +701,126 @@ fn build_codex_initialize_request() -> Value {
 }
 
 fn sandbox_for(isolation: IsolationMode) -> &'static str {
-    match isolation {
-        IsolationMode::ReadOnly => "read-only",
-        IsolationMode::SharedLock | IsolationMode::GitWorktree => "workspace-write",
-    }
+    if isolation == IsolationMode::ReadOnly { "read-only" } else { "workspace-write" }
 }
 
-fn build_fallback_ctx(ctx: &ExecutionContext) -> ExecutionContext {
-    let mut fallback = ctx.clone();
-    fallback.session_continuation = None;
-    if let Some(full) = read_nonempty_json_str(&ctx.metadata, "fallback_full_prompt") {
-        fallback.prompt = full;
-    }
-    fallback
-}
-
-fn extract_text_field(val: &Value) -> String {
-    read_first_nonempty_json_str(val, &["text", "summary", "message"]).unwrap_or_default()
-}
+fn extract_text_field(val: &Value) -> String { read_first_nonempty_json_str(val, &["text", "summary", "message"]).unwrap_or_default() }
 
 fn is_unsupported_subagent_config_error(err: &LokiroError) -> bool {
     let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("multi_agent")
-        || lower.contains("max_threads")
-        || lower.contains("unknown field")
-        || lower.contains("unknown config")
-        || lower.contains("invalid config")
-        || lower.contains("unrecognized")
-        || lower.contains("unexpected argument")
-        || lower.contains("invalid params")
-        || lower.contains("did not match any variant")
+    ["multi_agent", "max_threads", "unknown field", "unknown config", "invalid config", "unrecognized", "unexpected argument", "invalid params", "did not match any variant"]
+        .iter().any(|k| lower.contains(k))
 }
 
 fn is_subagent_item_type(item_type: &str) -> bool {
     let lower = item_type.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "collab_tool_call" | "subagent_call" | "spawn_agent" | "send_input" | "wait_agent" | "close_agent" | "agent_spawn"
-    ) || lower.contains("subagent")
-        || lower.contains("collab")
+    matches!(lower.as_str(), "collab_tool_call" | "subagent_call" | "spawn_agent" | "send_input" | "wait_agent" | "close_agent" | "agent_spawn")
+        || lower.contains("subagent") || lower.contains("collab")
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn finalize_codex_outcome(
-    ctx: &ExecutionContext,
-    sink: EventSink<'_>,
-    summary: String,
-    mut raw: Option<Value>,
-    conv_id: Option<String>,
-    usage_override: Option<LlmUsageStats>,
-    default_model: &str,
-    started_at: Instant,
-    first_delta_at: Option<Instant>,
-    tool_calls_count: u64,
-    emit_completed: bool,
-) -> ExecutionOutcome {
-    if let Some(ref tid) = conv_id {
-        sink.conv_state(tid, AgentProvider::Codex, ctx.model.clone(), "RUN_STATE_IDLE", Some(summary.clone())).await;
-        insert_conversation_id(&mut raw, tid);
+fn subagent_tool_event(step_id: &str, src: &Value, fallback: &str, arguments: Value) -> AdapterEvent {
+    let tool = read_first_nonempty_json_str(src, &["tool", "name", "action"]).unwrap_or_else(|| fallback.into());
+    AdapterEvent::ToolCall { step_id: step_id.into(), tool_name: format!("subagent:{tool}"), arguments }
+}
+
+fn subagent_top_level_event(step_id: &str, kind: &str, val: &Value, is_tool: bool) -> AdapterEvent {
+    if is_tool { return subagent_tool_event(step_id, val, kind, val.clone()); }
+    let detail = extract_text_field(val);
+    let message = if detail.is_empty() { kind.into() } else { format!("{kind}: {detail}") };
+    AdapterEvent::Progress { step_id: step_id.into(), percent: None, message }
+}
+
+struct CodexFinish<'a> {
+    summary: String, raw: Option<Value>, conv_id: Option<String>, usage_override: Option<LlmUsageStats>,
+    default_model: &'a str, started_at: Instant, first_delta_at: Option<Instant>, tool_calls: u64, emit_completed: bool,
+}
+
+async fn finalize_codex_outcome(ctx: &ExecutionContext, sink: EventSink<'_>, mut fin: CodexFinish<'_>) -> ExecutionOutcome {
+    if let Some(ref tid) = fin.conv_id {
+        sink.conv_state(tid, AgentProvider::Codex, ctx.model.clone(), "RUN_STATE_IDLE", Some(fin.summary.clone())).await;
+        insert_conversation_id(&mut fin.raw, tid);
     }
-    let finished_at = Instant::now();
-    let usage = finalize_usage_stats(
-        raw.as_ref().and_then(extract_usage_from_json).or(usage_override),
-        ctx.effective_model(default_model),
-        estimate_tokens(&ctx.prompt) as u64,
-        estimate_tokens(&summary) as u64,
-        finished_at.duration_since(started_at).as_millis() as u64,
-        first_delta_at.map(|t| t.duration_since(started_at).as_millis() as u64),
-        first_delta_at.map(|t| finished_at.duration_since(t).as_millis() as u64),
-        Some(tool_calls_count),
-    );
-    sink.usage(&usage).await;
-    if emit_completed {
-        sink.completed(&summary, raw.clone()).await;
-    }
-    ExecutionOutcome {
-        step_id: ctx.step_id.clone(),
-        summary,
-        changed_files: Vec::new(),
-        raw_output: raw,
-        usage: Some(usage),
-        completed_at: Utc::now(),
-    }
+    let spec = UsageSpec {
+        reported: fin.raw.as_ref().and_then(extract_usage_from_json).or(fin.usage_override),
+        model: ctx.effective_model(fin.default_model),
+        prompt_tokens: estimate_tokens(&ctx.prompt) as u64,
+        started_at: fin.started_at, first_delta_at: fin.first_delta_at, tool_calls: Some(fin.tool_calls),
+    };
+    finish_execution(sink, fin.summary, fin.raw, spec, fin.emit_completed).await
+}
+
+trait CodexRunner: Sync {
+    const LABEL: &'static str;
+    const FALLBACK_TARGET: &'static str;
+    const EMIT_FINAL_FAILURE: bool;
+    fn run_once<'a>(&'a self, ctx: &'a ExecutionContext, sink: EventSink<'a>, subagent_cfg: bool) -> BoxFuture<'a, LokiroResult<ExecutionOutcome>>;
+}
+
+async fn run_codex_with_fallbacks<R: CodexRunner>(runner: &R, ctx: &ExecutionContext, sink: EventSink<'_>) -> LokiroResult<ExecutionOutcome> {
+    let mut active = Cow::Borrowed(ctx);
+    let res = loop {
+        let attempt = match runner.run_once(&active, sink, true).await {
+            Err(err) if is_unsupported_subagent_config_error(&err) => {
+                sink.progress(None, format!("{} rejected subagent config ({err}); retrying without multi-agent config", R::LABEL)).await;
+                runner.run_once(&active, sink, false).await
+            }
+            other => other,
+        };
+        match attempt {
+            Err(err) if active.session_continuation.is_some() => {
+                sink.progress(None, format!("{} session continuation failed ({err}); falling back to {}", R::LABEL, R::FALLBACK_TARGET)).await;
+                let mut fb = active.into_owned();
+                fb.session_continuation = None;
+                if let Some(full) = read_nonempty_json_str(&fb.metadata, "fallback_full_prompt") { fb.prompt = full; }
+                active = Cow::Owned(fb);
+            }
+            other => break other,
+        }
+    };
+    if R::EMIT_FINAL_FAILURE && let Err(ref err) = res { sink.failed(err.to_string()).await; }
+    res
+}
+
+macro_rules! impl_codex_adapter {
+    ($ty:ident, $name:literal, $transport:expr, $label:literal, $fallback:literal, $emit_fail:expr) => {
+        impl Default for $ty { fn default() -> Self { Self::new("codex") } }
+        impl CodexRunner for $ty {
+            const LABEL: &'static str = $label;
+            const FALLBACK_TARGET: &'static str = $fallback;
+            const EMIT_FINAL_FAILURE: bool = $emit_fail;
+            fn run_once<'a>(&'a self, ctx: &'a ExecutionContext, sink: EventSink<'a>, subagent_cfg: bool) -> BoxFuture<'a, LokiroResult<ExecutionOutcome>> {
+                Box::pin(self.execute_once(ctx, sink, subagent_cfg))
+            }
+        }
+        impl RuntimeAdapter for $ty {
+            fn name(&self) -> &'static str { $name }
+            fn provider(&self) -> AgentProvider { AgentProvider::Codex }
+            fn transport(&self) -> AgentTransport { $transport }
+            fn health_check(&self) -> BoxFuture<'_, LokiroResult<RuntimeHealth>> { Box::pin(async { Ok(detect_local_runtimes().await) }) }
+            fn cancel(&self, step_id: &str) -> BoxFuture<'_, LokiroResult<()>> { self.cancellations.cancel_future(step_id) }
+            fn execute(&self, ctx: ExecutionContext, events: mpsc::Sender<AdapterEvent>) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>> {
+                Box::pin(async move {
+                    let sink = EventSink::new(&events, &ctx.step_id);
+                    sink.started(AgentProvider::Codex, $transport).await;
+                    run_codex_with_fallbacks(self, &ctx, sink).await
+                })
+            }
+        }
+    };
 }
 
 /// Non-interactive Codex CLI runner (`codex exec --json ...`).
 #[derive(Debug, Clone)]
-pub struct CodexExecAdapter {
-    codex_bin: String,
-    cancellations: CancelRegistry,
-}
-
-impl Default for CodexExecAdapter {
-    fn default() -> Self { Self::new("codex") }
-}
+pub struct CodexExecAdapter { codex_bin: String, cancellations: CancelRegistry }
 
 impl CodexExecAdapter {
-    pub fn new(codex_bin: impl Into<String>) -> Self {
-        Self { codex_bin: codex_bin.into(), cancellations: CancelRegistry::new() }
-    }
+    pub fn new(codex_bin: impl Into<String>) -> Self { Self { codex_bin: codex_bin.into(), cancellations: CancelRegistry::new() } }
+    pub fn build_args(ctx: &ExecutionContext) -> Vec<String> { Self::build_args_with_subagent_config(ctx, true) }
 
     pub fn compose_prompt(ctx: &ExecutionContext) -> String {
-        let sys = ctx.system_prompt.as_deref().and_then(non_empty_trimmed);
-        let base = match (&ctx.session_continuation, sys) {
-            (None, Some(prefix)) => {
-                if ctx.prompt.trim_start().starts_with(prefix) {
-                    ctx.prompt.clone()
-                } else if ctx.prompt.trim().is_empty() {
-                    prefix.to_string()
-                } else {
-                    format!("{prefix}\n\n{}", ctx.prompt)
-                }
-            }
-            (Some(_), Some(_)) => strip_system_prefix(sys, &ctx.prompt).to_string(),
-            (_, None) => ctx.prompt.clone(),
-        };
+        let base = if ctx.session_continuation.is_some() { strip_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt).to_string() }
+        else { compose_prompt_with_prefix(ctx.system_prompt.as_deref(), &ctx.prompt) };
         apply_working_dir_switch_context(ctx, base)
-    }
-
-    pub fn build_args(ctx: &ExecutionContext) -> Vec<String> {
-        Self::build_args_with_subagent_config(ctx, true)
     }
 
     pub fn build_args_with_subagent_config(ctx: &ExecutionContext, include_subagent_config: bool) -> Vec<String> {
@@ -828,42 +828,20 @@ impl CodexExecAdapter {
         match &ctx.session_continuation {
             Some(SessionContinuation::Resume { .. }) => args.extend(["resume".into(), "--json".into()]),
             Some(SessionContinuation::Fork { .. }) => args.extend(["fork".into(), "--json".into()]),
-            None => args.extend([
-                "--json".into(),
-                "--cd".into(),
-                ctx.working_dir.to_string_lossy().into_owned(),
-                "-s".into(),
-                sandbox_for(ctx.task.isolation_mode).into(),
-            ]),
+            None => args.extend(["--json".into(), "--cd".into(), ctx.working_dir.to_string_lossy().into_owned(), "-s".into(), sandbox_for(ctx.task.isolation_mode).into()]),
         }
         if !is_inside_git_repo(&ctx.working_dir) {
             args.push("--skip-git-repo-check".into());
         }
-        if let Some(model) = ctx.model.as_deref().and_then(non_empty_trimmed) {
-            args.extend(["--model".into(), model.into()]);
-        }
-        if let Some(effort) = ctx.effort {
-            args.extend(["-c".into(), format!("model_reasoning_effort=\"{}\"", effort.as_str())]);
-        }
-        if let Some(mcp_url) = ctx.mcp_server_url.as_deref().and_then(non_empty_trimmed) {
-            args.extend(["-c".into(), format!("mcp_servers.lokiro.url=\"{mcp_url}\"")]);
-        }
+        if let Some(m) = ctx.model.as_deref().and_then(non_empty_trimmed) { args.extend(["--model".into(), m.into()]); }
+        if let Some(eff) = ctx.effort { args.extend(["-c".into(), format!("model_reasoning_effort=\"{}\"", eff.as_str())]); }
+        if let Some(url) = ctx.mcp_server_url.as_deref().and_then(non_empty_trimmed) { args.extend(["-c".into(), format!("mcp_servers.lokiro.url=\"{url}\"")]); }
         if include_subagent_config {
-            let policy = ctx.subagent_policy();
-            if policy.enabled {
-                args.extend([
-                    "-c".into(),
-                    "features.multi_agent=true".into(),
-                    "-c".into(),
-                    format!("agents.max_threads={}", policy.max_parallel_subagents),
-                ]);
-            } else {
-                args.extend(["-c".into(), "features.multi_agent=false".into()]);
-            }
+            let p = ctx.subagent_policy();
+            if p.enabled { args.extend(["-c".into(), "features.multi_agent=true".into(), "-c".into(), format!("agents.max_threads={}", p.max_parallel_subagents)]); }
+            else { args.extend(["-c".into(), "features.multi_agent=false".into()]); }
         }
-        if let Some(ref cont) = ctx.session_continuation {
-            args.push(cont.session_id().to_string());
-        }
+        if let Some(ref cont) = ctx.session_continuation { args.push(cont.session_id().to_string()); }
         // Deliver prompt over stdin (`-`) to avoid Windows cmd.exe 8,191-char / newline limits.
         args.push("-".to_string());
         args
@@ -871,239 +849,84 @@ impl CodexExecAdapter {
 
     pub fn parse_jsonl_line(step_id: &str, line: &str) -> Option<AdapterEvent> {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
+        if trimmed.is_empty() { return None; }
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            return Some(AdapterEvent::OutputDelta {
-                step_id: step_id.into(),
-                stream: "stdout".into(),
-                text: trimmed.into(),
-            });
+            return Some(AdapterEvent::OutputDelta { step_id: step_id.into(), stream: "stdout".into(), text: trimmed.into() });
         };
         let event_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         match event_type {
             "thread.started" => {
-                let tid = val
-                    .get("thread_id")
-                    .or_else(|| val.get("session_id"))
-                    .or_else(|| val.get("thread").and_then(|t| t.get("id")))
-                    .and_then(Value::as_str)
-                    .and_then(non_empty_trimmed);
+                let tid = val.get("thread_id").or_else(|| val.get("session_id")).or_else(|| val.get("thread").and_then(|t| t.get("id")))
+                    .and_then(Value::as_str).and_then(non_empty_trimmed);
                 Some(match tid {
                     Some(tid) => AdapterEvent::ConversationState {
-                        step_id: step_id.into(),
-                        conversation_id: tid.into(),
-                        provider: AgentProvider::Codex,
-                        model: None,
-                        run_state: "RUN_STATE_RUNNING".into(),
-                        summary: Some("codex thread started".into()),
+                        step_id: step_id.into(), conversation_id: tid.into(), provider: AgentProvider::Codex,
+                        model: None, run_state: "RUN_STATE_RUNNING".into(), summary: Some("codex thread started".into()),
                     },
-                    None => AdapterEvent::Progress {
-                        step_id: step_id.into(),
-                        percent: Some(10),
-                        message: "codex thread started".into(),
-                    },
+                    None => AdapterEvent::Progress { step_id: step_id.into(), percent: Some(10), message: "codex thread started".into() },
                 })
             }
-            "turn.started" => Some(AdapterEvent::Progress {
-                step_id: step_id.into(),
-                percent: Some(20),
-                message: "codex turn started".into(),
+            "turn.started" => Some(AdapterEvent::Progress { step_id: step_id.into(), percent: Some(20), message: "codex turn started".into() }),
+            "item.agent_message.delta" | "agent_message.delta" | "message.delta" => Some(AdapterEvent::OutputDelta {
+                step_id: step_id.into(), stream: "assistant".into(),
+                text: val.get("delta").or_else(|| val.get("text")).and_then(Value::as_str).unwrap_or("").into(),
             }),
-            "item.agent_message.delta" | "agent_message.delta" | "message.delta" => {
-                Some(AdapterEvent::OutputDelta {
-                    step_id: step_id.into(),
-                    stream: "assistant".into(),
-                    text: val.get("delta").or_else(|| val.get("text")).and_then(Value::as_str).unwrap_or("").into(),
-                })
-            }
             "item.completed" | "item.started" => {
                 let item = val.get("item").unwrap_or(&val);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
                 match item_type {
                     "agent_message" => {
                         let text = extract_text_field(item);
-                        if !text.is_empty() {
-                            return Some(AdapterEvent::OutputDelta {
-                                step_id: step_id.into(),
-                                stream: "assistant".into(),
-                                text,
-                            });
-                        }
+                        if !text.is_empty() { return Some(AdapterEvent::OutputDelta { step_id: step_id.into(), stream: "assistant".into(), text }); }
                     }
-                    "command_execution" => {
-                        let cmd = item.get("command").and_then(Value::as_str).unwrap_or("command");
-                        return Some(AdapterEvent::ToolCall {
-                            step_id: step_id.into(),
-                            tool_name: "command_execution".into(),
-                            arguments: json!({ "command": cmd, "phase": event_type }),
-                        });
-                    }
-                    "file_change" => {
-                        return Some(AdapterEvent::Artifact {
-                            step_id: step_id.into(),
-                            name: "file_change".into(),
-                            path: item.get("path").and_then(Value::as_str).map(Into::into),
-                            summary: item.get("summary").and_then(Value::as_str).unwrap_or("file modified").into(),
-                        });
-                    }
-                    other if is_subagent_item_type(other) => {
-                        let tool = read_first_nonempty_json_str(item, &["tool", "name", "action"]).unwrap_or_else(|| other.to_string());
-                        return Some(AdapterEvent::ToolCall {
-                            step_id: step_id.into(),
-                            tool_name: format!("subagent:{tool}"),
-                            arguments: json!({
-                                "phase": event_type,
-                                "item_type": other,
-                                "status": item.get("status").cloned().unwrap_or(Value::Null),
-                                "receiver_thread_ids": item.get("receiver_thread_ids").cloned().unwrap_or(Value::Null),
-                                "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
-                            }),
-                        });
-                    }
+                    "command_execution" => return Some(AdapterEvent::ToolCall {
+                        step_id: step_id.into(), tool_name: "command_execution".into(),
+                        arguments: json!({ "command": item.get("command").and_then(Value::as_str).unwrap_or("command"), "phase": event_type }),
+                    }),
+                    "file_change" => return Some(AdapterEvent::Artifact {
+                        step_id: step_id.into(), name: "file_change".into(),
+                        path: item.get("path").and_then(Value::as_str).map(Into::into),
+                        summary: item.get("summary").and_then(Value::as_str).unwrap_or("file modified").into(),
+                    }),
+                    other if is_subagent_item_type(other) => return Some(subagent_tool_event(step_id, item, other, json!({
+                        "phase": event_type, "item_type": other,
+                        "status": item.get("status").cloned().unwrap_or(Value::Null),
+                        "receiver_thread_ids": item.get("receiver_thread_ids").cloned().unwrap_or(Value::Null),
+                        "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
+                    }))),
                     _ => {}
                 }
-                Some(AdapterEvent::Progress {
-                    step_id: step_id.into(),
-                    percent: None,
-                    message: format!("{event_type}:{item_type}"),
-                })
+                Some(AdapterEvent::Progress { step_id: step_id.into(), percent: None, message: format!("{event_type}:{item_type}") })
             }
-            "turn.completed" => Some(AdapterEvent::Completed {
-                step_id: step_id.into(),
-                summary: extract_text_field(&val),
-                raw_output: Some(val),
-            }),
+            "turn.completed" => Some(AdapterEvent::Completed { step_id: step_id.into(), summary: extract_text_field(&val), raw_output: Some(val) }),
             "turn.failed" | "error" => Some(AdapterEvent::Failed {
-                step_id: step_id.into(),
-                error: extract_json_error_message(&val).unwrap_or_else(|| "codex exec failed".into()),
+                step_id: step_id.into(), error: extract_json_error_message(&val).unwrap_or_else(|| "codex exec failed".into()),
             }),
             other if other.starts_with("collab.") || other.starts_with("subagent.") || matches!(other, "agent.spawned" | "agent.completed" | "agent.progress") => {
-                if other.contains("spawn") || other.contains("call") {
-                    let tool = read_first_nonempty_json_str(&val, &["tool", "name", "action"]).unwrap_or_else(|| other.to_string());
-                    Some(AdapterEvent::ToolCall {
-                        step_id: step_id.into(),
-                        tool_name: format!("subagent:{tool}"),
-                        arguments: val,
-                    })
-                } else {
-                    let detail = extract_text_field(&val);
-                    Some(AdapterEvent::Progress {
-                        step_id: step_id.into(),
-                        percent: None,
-                        message: if detail.is_empty() { other.to_string() } else { format!("{other}: {detail}") },
-                    })
-                }
+                Some(subagent_top_level_event(step_id, other, &val, other.contains("spawn") || other.contains("call")))
             }
-            _ => Some(AdapterEvent::Progress {
-                step_id: step_id.into(),
-                percent: None,
-                message: if event_type.is_empty() { trimmed } else { event_type }.into(),
-            }),
+            _ => Some(AdapterEvent::Progress { step_id: step_id.into(), percent: None, message: (if event_type.is_empty() { trimmed } else { event_type }).into() }),
         }
     }
 
-    async fn execute_once(
-        &self,
-        ctx: &ExecutionContext,
-        sink: EventSink<'_>,
-        include_subagent_config: bool,
-    ) -> LokiroResult<ExecutionOutcome> {
+    async fn execute_once(&self, ctx: &ExecutionContext, sink: EventSink<'_>, include_subagent_config: bool) -> LokiroResult<ExecutionOutcome> {
         let started_at = Instant::now();
         let mut cmd = build_resolved_command(&self.codex_bin);
-        cmd.args(Self::build_args_with_subagent_config(ctx, include_subagent_config))
-            .current_dir(&ctx.working_dir);
+        cmd.args(Self::build_args_with_subagent_config(ctx, include_subagent_config)).current_dir(&ctx.working_dir);
         let prompt = Self::compose_prompt(ctx);
-        let stream = run_streaming_cli_child(
-            cmd,
-            &self.codex_bin,
-            "codex exec",
-            ctx,
-            sink,
-            &self.cancellations,
-            false,
-            false,
-            Some(prompt),
-            Self::parse_jsonl_line,
-        )
-        .await?;
-
-        let summary = if stream.summary.is_empty() {
-            format!("codex exec completed for task {}", ctx.task.id)
-        } else {
-            stream.summary
+        let cfg = CliStreamConfig { bin: &self.codex_bin, label: "codex exec", append_deltas: false, emit_exit_failure: false, parse_line: Self::parse_jsonl_line };
+        let stream = run_streaming_cli_child_with_stdin(cmd, cfg, ctx, sink, &self.cancellations, Some(prompt)).await?;
+        let summary = if stream.summary.is_empty() { format!("codex exec completed for task {}", ctx.task.id) } else { stream.summary };
+        let conv_id = stream.conversation_id.or_else(|| ctx.session_continuation.as_ref().map(|c| c.session_id().to_string()));
+        let fin = CodexFinish {
+            summary, raw: stream.raw_output, conv_id, usage_override: None, default_model: "codex-cli",
+            started_at, first_delta_at: stream.first_delta_at, tool_calls: stream.tool_calls_count, emit_completed: true,
         };
-        let conv_id = stream
-            .conversation_id
-            .or_else(|| ctx.session_continuation.as_ref().map(|c| c.session_id().to_string()));
-        Ok(finalize_codex_outcome(
-            ctx,
-            sink,
-            summary,
-            stream.raw_output,
-            conv_id,
-            None,
-            "codex-cli",
-            started_at,
-            stream.first_delta_at,
-            stream.tool_calls_count,
-            true,
-        )
-        .await)
-    }
-
-    async fn execute_with_config_fallback(
-        &self,
-        ctx: &ExecutionContext,
-        sink: EventSink<'_>,
-    ) -> LokiroResult<ExecutionOutcome> {
-        match self.execute_once(ctx, sink, true).await {
-            Ok(outcome) => Ok(outcome),
-            Err(first_err) if is_unsupported_subagent_config_error(&first_err) => {
-                sink.progress(
-                    None,
-                    format!("codex exec did not recognize subagent config flags ({first_err}); retrying without multi-agent config"),
-                )
-                .await;
-                self.execute_once(ctx, sink, false).await
-            }
-            Err(err) => Err(err),
-        }
+        Ok(finalize_codex_outcome(ctx, sink, fin).await)
     }
 }
 
-impl RuntimeAdapter for CodexExecAdapter {
-    fn name(&self) -> &'static str { "codex-exec" }
-    fn provider(&self) -> AgentProvider { AgentProvider::Codex }
-    fn transport(&self) -> AgentTransport { AgentTransport::CodexExec }
-    fn health_check(&self) -> BoxFuture<'_, LokiroResult<RuntimeHealth>> {
-        Box::pin(async { Ok(detect_local_runtimes().await) })
-    }
-
-    fn execute(&self, ctx: ExecutionContext, events: mpsc::Sender<AdapterEvent>) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>> {
-        Box::pin(async move {
-            let sink = EventSink::new(&events, &ctx.step_id);
-            sink.started(AgentProvider::Codex, AgentTransport::CodexExec).await;
-            let res = match self.execute_with_config_fallback(&ctx, sink).await {
-                Ok(outcome) => Ok(outcome),
-                Err(first_err) if ctx.session_continuation.is_some() => {
-                    sink.progress(None, format!("codex exec session continuation failed ({first_err}); falling back to fresh session")).await;
-                    self.execute_with_config_fallback(&build_fallback_ctx(&ctx), sink).await
-                }
-                Err(err) => Err(err),
-            };
-            if let Err(ref err) = res {
-                sink.failed(err.to_string()).await;
-            }
-            res
-        })
-    }
-
-    fn cancel(&self, step_id: &str) -> BoxFuture<'_, LokiroResult<()>> {
-        self.cancellations.cancel_future(step_id)
-    }
-}
+impl_codex_adapter!(CodexExecAdapter, "codex-exec", AgentTransport::CodexExec, "codex exec", "fresh session", true);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "frame_kind", rename_all = "snake_case")]
@@ -1134,10 +957,7 @@ pub fn parse_codex_approval_request(id: &Value, method: &str, params: &Value) ->
         "item/permissions/requestApproval" => ApprovalKind::Custom,
         _ => return None,
     };
-    let request_id = match id {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
+    let request_id = id.as_str().map(ToString::to_string).unwrap_or_else(|| id.to_string());
     let title = match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
             let cmd = params
@@ -1245,7 +1065,7 @@ pub fn parse_codex_notification(step_id: &str, method: &str, params: &Value) -> 
     match method {
         "item/agentMessage/delta" | "item/commandExecution/outputDelta" => Some(AdapterEvent::OutputDelta {
             step_id: step_id.into(),
-            stream: if method.contains("commandExecution") { "command" } else { "assistant" }.into(),
+            stream: (if method.contains("commandExecution") { "command" } else { "assistant" }).into(),
             text: params.get("delta").or_else(|| params.get("text")).and_then(Value::as_str).unwrap_or("").into(),
         }),
         "item/fileChange/outputDelta" => Some(AdapterEvent::OutputDelta {
@@ -1329,17 +1149,7 @@ pub fn parse_codex_notification(step_id: &str, method: &str, params: &Value) -> 
                 && let Some(item_type) = item.get("type").and_then(Value::as_str)
             {
                 if is_subagent_item_type(item_type) {
-                    let tool = read_first_nonempty_json_str(item, &["tool", "name", "action"])
-                        .unwrap_or_else(|| item_type.to_string());
-                    return Some(AdapterEvent::ToolCall {
-                        step_id: step_id.into(),
-                        tool_name: format!("subagent:{tool}"),
-                        arguments: json!({
-                            "method": method,
-                            "item_type": item_type,
-                            "item": item,
-                        }),
-                    });
+                    return Some(subagent_tool_event(step_id, item, item_type, json!({ "method": method, "item_type": item_type, "item": item })));
                 }
                 if method == "item/started" && matches!(item_type, "mcpToolCall" | "mcp_tool_call") {
                     let server = item.get("server").and_then(Value::as_str).and_then(non_empty_trimmed);
@@ -1384,21 +1194,7 @@ pub fn parse_codex_notification(step_id: &str, method: &str, params: &Value) -> 
             })
         }
         other if other.starts_with("item/collab") || other.starts_with("collab/") || other.starts_with("subagent/") || other.contains("subagent") => {
-            if other.contains("ToolCall") || other.contains("spawn") || other.contains("call") {
-                let tool = read_first_nonempty_json_str(params, &["tool", "name", "action"]).unwrap_or_else(|| other.to_string());
-                Some(AdapterEvent::ToolCall {
-                    step_id: step_id.into(),
-                    tool_name: format!("subagent:{tool}"),
-                    arguments: params.clone(),
-                })
-            } else {
-                let detail = extract_text_field(params);
-                Some(AdapterEvent::Progress {
-                    step_id: step_id.into(),
-                    percent: None,
-                    message: if detail.is_empty() { other.to_string() } else { format!("{other}: {detail}") },
-                })
-            }
+            Some(subagent_top_level_event(step_id, other, params, other.contains("ToolCall") || other.contains("spawn") || other.contains("call")))
         }
         "turn/completed" => {
             if let Some(turn) = params.get("turn")
@@ -1417,27 +1213,17 @@ pub fn parse_codex_notification(step_id: &str, method: &str, params: &Value) -> 
             })
         }
         "turn/failed" | "error" => Some(AdapterEvent::Failed {
-            step_id: step_id.into(),
-            error: extract_json_error_message(params).unwrap_or_else(|| "codex app-server turn failed".into()),
+            step_id: step_id.into(), error: extract_json_error_message(params).unwrap_or_else(|| "codex app-server turn failed".into()),
         }),
         _ => Some(AdapterEvent::Progress { step_id: step_id.into(), percent: None, message: method.into() }),
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct CodexAppServerAdapter {
-    codex_bin: String,
-    cancellations: CancelRegistry,
-}
-
-impl Default for CodexAppServerAdapter {
-    fn default() -> Self { Self::new("codex") }
-}
+pub struct CodexAppServerAdapter { codex_bin: String, cancellations: CancelRegistry }
 
 impl CodexAppServerAdapter {
-    pub fn new(codex_bin: impl Into<String>) -> Self {
-        Self { codex_bin: codex_bin.into(), cancellations: CancelRegistry::new() }
-    }
+    pub fn new(codex_bin: impl Into<String>) -> Self { Self { codex_bin: codex_bin.into(), cancellations: CancelRegistry::new() } }
 
     /// Builds CLI arguments for launching `codex app-server --stdio`, propagating `ctx.mcp_server_url`
     /// via `-c mcp_servers.lokiro.url="..."` so Lokiro MCP tools connect automatically.
@@ -1450,67 +1236,47 @@ impl CodexAppServerAdapter {
         args
     }
 
-    pub fn build_handshake_requests(ctx: &ExecutionContext) -> (Value, Value, Value) {
-        Self::build_handshake_requests_with_subagent_config(ctx, true)
+    pub fn build_handshake_requests(ctx: &ExecutionContext) -> (Value, Value, Value) { Self::build_handshake_requests_with_subagent_config(ctx, true) }
+    pub fn effective_turn_prompt(ctx: &ExecutionContext) -> String {
+        apply_working_dir_switch_context(ctx, strip_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt).to_string())
     }
+    pub fn build_turn_start_request(thread_id: &str, prompt: &str) -> Value { Self::build_turn_start_request_with_options(thread_id, prompt, None, None) }
 
-    pub fn build_handshake_requests_with_subagent_config(
-        ctx: &ExecutionContext,
-        include_subagent_config: bool,
-    ) -> (Value, Value, Value) {
+    pub fn build_handshake_requests_with_subagent_config(ctx: &ExecutionContext, include_subagent_config: bool) -> (Value, Value, Value) {
         let init = build_codex_initialize_request();
-        let initialized = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
-        let mut thread_params = json!({
+        let initialized = rpc_msg(None, "initialized", json!({}));
+        let mut tp = json!({
             "cwd": ctx.working_dir.to_string_lossy().into_owned(),
             "sandbox": sandbox_for(ctx.task.isolation_mode),
             "approvalPolicy": codex_approval_policy(ctx.task.approval_policy),
         });
-        if let Some(model) = ctx.model.as_deref().and_then(non_empty_trimmed) {
-            thread_params["model"] = json!(model);
-        }
+        if let Some(m) = ctx.model.as_deref().and_then(non_empty_trimmed) { tp["model"] = json!(m); }
         let mut config_map = serde_json::Map::new();
         if include_subagent_config {
-            let policy = ctx.subagent_policy();
-            config_map.insert("features".to_string(), json!({ "multi_agent": policy.enabled }));
-            if policy.enabled {
-                config_map.insert("agents".to_string(), json!({ "max_threads": policy.max_parallel_subagents }));
+            let p = ctx.subagent_policy();
+            config_map.insert("features".to_string(), json!({ "multi_agent": p.enabled }));
+            if p.enabled {
+                config_map.insert("agents".to_string(), json!({ "max_threads": p.max_parallel_subagents }));
             }
         }
         if let Some(mcp_url) = ctx.mcp_server_url.as_deref().and_then(non_empty_trimmed) {
             config_map.insert("mcp_servers".to_string(), json!({ "lokiro": { "url": mcp_url } }));
         }
         if !config_map.is_empty() {
-            thread_params["config"] = Value::Object(config_map);
+            tp["config"] = Value::Object(config_map);
         }
-        let thread_method = match &ctx.session_continuation {
-            Some(SessionContinuation::Resume { session_id }) => { thread_params["threadId"] = json!(session_id); "thread/resume" }
-            Some(SessionContinuation::Fork { session_id }) => { thread_params["threadId"] = json!(session_id); "thread/fork" }
+        let method = match &ctx.session_continuation {
+            Some(SessionContinuation::Resume { session_id }) => { tp["threadId"] = json!(session_id); "thread/resume" }
+            Some(SessionContinuation::Fork { session_id }) => { tp["threadId"] = json!(session_id); "thread/fork" }
             None => {
-                if let Some(sys) = ctx.system_prompt.as_deref().and_then(non_empty_trimmed) {
-                    thread_params["developerInstructions"] = json!(sys);
-                }
+                if let Some(sys) = ctx.system_prompt.as_deref().and_then(non_empty_trimmed) { tp["developerInstructions"] = json!(sys); }
                 "thread/start"
             }
         };
-        (init, initialized, json!({ "jsonrpc": "2.0", "id": 2, "method": thread_method, "params": thread_params }))
+        (init, initialized, rpc_msg(Some(2), method, tp))
     }
 
-    pub fn effective_turn_prompt(ctx: &ExecutionContext) -> String {
-        apply_working_dir_switch_context(
-            ctx,
-            strip_system_prefix(ctx.system_prompt.as_deref(), &ctx.prompt).to_string(),
-        )
-    }
-
-    pub fn build_turn_start_request(thread_id: &str, prompt: &str) -> Value {
-        Self::build_turn_start_request_with_options(thread_id, prompt, None, None)
-    }
-
-    pub fn build_turn_start_request_with_effort(
-        thread_id: &str,
-        prompt: &str,
-        effort: Option<ReasoningEffort>,
-    ) -> Value {
+    pub fn build_turn_start_request_with_effort(thread_id: &str, prompt: &str, effort: Option<ReasoningEffort>) -> Value {
         Self::build_turn_start_request_with_options(thread_id, prompt, None, effort)
     }
 
@@ -1521,29 +1287,15 @@ impl CodexAppServerAdapter {
         effort: Option<ReasoningEffort>,
     ) -> Value {
         let mut params = json!({ "threadId": thread_id, "input": [{ "type": "text", "text": prompt }] });
-        if let Some(m) = model.and_then(non_empty_trimmed) {
-            params["model"] = json!(m);
-        }
-        if let Some(eff) = effort {
-            params["effort"] = json!(eff.as_str());
-        }
-        json!({ "jsonrpc": "2.0", "id": 3, "method": "turn/start", "params": params })
+        if let Some(m) = model.and_then(non_empty_trimmed) { params["model"] = json!(m); }
+        if let Some(eff) = effort { params["effort"] = json!(eff.as_str()); }
+        rpc_msg(Some(3), "turn/start", params)
     }
 
-    async fn execute_once(
-        &self,
-        ctx: &ExecutionContext,
-        sink: EventSink<'_>,
-        include_subagent_config: bool,
-    ) -> LokiroResult<ExecutionOutcome> {
+    async fn execute_once(&self, ctx: &ExecutionContext, sink: EventSink<'_>, include_subagent_config: bool) -> LokiroResult<ExecutionOutcome> {
         let mut child = build_resolved_command(&self.codex_bin)
-            .args(Self::build_spawn_args(ctx))
-            .current_dir(&ctx.working_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .args(Self::build_spawn_args(ctx)).current_dir(&ctx.working_dir)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()
             .map_err(|err| LokiroError::Runtime(format!("failed to spawn '{} app-server --stdio': {err}", self.codex_bin)))?;
 
         let (_guard, mut cancel_rx) = self.cancellations.register(&ctx.step_id);
@@ -1561,18 +1313,12 @@ impl CodexAppServerAdapter {
         });
         let mut lines = BufReader::new(stdout).lines();
 
-        let (init_req, initialized_notif, thread_req) =
-            Self::build_handshake_requests_with_subagent_config(ctx, include_subagent_config);
-        write_jsonrpc_line(&mut stdin, &init_req).await?;
-        let _ = wait_for_response(&mut lines, &Value::from(1)).await?;
+        let (init_req, initialized_notif, thread_req) = Self::build_handshake_requests_with_subagent_config(ctx, include_subagent_config);
+        let _ = rpc_call(&mut stdin, &mut lines, &init_req, 1).await?;
         write_jsonrpc_line(&mut stdin, &initialized_notif).await?;
-        write_jsonrpc_line(&mut stdin, &thread_req).await?;
-        let thread_resp = match wait_for_response(&mut lines, &Value::from(2)).await {
+        let thread_resp = match rpc_call(&mut stdin, &mut lines, &thread_req, 2).await {
             Ok(resp) => resp,
-            Err(err) => {
-                let _ = child.kill().await;
-                return Err(err);
-            }
+            Err(err) => { let _ = child.kill().await; return Err(err); }
         };
 
         let resumed_thread_id = match &ctx.session_continuation {
@@ -1609,59 +1355,50 @@ impl CodexAppServerAdapter {
         )
         .await?;
 
-        let mut accumulated_text = String::new();
-        let mut final_raw: Option<Value> = None;
-        let mut latest_usage: Option<LlmUsageStats> = None;
-        let mut first_delta_at: Option<Instant> = None;
-        let mut tool_calls_count: u64 = 0;
-        let mut turn_completed = false;
-
+        let (mut text_acc, mut final_raw, mut latest_usage, mut first_delta_at, mut tool_calls, mut turn_completed) =
+            (String::new(), None, None, None, 0u64, false);
         loop {
             tokio::select! {
-                _ = &mut cancel_rx => {
-                    let _ = child.kill().await;
-                    return Err(LokiroError::Runtime(format!("step {} cancelled", ctx.step_id)));
-                }
-                line_res = lines.next_line() => {
-                    let line = match line_res {
+                _ = &mut cancel_rx => { let _ = child.kill().await; return Err(LokiroError::Runtime(format!("step {} cancelled", ctx.step_id))); }
+                next = lines.next_line() => {
+                    let line = match next {
                         Ok(Some(l)) => l,
                         Ok(None) => break,
                         Err(err) => return Err(LokiroError::Runtime(format!("error reading codex app-server stdout: {err}"))),
                     };
                     if line.trim().is_empty() { continue; }
                     match parse_jsonrpc_frame(&line)? {
-                        JsonRpcFrame::Response { error: Some(err), .. } => {
-                            return Err(LokiroError::Runtime(format!("codex app-server JSON-RPC error: {err}")));
-                        }
+                        JsonRpcFrame::Response { error: Some(err), .. } => return Err(LokiroError::Runtime(format!("codex app-server JSON-RPC error: {err}"))),
                         JsonRpcFrame::Response { .. } => {}
                         JsonRpcFrame::ServerRequest { id, method, params } => {
-                            if let Some(req) = parse_codex_approval_request(&id, &method, &params) {
+                            let reply = if let Some(req) = parse_codex_approval_request(&id, &method, &params) {
                                 sink.send(AdapterEvent::ApprovalRequested { step_id: ctx.step_id.clone(), request: req.clone() }).await;
-                                let decision = resolve_approval(ctx, req.clone()).await?;
+                                let decision = if let Some(handler) = &ctx.approval_handler { handler(req.clone()).await? }
+                                else if ctx.task.approval_policy == ApprovalPolicy::None { ApprovalDecision::Accept }
+                                else { ApprovalDecision::Decline };
                                 sink.send(AdapterEvent::ApprovalResolved { step_id: ctx.step_id.clone(), request_id: req.request_id, decision }).await;
-                                write_jsonrpc_line(&mut stdin, &format_codex_approval_response_for_request(id, &method, &params, decision)).await?;
+                                format_codex_approval_response_for_request(id, &method, &params, decision)
                             } else {
-                                write_jsonrpc_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unsupported server request: {method}") } })).await?;
-                            }
+                                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unsupported server request: {method}") } })
+                            };
+                            write_jsonrpc_line(&mut stdin, &reply).await?;
                         }
                         JsonRpcFrame::Notification { method, params } => {
-                            if method == "thread/tokenUsage/updated" && let Some(u) = extract_usage_from_json(&params) {
-                                latest_usage = Some(u);
-                            }
+                            if method == "thread/tokenUsage/updated" && let Some(u) = extract_usage_from_json(&params) { latest_usage = Some(u); }
                             if let Some(evt) = parse_codex_notification(&ctx.step_id, &method, &params) {
-                                let is_done = matches!(evt, AdapterEvent::Completed { .. });
+                                let done = matches!(evt, AdapterEvent::Completed { .. });
                                 match &evt {
                                     AdapterEvent::ConversationState { model: Some(m), .. } => {
                                         active_model = Some(m.clone());
                                     }
                                     AdapterEvent::OutputDelta { stream, text, .. } if stream == "assistant" => {
                                         if !text.is_empty() { first_delta_at.get_or_insert_with(Instant::now); }
-                                        accumulated_text.push_str(text);
+                                        text_acc.push_str(text);
                                     }
-                                    AdapterEvent::ToolCall { .. } => tool_calls_count += 1,
+                                    AdapterEvent::ToolCall { .. } => tool_calls += 1,
                                     AdapterEvent::Completed { raw_output, summary, .. } => {
                                         turn_completed = true;
-                                        if accumulated_text.is_empty() && !summary.is_empty() { accumulated_text = summary.clone(); }
+                                        if text_acc.is_empty() && !summary.is_empty() { text_acc = summary.clone(); }
                                         final_raw = raw_output.clone();
                                     }
                                     AdapterEvent::Failed { error, .. } => {
@@ -1672,7 +1409,7 @@ impl CodexAppServerAdapter {
                                     _ => {}
                                 }
                                 sink.send(evt).await;
-                                if is_done { break; }
+                                if done { break; }
                             }
                         }
                     }
@@ -1705,112 +1442,45 @@ impl CodexAppServerAdapter {
                 map.entry("effective_model".to_string()).or_insert_with(|| json!(resolved_model));
             }
         }
-        let summary = if accumulated_text.trim().is_empty() {
-            format!("codex app-server completed task {}", ctx.task.id)
-        } else {
-            accumulated_text
+        let summary = if text_acc.trim().is_empty() { format!("codex app-server completed task {}", ctx.task.id) } else { text_acc };
+        let fin = CodexFinish {
+            summary, raw: final_raw, conv_id: Some(thread_id), usage_override: latest_usage,
+            default_model: active_model.as_deref().unwrap_or("codex-app-server"),
+            started_at, first_delta_at, tool_calls, emit_completed: false,
         };
-        Ok(finalize_codex_outcome(
-            ctx,
-            sink,
-            summary,
-            final_raw,
-            Some(thread_id),
-            latest_usage,
-            active_model.as_deref().unwrap_or("codex-app-server"),
-            started_at,
-            first_delta_at,
-            tool_calls_count,
-            false,
-        )
-        .await)
-    }
-    async fn execute_with_config_fallback(
-        &self,
-        ctx: &ExecutionContext,
-        sink: EventSink<'_>,
-    ) -> LokiroResult<ExecutionOutcome> {
-        match self.execute_once(ctx, sink, true).await {
-            Ok(outcome) => Ok(outcome),
-            Err(first_err) if is_unsupported_subagent_config_error(&first_err) => {
-                sink.progress(
-                    None,
-                    format!("codex app-server rejected subagent config ({first_err}); retrying without multi-agent config"),
-                )
-                .await;
-                self.execute_once(ctx, sink, false).await
-            }
-            Err(err) => Err(err),
-        }
+        Ok(finalize_codex_outcome(ctx, sink, fin).await)
     }
 }
 
-impl RuntimeAdapter for CodexAppServerAdapter {
-    fn name(&self) -> &'static str { "codex-app-server" }
-    fn provider(&self) -> AgentProvider { AgentProvider::Codex }
-    fn transport(&self) -> AgentTransport { AgentTransport::CodexAppServer }
-    fn health_check(&self) -> BoxFuture<'_, LokiroResult<RuntimeHealth>> {
-        Box::pin(async { Ok(detect_local_runtimes().await) })
-    }
+impl_codex_adapter!(CodexAppServerAdapter, "codex-app-server", AgentTransport::CodexAppServer, "codex app-server", "thread/start", false);
 
-    fn execute(&self, ctx: ExecutionContext, events: mpsc::Sender<AdapterEvent>) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>> {
-        Box::pin(async move {
-            let sink = EventSink::new(&events, &ctx.step_id);
-            sink.started(AgentProvider::Codex, AgentTransport::CodexAppServer).await;
-            match self.execute_with_config_fallback(&ctx, sink).await {
-                Ok(outcome) => Ok(outcome),
-                Err(first_err) if ctx.session_continuation.is_some() => {
-                    sink.progress(None, format!("codex app-server session continuation failed ({first_err}); falling back to thread/start")).await;
-                    self.execute_with_config_fallback(&build_fallback_ctx(&ctx), sink).await
-                }
-                Err(err) => Err(err),
-            }
-        })
+fn rpc_msg(id: Option<u64>, method: &str, params: Value) -> Value {
+    match id {
+        Some(id) => json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        None => json!({ "jsonrpc": "2.0", "method": method, "params": params }),
     }
-
-    fn cancel(&self, step_id: &str) -> BoxFuture<'_, LokiroResult<()>> {
-        self.cancellations.cancel_future(step_id)
-    }
-}
-
-async fn resolve_approval(ctx: &ExecutionContext, req: RuntimeApprovalRequest) -> LokiroResult<ApprovalDecision> {
-    if let Some(handler) = &ctx.approval_handler {
-        return handler(req).await;
-    }
-    Ok(match ctx.task.approval_policy {
-        ApprovalPolicy::None => ApprovalDecision::Accept,
-        _ => ApprovalDecision::Decline,
-    })
 }
 
 async fn write_jsonrpc_line(stdin: &mut ChildStdin, value: &Value) -> LokiroResult<()> {
-    let mut bytes = serde_json::to_vec(value)
-        .map_err(|err| LokiroError::Runtime(format!("failed to serialize JSON-RPC: {err}")))?;
+    let mut bytes = serde_json::to_vec(value).map_err(|err| LokiroError::Runtime(format!("failed to serialize JSON-RPC: {err}")))?;
     bytes.push(b'\n');
     stdin.write_all(&bytes).await.map_err(|err| LokiroError::Runtime(format!("failed writing to app-server stdin: {err}")))?;
     stdin.flush().await.map_err(|err| LokiroError::Runtime(format!("failed flushing app-server stdin: {err}")))
 }
 
-async fn wait_for_response(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    expected_id: &Value,
+async fn rpc_call(
+    stdin: &mut ChildStdin, lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>, req: &Value, expected_id: u64,
 ) -> LokiroResult<Value> {
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|err| LokiroError::Runtime(format!("error reading codex app-server handshake: {err}")))?
-    {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let JsonRpcFrame::Response { id, result, error } = parse_jsonrpc_frame(&line)?
-            && &id == expected_id
-        {
-            if let Some(err) = error {
-                return Err(LokiroError::Runtime(format!("codex app-server error for id {id}: {err}")));
-            }
-            return Ok(result.unwrap_or(Value::Null));
+    write_jsonrpc_line(stdin, req).await?;
+    let target = Value::from(expected_id);
+    while let Some(line) = lines.next_line().await.map_err(|err| LokiroError::Runtime(format!("error reading codex app-server handshake: {err}")))? {
+        if line.trim().is_empty() { continue; }
+        if let JsonRpcFrame::Response { id, result, error } = parse_jsonrpc_frame(&line)? && id == target {
+            return match error {
+                Some(err) => Err(LokiroError::Runtime(format!("codex app-server error for id {id}: {err}"))),
+                None => Ok(result.unwrap_or(Value::Null)),
+            };
         }
     }
-    Err(LokiroError::Runtime(format!("codex app-server exited before responding to request id {expected_id}")))
+    Err(LokiroError::Runtime(format!("codex app-server exited before responding to request id {target}")))
 }

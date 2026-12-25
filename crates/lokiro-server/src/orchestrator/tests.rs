@@ -144,7 +144,7 @@ fn earlier() -> Result<(), ()> {
             conflicted_files: vec![ConflictedFileInfo {
                 path: "src/shared.rs".to_string(), target_commits: vec!["sha-latest-311".to_string()], conflict_excerpt: String::new(),
             }],
-            raw_output: String::new(),
+            raw_output: String::new(), conflict_kind: MergeConflictKind::BranchConflict, local_diff_excerpt: None,
         };
 
         let found = identify_conflicting_counterparty(&store, "ws-tl", &run.id, &t_inc.id, &details).await.expect("should identify latest counterparty beyond 300 older events");
@@ -1406,4 +1406,44 @@ fn earlier() -> Result<(), ()> {
         // Calling dispatch_mock_run again while P0 is in-flight must NOT dispatch P2!
         dispatch_mock_run(&state, &run.id).await.unwrap();
         assert_eq!(state.in_flight_steps.lock().await.len(), 1);
+    }
+
+    #[test]
+    fn sanitize_antigravity_fallback_history_strips_raw_task_prompts_and_keeps_clarifications() {
+        let turns = vec![
+            ConversationTurn {
+                role: "user".into(),
+                text: "You are performing Top-Down planning & decomposition in Lokiro for human-created task `parent-1`.".into(),
+            },
+            ConversationTurn {
+                role: "assistant".into(),
+                text: "Created 2 subtasks: Child Alpha and Child Beta.".into(),
+            },
+            ConversationTurn {
+                role: "user".into(),
+                text: "You are executing Lokiro workflow task `child-a` (Run `run-1`).\nWorking directory: `/tmp/wt-a`\n## Task\nTitle: Child Alpha".into(),
+            },
+            ConversationTurn {
+                role: "user".into(),
+                text: "## Clarification Reply (Same Window — Round 1/2)\nUse migration version 15 and preserve SQLite defaults.".into(),
+            },
+            ConversationTurn {
+                role: "assistant".into(),
+                text: "Implemented migration 15 and verified store tests.".into(),
+            },
+        ];
+
+        let sanitized = sanitize_antigravity_fallback_history(&turns);
+        assert_eq!(sanitized.len(), 3, "raw decompose & workflow task user prompts must be filtered out");
+        assert_eq!(sanitized[0].role, "assistant");
+        assert!(sanitized[0].text.contains("Child Alpha"));
+        assert_eq!(sanitized[1].role, "user");
+        assert!(sanitized[1].text.contains("Clarification Reply"));
+        assert!(sanitized[1].text.contains("migration version 15"));
+        assert_eq!(sanitized[2].role, "assistant");
+        assert!(sanitized[2].text.contains("Implemented migration 15"));
+        assert!(
+            !sanitized.iter().any(|t| t.text.contains("Top-Down planning") || t.text.contains("Lokiro workflow task `")),
+            "no raw Lokiro workflow/planning prompt boilerplate may leak into Antigravity fallback context"
+        );
     }

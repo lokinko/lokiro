@@ -64,59 +64,34 @@ macro_rules! impl_enum_str {
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceUpdatePatch {
-    pub name: Option<String>,
-    pub root_path: Option<String>,
-    pub description: Option<Option<String>>,
-    pub default_isolation: Option<IsolationMode>,
-    pub default_run_mode: Option<RunMode>,
-    pub default_execution_mode: Option<ExecutionMode>,
-    pub antigravity_project_id: Option<Option<String>>,
+    pub name: Option<String>, pub root_path: Option<String>, pub description: Option<Option<String>>,
+    pub default_isolation: Option<IsolationMode>, pub default_run_mode: Option<RunMode>,
+    pub default_execution_mode: Option<ExecutionMode>, pub antigravity_project_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceSummary {
-    pub workspace_id: String,
-    pub total_tasks: u64,
-    pub running_tasks: u64,
-    pub in_review_tasks: u64,
-    pub done_tasks: u64,
-    pub active_runs: u64,
-    pub pending_approvals: u64,
-    pub updated_at: DateTime<Utc>,
+    pub workspace_id: String, pub total_tasks: u64, pub running_tasks: u64, pub in_review_tasks: u64,
+    pub done_tasks: u64, pub active_runs: u64, pub pending_approvals: u64, pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ConnectorProfilePatch {
-    pub name: Option<String>,
-    pub provider: Option<AgentProvider>,
-    pub transport: Option<AgentTransport>,
-    pub model: Option<Option<String>>,
-    pub effort: Option<Option<ReasoningEffort>>,
-    pub roles: Option<Vec<String>>,
-    pub mcp_server_name: Option<String>,
-    pub custom_mcp_url: Option<Option<String>>,
-    pub extra_config: Option<Value>,
-    pub enabled: Option<bool>,
+    pub name: Option<String>, pub provider: Option<AgentProvider>, pub transport: Option<AgentTransport>,
+    pub model: Option<Option<String>>, pub effort: Option<Option<ReasoningEffort>>, pub roles: Option<Vec<String>>,
+    pub mcp_server_name: Option<String>, pub custom_mcp_url: Option<Option<String>>,
+    pub extra_config: Option<Value>, pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TaskUpdatePatch {
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub status: Option<TaskStatus>,
-    pub priority: Option<i32>,
-    pub isolation_mode: Option<IsolationMode>,
-    pub approval_policy: Option<ApprovalPolicy>,
-    pub discovery_policy: Option<DiscoveryPolicy>,
-    pub write_scope: Option<Vec<String>>,
-    pub read_scope: Option<Vec<String>>,
-    pub context_doc_ids: Option<Vec<String>>,
-    pub assigned_agent_id: Option<Option<String>>,
-    pub preferred_provider: Option<Option<AgentProvider>>,
-    pub kanban_column: Option<String>,
-    pub position_x: Option<f64>,
-    pub position_y: Option<f64>,
-    pub metadata: Option<Value>,
+    pub title: Option<String>, pub description: Option<String>, pub status: Option<TaskStatus>,
+    pub priority: Option<i32>, pub isolation_mode: Option<IsolationMode>,
+    pub approval_policy: Option<ApprovalPolicy>, pub discovery_policy: Option<DiscoveryPolicy>,
+    pub write_scope: Option<Vec<String>>, pub read_scope: Option<Vec<String>>,
+    pub context_doc_ids: Option<Vec<String>>, pub assigned_agent_id: Option<Option<String>>,
+    pub preferred_provider: Option<Option<AgentProvider>>, pub kanban_column: Option<String>,
+    pub position_x: Option<f64>, pub position_y: Option<f64>, pub metadata: Option<Value>,
     pub expected_version: Option<i64>,
 }
 
@@ -128,20 +103,11 @@ pub struct HandoffResult { pub task_status: TaskStatus, pub unlocked_downstream_
 
 #[derive(Debug, Clone)]
 pub struct CreateSubtaskInput {
-    pub workspace_id: String,
-    pub parent_task_id: String,
-    pub title: String,
-    pub description: String,
-    pub created_by_type: TaskAuthorType,
-    pub created_by_id: String,
-    pub priority: Option<i32>,
-    pub isolation_mode: Option<IsolationMode>,
-    pub approval_policy: Option<ApprovalPolicy>,
-    pub write_scope: Vec<String>,
-    pub read_scope: Vec<String>,
-    pub preferred_provider: Option<AgentProvider>,
-    pub edge_kind: Option<EdgeKind>,
-    pub metadata: Option<Value>,
+    pub workspace_id: String, pub parent_task_id: String, pub title: String, pub description: String,
+    pub created_by_type: TaskAuthorType, pub created_by_id: String, pub priority: Option<i32>,
+    pub isolation_mode: Option<IsolationMode>, pub approval_policy: Option<ApprovalPolicy>,
+    pub write_scope: Vec<String>, pub read_scope: Vec<String>, pub preferred_provider: Option<AgentProvider>,
+    pub edge_kind: Option<EdgeKind>, pub metadata: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -175,16 +141,10 @@ impl_enum_str!(RunDispatchMode, "run dispatch mode", { None => "none", Mock => "
 
 #[derive(Debug, Clone)]
 pub struct RunRuntimeState {
-    pub run_id: String,
-    pub workspace_id: String,
-    pub dispatch_mode: RunDispatchMode,
-    pub decomposing: bool,
-    pub override_provider: Option<AgentProvider>,
-    pub override_model: Option<String>,
-    pub override_effort: Option<ReasoningEffort>,
-    pub recovery_attempts: u32,
-    pub last_error: Option<String>,
-    pub updated_at: DateTime<Utc>,
+    pub run_id: String, pub workspace_id: String, pub dispatch_mode: RunDispatchMode, pub decomposing: bool,
+    pub override_provider: Option<AgentProvider>, pub override_model: Option<String>,
+    pub override_effort: Option<ReasoningEffort>, pub recovery_attempts: u32,
+    pub last_error: Option<String>, pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,35 +157,19 @@ impl_enum_str!(RuntimeJobStatus, "runtime job status", { Pending => "pending", R
 
 #[derive(Debug, Clone)]
 pub struct RuntimeJob {
-    pub id: String,
-    pub workspace_id: String,
-    pub run_id: Option<String>,
-    pub task_id: String,
-    pub job_kind: RuntimeJobKind,
-    pub status: RuntimeJobStatus,
-    pub provider: Option<AgentProvider>,
-    pub transport: Option<AgentTransport>,
-    pub agent_id: Option<String>,
-    pub conversation_id: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<ReasoningEffort>,
-    pub attempt_count: u32,
-    pub last_error: Option<String>,
-    pub payload_json: Value,
-    pub started_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub id: String, pub workspace_id: String, pub run_id: Option<String>, pub task_id: String,
+    pub job_kind: RuntimeJobKind, pub status: RuntimeJobStatus,
+    pub provider: Option<AgentProvider>, pub transport: Option<AgentTransport>,
+    pub agent_id: Option<String>, pub conversation_id: Option<String>,
+    pub model: Option<String>, pub effort: Option<ReasoningEffort>,
+    pub attempt_count: u32, pub last_error: Option<String>, pub payload_json: Value,
+    pub started_at: DateTime<Utc>, pub updated_at: DateTime<Utc>, pub finished_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PendingWorktreeMergeRecord {
-    pub run_id: String,
-    pub task_id: String,
-    pub repo_root: String,
-    pub worktree_path: String,
-    pub branch: String,
-    pub target_branch: String,
-    pub created_at: DateTime<Utc>,
+    pub run_id: String, pub task_id: String, pub repo_root: String,
+    pub worktree_path: String, pub branch: String, pub target_branch: String, pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -233,14 +177,9 @@ pub struct DeleteTaskOutcome { pub workspace_id: String, pub deleted_task_ids: V
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SharedSessionRecord {
-    pub scope_key: String,
-    pub parent_task_id: String,
-    pub conversation_id: String,
-    pub provider: AgentProvider,
-    pub transport: AgentTransport,
-    pub model: Option<String>,
-    pub turns_json: Value,
-    pub updated_at: DateTime<Utc>,
+    pub scope_key: String, pub parent_task_id: String, pub conversation_id: String,
+    pub provider: AgentProvider, pub transport: AgentTransport, pub model: Option<String>,
+    pub turns_json: Value, pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash)]
@@ -250,25 +189,18 @@ impl_enum_str!(WorktreeConflictStatus, "worktree conflict status", { Resolving =
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorktreeMergeConflictRecord {
-    pub id: String,
-    pub workspace_id: String,
-    pub run_id: String,
-    pub incoming_task_id: String,
+    pub id: String, pub workspace_id: String, pub run_id: String, pub incoming_task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub incoming_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub counterparty_task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub counterparty_agent_id: Option<String>,
-    pub branch: String,
-    pub target_branch: String,
-    pub worktree_path: String,
+    pub branch: String, pub target_branch: String, pub worktree_path: String,
     #[serde(default)] pub conflicted_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub conflict_channel_id: Option<String>,
-    pub status: WorktreeConflictStatus,
-    pub rounds_attempted: u32,
+    pub status: WorktreeConflictStatus, pub rounds_attempted: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub resolved_merge_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub resolution_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub last_error: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>, pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub resolved_at: Option<DateTime<Utc>>,
 }
 
@@ -303,14 +235,9 @@ impl Store {
         for attempt in 0..8 {
             match sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&self.pool).await {
                 Ok((0, _, _)) => break,
-                Ok((busy, log, checkpointed)) if attempt == 7 => {
-                    tracing::warn!(busy, log, checkpointed, "SQLite shutdown WAL checkpoint (TRUNCATE) remained busy after retries");
-                }
+                Ok((busy, log, checkpointed)) if attempt == 7 => tracing::warn!(busy, log, checkpointed, "SQLite shutdown WAL checkpoint (TRUNCATE) remained busy after retries"),
                 Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(40)).await,
-                Err(err) => {
-                    tracing::warn!(error = %err, "SQLite shutdown WAL checkpoint (TRUNCATE) failed");
-                    break;
-                }
+                Err(err) => { tracing::warn!(error = %err, "SQLite shutdown WAL checkpoint (TRUNCATE) failed"); break; }
             }
         }
         crate::db::passive_checkpoint_and_shrink(&self.pool, false).await;

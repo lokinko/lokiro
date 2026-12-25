@@ -4326,6 +4326,207 @@ async fn subagent_assist_policy_flows_through_antigravity_and_codex_adapters_wit
     srv.abort();
 }
 
+#[tokio::test]
+async fn dirty_repo_non_overlapping_hunks_auto_merge_via_three_way() {
+    let temp = TempDirGuard::new("wt-dirty-auto-merge");
+    let repo_root = temp.path.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]).await;
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lokiro.local"]).await;
+    run_git_cmd(&repo_root, &["config", "user.name", "Lokiro Tester"]).await;
+
+    let base_text = (1..=20).map(|i| format!("line-{i:02}\n")).collect::<String>();
+    std::fs::write(repo_root.join("shared.txt"), &base_text).unwrap();
+    std::fs::write(repo_root.join("unrelated.txt"), "unrelated base\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "-A"]).await;
+    run_git_cmd(&repo_root, &["commit", "-m", "init"]).await;
+
+    let mgr = WorktreeManager::new();
+    let wt = mgr.create_worktree(&repo_root, "run-dirty-auto", "task-1", Some("main")).await.unwrap();
+
+    // Branch edits line 2.
+    let branch_text = base_text.replace("line-02\n", "line-02-from-branch\n");
+    std::fs::write(wt.worktree_path.join("shared.txt"), &branch_text).unwrap();
+    mgr.commit_worktree_changes(&wt.worktree_path, "feat: edit line 2").await.unwrap();
+
+    // Ensure a pre-existing user stash is never dropped (create BEFORE leaving dirty local edits).
+    std::fs::write(repo_root.join("stash_marker.txt"), "user stash\n").unwrap();
+    run_git_cmd(&repo_root, &["stash", "push", "-u", "-m", "user-keep"]).await;
+    let stash_before = std::process::Command::new(resolve_git_binary()).args(["rev-parse", "--verify", "refs/stash"]).current_dir(&repo_root).output().unwrap();
+    assert!(stash_before.status.success());
+
+    // Local working tree edits line 19 and unrelated.txt (uncommitted).
+    let local_text = base_text.replace("line-19\n", "line-19-from-local\n");
+    std::fs::write(repo_root.join("shared.txt"), &local_text).unwrap();
+    std::fs::write(repo_root.join("unrelated.txt"), "unrelated dirty local\n").unwrap();
+
+    let outcome = mgr.merge_worktree_to_base_detailed(&repo_root, &wt.branch, "main").await.expect("auto merge should succeed");
+    assert!(matches!(outcome, lokiro_runtime::MergeWorktreeOutcome::Merged { .. }), "expected clean 3-way auto-merge, got {outcome:?}");
+
+    let final_shared = std::fs::read_to_string(repo_root.join("shared.txt")).unwrap();
+    assert!(final_shared.contains("line-02-from-branch"), "missing branch edit: {final_shared}");
+    assert!(final_shared.contains("line-19-from-local"), "missing local edit: {final_shared}");
+    assert!(!final_shared.contains("<<<<<<<"), "unexpected conflict markers: {final_shared}");
+    assert_eq!(std::fs::read_to_string(repo_root.join("unrelated.txt")).unwrap(), "unrelated dirty local\n");
+
+    let stash_after = std::process::Command::new(resolve_git_binary()).args(["rev-parse", "--verify", "refs/stash"]).current_dir(&repo_root).output().unwrap();
+    assert_eq!(stash_before.stdout, stash_after.stdout, "pre-existing user stash must remain intact");
+    assert!(!repo_root.join(".lokiro").join("merge_worktrees").exists(), "temp merge worktree should be cleaned up");
+}
+
+#[tokio::test]
+async fn dirty_repo_overlapping_local_changes_return_structured_local_conflict_and_apply() {
+    use lokiro_runtime::{LocalWipApplyOutcome, LocalWipPrepOutcome, MergeConflictKind, MergeWorktreeOutcome};
+
+    let temp = TempDirGuard::new("wt-dirty-overlap");
+    let repo_root = temp.path.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]).await;
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lokiro.local"]).await;
+    run_git_cmd(&repo_root, &["config", "user.name", "Lokiro Tester"]).await;
+
+    std::fs::write(repo_root.join("shared.rs"), "fn main() {\n    println!(\"base\");\n}\n").unwrap();
+    std::fs::write(repo_root.join("unrelated.txt"), "base\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "-A"]).await;
+    run_git_cmd(&repo_root, &["commit", "-m", "init"]).await;
+
+    let mgr = WorktreeManager::new();
+    let wt = mgr.create_worktree(&repo_root, "run-wip", "task-1", Some("main")).await.unwrap();
+    let wt_sib = mgr.create_worktree(&repo_root, "run-wip", "task-sib", Some("main")).await.unwrap();
+
+    // Branch edits shared.rs AND adds untracked_overlap.txt.
+    std::fs::write(wt.worktree_path.join("shared.rs"), "fn main() {\n    println!(\"branch\");\n}\n").unwrap();
+    std::fs::write(wt.worktree_path.join("untracked_overlap.txt"), "branch untracked\n").unwrap();
+    mgr.commit_worktree_changes(&wt.worktree_path, "feat: branch edits").await.unwrap();
+
+    // Sibling commits disjoint file to test disjoint concurrent HEAD advance optimization.
+    std::fs::write(wt_sib.worktree_path.join("disjoint.txt"), "from sibling\n").unwrap();
+    mgr.commit_worktree_changes(&wt_sib.worktree_path, "feat: disjoint sibling").await.unwrap();
+
+    // Local dirty edits overlap both shared.rs and untracked_overlap.txt, plus unrelated.txt.
+    std::fs::write(repo_root.join("shared.rs"), "fn main() {\n    println!(\"local\");\n}\n").unwrap();
+    std::fs::write(repo_root.join("untracked_overlap.txt"), "local untracked\n").unwrap();
+    std::fs::write(repo_root.join("unrelated.txt"), "local unrelated\n").unwrap();
+
+    let details = match mgr.merge_worktree_to_base_detailed(&repo_root, &wt.branch, "main").await.unwrap() {
+        MergeWorktreeOutcome::Conflict(d) => d,
+        other => panic!("expected LocalWorkingTree conflict, got {other:?}"),
+    };
+    assert_eq!(details.conflict_kind, MergeConflictKind::LocalWorkingTree);
+    let paths: Vec<&str> = details.conflicted_files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"shared.rs"), "expected shared.rs in {paths:?}");
+    assert!(paths.contains(&"untracked_overlap.txt"), "expected untracked_overlap.txt in {paths:?}");
+    assert!(details.local_diff_excerpt.as_deref().is_some_and(|s| s.contains("local")));
+
+    // Prepare isolated local-WIP worktree.
+    let mut prep = match mgr.prepare_local_wip_conflict_worktree(&repo_root, &wt.branch, "main", "run-wip", "task-1").await.unwrap() {
+        LocalWipPrepOutcome::Prepared(p) => p,
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+    assert!(prep.worktree_path.starts_with(repo_root.join(".lokiro").join("merge_worktrees")));
+    // Verify list_lokiro_worktrees ignores .lokiro/merge_worktrees!
+    let listed = mgr.list_lokiro_worktrees(&repo_root).await.unwrap();
+    assert!(listed.iter().all(|e| !e.worktree_path.as_ref().is_some_and(|p| p.to_string_lossy().contains("merge_worktrees"))));
+
+    // Resolve conflicts inside isolated worktree.
+    std::fs::write(prep.worktree_path.join("shared.rs"), "fn main() {\n    println!(\"local\");\n    println!(\"branch\");\n}\n").unwrap();
+    std::fs::write(prep.worktree_path.join("untracked_overlap.txt"), "local untracked\nbranch untracked\n").unwrap();
+
+    // Test LocalFilesChanged optimistic guard.
+    let saved_unrelated = std::fs::read_to_string(repo_root.join("shared.rs")).unwrap();
+    std::fs::write(repo_root.join("shared.rs"), "fn main() {\n    println!(\"local modified mid-flight\");\n}\n").unwrap();
+    let changed = mgr.apply_resolved_local_wip_conflict(&prep).await.unwrap();
+    assert!(matches!(changed, LocalWipApplyOutcome::LocalFilesChanged { .. }), "expected LocalFilesChanged, got {changed:?}");
+    std::fs::write(repo_root.join("shared.rs"), &saved_unrelated).unwrap();
+
+    // Test disjoint concurrent HEAD advance optimization by merging wt_sib onto main.
+    assert!(matches!(mgr.merge_worktree_to_base_detailed(&repo_root, &wt_sib.branch, "main").await.unwrap(), MergeWorktreeOutcome::Merged { .. }));
+    let applied = mgr.apply_resolved_local_wip_conflict(&prep).await.unwrap();
+    assert!(matches!(applied, LocalWipApplyOutcome::Merged { .. }), "expected disjoint rebase apply to merge, got {applied:?}");
+
+    let final_shared = std::fs::read_to_string(repo_root.join("shared.rs")).unwrap();
+    assert!(final_shared.contains("local") && final_shared.contains("branch"), "got: {final_shared}");
+    let final_untracked = std::fs::read_to_string(repo_root.join("untracked_overlap.txt")).unwrap();
+    assert!(final_untracked.contains("local untracked") && final_untracked.contains("branch untracked"), "got: {final_untracked}");
+    assert_eq!(std::fs::read_to_string(repo_root.join("unrelated.txt")).unwrap(), "local unrelated\n");
+    assert_eq!(std::fs::read_to_string(repo_root.join("disjoint.txt")).unwrap(), "from sibling\n");
+    assert!(!prep.worktree_path.exists());
+    // Ensure prep isn't accidentally kept live
+    prep.conflicted_paths.clear();
+}
+
+#[tokio::test]
+async fn dirty_repo_with_branch_conflict_surfaces_branch_conflict_first() {
+    use lokiro_runtime::{MergeConflictKind, MergeWorktreeOutcome};
+
+    let temp = TempDirGuard::new("wt-dirty-branch-first");
+    let repo_root = temp.path.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]).await;
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lokiro.local"]).await;
+    run_git_cmd(&repo_root, &["config", "user.name", "Lokiro Tester"]).await;
+
+    std::fs::write(repo_root.join("shared.txt"), "base\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "-A"]).await;
+    run_git_cmd(&repo_root, &["commit", "-m", "init"]).await;
+
+    let mgr = WorktreeManager::new();
+    let wt_a = mgr.create_worktree(&repo_root, "run-bf", "task-a", Some("main")).await.unwrap();
+    let wt_b = mgr.create_worktree(&repo_root, "run-bf", "task-b", Some("main")).await.unwrap();
+
+    std::fs::write(wt_a.worktree_path.join("shared.txt"), "from A\n").unwrap();
+    mgr.commit_worktree_changes(&wt_a.worktree_path, "feat: A").await.unwrap();
+    assert!(matches!(mgr.merge_worktree_to_base_detailed(&repo_root, &wt_a.branch, "main").await.unwrap(), MergeWorktreeOutcome::Merged { .. }));
+
+    std::fs::write(wt_b.worktree_path.join("shared.txt"), "from B\n").unwrap();
+    mgr.commit_worktree_changes(&wt_b.worktree_path, "feat: B").await.unwrap();
+
+    // Dirty main on shared.txt too; branch conflict vs committed A must surface first.
+    std::fs::write(repo_root.join("shared.txt"), "local dirty\n").unwrap();
+
+    let details = match mgr.merge_worktree_to_base_detailed(&repo_root, &wt_b.branch, "main").await.unwrap() {
+        MergeWorktreeOutcome::Conflict(d) => d,
+        other => panic!("expected BranchConflict, got {other:?}"),
+    };
+    assert_eq!(details.conflict_kind, MergeConflictKind::BranchConflict);
+    assert_eq!(details.conflicted_files[0].path, "shared.txt");
+    assert_eq!(std::fs::read_to_string(repo_root.join("shared.txt")).unwrap(), "local dirty\n");
+}
+
+#[tokio::test]
+async fn prepare_conflict_resolution_worktree_checkpoints_dirty_task_worktree() {
+    let temp = TempDirGuard::new("wt-dirty-task-wt");
+    let repo_root = temp.path.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]).await;
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lokiro.local"]).await;
+    run_git_cmd(&repo_root, &["config", "user.name", "Lokiro Tester"]).await;
+
+    std::fs::write(repo_root.join("shared.txt"), "base\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "-A"]).await;
+    run_git_cmd(&repo_root, &["commit", "-m", "init"]).await;
+
+    let mgr = WorktreeManager::new();
+    let wt_a = mgr.create_worktree(&repo_root, "run-dwt", "task-a", Some("main")).await.unwrap();
+    let wt_b = mgr.create_worktree(&repo_root, "run-dwt", "task-b", Some("main")).await.unwrap();
+
+    std::fs::write(wt_a.worktree_path.join("shared.txt"), "from A\n").unwrap();
+    mgr.commit_worktree_changes(&wt_a.worktree_path, "feat: A").await.unwrap();
+    mgr.merge_worktree_to_base(&repo_root, &wt_a.branch, "main").await.unwrap();
+
+    // Leave uncommitted edits in task B's worktree!
+    std::fs::write(wt_b.worktree_path.join("shared.txt"), "from B uncommitted\n").unwrap();
+
+    let unmerged = mgr.prepare_conflict_resolution_worktree(&wt_b.worktree_path, "main").await.expect("should auto-checkpoint dirty worktree and prepare merge");
+    assert_eq!(unmerged, vec!["shared.txt".to_string()]);
+    let content = std::fs::read_to_string(wt_b.worktree_path.join("shared.txt")).unwrap();
+    assert!(content.contains("<<<<<<<") && content.contains("from B uncommitted") && content.contains("from A"));
+}
+
 #[test]
 fn antigravity_models_parse_flexible_payloads_and_cli_output() {
     // 1. Standard ListModels payload with explicit fields, aliases, and deprecated flag

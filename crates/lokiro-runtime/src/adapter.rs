@@ -1,6 +1,7 @@
 //! Unified `RuntimeAdapter` trait, execution context, events, approval bridge, and local runtime probing.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -11,68 +12,48 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use lokiro_core::{
     AgentProvider, AgentTransport, ApprovalKind, LlmUsageStats, LokiroError, LokiroResult,
-    ReasoningEffort, SubagentAssistPolicy, TaskNode,
+    ReasoningEffort, SubagentAssistPolicy, TaskNode, estimate_tokens,
 };
 
 use crate::{TtlCache, env_nonempty, non_empty_trimmed};
 
-/// Object-safe boxed future alias used by [`RuntimeAdapter`] and [`ApprovalCallback`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Human/policy decision returned for runtime-initiated approval requests.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
-pub enum ApprovalDecision {
-    Accept,
-    Decline,
-}
+pub enum ApprovalDecision { Accept, Decline }
 
 impl ApprovalDecision {
-    /// Returns `"accept"` or `"decline"` as expected by Codex App-Server JSON-RPC responses.
     pub fn as_codex_str(self) -> &'static str {
-        match self {
-            Self::Accept => "accept",
-            Self::Decline => "decline",
-        }
+        match self { Self::Accept => "accept", Self::Decline => "decline" }
     }
 }
 
-/// A runtime-initiated approval prompt (e.g., Codex App-Server command/file approval).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RuntimeApprovalRequest {
     pub request_id: String,
     pub kind: ApprovalKind,
     pub title: String,
     pub description: String,
-    #[serde(default)]
-    pub payload: Value,
+    #[serde(default)] pub payload: Value,
 }
 
-/// Pending approval envelope delivered over an async channel to Lokiro's HITL queue / Web UI.
 #[derive(Debug)]
 pub struct PendingApprovalPrompt {
     pub request: RuntimeApprovalRequest,
     pub responder: oneshot::Sender<ApprovalDecision>,
 }
 
-/// Async callback invoked when a runtime requests command or file-change approval.
-pub type ApprovalCallback = Arc<
-    dyn Fn(RuntimeApprovalRequest) -> BoxFuture<'static, LokiroResult<ApprovalDecision>>
-        + Send
-        + Sync,
->;
+pub type ApprovalCallback = Arc<dyn Fn(RuntimeApprovalRequest) -> BoxFuture<'static, LokiroResult<ApprovalDecision>> + Send + Sync>;
 
-/// Helper bridge connecting adapter approval requests to an `mpsc` + `oneshot` approval queue.
 #[derive(Clone)]
-pub struct ApprovalBridge {
-    tx: mpsc::Sender<PendingApprovalPrompt>,
-}
+pub struct ApprovalBridge { tx: mpsc::Sender<PendingApprovalPrompt> }
 
 impl ApprovalBridge {
     pub fn channel(buffer: usize) -> (Self, mpsc::Receiver<PendingApprovalPrompt>) {
@@ -80,58 +61,31 @@ impl ApprovalBridge {
         (Self { tx }, rx)
     }
 
-    pub async fn request_approval(
-        &self,
-        request: RuntimeApprovalRequest,
-    ) -> LokiroResult<ApprovalDecision> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        self.tx
-            .send(PendingApprovalPrompt { request, responder: resp_tx })
-            .await
-            .map_err(|_| {
-                LokiroError::ApprovalRequired(
-                    "approval receiver dropped before resolving request".to_string(),
-                )
-            })?;
-        resp_rx.await.map_err(|_| {
-            LokiroError::ApprovalRequired(
-                "approval responder dropped without sending decision".to_string(),
-            )
-        })
+    pub async fn request_approval(&self, request: RuntimeApprovalRequest) -> LokiroResult<ApprovalDecision> {
+        let (responder, resp_rx) = oneshot::channel();
+        self.tx.send(PendingApprovalPrompt { request, responder }).await
+            .map_err(|_| LokiroError::ApprovalRequired("approval receiver dropped before resolving request".into()))?;
+        resp_rx.await.map_err(|_| LokiroError::ApprovalRequired("approval responder dropped without sending decision".into()))
     }
 
     pub fn into_callback(self) -> ApprovalCallback {
-        Arc::new(move |req| {
-            let bridge = self.clone();
-            Box::pin(async move { bridge.request_approval(req).await })
-        })
+        Arc::new(move |req| { let bridge = self.clone(); Box::pin(async move { bridge.request_approval(req).await }) })
     }
 }
 
-/// Strategy for continuing an existing conversation/thread across related tasks.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
-pub enum SessionContinuation {
-    Resume { session_id: String },
-    Fork { session_id: String },
-}
+pub enum SessionContinuation { Resume { session_id: String }, Fork { session_id: String } }
 
 impl SessionContinuation {
     pub(crate) fn session_id(&self) -> &str {
-        match self {
-            Self::Resume { session_id } | Self::Fork { session_id } => session_id.as_str(),
-        }
+        match self { Self::Resume { session_id } | Self::Fork { session_id } => session_id.as_str() }
     }
 }
 
-/// A single turn in an explicit multi-turn conversation history (e.g., Gemini REST `contents`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ConversationTurn {
-    pub role: String,
-    pub text: String,
-}
+pub struct ConversationTurn { pub role: String, pub text: String }
 
-/// Execution context passed to any [`RuntimeAdapter`] implementation.
 #[derive(Clone)]
 pub struct ExecutionContext {
     pub workspace_id: String,
@@ -158,18 +112,12 @@ impl ExecutionContext {
         self.model.as_deref().and_then(non_empty_trimmed).unwrap_or(default)
     }
 
-    /// Resolves the effective in-task [`SubagentAssistPolicy`] from execution/task metadata.
-    ///
-    /// Defaults to enabled (`max_parallel_subagents = 4`) unless explicitly disabled.
-    /// When both `self.task.metadata` and `self.metadata` are JSON objects, keys in
-    /// `self.metadata` take precedence over `self.task.metadata`.
+    /// Resolves effective in-task [`SubagentAssistPolicy`] (`self.metadata` overrides `self.task.metadata`).
     pub fn subagent_policy(&self) -> SubagentAssistPolicy {
         match (&self.task.metadata, &self.metadata) {
-            (Value::Object(task_map), Value::Object(ctx_map)) => {
-                let mut merged = task_map.clone();
-                for (k, v) in ctx_map {
-                    merged.insert(k.clone(), v.clone());
-                }
+            (Value::Object(t), Value::Object(c)) => {
+                let mut merged = t.clone();
+                merged.extend(c.iter().map(|(k, v)| (k.clone(), v.clone())));
                 SubagentAssistPolicy::from_task_metadata(&Value::Object(merged))
             }
             (_, Value::Object(_)) => SubagentAssistPolicy::from_task_metadata(&self.metadata),
@@ -190,29 +138,20 @@ impl ExecutionContext {
 impl std::fmt::Debug for ExecutionContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutionContext")
-            .field("workspace_id", &self.workspace_id)
-            .field("run_id", &self.run_id)
-            .field("step_id", &self.step_id)
-            .field("agent_id", &self.agent_id)
-            .field("task_id", &self.task.id)
-            .field("workspace_root", &self.workspace_root)
-            .field("working_dir", &self.working_dir)
-            .field("mcp_server_url", &self.mcp_server_url)
+            .field("workspace_id", &self.workspace_id).field("run_id", &self.run_id)
+            .field("step_id", &self.step_id).field("agent_id", &self.agent_id)
+            .field("task_id", &self.task.id).field("workspace_root", &self.workspace_root)
+            .field("working_dir", &self.working_dir).field("mcp_server_url", &self.mcp_server_url)
             .field("has_system_prompt", &self.system_prompt.is_some())
-            .field("session_continuation", &self.session_continuation)
-            .field("cache_key", &self.cache_key)
-            .field("history_turns", &self.conversation_history.len())
-            .field("model", &self.model)
-            .field("effort", &self.effort)
-            .field("has_approval_handler", &self.approval_handler.is_some())
+            .field("session_continuation", &self.session_continuation).field("cache_key", &self.cache_key)
+            .field("history_turns", &self.conversation_history.len()).field("model", &self.model)
+            .field("effort", &self.effort).field("has_approval_handler", &self.approval_handler.is_some())
             .finish()
     }
 }
 
-/// Alias matching Spec 03 terminology.
 pub type StepExecutionContext = ExecutionContext;
 
-/// Structured events emitted in real time by a [`RuntimeAdapter`] during step execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AdapterEvent {
@@ -220,12 +159,8 @@ pub enum AdapterEvent {
     OutputDelta { step_id: String, stream: String, text: String },
     Progress { step_id: String, percent: Option<u8>, message: String },
     ConversationState {
-        step_id: String,
-        conversation_id: String,
-        provider: AgentProvider,
-        model: Option<String>,
-        run_state: String,
-        summary: Option<String>,
+        step_id: String, conversation_id: String, provider: AgentProvider,
+        model: Option<String>, run_state: String, summary: Option<String>,
     },
     ToolCall { step_id: String, tool_name: String, arguments: Value },
     Usage { step_id: String, usage: LlmUsageStats },
@@ -236,31 +171,23 @@ pub enum AdapterEvent {
     Failed { step_id: String, error: String },
 }
 
-/// Final result returned when [`RuntimeAdapter::execute`] succeeds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExecutionOutcome {
     pub step_id: String,
     pub summary: String,
-    #[serde(default)]
-    pub changed_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_output: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<LlmUsageStats>,
+    #[serde(default)] pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub raw_output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub usage: Option<LlmUsageStats>,
     pub completed_at: DateTime<Utc>,
 }
 
-/// Binary probe status for a local CLI runtime (`git`, `codex`, `agy`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeBinaryStatus {
     pub available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub version: Option<String>,
 }
 
-/// Aggregated local runtime & API key presence report (never reads OAuth tokens or secret values).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeHealth {
     pub git: RuntimeBinaryStatus,
@@ -272,47 +199,32 @@ pub struct RuntimeHealth {
     pub checked_at: DateTime<Utc>,
 }
 
-/// Unified runtime execution contract implemented by all compliant Lokiro agent adapters.
 pub trait RuntimeAdapter: Send + Sync {
     fn name(&self) -> &'static str;
     fn provider(&self) -> AgentProvider;
     fn transport(&self) -> AgentTransport;
     fn health_check(&self) -> BoxFuture<'_, LokiroResult<RuntimeHealth>>;
-    fn execute(
-        &self,
-        ctx: ExecutionContext,
-        events: mpsc::Sender<AdapterEvent>,
-    ) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>>;
-    fn cancel(&self, _step_id: &str) -> BoxFuture<'_, LokiroResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
+    fn execute(&self, ctx: ExecutionContext, events: mpsc::Sender<AdapterEvent>) -> BoxFuture<'_, LokiroResult<ExecutionOutcome>>;
+    fn cancel(&self, _step_id: &str) -> BoxFuture<'_, LokiroResult<()>> { Box::pin(async { Ok(()) }) }
 }
+
+type CachedProbes = (RuntimeBinaryStatus, RuntimeBinaryStatus, RuntimeBinaryStatus);
+type BinaryLookupKey = (OsString, OsString, String);
 
 const RUNTIME_HEALTH_CACHE_TTL: Duration = Duration::from_secs(60);
 const FIND_BINARY_CACHE_TTL: Duration = Duration::from_secs(30);
-const FIND_BINARY_CACHE_MAX_ENTRIES: usize = 128;
 
-type CachedBinaryProbes = (RuntimeBinaryStatus, RuntimeBinaryStatus, RuntimeBinaryStatus);
-
-fn binary_probe_cache() -> &'static TtlCache<(), CachedBinaryProbes> {
-    static CACHE: OnceLock<TtlCache<(), CachedBinaryProbes>> = OnceLock::new();
+fn binary_probe_cache() -> &'static TtlCache<(), CachedProbes> {
+    static CACHE: OnceLock<TtlCache<(), CachedProbes>> = OnceLock::new();
     CACHE.get_or_init(|| TtlCache::new(1))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BinaryLookupCacheKey {
-    path_env: std::ffi::OsString,
-    pathext_env: std::ffi::OsString,
-    binary_name: String,
+fn find_binary_cache() -> &'static TtlCache<BinaryLookupKey, Option<PathBuf>> {
+    static CACHE: OnceLock<TtlCache<BinaryLookupKey, Option<PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| TtlCache::new(128))
 }
 
-fn find_binary_cache() -> &'static TtlCache<BinaryLookupCacheKey, Option<PathBuf>> {
-    static CACHE: OnceLock<TtlCache<BinaryLookupCacheKey, Option<PathBuf>>> = OnceLock::new();
-    CACHE.get_or_init(|| TtlCache::new(FIND_BINARY_CACHE_MAX_ENTRIES))
-}
-
-/// Probes `git`, `codex`, and `agy` on `PATH` (cached 60s, non-blocking), plus live env
-/// presence of API keys, without reading or touching any OAuth credentials, cookies, or token files.
+/// Probes `git`, `codex`, and `agy` on `PATH` (cached 60s), plus live env API key presence.
 pub async fn detect_local_runtimes() -> RuntimeHealth {
     detect_local_runtimes_with_refresh(false).await
 }
@@ -329,48 +241,34 @@ pub async fn detect_local_runtimes_with_refresh(force_refresh: bool) -> RuntimeH
             if force_refresh {
                 find_binary_cache().clear();
             }
-            let fresh = tokio::join!(
-                probe_binary("git", &["--version"]),
-                probe_binary("codex", &["--version"]),
-                probe_binary("agy", &["--version"]),
-            );
+            let fresh = tokio::join!(probe_binary("git"), probe_binary("codex"), probe_binary("agy"));
             binary_probe_cache().insert((), fresh.clone(), RUNTIME_HEALTH_CACHE_TTL);
             fresh
         }
     };
-
-    let agy_conv_ok =
-        env_nonempty("ANTIGRAVITY_LS_ADDRESS").is_some() && env_nonempty("ANTIGRAVITY_CSRF_TOKEN").is_some();
+    let agy_conv_ok = env_nonempty("ANTIGRAVITY_LS_ADDRESS").is_some() && env_nonempty("ANTIGRAVITY_CSRF_TOKEN").is_some();
+    let has_env = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
     RuntimeHealth {
-        git,
-        codex,
-        agy,
+        git, codex, agy,
         antigravity_conversation: RuntimeBinaryStatus {
-            available: agy_conv_ok,
-            path: None,
-            version: agy_conv_ok.then(|| "Official ConversationService".to_string()),
+            available: agy_conv_ok, path: None, version: agy_conv_ok.then(|| "Official ConversationService".into()),
         },
-        openai_api_key_present: std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty()),
-        gemini_api_key_present: std::env::var_os("GEMINI_API_KEY").is_some_and(|v| !v.is_empty()),
+        openai_api_key_present: has_env("OPENAI_API_KEY"),
+        gemini_api_key_present: has_env("GEMINI_API_KEY"),
         checked_at: Utc::now(),
     }
 }
 
-/// Searches `PATH` for `binary_name` (respecting `PATHEXT` on Windows) without touching credential files.
+/// Searches `PATH` for `binary_name` (respecting `PATHEXT` on Windows) with 30s TTL caching.
 ///
 /// On Windows, executable `PATHEXT` entries (`.exe`, `.com`, `.cmd`, `.bat` in `PATHEXT` order)
 /// are strictly preferred ahead of extensionless POSIX shims (such as npm's `codex` shell script).
 pub fn find_binary_in_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    let key = BinaryLookupCacheKey {
-        path_env: path_var.clone(),
-        pathext_env: std::env::var_os("PATHEXT").unwrap_or_default(),
-        binary_name: binary_name.to_string(),
-    };
+    let key = (path_var.clone(), std::env::var_os("PATHEXT").unwrap_or_default(), binary_name.to_string());
     if let Some(cached) = find_binary_cache().get(&key, FIND_BINARY_CACHE_TTL) {
         return cached;
     }
-
     let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
     let found = find_binary_in_dirs(&dirs, binary_name);
     find_binary_cache().insert(key, found.clone(), FIND_BINARY_CACHE_TTL);
@@ -448,31 +346,21 @@ pub fn build_resolved_command(binary: &str) -> Command {
     command_for_resolved_path(&resolved)
 }
 
-async fn probe_binary(binary_name: &str, version_args: &[&str]) -> RuntimeBinaryStatus {
-    let name_owned = binary_name.to_string();
-    let Some(path) =
-        tokio::task::spawn_blocking(move || find_binary_in_path(&name_owned)).await.ok().flatten()
-    else {
+async fn probe_binary(binary_name: &str) -> RuntimeBinaryStatus {
+    let name = binary_name.to_string();
+    let Some(path) = tokio::task::spawn_blocking(move || find_binary_in_path(&name)).await.ok().flatten() else {
         return RuntimeBinaryStatus { available: false, path: None, version: None };
     };
-
-    let version = match tokio::time::timeout(
+    let version = tokio::time::timeout(
         Duration::from_secs(5),
-        command_for_resolved_path(&path).args(version_args).stdin(Stdio::null()).output(),
+        command_for_resolved_path(&path).arg("--version").stdin(Stdio::null()).output(),
     )
-    .await
-    {
-        Ok(Ok(out)) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let raw = if !stdout.trim().is_empty() {
-                stdout
-            } else {
-                String::from_utf8_lossy(&out.stderr)
-            };
-            raw.trim().lines().next().map(|s| s.trim().to_string())
-        }
-        _ => None,
-    };
+    .await.ok().and_then(Result::ok).filter(|o| o.status.success())
+    .and_then(|o| {
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        let raw = if !stdout.trim().is_empty() { stdout } else { String::from_utf8_lossy(&o.stderr) };
+        raw.trim().lines().next().map(|s| s.trim().to_string())
+    });
     RuntimeBinaryStatus { available: true, path: Some(path), version }
 }
 
@@ -522,50 +410,49 @@ fn binary_candidates(name: &str) -> Vec<String> {
         out
     }
     #[cfg(not(windows))]
-    {
-        let _ = Path::new(name);
-        vec![name.to_string()]
+    { let _ = Path::new(name); vec![name.to_string()] }
+}
+
+pub(crate) struct UsageSpec<'a> {
+    pub(crate) reported: Option<LlmUsageStats>, pub(crate) model: &'a str, pub(crate) prompt_tokens: u64,
+    pub(crate) started_at: Instant, pub(crate) first_delta_at: Option<Instant>, pub(crate) tool_calls: Option<u64>,
+}
+
+pub(crate) fn finalize_usage_stats(spec: UsageSpec<'_>, output_tokens: u64) -> LlmUsageStats {
+    let now = Instant::now();
+    let mut usage = spec.reported.unwrap_or_else(|| LlmUsageStats {
+        model: Some(spec.model.to_string()), input_tokens: spec.prompt_tokens, output_tokens,
+        context_used_tokens: Some(spec.prompt_tokens.saturating_add(output_tokens)), estimated: true,
+        ..Default::default()
+    });
+    let model = usage.model.get_or_insert_with(|| spec.model.to_string());
+    usage.context_window.get_or_insert_with(|| lokiro_core::default_context_window(model));
+    if let Some(first) = spec.first_delta_at {
+        usage.ttft_ms = Some(first.duration_since(spec.started_at).as_millis() as u64);
+        usage.streaming_ms = Some(now.duration_since(first).as_millis() as u64);
+    }
+    usage.duration_ms = (now.duration_since(spec.started_at).as_millis() as u64).max(1);
+    if let Some(calls) = spec.tool_calls { usage.tool_calls_count = calls; }
+    usage
+}
+
+pub(crate) async fn finish_execution(
+    sink: EventSink<'_>, summary: String, raw_output: Option<Value>, spec: UsageSpec<'_>, emit_completed: bool,
+) -> ExecutionOutcome {
+    let usage = finalize_usage_stats(spec, estimate_tokens(&summary) as u64);
+    sink.usage(&usage).await;
+    if emit_completed { sink.completed(&summary, raw_output.clone()).await; }
+    ExecutionOutcome {
+        step_id: sink.step_id.to_string(), summary, changed_files: Vec::new(),
+        raw_output, usage: Some(usage), completed_at: Utc::now(),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_usage_stats(
-    usage_opt: Option<LlmUsageStats>,
-    default_model: &str,
-    prompt_tokens: u64,
-    output_tokens: u64,
-    duration_ms: u64,
-    ttft_ms: Option<u64>,
-    streaming_ms: Option<u64>,
-    tool_calls_count: Option<u64>,
-) -> LlmUsageStats {
-    let mut usage = usage_opt.unwrap_or_else(|| LlmUsageStats {
-        model: Some(default_model.to_string()),
-        input_tokens: prompt_tokens,
-        output_tokens,
-        context_used_tokens: Some(prompt_tokens.saturating_add(output_tokens)),
-        estimated: true,
-        ..Default::default()
-    });
-    if usage.model.is_none() {
-        usage.model = Some(default_model.to_string());
-    }
-    if usage.context_window.is_none() {
-        usage.context_window = Some(lokiro_core::default_context_window(
-            usage.model.as_deref().unwrap_or(default_model),
-        ));
-    }
-    if ttft_ms.is_some() {
-        usage.ttft_ms = ttft_ms;
-    }
-    if streaming_ms.is_some() {
-        usage.streaming_ms = streaming_ms;
-    }
-    usage.duration_ms = duration_ms.max(1);
-    if let Some(calls) = tool_calls_count {
-        usage.tool_calls_count = calls;
-    }
-    usage
+pub(crate) fn compose_prompt_with_prefix(system_prompt: Option<&str>, prompt: &str) -> String {
+    let Some(sys) = system_prompt.and_then(non_empty_trimmed) else { return prompt.to_string(); };
+    if prompt == sys || prompt.trim_start().starts_with(sys) { prompt.to_string() }
+    else if prompt.trim().is_empty() { sys.to_string() }
+    else { format!("{sys}\n\n{prompt}") }
 }
 
 pub(crate) fn strip_system_prefix<'a>(system_prompt: Option<&str>, prompt: &'a str) -> &'a str {
@@ -573,9 +460,7 @@ pub(crate) fn strip_system_prefix<'a>(system_prompt: Option<&str>, prompt: &'a s
         && let Some(rest) = prompt.trim_start().strip_prefix(sys)
     {
         let delta = rest.trim_start_matches(['\r', '\n', ' ', '\t']);
-        if !delta.is_empty() {
-            return delta;
-        }
+        if !delta.is_empty() { return delta; }
     }
     prompt
 }
@@ -619,196 +504,97 @@ pub(crate) fn apply_working_dir_switch_context(ctx: &ExecutionContext, prompt: S
 }
 
 pub(crate) fn extract_json_error_message(val: &Value) -> Option<String> {
-    fn from_err(v: &Value) -> Option<&str> {
-        v.get("error").and_then(|e| {
-            e.get("message").and_then(Value::as_str).or_else(|| e.as_str())
-        })
-    }
+    fn from_err(v: &Value) -> Option<&str> { v.get("error").and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str())) }
     from_err(val)
         .or_else(|| val.get("response").and_then(from_err))
-        .or_else(|| {
-            ["errorMessage", "error_message", "message"]
-                .iter()
-                .find_map(|k| val.get(*k).and_then(Value::as_str))
-        })
+        .or_else(|| ["errorMessage", "error_message", "message"].iter().find_map(|k| val.get(*k).and_then(Value::as_str)))
         .and_then(non_empty_trimmed)
         .map(ToString::to_string)
 }
 
 pub(crate) fn insert_conversation_id(raw: &mut Option<Value>, conv_id: &str) {
-    let value = raw.get_or_insert_with(|| json!({}));
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("conversation_id".to_string(), json!(conv_id));
+    if let Some(obj) = raw.get_or_insert_with(|| json!({})).as_object_mut() {
+        obj.insert("conversation_id".into(), json!(conv_id));
     }
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CancelRegistry {
-    inner: Arc<StdMutex<HashMap<String, oneshot::Sender<()>>>>,
-}
-
-pub(crate) struct CancelGuard {
-    registry: CancelRegistry,
-    step_id: String,
-}
+pub(crate) struct CancelRegistry { inner: Arc<StdMutex<HashMap<String, oneshot::Sender<()>>>> }
+pub(crate) struct CancelGuard { registry: CancelRegistry, step_id: String }
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.registry.inner.lock() {
-            map.remove(&self.step_id);
-        }
+        if let Ok(mut map) = self.registry.inner.lock() { map.remove(&self.step_id); }
     }
 }
 
 impl CancelRegistry {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
+    pub(crate) fn new() -> Self { Self::default() }
     pub(crate) fn register(&self, step_id: &str) -> (CancelGuard, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
-        if let Ok(mut map) = self.inner.lock() {
-            map.insert(step_id.to_string(), tx);
-        }
+        if let Ok(mut map) = self.inner.lock() { map.insert(step_id.to_string(), tx); }
         (CancelGuard { registry: self.clone(), step_id: step_id.to_string() }, rx)
     }
-
     pub(crate) fn cancel(&self, step_id: &str) {
-        if let Ok(mut map) = self.inner.lock()
-            && let Some(tx) = map.remove(step_id)
-        {
-            let _ = tx.send(());
-        }
+        if let Ok(mut map) = self.inner.lock() && let Some(tx) = map.remove(step_id) { let _ = tx.send(()); }
     }
-
     pub(crate) fn cancel_future(&self, step_id: &str) -> BoxFuture<'_, LokiroResult<()>> {
         let id = step_id.to_string();
-        Box::pin(async move {
-            self.cancel(&id);
-            Ok(())
-        })
+        Box::pin(async move { self.cancel(&id); Ok(()) })
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct EventSink<'a> {
-    tx: &'a mpsc::Sender<AdapterEvent>,
-    step_id: &'a str,
-}
+pub(crate) struct EventSink<'a> { tx: &'a mpsc::Sender<AdapterEvent>, pub(crate) step_id: &'a str }
 
 impl<'a> EventSink<'a> {
-    pub(crate) fn new(tx: &'a mpsc::Sender<AdapterEvent>, step_id: &'a str) -> Self {
-        Self { tx, step_id }
-    }
-
-    pub(crate) async fn send(&self, evt: AdapterEvent) {
-        let _ = self.tx.send(evt).await;
-    }
-
-    pub(crate) async fn started(&self, provider: AgentProvider, transport: AgentTransport) {
-        self.send(AdapterEvent::Started {
-            step_id: self.step_id.to_string(),
-            provider,
-            transport,
-        })
-        .await;
-    }
-
-    pub(crate) async fn progress(&self, percent: Option<u8>, message: impl Into<String>) {
-        self.send(AdapterEvent::Progress {
-            step_id: self.step_id.to_string(),
-            percent,
-            message: message.into(),
-        })
-        .await;
-    }
-
-    pub(crate) async fn delta(&self, stream: &str, text: impl Into<String>) {
-        self.send(AdapterEvent::OutputDelta {
-            step_id: self.step_id.to_string(),
-            stream: stream.to_string(),
-            text: text.into(),
-        })
-        .await;
-    }
-
+    pub(crate) fn new(tx: &'a mpsc::Sender<AdapterEvent>, step_id: &'a str) -> Self { Self { tx, step_id } }
+    pub(crate) async fn send(&self, evt: AdapterEvent) { let _ = self.tx.send(evt).await; }
+    pub(crate) async fn started(&self, provider: AgentProvider, transport: AgentTransport) { self.send(AdapterEvent::Started { step_id: self.step_id.into(), provider, transport }).await; }
+    pub(crate) async fn progress(&self, percent: Option<u8>, message: impl Into<String>) { self.send(AdapterEvent::Progress { step_id: self.step_id.into(), percent, message: message.into() }).await; }
+    pub(crate) async fn delta(&self, stream: &str, text: impl Into<String>) { self.send(AdapterEvent::OutputDelta { step_id: self.step_id.into(), stream: stream.into(), text: text.into() }).await; }
+    pub(crate) async fn usage(&self, usage: &LlmUsageStats) { self.send(AdapterEvent::Usage { step_id: self.step_id.into(), usage: usage.clone() }).await; }
+    pub(crate) async fn completed(&self, summary: &str, raw_output: Option<Value>) { self.send(AdapterEvent::Completed { step_id: self.step_id.into(), summary: summary.into(), raw_output }).await; }
+    pub(crate) async fn failed(&self, error: impl Into<String>) { self.send(AdapterEvent::Failed { step_id: self.step_id.into(), error: error.into() }).await; }
     pub(crate) async fn conv_state(
-        &self,
-        conversation_id: impl Into<String>,
-        provider: AgentProvider,
-        model: Option<String>,
-        run_state: impl Into<String>,
-        summary: Option<String>,
+        &self, conversation_id: impl Into<String>, provider: AgentProvider,
+        model: Option<String>, run_state: impl Into<String>, summary: Option<String>,
     ) {
         self.send(AdapterEvent::ConversationState {
-            step_id: self.step_id.to_string(),
-            conversation_id: conversation_id.into(),
-            provider,
-            model,
-            run_state: run_state.into(),
-            summary,
-        })
-        .await;
+            step_id: self.step_id.into(), conversation_id: conversation_id.into(), provider,
+            model, run_state: run_state.into(), summary,
+        }).await;
     }
+}
 
-    pub(crate) async fn usage(&self, usage: &LlmUsageStats) {
-        self.send(AdapterEvent::Usage {
-            step_id: self.step_id.to_string(),
-            usage: usage.clone(),
-        })
-        .await;
-    }
-
-    pub(crate) async fn completed(&self, summary: &str, raw_output: Option<Value>) {
-        self.send(AdapterEvent::Completed {
-            step_id: self.step_id.to_string(),
-            summary: summary.to_string(),
-            raw_output,
-        })
-        .await;
-    }
-
-    pub(crate) async fn failed(&self, error: impl Into<String>) {
-        self.send(AdapterEvent::Failed {
-            step_id: self.step_id.to_string(),
-            error: error.into(),
-        })
-        .await;
-    }
+pub(crate) struct CliStreamConfig<'a> {
+    pub(crate) bin: &'a str, pub(crate) label: &'a str, pub(crate) append_deltas: bool,
+    pub(crate) emit_exit_failure: bool, pub(crate) parse_line: fn(&str, &str) -> Option<AdapterEvent>,
 }
 
 pub(crate) struct CliStreamOutcome {
-    pub(crate) summary: String,
-    pub(crate) raw_output: Option<Value>,
-    pub(crate) conversation_id: Option<String>,
-    pub(crate) first_delta_at: Option<Instant>,
-    pub(crate) tool_calls_count: u64,
+    pub(crate) summary: String, pub(crate) raw_output: Option<Value>, pub(crate) conversation_id: Option<String>,
+    pub(crate) first_delta_at: Option<Instant>, pub(crate) tool_calls_count: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) async fn run_streaming_cli_child(
-    mut cmd: Command,
-    bin_name: &str,
-    label: &str,
-    ctx: &ExecutionContext,
-    sink: EventSink<'_>,
-    cancellations: &CancelRegistry,
-    append_deltas: bool,
-    emit_exit_failure: bool,
-    stdin_payload: Option<String>,
-    parse_line: fn(&str, &str) -> Option<AdapterEvent>,
+    cmd: Command, cfg: CliStreamConfig<'_>, ctx: &ExecutionContext, sink: EventSink<'_>, cancellations: &CancelRegistry,
+) -> LokiroResult<CliStreamOutcome> {
+    run_streaming_cli_child_with_stdin(cmd, cfg, ctx, sink, cancellations, None).await
+}
+
+pub(crate) async fn run_streaming_cli_child_with_stdin(
+    mut cmd: Command, cfg: CliStreamConfig<'_>, ctx: &ExecutionContext, sink: EventSink<'_>,
+    cancellations: &CancelRegistry, stdin_payload: Option<String>,
 ) -> LokiroResult<CliStreamOutcome> {
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| LokiroError::Runtime(format!("failed to spawn '{bin_name}': {err}")))?;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()
+        .map_err(|err| LokiroError::Runtime(format!("failed to spawn '{}': {err}", cfg.bin)))?;
 
     let stdin_writer = match (stdin_payload, child.stdin.take()) {
         (Some(payload), Some(mut pipe)) => Some(tokio::spawn(async move {
@@ -819,30 +605,17 @@ pub(crate) async fn run_streaming_cli_child(
         })),
         _ => None,
     };
-
     let (_guard, mut cancel_rx) = cancellations.register(&ctx.step_id);
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| LokiroError::Runtime(format!("{label} stdout pipe unavailable")))?;
-    let stderr_handle = child.stderr.take().map(|pipe| {
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(pipe).lines();
-            let mut buf = Vec::new();
-            while let Ok(Some(line)) = lines.next_line().await {
-                buf.push(line);
-            }
-            buf.join("\n")
-        })
-    });
+    let stdout = child.stdout.take().ok_or_else(|| LokiroError::Runtime(format!("{} stdout pipe unavailable", cfg.label)))?;
+    let stderr_handle = child.stderr.take().map(|mut pipe| tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }));
 
     let mut lines = BufReader::new(stdout).lines();
-    let mut summary = String::new();
-    let mut raw_output: Option<Value> = None;
-    let mut failure: Option<String> = None;
-    let mut first_delta_at: Option<Instant> = None;
-    let mut tool_calls_count: u64 = 0;
-    let mut conversation_id: Option<String> = None;
+    let (mut summary, mut raw_output, mut failure) = (String::new(), None, None);
+    let (mut first_delta_at, mut tool_calls_count, mut conversation_id) = (None, 0u64, None);
 
     loop {
         tokio::select! {
@@ -854,27 +627,19 @@ pub(crate) async fn run_streaming_cli_child(
                 return Err(LokiroError::Runtime(format!("step {} cancelled", ctx.step_id)));
             }
             next = lines.next_line() => match next {
-                Ok(Some(line)) => if let Some(mut evt) = parse_line(&ctx.step_id, &line) {
+                Ok(Some(line)) => if let Some(mut evt) = (cfg.parse_line)(&ctx.step_id, &line) {
                     match &mut evt {
                         AdapterEvent::ConversationState { conversation_id: cid, model, .. } => {
                             conversation_id = Some(cid.clone());
-                            if model.is_none() {
-                                *model = ctx.model.clone();
-                            }
+                            if model.is_none() { *model = ctx.model.clone(); }
                         }
                         AdapterEvent::OutputDelta { text, .. } if !text.is_empty() => {
                             first_delta_at.get_or_insert_with(Instant::now);
-                            if append_deltas {
-                                summary.push_str(text);
-                            } else {
-                                summary = text.clone();
-                            }
+                            if cfg.append_deltas { summary.push_str(text); } else { summary = text.clone(); }
                         }
                         AdapterEvent::ToolCall { .. } => tool_calls_count += 1,
                         AdapterEvent::Completed { summary: s, raw_output: raw, .. } => {
-                            if !s.is_empty() && (!append_deltas || summary.is_empty()) {
-                                summary = s.clone();
-                            }
+                            if !s.is_empty() && (!cfg.append_deltas || summary.is_empty()) { summary = s.clone(); }
                             raw_output = raw.clone();
                         }
                         AdapterEvent::Failed { error, .. } => failure = Some(error.clone()),
@@ -887,7 +652,7 @@ pub(crate) async fn run_streaming_cli_child(
                     if let Some(handle) = stdin_writer {
                         handle.abort();
                     }
-                    return Err(LokiroError::Runtime(format!("error reading {label} stdout: {err}")));
+                    return Err(LokiroError::Runtime(format!("error reading {} stdout: {err}", cfg.label)));
                 }
             }
         }
@@ -897,24 +662,13 @@ pub(crate) async fn run_streaming_cli_child(
         let _ = handle.await;
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|err| LokiroError::Runtime(format!("failed waiting for {label}: {err}")))?;
-    let stderr_text = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => String::new(),
-    };
-    if let Some(err) = failure {
-        return Err(LokiroError::Runtime(err));
-    }
+    let status = child.wait().await.map_err(|err| LokiroError::Runtime(format!("failed waiting for {}: {err}", cfg.label)))?;
+    let stderr_text = if let Some(h) = stderr_handle { h.await.unwrap_or_default() } else { String::new() };
+    if let Some(err) = failure { return Err(LokiroError::Runtime(err)); }
     if !status.success() {
-        let msg = format!("{label} exited with status {:?}: {}", status.code(), stderr_text.trim());
-        if emit_exit_failure {
-            sink.failed(&msg).await;
-        }
+        let msg = format!("{} exited with status {:?}: {}", cfg.label, status.code(), stderr_text.trim());
+        if cfg.emit_exit_failure { sink.failed(&msg).await; }
         return Err(LokiroError::Runtime(msg));
     }
-
     Ok(CliStreamOutcome { summary, raw_output, conversation_id, first_delta_at, tool_calls_count })
 }

@@ -638,6 +638,7 @@ async fn e2e_root_to_two_branches_antigravity_live_dispatch() {
     ls_server.abort();
 }
 
+
 #[tokio::test]
 async fn e2e_top_down_agent_subtasks_bottom_up_human_confirm() {
     let temp_ws = TempDirGuard::new("lokiro-e2e-bu");
@@ -891,6 +892,7 @@ async fn e2e_live_step_self_handoff_merges_worktree_and_preserves_fail_or_releas
 
     ls_server.abort();
 }
+
 
 #[tokio::test]
 async fn e2e_compile_dirty_repo_warning_and_reset_done_tasks_rerun() {
@@ -1165,6 +1167,7 @@ async fn e2e_antigravity_orchestrator_model_override_and_cross_task_context_pass
 
     ls_server.abort();
 }
+
 
 #[tokio::test]
 async fn dashboard_telemetry_endpoints_aggregate_usage_and_kv_cache() {
@@ -1465,6 +1468,7 @@ async fn e2e_parallel_decompose_and_pipelined_execution() {
     ls_server.abort();
 }
 
+
 #[tokio::test]
 async fn e2e_context_inheritance_and_batch_parallel_decompose() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1646,6 +1650,7 @@ async fn e2e_context_inheritance_and_batch_parallel_decompose() {
 
     ls_server.abort();
 }
+
 
 #[tokio::test]
 async fn e2e_provider_presets_minimal_effort_and_model_telemetry_alignment() {
@@ -2700,7 +2705,7 @@ async fn e2e_mock_worktree_conflict_joint_two_agent_resolution_and_merge() {
 
     let deadline_merge_1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
     loop {
-        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap_or_default();
         if content.contains(expected_first_marker) { break; }
         assert!(Instant::now() < deadline_merge_1, "timed out waiting for first task merge: {content}");
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -2784,7 +2789,7 @@ async fn e2e_unresolvable_conflict_escalates_and_succeeds_on_retry() {
             "metadata": { "mock_conflict_fail": true, "mock_write_file": { "relative_path": "shared.txt", "content": "base\nsecond\n" } }
         })).await["task"]);
 
-    let run_id = jid(&ok_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "dispatch_mock_agents": true })).await["run"]);
+    let run_id = jid(&ok_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "dispatch_mock_agents": true, "execution_mode": "parallel" })).await["run"]);
 
     let deadline_1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
     let app_1 = loop {
@@ -2803,7 +2808,7 @@ async fn e2e_unresolvable_conflict_escalates_and_succeeds_on_retry() {
 
     let deadline_m1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
     loop {
-        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap_or_default();
         if content.contains(expected_first_marker) { break; }
         assert!(Instant::now() < deadline_m1, "timed out waiting for first merge: {content}");
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -3426,7 +3431,7 @@ async fn e2e_parent_rollup_after_child_conflict_auto_completes_both_handoff_path
             }), 201).await;
     }
 
-    let run1_id = jid(&ok_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent1_id], "dispatch_live_agents": true })).await["run"]);
+    let run1_id = jid(&ok_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [parent1_id], "dispatch_live_agents": true, "execution_mode": "parallel" })).await["run"]);
 
     // Wait until both leaf children reach pending task_completion approvals.
     let deadline_w0 = Instant::now() + WORKTREE_TEST_TIMEOUT;
@@ -3445,7 +3450,7 @@ async fn e2e_parent_rollup_after_child_conflict_auto_completes_both_handoff_path
 
     let deadline_m1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
     loop {
-        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+        let content = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap_or_default();
         if content.contains("alpha") || content.contains("beta") { break; }
         assert!(Instant::now() < deadline_m1, "timed out waiting for child 1 merge");
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -3544,7 +3549,7 @@ async fn e2e_retry_worktree_conflict_endpoint_settles_override_approval_and_unlo
             "write_scope": ["shared.txt"], "metadata": { "mock_conflict_fail": true, "mock_write_file": { "relative_path": "shared.txt", "content": "base\nchild_b\n" } }
         })).await["task"]);
 
-    let run_id = jid(&ok_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "dispatch_mock_agents": true })).await["run"]);
+    let run_id = jid(&ok_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({ "entry_task_ids": [root_id], "dispatch_mock_agents": true, "execution_mode": "parallel" })).await["run"]);
 
     // Approve first child -> merges cleanly.
     let deadline_1 = Instant::now() + WORKTREE_TEST_TIMEOUT;
@@ -5633,6 +5638,257 @@ async fn e2e_antigravity_explicit_shared_batch_mode_batches_siblings() {
     assert_eq!(c0, c1, "explicit shared_batch siblings must share one conversation");
 
     ls_server.abort();
+}
+
+#[tokio::test]
+async fn e2e_dirty_main_working_tree_conflict_auto_resolved_mock() {
+    let tmp = TempDirGuard::new("lokiro-e2e-dirty-wip-mock");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    git_commit_file(&repo_dir, "shared.txt", "header\n", "add shared.txt");
+    git_commit_file(&repo_dir, "unrelated.txt", "unrelated base\n", "add unrelated.txt");
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+
+    let ws_id = jid(&ok_post(addr, "/api/v1/workspaces", json!({
+        "name": "dirty-wip-mock-ws", "root_path": repo_dir.to_string_lossy(), "default_isolation": "git_worktree"
+    })).await);
+
+    let root_id = jid(&ok_post(addr, &format!("/api/v1/workspaces/{ws_id}/tasks"), json!({
+        "title": "Dirty WIP Mock Root", "status": "ready", "isolation_mode": "git_worktree"
+    })).await);
+
+    let leaf_conflict_id = jid(&ok_post(addr, &format!("/api/v1/tasks/{root_id}/subtasks"), json!({
+        "title": "Dirty WIP Conflict Leaf", "created_by_type": "agent", "created_by_id": "planner",
+        "isolation_mode": "git_worktree", "approval_policy": "on_complete", "write_scope": ["shared.txt"],
+        "metadata": { "mock_write_file": { "relative_path": "shared.txt", "content": "header\nbranch edit\n" } }
+    })).await["task"]);
+    let _leaf_clean_id = jid(&ok_post(addr, &format!("/api/v1/tasks/{root_id}/subtasks"), json!({
+        "title": "Dirty WIP Clean Sibling", "created_by_type": "agent", "created_by_id": "planner",
+        "isolation_mode": "git_worktree", "approval_policy": "none", "write_scope": ["other.txt"],
+        "metadata": { "mock_write_file": { "relative_path": "other.txt", "content": "sibling clean\n" } }
+    })).await["task"]);
+
+    let run_id = jid(&ok_post(addr, &format!("/api/v1/workspaces/{ws_id}/runs"), json!({
+        "entry_task_ids": [root_id], "dispatch_mock_agents": true
+    })).await["run"]);
+
+    // Wait for leaf_conflict_id completion approval (branch has committed `branch edit`).
+    let deadline_app = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    let app_id = loop {
+        let list = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
+        if let Some(a) = list.as_array().unwrap().iter().find(|x| {
+            x["kind"] == "task_completion" && x["task_id"].as_str() == Some(leaf_conflict_id.as_str())
+        }) { break jid(a); }
+        assert!(Instant::now() < deadline_app, "timed out waiting for pending approval for {leaf_conflict_id}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    // Dirty main working tree on both shared.txt (overlapping) and unrelated.txt!
+    std::fs::write(repo_dir.join("shared.txt"), "header\nlocal dirty edit\n").unwrap();
+    std::fs::write(repo_dir.join("unrelated.txt"), "unrelated local edit\n").unwrap();
+
+    let _ = api_post(addr, &format!("/api/v1/approvals/{app_id}/resolve"), json!({ "approve": true, "decided_by": "human_director" }), 200).await;
+
+    // Also approve the clean sibling leaf if LEAF_HUMAN_CONFIRMATION_ENABLED put it in_review.
+    let deadline_sib = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let list = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/approvals?status=pending")).await;
+        if let Some(a) = list.as_array().unwrap().iter().find(|x| {
+            x["kind"] == "task_completion" && x["task_id"].as_str() == Some(_leaf_clean_id.as_str())
+        }) {
+            let sid = jid(a);
+            let _ = api_post(addr, &format!("/api/v1/approvals/{sid}/resolve"), json!({ "approve": true, "decided_by": "human_director" }), 200).await;
+            break;
+        }
+        let d = api_get(addr, &format!("/api/v1/runs/{run_id}")).await;
+        if d["run"]["status"] == "completed" { break; }
+        assert!(Instant::now() < deadline_sib, "timed out waiting for clean sibling approval: {d}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let deadline_done = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let detail = api_get(addr, &format!("/api/v1/runs/{run_id}")).await;
+        let conflicts = api_get(addr, &format!("/api/v1/workspaces/{ws_id}/worktree-conflicts?run_id={run_id}")).await;
+        if detail["run"]["status"] == "completed"
+            && conflicts.as_array().is_some_and(|c| !c.is_empty() && c[0]["status"] == "resolved")
+        { break; }
+        assert!(Instant::now() < deadline_done, "timed out waiting for local-WIP conflict resolution: run={detail}, conflicts={conflicts}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let final_shared = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+    assert!(final_shared.contains("local dirty edit"), "missing local dirty edit: {final_shared}");
+    assert!(final_shared.contains("branch edit"), "missing branch edit: {final_shared}");
+    assert!(!final_shared.contains("<<<<<<<"), "found leftover conflict markers: {final_shared}");
+    assert_eq!(std::fs::read_to_string(repo_dir.join("unrelated.txt")).unwrap(), "unrelated local edit\n");
+
+    let timeline = api_get(addr, &format!("/api/v1/runs/{run_id}/timeline")).await;
+    let events = timeline.as_array().unwrap();
+    assert!(!events.iter().any(|e| e["event_type"] == "worktree.merge_failed"), "should not emit merge_failed: {events:?}");
+    assert!(events.iter().any(|e| e["event_type"] == "worktree.merge_conflict"));
+    assert!(events.iter().any(|e| e["event_type"] == "worktree.merge_conflict_resolved"));
+    assert!(events.iter().any(|e| e["event_type"] == "worktree.merged"));
+}
+
+#[tokio::test]
+async fn e2e_dirty_main_working_tree_conflict_auto_resolved_live_antigravity_stub() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let tmp = TempDirGuard::new("lokiro-e2e-dirty-wip-live");
+    let repo_dir = tmp.path.clone();
+    init_git_repo(&repo_dir);
+    git_commit_file(&repo_dir, "shared.txt", "header\n", "add shared.txt");
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+    let ws_id = jid(&ok_post(addr, "/api/v1/workspaces", json!({
+        "name": "dirty-wip-live-ws", "root_path": repo_dir.to_string_lossy(), "default_isolation": "git_worktree"
+    })).await);
+
+    let (ls_listener, ls_addr) = bind_mock().await;
+    let seq = Arc::new(AtomicUsize::new(0));
+    let saw_local_wip_prompt = Arc::new(AtomicBool::new(false));
+    let summaries: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let (seq_srv, saw_srv, sum_srv) = (Arc::clone(&seq), Arc::clone(&saw_local_wip_prompt), Arc::clone(&summaries));
+    let ls_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ls_listener.accept().await else { break; };
+            let (seq_r, saw_r, sum_r) = (Arc::clone(&seq_srv), Arc::clone(&saw_srv), Arc::clone(&sum_srv));
+            tokio::spawn(async move {
+                let Some((headers, body)) = read_http_json_req(&mut sock).await else { return; };
+                let resp = if headers.contains("CreateConversation") {
+                    let cid = format!("conv-local-wip-{}", seq_r.fetch_add(1, Ordering::SeqCst) + 1);
+                    let prompt_text = body["prompt"][0]["text"].as_str().unwrap_or_default();
+                    if prompt_text.contains("local uncommitted changes") && prompt_text.contains("Your worktree `") {
+                        saw_r.store(true, Ordering::SeqCst);
+                        if let Some(start) = prompt_text.find("Your worktree `") {
+                            let rest = &prompt_text[start + "Your worktree `".len()..];
+                            if let Some(end) = rest.find('`') {
+                                let wt = PathBuf::from(&rest[..end]);
+                                assert!(wt.to_string_lossy().contains("merge_worktrees"), "expected isolated merge worktree, got {}", wt.display());
+                                std::fs::write(wt.join("shared.txt"), "header\nlive local edit\nlive branch edit\n").unwrap();
+                            }
+                        }
+                    }
+                    sum_r.lock().unwrap().insert(cid.clone(), "Merged local uncommitted and branch edits.".to_string());
+                    json!({ "conversation": { "id": cid, "state": { "runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-23T00:00:00Z", "summary": "" } } })
+                } else {
+                    let cid = body["conversationId"].as_str().unwrap_or("unknown");
+                    let s = sum_r.lock().unwrap().get(cid).cloned().unwrap_or_default();
+                    json!({ "conversation": { "id": cid, "state": { "runState": "RUN_STATE_IDLE", "updateTime": "2026-12-23T00:00:05Z", "summary": s } } })
+                };
+                write_http_json(&mut sock, 200, &resp).await;
+            });
+        }
+    });
+
+    *srv.state.antigravity_conversation_override.write().await = Some(
+        lokiro_runtime::AntigravityConversationAdapter::with_endpoint(format!("http://{ls_addr}"), "csrf-wip", None)
+            .with_poll_interval(Duration::from_millis(15)),
+    );
+    srv.state.store.register_agent(mk_agent_info("live-wip-ag", &ws_id, "live-wip-ag", AgentProvider::Antigravity, AgentTransport::AntigravityConversation)).await.unwrap();
+    let mut task = mk_task_node("task-wip-live", &ws_id, "Live WIP Task", TaskStatus::InReview, lokiro_core::IsolationMode::GitWorktree);
+    task.write_scope = vec!["shared.txt".to_string()];
+    task.assigned_agent_id = Some("live-wip-ag".to_string());
+    task.preferred_provider = Some(AgentProvider::Antigravity);
+    let task = srv.state.store.create_task(task).await.unwrap();
+    let plan = lokiro_core::compile_workflow(std::slice::from_ref(&task), &[], std::slice::from_ref(&task.id), &lokiro_core::CompileOptions {
+        entry_task_ids: vec![task.id.clone()], include_pinned_context: true,
+    }).unwrap();
+    let (run, _, _) = srv.state.store.start_run(&ws_id, plan, "human_director").await.unwrap();
+    let base_branch = resolve_git_base_branch(&repo_dir);
+    let wt = srv.state.worktree_mgr.create_worktree(&repo_dir, &run.id, &task.id, Some(&base_branch)).await.unwrap();
+    std::fs::write(wt.worktree_path.join("shared.txt"), "header\nlive branch edit\n").unwrap();
+    srv.state.worktree_mgr.commit_worktree_changes(&wt.worktree_path, "feat: live branch").await.unwrap();
+    srv.state.store.upsert_pending_worktree_merge(lokiro_store::PendingWorktreeMergeRecord {
+        run_id: run.id.clone(), task_id: task.id.clone(), repo_root: repo_dir.to_string_lossy().into(),
+        worktree_path: wt.worktree_path.to_string_lossy().into(), branch: wt.branch.clone(), target_branch: base_branch, created_at: Utc::now(),
+    }).await.unwrap();
+
+    // Dirty main working tree overlapping shared.txt.
+    std::fs::write(repo_dir.join("shared.txt"), "header\nlive local edit\n").unwrap();
+
+    let app = srv.state.store.create_approval(mk_approval_req(&Uuid::new_v4().to_string(), &ws_id, Some(&run.id), Some(&task.id), Some("live-wip-ag"), lokiro_core::ApprovalKind::TaskCompletion, "Approve Live WIP")).await.unwrap();
+    let _ = api_post(addr, &format!("/api/v1/approvals/{}/resolve", app.id), json!({ "approve": true }), 200).await;
+
+    let c = wait_conflict_status(addr, &ws_id, &run.id, WORKTREE_TEST_TIMEOUT, "resolved").await;
+    assert_eq!(c["status"], "resolved");
+    assert!(saw_local_wip_prompt.load(Ordering::SeqCst), "expected live agent to receive local WIP conflict prompt");
+    let final_shared = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+    assert!(final_shared.contains("live local edit") && final_shared.contains("live branch edit"), "got: {final_shared}");
+    assert!(!final_shared.contains("<<<<<<<"));
+
+    ls_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_recover_run_retries_stuck_done_pending_worktree_merges() {
+    let tmp = TempDirGuard::new("lokiro-e2e-recover-pending-merge");
+    let repo_dir = tmp.path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    init_git_repo(&repo_dir);
+    git_commit_file(&repo_dir, "shared.txt", "header\n", "add shared.txt");
+
+    let srv = spawn_test_server(&tmp.path.join("lokiro.db"), None).await;
+    let addr = srv.addr;
+    let ws_id = jid(&ok_post(addr, "/api/v1/workspaces", json!({
+        "name": "recover-merge-ws", "root_path": repo_dir.to_string_lossy(), "default_isolation": "git_worktree"
+    })).await);
+
+    let mut parent = mk_task_node("parent-stuck-run", &ws_id, "Blocked Parent Task", TaskStatus::Blocked, lokiro_core::IsolationMode::GitWorktree);
+    parent.approval_policy = lokiro_core::ApprovalPolicy::None;
+    let parent = srv.state.store.create_task(parent).await.unwrap();
+    let mut task = mk_task_node("task-stuck-done", &ws_id, "Stuck Done Task", TaskStatus::Done, lokiro_core::IsolationMode::GitWorktree);
+    task.parent_task_id = Some(parent.id.clone());
+    task.write_scope = vec!["shared.txt".to_string()];
+    let task = srv.state.store.create_task(task).await.unwrap();
+    let edge = lokiro_core::TaskEdge {
+        id: Uuid::new_v4().to_string(), workspace_id: ws_id.clone(),
+        from_task_id: parent.id.clone(), to_task_id: task.id.clone(),
+        kind: lokiro_core::EdgeKind::HardDependency, condition: None, created_at: Utc::now(),
+    };
+    srv.state.store.create_edge(edge.clone()).await.unwrap();
+    let plan = lokiro_core::compile_workflow(&[parent.clone(), task.clone()], &[edge], std::slice::from_ref(&parent.id), &lokiro_core::CompileOptions {
+        entry_task_ids: vec![parent.id.clone()], include_pinned_context: true,
+    }).unwrap();
+    let (run, _, _) = srv.state.store.start_run(&ws_id, plan, "human_director").await.unwrap();
+    assert_eq!(run.status, lokiro_core::RunStatus::Running);
+    srv.state.store.upsert_run_runtime_state(lokiro_store::RunRuntimeState {
+        run_id: run.id.clone(), workspace_id: ws_id.clone(), dispatch_mode: lokiro_store::RunDispatchMode::Mock,
+        decomposing: false, override_provider: None, override_model: None, override_effort: None,
+        recovery_attempts: 0, last_error: None, updated_at: Utc::now(),
+    }).await.unwrap();
+    let base_branch = resolve_git_base_branch(&repo_dir);
+    let wt = srv.state.worktree_mgr.create_worktree(&repo_dir, &run.id, &task.id, Some(&base_branch)).await.unwrap();
+    std::fs::write(wt.worktree_path.join("shared.txt"), "header\nrecovered branch edit\n").unwrap();
+    srv.state.worktree_mgr.commit_worktree_changes(&wt.worktree_path, "feat: stuck branch").await.unwrap();
+    srv.state.store.upsert_pending_worktree_merge(lokiro_store::PendingWorktreeMergeRecord {
+        run_id: run.id.clone(), task_id: task.id.clone(), repo_root: repo_dir.to_string_lossy().into(),
+        worktree_path: wt.worktree_path.to_string_lossy().into(), branch: wt.branch.clone(), target_branch: base_branch, created_at: Utc::now(),
+    }).await.unwrap();
+
+    // Dirty main working tree overlapping shared.txt.
+    std::fs::write(repo_dir.join("shared.txt"), "header\nlocal dirty edit\n").unwrap();
+
+    let rec = api_post(addr, &format!("/api/v1/runs/{}/recover", run.id), json!({}), 200).await;
+    assert_eq!(rec["retried_pending_merges"], 1, "expected 1 retried pending merge: {rec}");
+
+    let deadline = Instant::now() + WORKTREE_TEST_TIMEOUT;
+    loop {
+        let d = api_get(addr, &format!("/api/v1/runs/{}", run.id)).await;
+        if d["run"]["status"] == "completed" { break; }
+        assert!(Instant::now() < deadline, "timed out waiting for recovered merge to complete run: {d}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let final_shared = std::fs::read_to_string(repo_dir.join("shared.txt")).unwrap();
+    assert!(final_shared.contains("local dirty edit") && final_shared.contains("recovered branch edit"), "got: {final_shared}");
+    assert!(!final_shared.contains("<<<<<<<"));
 }
 
 #[tokio::test]

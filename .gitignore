@@ -2,6 +2,7 @@
 node_modules
 web/dist
 .lokiro
+.agents
 *.db
 *.db-wal
 *.db-shm

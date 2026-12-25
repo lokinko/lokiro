@@ -64,8 +64,9 @@ pub use project_discovery::{
     discover_local_codex_projects, discover_local_projects, parse_codex_config_toml_projects,
 };
 pub use worktree::{
-    ConflictedFileInfo, DEFAULT_MAX_PATCH_BYTES, DiffSummary, ManagedWorktreeEntry,
-    MergeConflictDetails, MergeWorktreeOutcome, PruneWorktreesReport, WorktreeInfo,
+    ConflictedFileInfo, DEFAULT_MAX_PATCH_BYTES, DiffSummary, LocalWipApplyOutcome,
+    LocalWipPrepOutcome, ManagedWorktreeEntry, MergeConflictDetails, MergeConflictKind,
+    MergeWorktreeOutcome, PreparedLocalWipConflict, PruneWorktreesReport, WorktreeInfo,
     WorktreeManager, WorktreeResumeState, resolve_git_binary, short_id,
 };
 
